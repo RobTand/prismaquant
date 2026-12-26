@@ -50,9 +50,6 @@ REFIT_PASSES = 2
 NEARMISS_TOP_M = 4096
 COL_BLOCK, COL_CHUNK = 256, 8192  # The column grid of every reduction, and the default device chunk (a multiple of it).
 BF16_NORMAL_MIN = 2.0 ** -126
-#: Row-collapse limits, calibrated on Qwen3-4B and Qwen4 at 2.5 to 6 bits: the error of the matrix, the error of its worst
-#: live output row, and the matrix error above which the row limit counts. All are relative Frobenius norms.
-COLLAPSE_REL_FROB, COLLAPSE_ROW_REL_FROB, COLLAPSE_ROW_MIN_REL_FROB = 0.50, 2.0, 0.35
 
 
 def _check_encode(ok, where):
@@ -104,20 +101,14 @@ class RowCollapse:
 
 
 def row_collapse_guard(row_ref_sq, row_err_sq, rate) -> RowCollapse:
-    """Judge one render by the FP64 energy of each output row and of its error.
-
-    The limits hold for 2 bits and more. At 1 and 1.5 bits the best possible error of a Gaussian source, ``2^-rate``, already
-    reaches them, so its square is subtracted there before the comparison."""
+    """Judge one render by the FP64 energy of each output row and of its error (``urtq_spec.collapse_reasons``)."""
     if not bool(torch.isfinite(row_err_sq).all()):
         return RowCollapse(math.inf, math.inf, ("nonfinite_render",))
     ref, err, live = float(row_ref_sq.sum()), float(row_err_sq.sum()), row_ref_sq > 0
     rel = math.sqrt(err / ref) if ref else math.inf if err else 0.0
     leak = bool((row_err_sq[~live] > 0).any())
     worst = math.inf if leak else math.sqrt(float((row_err_sq[live] / row_ref_sq[live]).max())) if ref else 0.0
-    excess = math.sqrt(max(0.0, rel * rel - 4.0 ** -rate)) if rate < 2 else rel
-    return RowCollapse(rel, worst, tuple(name for name, hit in (
-        ("dead_row_leak", leak), ("rel_frob", excess > COLLAPSE_REL_FROB),
-        ("max_row_rel_frob", worst > COLLAPSE_ROW_REL_FROB and excess > COLLAPSE_ROW_MIN_REL_FROB)) if hit))
+    return RowCollapse(rel, worst, urtq_spec.collapse_reasons(rel, worst, rate, leak=leak))
 
 
 def guard_render(weight, w_hat, rate) -> RowCollapse:

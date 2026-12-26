@@ -1532,6 +1532,24 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "test_pqx_export_runtime_lib",
+    srcs = [
+        "test_pqx_export_runtime.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/fp8_block_decode",
+        "//:prismaquant/pqx_export",
+        "//:prismaquant/pqx_runtime",
+        "//:prismaquant/urtq_spec",
+        ":pqx_dsv41_fixtures",
+        ":test_pqx_export_lib",
+        "@pq_pip//pytest",
+        "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
     name = "test_quality_prefill_population_lib",
     srcs = [
         "test_quality_prefill_population.py",
@@ -2402,6 +2420,24 @@ pq_py_library(
         "//:prismaquant/tessera_menu",
         "//:prismaquant/tessera_runtime_contract",
         "@pq_pip//pytest",
+    ],
+)
+
+pq_py_library(
+    name = "pqx_dsv41_fixtures",
+    srcs = [
+        "pqx_dsv41_fixtures.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/digests",
+        "//:prismaquant/pact_campaign",
+        "//:prismaquant/pact_campaign_io",
+        "//:prismaquant/pact_campaign_plan",
+        "//:prismaquant/pqx_b2_pool",
+        "//:prismaquant/urtq_names",
+        "//:prismaquant/urtq_spec",
+        "@pq_pip//torch",
     ],
 )
 
@@ -4623,6 +4659,8 @@ pq_py_library(
         "//:prismaquant/__init__",
         "//:prismaquant/digests",
         "//:prismaquant/exl3_lane",
+        "//:prismaquant/model_profiles/__init__",
+        "//:prismaquant/model_profiles/structure/__init__",
         "//:prismaquant/pact_campaign_io",
         "//:prismaquant/pact_campaign_package",
         "//:prismaquant/pact_campaign_plan",
@@ -4635,6 +4673,7 @@ pq_py_library(
         "//:prismaquant/plan_view",
         "//:prismaquant/pqx_spec",
         "//:prismaquant/source_read_plan",
+        "//:prismaquant/urtq_names",
         "//:tools/__init__",
         "//:tools/pact_runtime_measure",
         "@pq_pip//pytest",
@@ -5992,6 +6031,7 @@ pq_py_test(
         "pact_timing_fixtures.py",
         "pact_v2_fixtures.py",
         "pq1317_bindings.py",
+        "pqx_dsv41_fixtures.py",
         "pqx_release_fixtures.py",
         "prepared_input_fixtures.py",
         "priced_model_screen.py",
@@ -6878,6 +6918,7 @@ pq_py_test(
         "pact_timing_fixtures.py",
         "pact_v2_fixtures.py",
         "pq1317_bindings.py",
+        "pqx_dsv41_fixtures.py",
         "pqx_release_fixtures.py",
         "prepared_input_fixtures.py",
         "priced_model_screen.py",
@@ -8497,6 +8538,7 @@ pq_py_test(
         "pact_timing_fixtures.py",
         "pact_v2_fixtures.py",
         "pq1317_bindings.py",
+        "pqx_dsv41_fixtures.py",
         "pqx_release_fixtures.py",
         "prepared_input_fixtures.py",
         "priced_model_screen.py",
@@ -9537,6 +9579,7 @@ pq_py_test(
         "pact_timing_fixtures.py",
         "pact_v2_fixtures.py",
         "pq1317_bindings.py",
+        "pqx_dsv41_fixtures.py",
         "pqx_release_fixtures.py",
         "prepared_input_fixtures.py",
         "priced_model_screen.py",
@@ -9902,6 +9945,7 @@ pq_py_test(
         "pact_timing_fixtures.py",
         "pact_v2_fixtures.py",
         "pq1317_bindings.py",
+        "pqx_dsv41_fixtures.py",
         "pqx_release_fixtures.py",
         "prepared_input_fixtures.py",
         "priced_model_screen.py",
@@ -21760,6 +21804,28 @@ pq_py_library(
     ],
 )
 
+pq_py_test(
+    name = "test_pqx_export",
+    path = "tests/test_pqx_export.py",
+    library = ":test_pqx_export_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_runtime_measure",
+        "//:tools/pact_runtime_prices",
+        "//:tools/pact_runtime_rank_frames",
+        "//:tools/pact_runtime_scales",
+        "//:tools/pq_profile_child",
+        "//:tools/tessera_campaign_container",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
 pq_py_library(
     name = "test_graph_shipcard_numerical_lib",
     srcs = [
@@ -22085,6 +22151,7 @@ pq_py_test(
         "pact_timing_fixtures.py",
         "pact_v2_fixtures.py",
         "pq1317_bindings.py",
+        "pqx_dsv41_fixtures.py",
         "pqx_release_fixtures.py",
         "prepared_input_fixtures.py",
         "priced_model_screen.py",
@@ -22839,6 +22906,7 @@ pq_py_test(
         "pact_timing_fixtures.py",
         "pact_v2_fixtures.py",
         "pq1317_bindings.py",
+        "pqx_dsv41_fixtures.py",
         "pqx_release_fixtures.py",
         "prepared_input_fixtures.py",
         "priced_model_screen.py",
@@ -27053,6 +27121,7 @@ pq_py_test(
         "pact_timing_fixtures.py",
         "pact_v2_fixtures.py",
         "pq1317_bindings.py",
+        "pqx_dsv41_fixtures.py",
         "pqx_release_fixtures.py",
         "prepared_input_fixtures.py",
         "priced_model_screen.py",
@@ -28005,6 +28074,7 @@ pq_py_test(
         "pact_timing_fixtures.py",
         "pact_v2_fixtures.py",
         "pq1317_bindings.py",
+        "pqx_dsv41_fixtures.py",
         "pqx_release_fixtures.py",
         "prepared_input_fixtures.py",
         "priced_model_screen.py",
@@ -29107,6 +29177,7 @@ pq_py_test(
         "pact_timing_fixtures.py",
         "pact_v2_fixtures.py",
         "pq1317_bindings.py",
+        "pqx_dsv41_fixtures.py",
         "pqx_release_fixtures.py",
         "prepared_input_fixtures.py",
         "priced_model_screen.py",
@@ -30748,6 +30819,7 @@ pq_py_test(
         "pact_timing_fixtures.py",
         "pact_v2_fixtures.py",
         "pq1317_bindings.py",
+        "pqx_dsv41_fixtures.py",
         "pqx_release_fixtures.py",
         "prepared_input_fixtures.py",
         "priced_model_screen.py",
@@ -30842,6 +30914,7 @@ pq_py_test(
         "pact_timing_fixtures.py",
         "pact_v2_fixtures.py",
         "pq1317_bindings.py",
+        "pqx_dsv41_fixtures.py",
         "pqx_release_fixtures.py",
         "prepared_input_fixtures.py",
         "priced_model_screen.py",
@@ -32510,6 +32583,7 @@ pq_py_test(
         "pact_timing_fixtures.py",
         "pact_v2_fixtures.py",
         "pq1317_bindings.py",
+        "pqx_dsv41_fixtures.py",
         "pqx_release_fixtures.py",
         "prepared_input_fixtures.py",
         "priced_model_screen.py",
@@ -35987,6 +36061,7 @@ pq_py_test(
         "pact_timing_fixtures.py",
         "pact_v2_fixtures.py",
         "pq1317_bindings.py",
+        "pqx_dsv41_fixtures.py",
         "pqx_release_fixtures.py",
         "prepared_input_fixtures.py",
         "priced_model_screen.py",
@@ -36650,6 +36725,7 @@ pq_py_test(
         "pact_timing_fixtures.py",
         "pact_v2_fixtures.py",
         "pq1317_bindings.py",
+        "pqx_dsv41_fixtures.py",
         "pqx_release_fixtures.py",
         "prepared_input_fixtures.py",
         "priced_model_screen.py",
@@ -37813,6 +37889,7 @@ pq_py_test(
         "pact_timing_fixtures.py",
         "pact_v2_fixtures.py",
         "pq1317_bindings.py",
+        "pqx_dsv41_fixtures.py",
         "pqx_release_fixtures.py",
         "prepared_input_fixtures.py",
         "priced_model_screen.py",
@@ -40716,6 +40793,28 @@ pq_py_library(
     ],
 )
 
+pq_py_test(
+    name = "test_pqx_export_runtime",
+    path = "tests/test_pqx_export_runtime.py",
+    library = ":test_pqx_export_runtime_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_runtime_measure",
+        "//:tools/pact_runtime_prices",
+        "//:tools/pact_runtime_rank_frames",
+        "//:tools/pact_runtime_scales",
+        "//:tools/pq_profile_child",
+        "//:tools/tessera_campaign_container",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
 pq_py_library(
     name = "test_profile_scoped_walk_1492_lib",
     srcs = [
@@ -41599,6 +41698,29 @@ pq_py_test(
     ],
     shard_count = 4,
     timeout = "long",
+)
+
+pq_py_library(
+    name = "test_pqx_export_lib",
+    srcs = [
+        "test_pqx_export.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/fp8_block_decode",
+        "//:prismaquant/io_engine",
+        "//:prismaquant/pact_campaign",
+        "//:prismaquant/pact_v2_cli",
+        "//:prismaquant/pqx_compile",
+        "//:prismaquant/pqx_export",
+        "//:prismaquant/pqx_runtime",
+        "//:prismaquant/pqx_schedule",
+        "//:prismaquant/pqx_spec",
+        "//:prismaquant/urtq_spec",
+        ":pqx_dsv41_fixtures",
+        "@pq_pip//pytest",
+        "@pq_pip//torch",
+    ],
 )
 
 pq_py_test(
@@ -43095,6 +43217,7 @@ pq_py_test(
         "pact_timing_fixtures.py",
         "pact_v2_fixtures.py",
         "pq1317_bindings.py",
+        "pqx_dsv41_fixtures.py",
         "pqx_release_fixtures.py",
         "prepared_input_fixtures.py",
         "priced_model_screen.py",
@@ -43515,6 +43638,31 @@ pq_py_library(
         "//:prismaquant/streamed_boundary_artifacts",
         "@pq_pip//pytest",
         "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
+    name = "test_pqx_tiered_solve_lib",
+    srcs = [
+        "test_pqx_tiered_solve.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/digests",
+        "//:prismaquant/model_profiles/__init__",
+        "//:prismaquant/model_profiles/registry",
+        "//:prismaquant/pact_campaign",
+        "//:prismaquant/pact_campaign_io",
+        "//:prismaquant/pact_routed_tiered_dp",
+        "//:prismaquant/pqx_b2_pool",
+        "//:prismaquant/pqx_runtime",
+        "//:prismaquant/pqx_schedule",
+        "//:prismaquant/pqx_spec",
+        "//:prismaquant/pqx_tiered_solve",
+        "//:prismaquant/urtq_spec",
+        ":pqx_dsv41_fixtures",
+        "@pq_pip//numpy",
+        "@pq_pip//pytest",
     ],
 )
 
@@ -45159,6 +45307,7 @@ pq_py_test(
         "pact_timing_fixtures.py",
         "pact_v2_fixtures.py",
         "pq1317_bindings.py",
+        "pqx_dsv41_fixtures.py",
         "pqx_release_fixtures.py",
         "prepared_input_fixtures.py",
         "priced_model_screen.py",
@@ -47135,6 +47284,28 @@ pq_py_test(
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
+    name = "test_pqx_tiered_solve",
+    path = "tests/test_pqx_tiered_solve.py",
+    library = ":test_pqx_tiered_solve_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_runtime_measure",
+        "//:tools/pact_runtime_prices",
+        "//:tools/pact_runtime_rank_frames",
+        "//:tools/pact_runtime_scales",
+        "//:tools/pq_profile_child",
+        "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],

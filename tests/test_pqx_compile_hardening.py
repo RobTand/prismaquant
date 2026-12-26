@@ -40,7 +40,7 @@ class Scope:
 def plan_for(root, cfg, menus, *, packed=False, half=True, components=None):
     profile = Namespace(name="generic", pact_layer_count=lambda _: 1, body_layer_prefix=lambda: "net.layers",
                         live_to_recipe_name=lambda k: k.removeprefix("net."), is_pinned_name=lambda _: False,
-                        source_passthrough_prefixes=lambda: (), linear_leaves=lambda: (),
+                        source_passthrough_prefixes=lambda: (), linear_leaves=lambda: (), release=lambda: None,
                         packed_expert_projection_names=lambda p: ("gate_proj", "up_proj") if p == "gate_up_proj" else (p,))
     structure = Namespace(id="generic", pact=Scope(), packed_experts=Namespace(param_names=("gate_up_proj", "down_proj")),
                           optional_components=components, file_backed_tables=None, scale_suffix=None,

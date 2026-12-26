@@ -9164,6 +9164,31 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/pqx_tiered_solve",
+    srcs = [
+        "prismaquant/pqx_tiered_solve.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+        ":prismaquant/io_engine",
+        ":prismaquant/model_profiles/__init__",
+        ":prismaquant/model_profiles/registry",
+        ":prismaquant/pact_campaign_io",
+        ":prismaquant/pact_campaign_prices",
+        ":prismaquant/pact_routed_tiered_dp",
+        ":prismaquant/pact_v2_binder",
+        ":prismaquant/pact_v2_cli",
+        ":prismaquant/pqx_b2_pool",
+        ":prismaquant/pqx_runtime",
+        ":prismaquant/pqx_schedule",
+        ":prismaquant/pqx_spec",
+        ":prismaquant/pqx_topology",
+        ":prismaquant/urtq_names",
+    ],
+)
+
+pq_py_library(
     name = "prismaquant/name_projection",
     srcs = [
         "prismaquant/name_projection.py",
@@ -9764,6 +9789,8 @@ pq_py_library(
         ":prismaquant/pact_rco_runner",
         ":prismaquant/pact_v2_binder",
         ":prismaquant/pact_v2_cli",
+        ":prismaquant/pqx_export",
+        ":prismaquant/pqx_tiered_solve",
         ":prismaquant/shipcard",
         ":prismaquant/tessera_calibration_cache",
     ],
@@ -11511,6 +11538,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/digests",
+        ":prismaquant/io_engine",
         ":prismaquant/io_rs",
         ":prismaquant/pqx_native_encode",
         ":prismaquant/pqx_pool",
@@ -12698,6 +12726,23 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/pqx_b2_pool",
+    srcs = [
+        "prismaquant/pqx_b2_pool.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/contract_checks",
+        ":prismaquant/digests",
+        ":prismaquant/io_engine",
+        ":prismaquant/pact_campaign_io",
+        ":prismaquant/safetensors_header",
+        ":prismaquant/urtq_spec",
+        "@pq_pip//safetensors",
+    ],
+)
+
+pq_py_library(
     name = "archive/gridbook_lane_2026-09-02/scripts/pb_validation/dump_routes_probe",
     srcs = [
         "archive/gridbook_lane_2026-09-02/scripts/pb_validation/dump_routes_probe.py",
@@ -12845,6 +12890,7 @@ pq_py_library(
         ":prismaquant/pact_v2_mixed_domain",
         ":prismaquant/pact_v2_schedule_builder",
         ":prismaquant/pqx_spec",
+        ":prismaquant/pqx_topology",
         ":prismaquant/prompt_encoder",
         ":prismaquant/serving_profile_data",
         ":prismaquant/source_read_plan",
@@ -13562,6 +13608,18 @@ filegroup(
 )
 
 pq_py_library(
+    name = "prismaquant/pqx_topology",
+    srcs = [
+        "prismaquant/pqx_topology.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/contract_checks",
+        ":prismaquant/digests",
+    ],
+)
+
+pq_py_library(
     name = "prismaquant/on_policy_prompts",
     srcs = [
         "prismaquant/on_policy_prompts.py",
@@ -13865,6 +13923,34 @@ pq_py_library(
         ":prismaquant/shape_runtime_prices",
         ":prismaquant/source_format_contracts",
         ":prismaquant/visual_linears",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/pqx_export",
+    srcs = [
+        "prismaquant/pqx_export.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+        ":prismaquant/fp8_block_decode",
+        ":prismaquant/io_engine",
+        ":prismaquant/model_profiles/__init__",
+        ":prismaquant/model_profiles/registry",
+        ":prismaquant/pact_campaign_io",
+        ":prismaquant/pqx_b2_pool",
+        ":prismaquant/pqx_compile",
+        ":prismaquant/pqx_pool",
+        ":prismaquant/pqx_runtime",
+        ":prismaquant/pqx_schedule",
+        ":prismaquant/pqx_spec",
+        ":prismaquant/pqx_tiered_solve",
+        ":prismaquant/pqx_topology",
+        ":prismaquant/safetensors_header",
+        ":prismaquant/source_read_plan",
+        ":prismaquant/urtq_spec",
+        "@pq_pip//torch",
     ],
 )
 
@@ -17435,6 +17521,7 @@ pq_py_library(
         ":prismaquant/exl3_lane",
         ":prismaquant/pqx_runtime",
         ":prismaquant/pqx_spec",
+        ":prismaquant/pqx_topology",
         ":prismaquant/urtq_lane",
         ":prismaquant/urtq_spec",
     ],

@@ -57,6 +57,18 @@ TEST_INPUTS = {
         deps = ["@vllm_pqx_src//:vllm_pqx"],
         reason = "PQX contract lane test validating Stage 2 fused-group solve against the pinned vllm-pqx runtime contract.",
     ),
+    "//tests:test_pqx_export": struct(
+        deps = ["@vllm_pqx_src//:vllm_pqx"],
+        reason = "PQX contract lane test: a release exports only from a solve that is priced with the pinned vllm-pqx runtime contract.",
+    ),
+    "//tests:test_pqx_export_runtime": struct(
+        deps = ["@vllm_pqx_src//:vllm_pqx"],
+        reason = "PQX contract lane test validating exported DeepSeek-V4.1 releases through the pinned vllm-pqx reader.",
+    ),
+    "//tests:test_pqx_tiered_solve": struct(
+        deps = ["@vllm_pqx_src//:vllm_pqx"],
+        reason = "PQX contract lane test: a release arm is priced with the pinned vllm-pqx runtime contract.",
+    ),
     "//tests:test_pqx_universal_mixed": struct(
         deps = ["@vllm_pqx_src//:vllm_pqx"],
         reason = "PQX contract lane test verifying mixed-format wire and dequant parity against the pinned vllm-pqx reader.",

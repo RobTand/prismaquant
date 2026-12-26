@@ -442,6 +442,8 @@ def assemble_pqx_prices(spec, base, output):
     compat_profile, must_understand, max_buckets, _ = pqx_schedule_policy(spec)
     tokens = frozenset(must_understand)
     units, costs, protocol, contracts = spec["units"], {}, None, {}
+    require(spec.get("q_half_bits", True) or not any(unit_allows_half_bits(u, n, native=True) for n, u in units.items()),
+            "q_half_bits is false, but a unit allows half rates")
     visits, routing_mass, unrouted, escapes = {}, {}, set(), {}
     for ref in spec["sensitivity"]:
         doc = read_pin(base, ref)
@@ -485,26 +487,34 @@ def assemble_pqx_prices(spec, base, output):
                 require(type(m) in (int, float) and isfinite(m) and m >= 0, f"invalid routing_mass at {name}")
                 routing_mass[name] = float(m)
             unit = units[name]
-            half = unit_allows_half_bits(unit, name)
             shape = [unit["out_features"], unit["in_features"]]
             costs[name] = {}
             for fmt, row in menu.items():
                 rate = (None if fmt in NATIVE_LEAF_FORMATS else parse_urtq_format_name(fmt) if is_urtq_format_name(fmt)
                         else extended_assignment_rate(fmt, compat_profile, tokens).k if fmt.startswith("EXL3_EXT_")
                         else parse_exl3_format_name(fmt))
-                require_b2_measurement(row)
-                b2 = row["b2"]
-                require(type(b2) in (int, float) and isfinite(b2) and b2 >= 0 and row.get("shape", shape) == shape,
-                        f"invalid B2 at {name}/{fmt}")
-                if is_urtq_format_name(fmt):  # B2 is second order and does not see a collapsed output row.
+                native = is_urtq_format_name(fmt)
+                if native:  # B2 is second order and does not see a collapsed output row.
                     require("guard" in row, f"{name}/{fmt}: an URTQ1 price row without its row-collapse verdict")
                     if row["guard"]["reasons"]:
                         escapes.setdefault(name, {})[fmt] = row["guard"]
                         continue
-                if half or type(rate) is not float:
+                require_b2_measurement(row)
+                b2 = row["b2"]
+                require(type(b2) in (int, float) and isfinite(b2) and b2 >= 0 and row.get("shape", shape) == shape,
+                        f"invalid B2 at {name}/{fmt}")
+                if type(rate) is not float or unit_allows_half_bits(unit, name, native=native):
                     costs[name][fmt] = row
             require(costs[name], f"{name}: every URTQ1 rate escapes; give it a native FP8 or BF16 format")
     require(costs.keys() == units.keys() and costs, "incomplete PQX B2 unit roster")
+    if "topology" in spec:  # Every cell that Stage 0 planned has a price or a recorded escape, and there is no other cell.
+        planned = read_pin(base, spec["topology"])
+        require(codec.sha256(planned) == spec["topology_sha256"], "the PQX topology is not that of the plan")
+        for block in planned["blocks"]:
+            menu = {fmt for _, fmt in block["candidate_formats"]}
+            for name in block["members"]:
+                require(costs[name].keys() | escapes.get(name, {}).keys() == menu,
+                        f"{name}: B2 cells differ from the planned menu: {sorted((costs[name].keys() | escapes.get(name, {}).keys()) ^ menu)}")
     zero_visit_prior = _apply_pqx_zero_visit_prior(units, costs, visits, routing_mass, unrouted, spec)
     fixed = {k: spec[k] for k in ("fixed_wire", "fixed_resident", "embedding", "ngram", "tables", "unified_memory") if k in spec}
     wire, resident = pqx_fixed_bytes(fixed)
@@ -516,8 +526,8 @@ def assemble_pqx_prices(spec, base, output):
     blocks = pqx_block_options(units, costs, gated=gated, degree=len(resident), phase_ms=spec.get("phase_ms", {"capacity": 0}),
                                 compat_profile=compat_profile, must_understand=must_understand, fused_groups=fused,
                                 runtime=spec.get("runtime"), serving_target=spec.get("serving_target"))
-    part = {k: spec[k] for k in ("partition",) if k in spec}
-    if part:
+    part = {k: spec[k] for k in ("partition", "release_topology") if k in spec}
+    if "partition" in part:
         pqx_check_partition(part["partition"], units, len(resident))
     schedule = dict(lane="pqx", byte_scope=PQX_BYTE_SCOPE, units=units, gated=gated, blocks=list(blocks),
                     fixed=fixed, fixed_wire=wire, fixed_resident=resident, token_scope=protocol[0], **part)

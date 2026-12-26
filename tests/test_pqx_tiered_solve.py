@@ -1,0 +1,728 @@
+"""PACT tiers of a PQX campaign: strict candidate cells, rank budgets, the B2 pool reader and the solve stage. CPU only, under 1 GiB."""
+import copy
+from fractions import Fraction
+import itertools
+import json
+import random
+
+import numpy as np
+import pytest
+
+from prismaquant import pact_campaign, pqx_runtime
+from prismaquant.digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
+from prismaquant.model_profiles import detect_profile
+from prismaquant.pact_campaign_io import read_pin, write
+from prismaquant.pact_routed_tiered_dp import TieredDPConfig, solve_owner_tiers, solve_tiered_frontier, solve_tiered_per_expert_dp, tier_table
+from prismaquant.pqx_b2_pool import pool_leaves, pool_prices, read_pool
+from prismaquant.pqx_schedule import pqx_cohorts, pqx_schedule_info, validate_pqx_assignment
+from prismaquant.pqx_spec import unit_allows_half_bits
+from prismaquant.pqx_tiered_solve import arm_use, check_rungs, deployment, rank_budget
+from prismaquant.urtq_spec import parse_urtq_format_name
+from tests.pqx_dsv41_fixtures import FLOOR, FOUR, HEAD, IDLE, KV, MENU, RUNGS, assignment_of, campaign, recommit, solve, solve_spec
+
+CONFIG = TieredDPConfig(RUNGS, min_rung_q256=256, prior_beta=0)
+ROLES, ALL = (("gate", "up"), ("down",)), ("gate", "up", "down")
+
+
+def _losses(seed, experts, rungs=RUNGS):
+    rng = random.Random(seed)
+    weight = [10 ** rng.uniform(-2, 2) for _ in range(experts)]
+    return np.array([[w * 4.0 ** (-q / 256) * rng.uniform(0.9, 1.1) for q in rungs] for w in weight])
+
+
+def _brute(losses, available, total):
+    best = min((sum(losses[e, k] for e, k in enumerate(pick)), pick) for pick in itertools.product(range(losses.shape[1]), repeat=len(losses))
+               if sum(RUNGS[k] for k in pick) == total and all(available[e, k] for e, k in enumerate(pick)))
+    return best[0], tuple(RUNGS[k] for k in best[1])
+
+
+@pytest.mark.parametrize("seed", [1, 2, 3])
+def test_low_rung_tiers_equal_brute_force_with_escaped_cells(seed):
+    losses, rng = _losses(seed, 5), random.Random(seed)
+    available = np.array([[k > 1 or rng.random() > 0.5 for k in range(6)] for _ in range(5)])
+    targets = [512, 640, 768]
+    for (rungs, loss), target in zip(solve_owner_tiers(losses, available, [(0,)] * 5, targets, CONFIG), targets):
+        want, _ = _brute(losses, available, 5 * target)
+        assert loss == pytest.approx(want, rel=1e-12) and sum(rungs) == 5 * target
+        assert all(available[e, RUNGS.index(q)] for e, q in enumerate(rungs))
+
+
+def test_the_default_floor_stays_and_the_low_floor_is_explicit():
+    with pytest.raises(ValueError, match="below the min_rung_q256 floor R512"):
+        TieredDPConfig(RUNGS)
+    assert TieredDPConfig(RUNGS, min_rung_q256=256).tier_rungs == RUNGS and TieredDPConfig().tier_rungs == (512, 640, 768)
+
+
+def test_the_cheapest_loss_of_an_escaped_cell_is_never_taken():
+    """The escaped cell has loss zero in the matrix. Without the mask the DP would take it for each expert."""
+    losses = np.array([[0.0, 5, 4, 3, 2, 1]] * 4)
+    available = np.ones((4, 6), dtype=bool)
+    assert solve_tiered_per_expert_dp([1] * 4, losses, 256, CONFIG).expert_rungs == (256,) * 4
+    available[2, 0] = False
+    with pytest.raises(ValueError, match="not reachable"):
+        solve_tiered_per_expert_dp([1] * 4, losses, 256, CONFIG, available)
+    result = solve_tiered_per_expert_dp([1] * 4, losses, 384, CONFIG, available)
+    assert result.expert_rungs[2] != 256 and sum(result.expert_rungs) == 4 * 384
+    with pytest.raises(ValueError, match="explicit target_rungs"):
+        solve_tiered_frontier([1] * 4, losses, None, CONFIG, available)
+    with pytest.raises(ValueError, match="reference cells of the cold half"):
+        solve_tiered_per_expert_dp([4, 3, 1, 2], losses, 320, TieredDPConfig(RUNGS, min_rung_q256=256, max_cold_p95_mult=9), available)
+
+
+def test_the_campaign_targets_are_exact_and_owners_share_nothing():
+    """The two-Spark and one-Spark means over 2 x 128 experts. Each owner gets the target, whatever its losses are."""
+    losses = np.concatenate([_losses(1, 128), 1000 * _losses(2, 128)])
+    owners, targets = [(0,)] * 128 + [(1,)] * 128, [346, 358, 371, 384, 640, 672, 704, 730]
+    solved = solve_owner_tiers(losses, np.ones((256, 6), dtype=bool), owners, targets, CONFIG)
+    for (rungs, _), target in zip(solved, targets):
+        assert sum(rungs[:128]) == sum(rungs[128:]) == 128 * target
+    assert [round(t / 256, 2) for t in (346, 371, 640, 730)] == [1.35, 1.45, 2.5, 2.85]
+    pooled = solve_owner_tiers(losses, np.ones((256, 6), dtype=bool), [(0, 1)] * 256, [640], CONFIG)[0]
+    assert pooled[1] < solved[4][1] and sum(pooled[0][:128]) < sum(pooled[0][128:])
+    assert all(a[1] > b[1] for a, b in zip(solved, solved[1:]))
+
+
+def _cells(losses):
+    return [(e, roles, q, losses[e, k] / 2) for e in range(len(losses)) for roles in ROLES for k, q in enumerate(RUNGS)]
+
+
+def test_tier_table_refuses_missing_duplicate_and_nonfinite_cells():
+    cells = _cells(_losses(3, 3))
+    table, available = tier_table(cells, 3, RUNGS, ALL)
+    assert (table == np.vectorize(Fraction)(_losses(3, 3) / 2) * 2).all() and available.all()
+    escaped = [(e, r, q, None if (e, r, q) == (1, ("down",), 256) else loss) for e, r, q, loss in cells]
+    table, available = tier_table(escaped, 3, RUNGS, ALL)
+    assert not available[1, 0] and available.sum() == 17 and table[1, 0] == 0
+    for bad, pattern in ((cells[1:], "missing tier cell"), (cells + cells[:1], "duplicate tier cell"), (cells + [(0, ("up",), 256, 1.0)], "duplicate tier cell"),
+                         ([], "missing tier cell"), (cells[:-1] + [(*cells[-1][:3], float("nan"))], "nonfinite"),
+                         (cells[:-1] + [(*cells[-1][:3], float("inf"))], "nonfinite"), (cells[:-1] + [(*cells[-1][:3], -1.0)], "negative"),
+                         ([c for c in cells if c[1] != ("down",)], r"missing tier cell \(0, 'down', 256\)"), (cells + [(0, ("side",), 256, 1.0)], "unknown tier cell"),
+                         (cells + [(0, ("up",), 1024, 1.0)], "unknown tier cell"), (cells + [(3, ("up",), 256, 1.0)], "unknown tier cell"),
+                         ([(e, r, q, None if e == 2 else loss) for e, r, q, loss in cells], r"experts \[2\] have no admitted tier rung")):
+        with pytest.raises(ValueError, match=pattern):
+            tier_table(bad, 3, RUNGS, ALL)
+
+
+def test_the_tier_objective_is_exact():
+    """Eight experts, one step from 256 to 384. Expert 0 costs 1 at both rungs, expert 7 saves 2^-60. A float64 sum loses that gain and
+    keeps the first of two equal sums."""
+    tiny = Fraction(1, 2 ** 61)
+    losses = np.full((8, 2), 3 * tiny, dtype=object)
+    losses[0], losses[7, 0] = Fraction(3), 6 * tiny
+    config = TieredDPConfig((256, 384), min_rung_q256=256, prior_beta=0)
+    ((rungs, loss),) = solve_owner_tiers(losses, np.ones((8, 2), dtype=bool), [(0,)] * 8, [272], config)
+    assert rungs == (256,) * 7 + (384,) and loss == 3 + 21 * tiny
+    ((rungs, _),) = solve_owner_tiers(np.array([[1e16, 1e16], [1.0, 0.0]]), np.ones((2, 2), dtype=bool), [(0,)] * 2, [320], config)
+    assert rungs == (256, 384)
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_wide_exact_losses_equal_rational_enumeration(seed):
+    """Losses of very different size, so the sums need several integer limbs."""
+    rng = random.Random(seed)
+    losses = np.array([[Fraction(rng.getrandbits(53), 2 ** rng.choice((0, 40, 90, 200))) for _ in RUNGS] for _ in range(5)], dtype=object)
+    available = np.array([[k > 2 or rng.random() > 0.4 for k in range(6)] for _ in range(5)])
+    for (rungs, loss), target in zip(solve_owner_tiers(losses, available, [(0,)] * 5, [512, 640], CONFIG), (512, 640)):
+        best = min(sum(losses[e, k] for e, k in enumerate(pick)) for pick in itertools.product(range(6), repeat=5)
+                   if sum(RUNGS[k] for k in pick) == 5 * target and all(available[e, k] for e, k in enumerate(pick)))
+        assert loss == best == sum(losses[e, RUNGS.index(q)] for e, q in enumerate(rungs)) and sum(rungs) == 5 * target
+
+
+# ---- the published pool of the encoder, the decision record, the B2 receipts and the solve stage ----
+def costs(root, docs, **change):
+    spec = solve_spec(root, docs)
+    raw = (root / "plan/plan_inputs.json").read_bytes()
+    return pool_prices(root, spec["b2_pool"] | change, json.loads(raw), bytes_sha256hex(raw), 1)
+
+
+UNIT = "layers.0.ffn.experts.1.w2"
+
+
+def test_a_published_pool_with_equal_local_names_prices_every_cell(tmp_path):
+    plan, docs = campaign(tmp_path)
+    pool = tmp_path / "pool"
+    assert (pool / "L0_experts_0/layer_0/ffn_experts_w2.safetensors").exists() and (pool / "L0_experts_2/layer_0/ffn_experts_w2.safetensors").exists()
+    names = pool_leaves(plan)
+    assert names["head"] == "lm_head" and names["layers.0.attn.wo_a.g1"] == "layers.0.attn.wo_a.g1" and len(names) == len(plan["units"])
+    doc = costs(tmp_path, docs)
+    assert doc["per_unit"][UNIT][MENU[0]]["render"]["file"] == "L0_experts_0/layer_0/ffn_experts_w2.safetensors"
+    # 30 targets with loss b and 10 targets with loss 2 b: the mean over 40 targets is 1.25 b.
+    assert doc["per_unit"][UNIT][MENU[0]]["b2"] == pytest.approx(1.25 * docs[0]["b2"][UNIT][MENU[0]], rel=1e-15)
+    assert (doc["completion_tokens"], doc["total_seqs"], doc["sequences_with_gradient"][UNIT]) == (40, 6, 6)
+    assert costs(tmp_path, docs[::-1]) == doc
+
+
+def _edit(path, change):
+    doc = json.loads(path.read_text())
+    change(doc)
+    path.write_text(json.dumps(doc))
+
+
+def _evidence(field, value):
+    def change(d):
+        d[1]["evidence"] = copy.deepcopy(d[1]["evidence"])
+        *path, last = field.split(".")
+        node = d[1]["evidence"]
+        for part in path:
+            node = node[part]
+        node[last] = value
+    return change
+
+
+RECEIPT_FAULTS = {
+    "other_render": (lambda d: d[0]["renders"].update({k: "f" * 64 for k in d[0]["renders"]}), "scored other bytes"),
+    "no_render": (lambda d: d[0]["renders"].clear(), "scored other bytes"),
+    "extra_render": (lambda d: d[0]["renders"].update(other="f" * 64), "scored other bytes"),
+    "missing_cell": (lambda d: d[1]["b2"][UNIT].pop(MENU[2]), "does not score each admitted cell"),
+    "missing_leaf": (lambda d: [d[1][k].pop(UNIT) for k in ("b2", "contributing")], "do not cover each row"),
+    "extra_cell": (lambda d: d[0]["b2"][UNIT].update({HEAD: 1.0}), "does not admit"),
+    "nan": (lambda d: d[0]["b2"][UNIT].update({MENU[0]: float("nan")}), "invalid B2"),
+    "bool": (lambda d: d[0]["b2"][UNIT].update({MENU[0]: True}), "invalid B2"),
+    "duplicate_rows": (lambda d: d.append(copy.deepcopy(d[0])), "duplicate rows"),
+    "dropped_shard": (lambda d: d.pop(), "do not cover each row"),
+    "missing_prefix": (lambda d: d.pop(0), "do not cover each row"),
+    "gap": (lambda d: d[1].update(rows=[5, 6], active_targets=5), "do not cover each row"),
+    "overlap": (lambda d: d[1].update(rows=[3, 6], active_targets=17), "do not cover each row"),
+    "past_the_end": (lambda d: d[1].update(rows=[4, 7]), "not rows of the draw"),
+    "empty_span": (lambda d: d[1].update(rows=[4, 4]), "not rows of the draw"),
+    "active_targets": (lambda d: d[1].update(active_targets=1_000_000), "10 active targets"),
+    "loss_without_contribution": (lambda d: d[0]["contributing"].update({UNIT: 0}), "a loss without a contribution"),
+    "contribution_count": (lambda d: d[0]["contributing"].update({UNIT: 129}), "invalid contribution count"),
+    "dead_dense": (lambda d: [(x["contributing"].update(head=0), x["b2"].update(head={HEAD: 0.0})) for x in d], "dense unit without a contribution"),
+    "old_schema": (lambda d: d[1].update(schema="prismaquant.pqx_b2_pool.v1"), "another decision, schema"),
+    "extra_field": (lambda d: d[1].update(extra=1), "another decision, schema"),
+    **{f"evidence.{k}": (_evidence(k, v), "another decision, schema") for k, v in {
+        "config_sha256": "1" * 64, "index_sha256": "1" * 64, "source_tensors_sha256": "1" * 64, "roster_sha256": "1" * 64, "pool_manifest_sha256": "1" * 64,
+        "identity_sha256": "1" * 64, "bound.generation_id": "stale", "bound.capture_manifest_sha256": "1" * 64, "bound.plan_sha256": "1" * 64, "guard.version": "g1",
+        "guard.max_row_rel_frob": 9.0, "b2.contract": "bf16", "b2.writer_sha256": "1" * 64, "b2.draw_sha256": "1" * 64, "b2.mask_sha256": "1" * 64,
+        "b2.draw_role": "encode", "b2.seed": 8, "b2.probes": 3, "b2.seq_len": 2000, "b2.probe_distribution": "gaussian", "b2.temperature": 3.0}.items()},
+}
+
+
+def test_receipts_that_do_not_bind_the_decision_are_refused(tmp_path):
+    _, good = campaign(tmp_path)
+    for name, (change, pattern) in RECEIPT_FAULTS.items():
+        docs = copy.deepcopy(good)
+        change(docs)
+        spec = solve_spec(tmp_path, [])["b2_pool"]
+        for i, doc in enumerate(docs):  # NaN is not JSON of the campaign codec, so each file is written as an outsider can.
+            (tmp_path / f"b2_{i}.json").write_text(json.dumps(doc))
+            spec["receipts"].append(dict(path=f"b2_{i}.json", sha256=bytes_sha256hex((tmp_path / f"b2_{i}.json").read_bytes())))
+        raw = (tmp_path / "plan/plan_inputs.json").read_bytes()
+        with pytest.raises(ValueError, match="invalid number NaN" if name == "nan" else pattern):
+            pool_prices(tmp_path, spec, json.loads(raw), bytes_sha256hex(raw), 1)
+            pytest.fail(name)
+
+
+def test_a_cell_without_a_contribution_in_one_shard_has_a_zero_loss_there(tmp_path):
+    _, docs = campaign(tmp_path)
+    docs[0]["contributing"][UNIT], docs[0]["b2"][UNIT] = 0, dict.fromkeys(MENU, 0.0)
+    doc = costs(tmp_path, docs)
+    assert doc["sequences_with_gradient"][UNIT] == 3 and doc["per_unit"][UNIT][MENU[1]]["b2"] == pytest.approx(docs[1]["b2"][UNIT][MENU[1]] / 4)
+
+
+MARKER = "L0_experts_0/layer_0/ffn_experts_w2.json"
+
+
+def _row(m):
+    return next(r for r in m["rows"] if (r["leaf"], r["format"]) == (UNIT, MENU[0]))
+
+
+MARKER_FAULTS = [
+    (lambda m: m["rows"].append(m["rows"][0]), "duplicate cell"),
+    (lambda m: m["rows"][0].update(leaf="layers.9.attn.wq_a"), "lacks a tensor of the cell"),
+    (lambda m: m["rows"].pop(), "a tensor without a cell"),
+    (lambda m: _row(m).update(shape=[1, 1]), "logical shape"),
+    (lambda m: _row(m).update(wire_bytes=1), "rate or wire bytes"),
+    (lambda m: _row(m).update(rate=3.5), "rate or wire bytes"),
+    (lambda m: _row(m).update(scale_dtype="bf16"), "scale header"),
+    (lambda m: _row(m).update(admitted=True, rejected=[]), "contradictory guard verdict"),  # The auditor's cleared rejection.
+    (lambda m: _row(m)["guard"].update(max_row_rel_frob=0.5), "contradictory guard verdict"),
+    (lambda m: _row(m)["guard"].update(reasons=["row"]), "contradictory guard verdict"),
+    (lambda m: _row(m)["guard"].update(max_row_rel_frob=None), "contradictory guard verdict"),
+    (lambda m: m["rows"][-1].update(proxy_error=None), "contradictory guard verdict"),
+    (lambda m: m["rows"][-1].update(proxy_error=-1.0), "contradictory guard verdict"),
+    (lambda m: _row(m).update(guard=dict(reasons=[])), "guard record"),
+    (lambda m: _row(m).update(guard_version="stale"), "guard record"),
+    (lambda m: m["guard"].update(version="stale"), "another job or row-collapse guard"),
+    (lambda m: m["guard"].update(max_row_rel_frob=9.0), "another job or row-collapse guard"),
+    (lambda m: m["bind"].update(generation_id="stale"), "another job or row-collapse guard"),
+    (lambda m: m["bind"].update(claim="other"), "another job or row-collapse guard"),
+    (lambda m: m["digests"].update(config_sha256="0" * 64), "another checkpoint"),
+    (lambda m: m["files"].update(other=dict(bytes=1, tensors_sha256="0" * 64)), "not that of its file"),
+    (lambda m: next(iter(m["files"].values())).update(tensors_sha256="0" * 64), "not that of its file"),
+]
+
+
+def test_a_changed_marker_is_refused_by_its_digest_and_by_its_content(tmp_path):
+    _, docs = campaign(tmp_path, escaped={(UNIT, MENU[0])})
+    marker, pristine = tmp_path / "pool" / MARKER, {p: p.read_bytes() for p in (tmp_path / "pool").rglob("*.json")}
+    for change, pattern in MARKER_FAULTS:
+        _edit(marker, change)
+        with pytest.raises(ValueError, match="SHA-256 mismatch"):
+            costs(tmp_path, docs)
+        recommit(tmp_path, docs)  # The pool owner publishes the same fault with valid digests.
+        with pytest.raises(ValueError, match=pattern):
+            costs(tmp_path, docs)
+            pytest.fail(pattern)
+        for path, data in pristine.items():
+            path.write_bytes(data)
+        recommit(tmp_path, docs)
+    assert costs(tmp_path, docs)["per_unit"][UNIT][MENU[0]]["guard"]["reasons"] == ["campaign_max_row_rel_frob"]
+
+
+def test_a_pool_of_another_roster_is_refused(tmp_path):
+    plan, _ = campaign(tmp_path)
+    evidence = json.loads((tmp_path / "decision.json").read_bytes())["evidence"]
+    assert len(read_pool(tmp_path / "pool", plan, evidence, 1)) == 2 * (4 + 8 + 3) * 3 + 2 * 12 * 6 + 1
+    less = plan | dict(expert_units={u: r for u, r in plan["expert_units"].items() if u != UNIT})
+    with pytest.raises(ValueError, match=f"unknown or duplicate cell {UNIT}"):
+        read_pool(tmp_path / "pool", less, evidence, 1)
+    wide = plan | dict(units=plan["units"] | {UNIT: dict(plan["units"][UNIT], in_features=128)})
+    with pytest.raises(ValueError, match="the shape differs from the plan"):
+        read_pool(tmp_path / "pool", wide, evidence, 1)
+
+
+def test_workers_change_no_output_byte_and_no_refusal(tmp_path):
+    _, docs = campaign(tmp_path)
+    trees = []
+    for workers in (1, 3):
+        solve(tmp_path, docs, workers=workers)
+        trees.append({p.relative_to(tmp_path / "solved"): p.read_bytes() for p in (tmp_path / "solved").rglob("*") if p.is_file()})
+        (tmp_path / "solved").rename(tmp_path / f"solved_{workers}")
+    assert trees[0] == trees[1] and len(trees[0]) > 12
+    for part in ("L1_dense", "L0_experts_2"):  # Two faults: the first one in name order is reported.
+        _edit(tmp_path / "pool" / part / "COMPLETE.json", lambda d: d.update(schema="other"))
+    pool = solve_spec(tmp_path, docs)["b2_pool"]
+    raw, seen = (tmp_path / "plan/plan_inputs.json").read_bytes(), []
+    for workers in (1, 3):
+        with pytest.raises(ValueError) as error:
+            pool_prices(tmp_path, pool, json.loads(raw), bytes_sha256hex(raw), workers)
+        seen.append(str(error.value))
+    assert seen[0] == seen[1] and "L0_experts_2" in seen[0]
+
+
+def test_missing_and_extra_units_and_files_are_refused(tmp_path):
+    _, docs = campaign(tmp_path)
+    pool, data = tmp_path / "pool", (tmp_path / "pool" / MARKER).with_suffix(".safetensors")
+    for path, pattern in ((pool / "L9_dense/x", "extra pool units"), (pool / "notes.json", "extra pool units"), (pool / "head/notes.json", "head: missing or extra files"),
+                          (pool / "head/extra.safetensors", "head: missing or extra files")):
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("{}")
+        with pytest.raises(ValueError, match=pattern):
+            costs(tmp_path, docs)
+        path.unlink()
+        if path.parent.name == "L9_dense":
+            path.parent.rmdir()
+    held = data.read_bytes()
+    data.unlink()
+    with pytest.raises(ValueError, match="L0_experts_0: missing or extra files"):
+        costs(tmp_path, docs)
+    for cut in (held[:-2], held + b"x"):
+        data.write_bytes(cut)
+        with pytest.raises(ValueError, match="ffn_experts_w2.safetensors: "):
+            costs(tmp_path, docs)
+    data.unlink()
+    (tmp_path / "elsewhere").write_bytes(held)
+    data.symlink_to(tmp_path / "elsewhere")
+    with pytest.raises(ValueError, match="L0_experts_0: a symbolic link"):
+        costs(tmp_path, docs)
+    data.unlink()
+    data.write_bytes(held)
+    (pool / "head").rename(tmp_path / "head")
+    with pytest.raises(ValueError, match="extra pool units"):
+        costs(tmp_path, docs)
+    (tmp_path / "head").rename(pool / "head")
+    costs(tmp_path, docs)
+
+
+@pytest.mark.parametrize("change,pattern", [
+    (lambda e: e["b2"].update(temperature=-8), "B2 method"), (lambda e: e["b2"].update(seq_len=0), "B2 method"), (lambda e: e["b2"].update(probes=0), "B2 method"),
+    (lambda e: e["b2"].update(draw_role="encode"), "B2 method"), (lambda e: e["b2"].update(contract="bf16"), "B2 method"), (lambda e: e["b2"].pop("seed"), "evidence fields"),
+    (lambda e: e.update(extra=1), "evidence fields"), (lambda e: e["bound"].pop("generation_id"), "evidence fields"), (lambda e: e["guard"]["base"].update(rel_frob=9), "guard policy"),
+    (lambda e: e["guard"].update(max_row_rel_frob=None), "guard policy"), (lambda e: e.update(identity_sha256="x"), "decision digests"),
+    (lambda e: e.update(roster_sha256="1" * 64), "another checkpoint or roster"), (lambda e: e.update(config_sha256="1" * 64), "another checkpoint or roster"),
+    (lambda e: e["b2"].update(mask_sha256="1" * 64), "completion mask"), (lambda e: e["b2"].update(seq_len=15), "completion mask"),
+    (lambda e: e["bound"].update(generation_id="stale"), "another generation or identity"), (lambda e: e.update(identity_sha256="1" * 64), "another generation or identity"),
+    (lambda e: e["bound"].update(plan_sha256="1" * 64), "pool manifest is of another decision"),
+])
+def test_a_decision_that_contradicts_the_campaign_is_refused(tmp_path, change, pattern):
+    _, docs = campaign(tmp_path)
+    _edit(tmp_path / "decision.json", lambda d: change(d["evidence"]))
+    with pytest.raises(ValueError, match=pattern):
+        costs(tmp_path, [doc | dict(evidence=json.loads((tmp_path / "decision.json").read_bytes())["evidence"]) for doc in docs])
+
+
+def test_a_solve_needs_the_pinned_decision_draw_and_capture(tmp_path, capsys):
+    _, docs = campaign(tmp_path)
+    pool = solve_spec(tmp_path, docs)["b2_pool"]
+    for field in ("decision", "draw", "capture_manifest", "source_tensors", "source_sha256", "receipts"):
+        with pytest.raises(ValueError, match="b2_pool needs a decision"):
+            costs(tmp_path, docs, **{field: []}) if field == "receipts" else pool_prices(tmp_path, {k: v for k, v in pool.items() if k != field}, None, None)
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):  # A changed record under the old pin.
+        costs(tmp_path, docs, decision=dict(path="decision.json", sha256="0" * 64))
+    doc = write(tmp_path, "raw_costs.json", codec.encoded(costs(tmp_path, docs)))
+    with pytest.raises(SystemExit):  # A cost document without the chain of proof is not an input.
+        solve(tmp_path, docs, sensitivity=[doc])
+    assert "unsupported PQX solve fields ['sensitivity']" in capsys.readouterr().err
+
+
+def _repin(root, change, *, approve):
+    """Change the plan as its owner can, and pin the new file. ``approve`` also puts it in the decision."""
+    _edit(root / "plan/plan_inputs.json", change)
+    if approve:
+        sha = bytes_sha256hex((root / "plan/plan_inputs.json").read_bytes())
+        _edit(root / "decision.json", lambda d: d["plans"].update({k: sha for k in d["plans"]}))
+
+
+def _one_rank(plan):
+    for name, unit in plan["units"].items():
+        if name.startswith("layers.1.ffn.experts."):
+            unit["rank"] = 0
+
+
+@pytest.mark.parametrize("change,pattern", [
+    (lambda p: p["source_rows"].update({"layers.0.attn.wo_a.g0": p["source_rows"]["layers.0.attn.wo_a.g1"]}), "differ from the roster digest"),
+    (lambda p: p["units"]["layers.0.attn.wq_a"].update(in_features=256), "differ from the roster digest"),
+    (lambda p: p.update(q_half_bits=False), "a unit allows half rates"),
+    (_one_rank, "not placed as ep2 places them"),
+    (lambda p: p["kv"].update(bytes_per_context_token=[0, 0]), None),
+])
+def test_a_repinned_plan_is_refused(tmp_path, capsys, change, pattern):
+    _, docs = campaign(tmp_path, "ep2")
+    _repin(tmp_path, change, approve=False)
+    with pytest.raises(SystemExit):
+        solve(tmp_path, docs)
+    err = capsys.readouterr().err
+    assert "does not approve this plan" in err or pattern == "differ from the roster digest" in err
+    if pattern:  # An approval cannot make a contradictory plan valid.
+        _repin(tmp_path, lambda p: None, approve=True)
+        with pytest.raises(SystemExit):
+            solve(tmp_path, docs)
+        assert pattern in capsys.readouterr().err
+
+
+def test_a_global_half_rate_prohibition_is_decisive():
+    for unit, packed, native in ((dict(allow_half_bits=False, native_half_bits=True), False, True), (dict(q_half_bits=False, native_half_bits=True), False, False),
+                                 (dict(allow_half_bits=False), False, False), ({}, True, True)):
+        assert [unit_allows_half_bits(unit, "x", native=n) for n in (False, True)] == [packed, native]
+    unit = dict(in_features=128, out_features=128, structure="dense", q_half_bits=False, native_half_bits=True)
+    with pytest.raises(ValueError, match="fractional URTQ1 rate disabled"):
+        validate_pqx_assignment({"x": MENU[1]}, {"x": unit}, {}, True, 1, compat_profile="extended")
+
+
+@pytest.mark.parametrize("topology", ["tp1", "tp2", "ep2", "pp2"])
+def test_solve_stage_publishes_tiers_and_controls_for_each_topology(tmp_path, topology):
+    plan, docs = campaign(tmp_path, topology)
+    out = solve(tmp_path, docs)
+    arms, routed, one = out["arms"], [u for u in plan["units"] if ".experts." in u], topology == "tp1"
+    assert set(arms) == ({"tier-336", "tier-368", "uniform-384"} if one else {"tier-384", "tier-640", "uniform-384", "uniform-640"})
+    assert {a["status"] for a in arms.values()} == {"complete"}
+    loss = {}
+    for name, arm in arms.items():
+        rung, assignment = int(name.partition("-")[2]), assignment_of(tmp_path, arm)
+        assert assignment.keys() == plan["units"].keys() and assignment["lm_head"] == HEAD
+        bits = {u: parse_urtq_format_name(assignment[u]) for u in routed}
+        for rank in {plan["units"][u].get("rank") for u in routed}:
+            mine = [b for u, b in bits.items() if plan["units"][u].get("rank") == rank]
+            assert sum(mine) / len(mine) == rung / 256
+        assert all(bits[u] == bits[u[:-1] + "1"] for u in routed)  # One rung for w1, w2 and w3.
+        # The caps are loose, so each dense unit takes its best rate. One Spark has the locked rates of its envelope.
+        dense = {(u, f) for u, f in assignment.items() if u not in routed and u != "lm_head"}
+        assert all(f == (MENU[-1] if one and ".shared_experts." in u else FOUR) for u, f in dense) and arm["dense_mix"] == ("envelope" if one else "other")
+        assert all(a <= b for a, b in zip(arm["resident_by_rank"], out["resident_caps"])) and arm["routed_mean_bpw"] == str(Fraction(rung, 256))
+        assert Fraction(arm["bpp"]) == Fraction(8 * (arm["wire_bytes"] - out_fixed_wire(tmp_path)), plan["quantizable_params"])
+        assert arm["use"] == ("release" if name.startswith("tier") else "control")
+        loss[name] = Fraction(arm["loss"]) / Fraction(arm["loss_scale"])
+        if name.startswith("uniform"):
+            assert set(bits.values()) == {rung / 256} and arm["tier_counts"] == {str(rung): 8}
+    if one:
+        assert loss["tier-336"] > loss["tier-368"]
+    else:
+        assert loss["tier-384"] < loss["uniform-384"] and loss["tier-640"] < loss["uniform-640"] < loss["tier-384"]
+        assert arms["tier-640"]["wire_bytes"] == arms["uniform-640"]["wire_bytes"]
+
+
+def out_fixed_wire(root):
+    return json.loads((root / "solved/schedule.json").read_bytes())["fixed_wire"]
+
+
+def test_expert_parallel_owners_are_equal_ranges_in_rank_order(tmp_path):
+    _, docs = campaign(tmp_path, "ep2")
+    solve(tmp_path, docs)
+    schedule = json.loads((tmp_path / "solved/schedule.json").read_bytes())
+    assert pqx_schedule_info(schedule, verify_options=True).degree == 2 and schedule["release_topology"] == "ep2"
+    # Four experts: ranks 0, 0, 1, 1 only. Expert 0 with one projection on another rank is refused also.
+    stack = "layers.1.ffn.experts"
+    move = lambda owners: {u: dict(n, rank=owners[int(u.split(".")[4])]) if u.startswith(stack + ".") else n for u, n in schedule["units"].items()}
+    for owners in ((1, 1, 0, 0), (0, 1, 0, 1), (0, 0, 0, 1), (0, 1, 1, 1), (0, 0, 0, 0), (1, 1, 1, 1)):
+        with pytest.raises(ValueError, match="split PQX stage cohort|not placed as ep2"):
+            pqx_schedule_info(dict(schedule, units=move(owners)))
+    bare = {k: v for k, v in schedule.items() if k != "release_topology"}  # A plain stage plan can give a whole stack to one rank.
+    pqx_schedule_info(dict(bare, units=move((0, 0, 0, 0))))
+    for other in ("tp1", "tp2", "pp2"):
+        with pytest.raises(ValueError, match=f"not placed as {other}"):
+            pqx_schedule_info(dict(schedule, release_topology=other))
+    apart = dict(schedule["units"], **{f"{stack}.0.w2": dict(schedule["units"][f"{stack}.0.w2"], rank=1)})
+    for bad, pattern in ((schedule, "not placed as ep2"), (bare, "split PQX stage cohort")):
+        with pytest.raises(ValueError, match=pattern):
+            pqx_schedule_info(dict(bad, units=apart))
+    with pytest.raises(ValueError, match="split PQX stage cohort"):
+        validate_pqx_assignment({u: MENU[3] for u in apart if u.startswith(stack + ".0.")}, apart, pqx_cohorts(
+            apart, True, compat_profile="extended", must_understand=["per_expert_mixed_k"])[1], True, 2, compat_profile="extended")
+
+
+def test_solve_stage_avoids_escapes_and_records_refused_and_infeasible_arms(tmp_path):
+    escaped = {("layers.1.ffn.experts.2.w2", MENU[1]), ("layers.1.ffn.experts.2.w1", MENU[0]), ("layers.0.attn.wo_a.g1", FOUR)}
+    plan, docs = campaign(tmp_path, escaped=escaped)
+    whole = solve(tmp_path, docs, experimental_dense_mix=True)
+    assert whole["arms"]["uniform-384"] == dict(status="refused_escaped_cells", experts=[["layers.1.ffn.experts", 2]])
+    assert whole["escaped_expert_rungs"] == {"256": 1, "384": 1, "512": 0, "640": 0, "768": 0, "896": 0}
+    chosen = assignment_of(tmp_path, whole["arms"]["tier-368"])
+    assert not escaped & set(chosen.items()) and chosen["layers.0.attn.wo_a.g1"] == MENU[-1]
+    with pytest.raises(ValueError, match="duplicate field"):  # A repeated format never replaces the first one.
+        read_pin(tmp_path, write(tmp_path, "twice.json", b'{"b2": {"u": {"f": 1, "f": 2}}}'))
+    # An admission limit between the two means keeps the low arm and records the high arm.
+    low, high = (whole["arms"][k]["resident_by_rank"][0] for k in ("tier-336", "tier-368"))
+    assert plan["fixed_resident"][0] < low < high
+    (tmp_path / "solved").rename(tmp_path / "first")
+    tight = solve(tmp_path, docs, experimental_dense_mix=True, admission_limit_bytes=low + whole["bytes_outside_weights"][0] - FLOOR)
+    assert tight["resident_caps"] == [low] and tight["arms"]["tier-336"]["resident_by_rank"] == [low]
+    assert tight["arms"]["tier-336"]["required_mem_available_bytes"] == [low + whole["bytes_outside_weights"][0]]
+
+
+def test_the_repaired_control_lifts_only_the_escaped_experts(tmp_path):
+    e2, e0 = "layers.1.ffn.experts.2", "layers.0.ffn.experts.0"
+    escaped = {(f"{e2}.w2", MENU[1]), (f"{e2}.w1", MENU[1]), (f"{e2}.w3", MENU[2]), (f"{e0}.w2", MENU[1]), *((f"{e0}.w3", f) for f in MENU[4:])}
+    plan, docs = campaign(tmp_path, "tp2", escaped=escaped)
+    arms = solve(tmp_path, docs, uniform_rungs=[384, 512, 640, 768], uniform_repair_next_rung=True)["arms"]
+    # The strict arms stay refused. A repair changes expert 2 (its next admitted rung is 640, not 512) and expert 0 (512), and no other expert.
+    assert arms["uniform-384"] == dict(status="refused_escaped_cells", experts=[["layers.0.ffn.experts", 0], ["layers.1.ffn.experts", 2]])
+    fixed = arms["uniform-384-repaired"]
+    assert (fixed["status"], fixed["use"], fixed["repaired_expert_count"]) == ("complete", "control", 2)
+    assert fixed["repaired_experts"] == [dict(expert=["layers.0.ffn.experts", 0], rung=512), dict(expert=["layers.1.ffn.experts", 2], rung=640)]
+    assert sorted(fixed["repaired_cells"]) == sorted([[f"{e0}.w2", MENU[1]], [f"{e2}.w1", MENU[1]], [f"{e2}.w2", MENU[1]]])
+    chosen = assignment_of(tmp_path, fixed)
+    want = {u: MENU[2] if u.startswith(e0 + ".") else MENU[3] if u.startswith(e2 + ".") else MENU[1] for u in chosen if ".experts." in u}
+    assert {u: chosen[u] for u in want} == want and not escaped & set(chosen.items())
+    assert fixed["routed_mean_bpw"] == str(Fraction(6 * 384 + 512 + 640, 8 * 256)) and Fraction(fixed["bpp"]) > 0
+    # Without an escape the two arms are equal. Without an admitted higher rung the repaired arm is refused too.
+    same = ("wire_bytes", "resident_by_rank", "loss", "bpp", "tier_counts")
+    assert arms["uniform-640-repaired"]["repaired_expert_count"] == 0 and all(arms["uniform-640"][k] == arms["uniform-640-repaired"][k] for k in same)
+    assert arms["uniform-768"]["status"] == "refused_escaped_cells"
+    assert arms["uniform-768-repaired"] == dict(status="refused_no_higher_rung", experts=[["layers.0.ffn.experts", 0]])
+
+
+def test_an_arm_above_the_cap_is_infeasible(tmp_path):
+    plan, docs = campaign(tmp_path, "tp2")
+    kv = 8192 * plan["kv"]["bytes_per_context_token"][0] + plan["kv"]["window_bytes_per_sequence"][0]
+    low = solve(tmp_path, docs)["arms"]["tier-384"]["resident_by_rank"][0]
+    (tmp_path / "solved").rename(tmp_path / "first")
+    tight = solve(tmp_path, docs, kv_cache_bytes=kv, mem_available_bytes=FLOOR + low + kv + 1000, target_rungs=[384, 896])
+    assert tight["resident_caps"] == [low] * 2 and tight["arms"]["tier-384"]["resident_by_rank"] == [low] * 2
+    assert tight["arms"]["tier-896"]["status"] == "infeasible" and "points" not in tight["arms"]["tier-896"]
+
+
+# ---- the memory of one Spark and the rates of a release ----
+@pytest.fixture(scope="module")
+def memory(tmp_path_factory):
+    return detect_profile(str(tmp_path_factory.mktemp("model")), config=dict(model_type="deepseek_v41", architectures=["DeepseekV41ForCausalLM"])).release().memory
+
+
+PLANS = {t: dict(release_topology=t, kv=dict(bytes_per_context_token=[1790] * n, window_bytes_per_sequence=[2990080] * n)) for t, n in (("tp1", 1), ("tp2", 2))}
+
+
+@pytest.mark.parametrize("context,cap,top", [(8192, 107_394_655_744, 371), (131072, 105_208_623_104, 371), (1048576, 101_427_117_141, 346)])
+def test_the_one_spark_budget_takes_each_measured_term_once(memory, context, cap, top):
+    """The caps are those of the R1 audit, from the lowest idle host. The two measured mixes give weights below them only where the receipt says that they fit."""
+    kv = {8192: 123_943_680, 131072: 348_445_440, 1048576: 2_024_725_248}[context]  # One request, from the planner of vLLM.
+    budget = dict(mem_available_bytes=IDLE, context_tokens=context, sequences=1, kv_cache_bytes=kv)
+    (got,), (outside,), row = rank_budget(budget, PLANS["tp1"], memory)
+    assert (got, row["max_routed_q256"]) == (cap, top) and got + outside + FLOOR == IDLE
+    # Planned weights of the mixes 1.35 and 1.45 (R1 audit, P1-7). The buffers of vLLM are in the budget, not in the plan.
+    q346, q371 = 97_160_527_808, 103_972_995_008
+    assert (q346 <= got, q371 <= got) == (True, context < 1048576)
+    assert rank_budget(budget | dict(admission_limit_bytes=108 << 30), PLANS["tp1"], memory)[0][0] == (108 << 30) - outside
+    assert rank_budget(budget | dict(context_tokens=context - 1), PLANS["tp1"], memory) == ((got,), [outside], row)
+
+
+@pytest.mark.parametrize("topology,change,pattern", [
+    ("tp1", dict(context_tokens=0), "positive integers"), ("tp1", dict(sequences=0), "positive integers"), ("tp1", dict(mem_available_bytes=0), "positive integers"),
+    ("tp1", dict(sequences=2), "outside the measured envelope"), ("tp1", dict(context_tokens=1048577), "outside the measured envelope"),
+    ("tp1", dict(reserve_bytes=1), "a measured envelope sets the reserve"), ("tp2", dict(), "any other topology must state it"),
+    ("tp2", dict(reserve_bytes=0), "positive integers"), ("tp2", dict(reserve_bytes=1, context_tokens=0), "positive integers"),
+    ("tp2", dict(reserve_bytes=IDLE), "no weight bytes remain"), ("tp1", dict(mem_available_bytes=FLOOR + 1), "no weight bytes remain"),
+])
+def test_an_unconfigured_budget_is_refused(memory, topology, change, pattern):
+    with pytest.raises(ValueError, match=pattern):
+        rank_budget(dict(mem_available_bytes=IDLE, context_tokens=8192, sequences=1, kv_cache_bytes=KV) | change, PLANS[topology], memory)
+
+
+def test_the_envelope_limits_the_routed_rates(memory, tmp_path, capsys):
+    rows = {r["tokens"]: r for r in memory["envelopes"]["tp1"]["contexts"]}
+    for context, good, bad in ((8192, (346, 371, 384), (372, 397)), (131072, (346, 371), (384, 397)), (1048576, (346,), (358, 371, 384))):
+        check_rungs(good, rows[context], "tp1")
+        for q in bad:
+            with pytest.raises(ValueError, match=rf"\[{q}\] are outside the envelope at {context} tokens"):
+                check_rungs((q,), rows[context], "tp1")
+    check_rungs((397,), None, "tp2")
+    _, docs = campaign(tmp_path)
+    out = solve(tmp_path, docs, target_rungs=[368, 384])
+    assert [out["arms"][k]["use"] for k in ("tier-368", "tier-384", "uniform-384")] == ["release", "control", "control"]
+    for change in (dict(target_rungs=[400]), dict(context_tokens=131072, kv_cache_bytes=2 * KV), dict(context_tokens=0), dict(reserve_bytes=5)):
+        with pytest.raises(SystemExit):
+            solve(tmp_path, docs, **change)
+    assert capsys.readouterr().err.count("envelope") == 3
+
+
+def test_one_spark_locks_the_measured_dense_mix_and_another_mix_is_an_experiment(tmp_path, capsys):
+    """The plan and its pool keep the full menus. The solve takes 3.5 for the shared experts, 4 for the attention and 6 for the head, or says that it is an experiment."""
+    _, docs = campaign(tmp_path)
+    out = solve(tmp_path, docs)
+    rates = {u: parse_urtq_format_name(f) for u, f in assignment_of(tmp_path, out["arms"]["tier-368"]).items() if ".ffn.experts." not in u}
+    assert all(q == (6 if u == "lm_head" else 3.5 if ".shared_experts." in u else 4) for u, q in rates.items())
+    assert {a["dense_mix"] for a in out["arms"].values()} == {"envelope"} and out["envelope"]["contexts"][0]["tokens"] == 8192
+    (tmp_path / "solved").rename(tmp_path / "locked")
+    free = solve(tmp_path, docs, experimental_dense_mix=True)["arms"]
+    assert {a["use"] for a in free.values()} == {"experiment"} and {a["dense_mix"] for a in free.values()} == {"other"}
+    assert set(assignment_of(tmp_path, free["tier-368"]).values()) >= {FOUR} and Fraction(free["tier-368"]["loss"]) / Fraction(free["tier-368"]["loss_scale"]) < Fraction(
+        out["arms"]["tier-368"]["loss"]) / Fraction(out["arms"]["tier-368"]["loss_scale"])
+
+
+def test_the_locked_mix_needs_its_admitted_cells(tmp_path, capsys):
+    _, docs = campaign(tmp_path, escaped={("layers.0.attn.wo_a.g1", FOUR)})
+    with pytest.raises(SystemExit):
+        solve(tmp_path, docs)
+    assert "layers.0.attn.wo_a.g1: no admitted cell has the locked dense rate" in capsys.readouterr().err
+    _, docs = campaign(tmp_path / "two", "tp2")
+    with pytest.raises(SystemExit):
+        solve(tmp_path / "two", docs, experimental_dense_mix=True)
+    assert "no envelope locks a dense mix" in capsys.readouterr().err
+
+
+def test_the_configured_kv_cache_is_charged_once_and_reaches_the_engine(memory, tmp_path, capsys):
+    """The two full runs allocated more KV than one request needs. The caps are those of the R2 audit of Astra, with the allocated bytes."""
+    budget = dict(mem_available_bytes=IDLE, sequences=1)
+    for context, kv, cap in ((8192, 268_349_760, 107_250_249_664), (131072, 536_816_448, 105_020_252_096)):
+        ((got,), (outside,), row) = rank_budget(budget | dict(context_tokens=context, kv_cache_bytes=kv), PLANS["tp1"], memory)
+        assert got == cap and outside == kv + row["reserve_bytes"] + 537_716_544  # The buffers once, and no workspace beside the reserve.
+        with pytest.raises(ValueError, match="does not hold 1 sequences"):
+            rank_budget(budget | dict(context_tokens=context, kv_cache_bytes=row["kv_bytes"] - 1), PLANS["tp1"], memory)
+        with pytest.raises(ValueError, match="positive integers"):
+            rank_budget(budget | dict(context_tokens=context), PLANS["tp1"], memory)
+    # The measured peaks of the receipt: 1.45 at 8K and 1.35 at 128K. Weights, KV and reserve give each one to the byte.
+    for weights, kv, context, peak in ((104_510_711_552, 268_349_760, 8192, 112_732_831_744),):
+        (_, (outside,), _) = rank_budget(budget | dict(context_tokens=context, kv_cache_bytes=kv), PLANS["tp1"], memory)
+        assert weights - 537_716_544 + outside == peak
+    two = rank_budget(budget | dict(context_tokens=8192, kv_cache_bytes=KV, reserve_bytes=7), PLANS["tp2"], memory)
+    assert two[1] == [KV + 7] * 2
+    need = 8192 * 1790 + 2990080
+    with pytest.raises(ValueError, match=f"need {need} B"):
+        rank_budget(budget | dict(context_tokens=8192, kv_cache_bytes=need - 1, reserve_bytes=7), PLANS["tp2"], memory)
+    flags = {t: deployment(budget | dict(context_tokens=8192, kv_cache_bytes=KV), t, memory) for t in ("tp1", "tp2", "ep2", "pp2")}
+    assert flags["tp1"] == dict(env=dict(PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"), args=[
+        "--enforce-eager", "--max-model-len", "8192", "--max-num-seqs", "1", "--max-num-batched-tokens", "2048", "--kv-cache-memory-bytes", str(KV), "--gpu-memory-utilization", "0.9"])
+    assert {t: f["args"][11:] for t, f in flags.items()} == dict(tp1=[], tp2=["--tensor-parallel-size", "2"], ep2=["--tensor-parallel-size", "2", "--enable-expert-parallel"], pp2=["--pipeline-parallel-size", "2"])
+    _, docs = campaign(tmp_path)
+    out = solve(tmp_path, docs)
+    assert out["deployment"] == flags["tp1"] and out["bytes_outside_weights"] == [FLOOR + KV + 7_953_770_432 + 537_716_544]
+
+
+def test_a_repair_above_the_control_rate_stays_a_proposal(tmp_path):
+    """One escape at 1.5 lifts the repaired mean above 1.5, the highest control of one Spark at 8K. The row keeps what the repair would do."""
+    _, docs = campaign(tmp_path, escaped={(UNIT, MENU[1])})
+    arms = solve(tmp_path, docs, uniform_repair_next_rung=True)["arms"]
+    assert arms["uniform-384"]["status"] == "refused_escaped_cells"
+    row = arms["uniform-384-repaired"]
+    assert (row["status"], row["routed_mean_bpw"], row["highest_control_bpw"], row["repaired_expert_count"]) == ("refused_control_rate", "25/16", "3/2", 1)
+    assert row["repaired_experts"] == [dict(expert=["layers.0.ffn.experts", 1], rung=512)] and "points" not in row and "schedule" not in row
+    _, docs = campaign(tmp_path / "clean")
+    fine = solve(tmp_path / "clean", docs, uniform_repair_next_rung=True)["arms"]["uniform-384-repaired"]
+    assert (fine["status"], fine["use"], fine["routed_mean_bpw"], fine["memory_basis"]) == ("complete", "control", "3/2", "PROJECTED")
+
+
+def test_the_use_of_an_arm_follows_from_its_kind_and_the_policy(memory):
+    row = memory["envelopes"]["tp1"]["contexts"][0]
+    use = lambda name, mean, row=row, experimental=False, runtime=dict(commit="x"): arm_use(name, mean, row, experimental=experimental, runtime=runtime)
+    assert [use("tier-371", 371), use("tier-384", 384), use("uniform-371", 371), use("tier-640", 640, None), use("uniform-640-repaired", 640, None)] == ["release", "control", "control", "release", "control"]
+    assert {use(n, 256, experimental=True) for n in ("tier-256", "uniform-256")} == {"experiment"}
+    assert {use(n, 256, r, runtime=None) for n in ("tier-256", "uniform-256") for r in (row, None)} == {"estimate"}
+
+
+def test_a_solve_without_the_runtime_is_an_estimate(tmp_path):
+    _, docs = campaign(tmp_path, "tp2")
+    spec = solve_spec(tmp_path, docs)
+    del spec["runtime"]
+    (tmp_path / "solve.json").write_text(json.dumps(spec))
+    pact_campaign.main(["solve", str(tmp_path / "solve.json"), str(tmp_path / "solved")])
+    out = json.loads((tmp_path / "solved/tiered_frontier.json").read_bytes())
+    assert out["runtime"] is None and {a["use"] for a in out["arms"].values()} == {"estimate"}
+    (tmp_path / "solved").rename(tmp_path / "estimate")
+    priced = solve(tmp_path, docs)
+    assert priced["runtime"] == pqx_runtime.identity() and set(priced["runtime"]) == {"package", "commit", "schema", "contract_sha256", "source_sha256"}
+
+
+def test_an_extra_receipt_with_an_empty_menu_cannot_add_visits(tmp_path):
+    """Astra R2, P1-A: a third receipt over all rows names a projection without a visit, gives no score and 192 contributions. It would remove the prior of that projection."""
+    _, docs = campaign(tmp_path)
+    unit = "layers.1.ffn.experts.2.w2"
+    for doc in docs:
+        doc["contributing"][unit], doc["b2"][unit] = 0, dict.fromkeys(MENU, 0.0)
+    assert costs(tmp_path, docs)["sequences_with_gradient"][unit] == 0
+    extra = dict(docs[0], rows=[0, 6], active_targets=40, renders={}, contributing={unit: 192}, b2={unit: {}})
+    with pytest.raises(ValueError, match=f"{unit}: the receipt does not score each admitted cell"):
+        costs(tmp_path, [*docs, extra])
+    # A full menu over rows that other receipts have is an overlap, and is refused before a visit counts.
+    full = extra | dict(b2={unit: dict.fromkeys(MENU, 1.0)}, renders={k: v for k, v in docs[0]["renders"].items() if k == "L1_experts_2/layer_1/ffn_experts_w2.safetensors"})
+    with pytest.raises(ValueError, match=f"{unit}: the receipts do not cover each row"):
+        costs(tmp_path, [*docs, full])
+
+
+def test_a_linked_unit_and_a_missing_claim_are_refused(tmp_path):
+    _, docs = campaign(tmp_path)
+    pool = tmp_path / "pool"
+    good = costs(tmp_path, docs)
+    (pool / "L0_dense").rename(tmp_path / "outside")
+    (pool / "L0_dense").symlink_to(tmp_path / "outside", target_is_directory=True)
+    with pytest.raises(ValueError, match="L0_dense: a symbolic link"):
+        costs(tmp_path, docs)
+    (pool / "L0_dense").unlink()
+    (tmp_path / "outside").rename(pool / "L0_dense")
+    (pool / "L0_dense/layer_0").rename(tmp_path / "outside")
+    (pool / "L0_dense/layer_0").symlink_to(tmp_path / "outside", target_is_directory=True)  # A folder inside the unit.
+    with pytest.raises(ValueError, match="L0_dense: a symbolic link"):
+        costs(tmp_path, docs)
+    (pool / "L0_dense/layer_0").unlink()
+    (tmp_path / "outside").rename(pool / "L0_dense/layer_0")
+    assert costs(tmp_path, docs) == good
+    pristine = {p: p.read_bytes() for p in pool.rglob("*.json")}
+    for claim in (None, "", "  ", 7, ["c"]):
+        for path in (pool / "head").rglob("*.json"):
+            _edit(path, lambda d: d["bind"].update(claim=claim))
+        recommit(tmp_path, docs)
+        with pytest.raises(ValueError, match="head: another decision, or no claim"):
+            costs(tmp_path, docs)
+        for path, data in pristine.items():
+            path.write_bytes(data)
+    recommit(tmp_path, docs)
+
+
+def test_the_source_map_agrees_with_the_approved_tensor_record(tmp_path):
+    """The decision approves a record with the digests of the encoded shards. The map of a release has these, and valid digests for all other files."""
+    _, docs = campaign(tmp_path)
+    good, record = (json.loads((tmp_path / f"source_{n}.json").read_bytes()) for n in ("sha256", "tensors"))
+    shard = next(iter(record["shards"]))
+    for sums in (good | {shard: "0" * 64}, good | {shard: None}, {k: v for k, v in good.items() if k != shard}, good | {"tokenizer.json": None}, good | {"tokenizer.json": "A" * 64}, [], "x"):
+        (tmp_path / "source_sha256.json").write_text(json.dumps(sums))
+        with pytest.raises(ValueError, match="source_sha256 differs from the approved source shards"):
+            costs(tmp_path, docs)
+    (tmp_path / "source_sha256.json").write_text(json.dumps(good))
+    costs(tmp_path, docs)
+    (tmp_path / "source_tensors.json").write_text(json.dumps(record | dict(shards={})))
+    with pytest.raises(ValueError, match="the source tensor record is not that of the decision"):
+        costs(tmp_path, docs)
+    # The launcher of the B2 jobs takes a decision with exactly three keys, so the map has no place in it.
+    (tmp_path / "source_tensors.json").write_text(json.dumps(record))
+    _edit(tmp_path / "decision.json", lambda d: d.update(source_sha256="0" * 64))
+    with pytest.raises(ValueError, match="decision record fields"):
+        costs(tmp_path, docs)

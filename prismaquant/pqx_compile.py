@@ -5,7 +5,10 @@
 no dropped-tensor guard, so each emitted tensor is checked here against the source and pool inventory. Each shard has a
 4096 B aligned header and tiered tensor order from one ``pq-io-rs`` ``write_concat`` pass. The emitted headers give
 ``config.json`` and the sidecar. One rename publishes the release after each tensor matches its input SHA-256.
+No writer of a ``pqx-1.0`` release loads a tensor that a file already holds: it copies byte ranges (``Plane``).
 """
+from collections import Counter
+from contextlib import contextmanager
 import copy
 from dataclasses import dataclass
 import json
@@ -18,6 +21,7 @@ from tempfile import TemporaryDirectory
 import threading
 
 from . import io_rs
+from .io_engine import ordered_thread_map
 from .digests import DIRECT_ASCII_INDENT2_STRICT as doc_codec, DIRECT_ASCII_STRICT as codec, bytes_sha256hex, is_sha256hex
 from .pqx_pool import CacheKey, PqxReader, hash_safetensors_fd, require_exl3_version
 from .pqx_spec import (ALIGN_4K, ALIGN_128, CODEBOOK, COMPAT_EXTENDED, COMPAT_STRICT, DEFAULT_EXL3_ROTATION,
@@ -26,7 +30,7 @@ from .pqx_spec import (ALIGN_4K, ALIGN_128, CODEBOOK, COMPAT_EXTENDED, COMPAT_ST
                         PAD_TO, LEGACY_QUANT_METHOD, SIDECAR_CONFIG_NAMES, SIDECAR_NAME_BY_COMPRESSION, TORCH_TO_WIRE_DTYPE,
                         compact_leaf_storage, compress_pqx_sidecar, compute_hint_for, derive_required_must_understand,
                         is_ring_sidecar, moe_cohort_tokens, owning_leaf, require_sidecar_compression, resolve_moe_expert_role,
-                        validate_compute_hint, validate_strict_exllamav3_1_7, validate_trellis_leaf_name)
+                        unit_allows_half_bits, validate_compute_hint, validate_strict_exllamav3_1_7, validate_trellis_leaf_name)
 from .safetensors_header import read_descriptor_header, safetensors_header_spans
 
 SIDECAR, INDEX, SUMS = "ngram_embedding.safetensors", "model.safetensors.index.json", "SHA256SUMS"
@@ -242,24 +246,39 @@ def _mul1_ring_source_keys(leaf, records):
     return {weight, *scales}
 
 
-def build_physical_owner_map(plan, src_headers, *, excluded_keys=None, replaced_keys=frozenset()) -> dict:
+def build_physical_owner_map(plan, src_headers, *, excluded_keys=None, replaced_keys=frozenset(), strip_suffixes=()) -> dict:
     """Bind Stage 0 recipes to physical leaves and account for every source tensor.
 
-    Each packed expert slice has one owner. A ``source_scales`` plane belongs to its direct linear and leaves with
-    it. ``excluded_source_bytes`` fixes the excluded set, which never splits a module. Any other tensor under a
-    linear leaf, except a declared bias, is refused.
+    Each packed expert slice has one owner, and the ``source_rows`` of a grouped linear give each row range of its source one owner: group
+    ``<linear>.g<K>`` of G has the K-th of G equal ranges.
+    A ``source_scales`` plane belongs to its direct linear and leaves with it. ``excluded_source_bytes`` fixes the excluded set, which
+    never splits a module, except for the ``strip_suffixes`` of a text release. Any other tensor under a linear leaf, except a declared bias, is refused. A plan with an ``artifact`` block
+    names its units as the release does, and ``fixed_tensors`` maps each other tensor of the release to its source and, if it is widened, its scale.
     """
     if not isinstance(plan, dict) or not all(isinstance(plan.get(k), dict) for k in ("source_keys", "expert_units", "units")):
         raise ValueError("invalid PQX plan")
     sources, experts, units = plan["source_keys"], plan["expert_units"], plan["units"]
     gated, head = plan.get("gated", True), plan.get("output_head_tensor")
     scales, declared = plan.get("source_scales", {}), plan.get("excluded_source_bytes")
+    rows, artifact = plan.get("source_rows", {}), plan.get("artifact")
     if (type(gated) is not bool or head is not None and type(head) is not str or
             not sources.keys().isdisjoint(experts) or sources.keys() | experts.keys() != units.keys() or
             any(type(r) is not str or not isinstance(u, dict) for r, u in units.items()) or
             not isinstance(scales, dict) or not scales.keys() <= units.keys() or
-            any(type(s) is not str for s in scales.values()) or len(set(scales.values())) != len(scales)):
-        raise ValueError("invalid PQX plan units, head or source_scales")
+            any(type(s) is not str for s in scales.values()) or not isinstance(rows, dict) or not rows.keys() <= sources.keys()
+            or len({(s, sources.get(u, u)) for u, s in scales.items()}) != len(set(scales.values()))):
+        raise ValueError("invalid PQX plan units, head, source_rows or source_scales")
+    grouped, users = {}, Counter(sources.values())
+    for recipe, span in rows.items():
+        grouped.setdefault(sources[recipe], []).append(tuple(span))
+    for source, spans in grouped.items():
+        spans.sort()
+        if [0, *(b for _, b in spans)] != [*(a for a, _ in spans), spans[-1][1]] or any(a >= b for a, b in spans) or users[source] != len(spans):
+            raise ValueError(f"the units of grouped source {source} do not have each row once")
+    for recipe, (a, b) in rows.items():
+        source, size = sources[recipe], grouped[sources[recipe]][0][1]  # The first group starts at row 0.
+        if (recipe, a, b) != (f"{source.removesuffix('weight')}g{a // size}", a // size * size, (a // size + 1) * size):
+            raise ValueError(f"{recipe} does not have the rows of its group number: {[a, b]}")
     records = _model_records(src_headers)
     if not set(scales.values()) <= records.keys() or declared is not None and (not isinstance(declared, dict) or any(
             k not in records or type(n) is not int or n <= 0 or n != _source_bytes(records, (k,))
@@ -273,7 +292,7 @@ def build_physical_owner_map(plan, src_headers, *, excluded_keys=None, replaced_
     if excluded & replaced:
         raise ValueError("excluded and replaced keys overlap")
     hidden = excluded | replaced
-    leaves, recipe_to_leaf, leaf_to_recipe = {}, {}, {}
+    leaves, recipe_to_leaf, leaf_to_recipe, held, origin = {}, {}, {}, {}, {}  # ``held`` has the leaves under their source names.
     direct, packed, slices, paired = set(), {}, {}, {}
     for recipe in sorted(sources) + sorted(experts):
         unit, rec = units[recipe], experts.get(recipe, {})
@@ -282,15 +301,16 @@ def build_physical_owner_map(plan, src_headers, *, excluded_keys=None, replaced_
         raw = sources[recipe] if recipe in sources else rec.get("tensor")
         if type(raw) is not str or not raw.endswith(".weight"):
             raise ValueError(f"invalid source weight for {recipe}")
-        leaf = raw.removesuffix(".weight")
+        origin_leaf = raw.removesuffix(".weight")
+        leaf = origin_leaf if artifact is None else recipe
         validate_trellis_leaf_name(leaf)
         if leaf in leaves:
             raise ValueError(f"duplicate physical leaf {leaf}")
         i, o = unit.get("in_features"), unit.get("out_features")
         if not all(type(d) is int and d > 0 for d in (i, o)):
             raise ValueError(f"invalid dimensions for {recipe}")
-        entry = dict(in_f=i, out_f=o, structure=unit.get("structure", "dense"),
-                     allow_half_bits=unit.get("allow_half_bits", True))
+        half, native = (unit_allows_half_bits(unit, recipe, native=n) for n in (False, True))
+        entry = dict(in_f=i, out_f=o, structure=unit.get("structure", "dense"), allow_half_bits=half, **({"native_half_bits": True} if native and not half else {}))
         if recipe in experts:
             e, proj = rec.get("expert"), rec.get("projection")
             if (".experts." not in raw or type(e) is not int or e < 0 or type(proj) is not str or
@@ -298,20 +318,21 @@ def build_physical_owner_map(plan, src_headers, *, excluded_keys=None, replaced_
                     (rec["rows"], rec["cols"]) != (o, i)):
                 raise ValueError(f"invalid expert dimensions or role for {recipe}")
             entry.update(structure="routed_moe", moe_role=(raw.rpartition(".experts.")[0] + ".experts", e, proj))
-        elif (bias := leaf + ".bias") in records:
+        elif (bias := origin_leaf + ".bias") in records:
             if bias in hidden:
                 raise ValueError(f"cannot hide bias {bias}")
             entry["has_bias"] = True
-        leaves[leaf], recipe_to_leaf[recipe], leaf_to_recipe[leaf] = entry, leaf, recipe
+        leaves[leaf], recipe_to_leaf[recipe], leaf_to_recipe[leaf], held[origin_leaf], origin[leaf] = entry, leaf, recipe, entry, origin_leaf
         source = rec.get("source_tensor", raw)
-        if type(source) is not str or source not in records or source in hidden or source in direct:
+        if type(source) is not str or source not in records or source in hidden or source in direct and recipe not in rows:
             raise ValueError(f"invalid or duplicate source tensor for {recipe}")
         shape = records[source].get("shape")
         if not isinstance(shape, list) or not all(type(d) is int and d > 0 for d in shape):
             raise ValueError(f"invalid source shape for {source}")
         if "source_tensor" not in rec:
             scale = scales.get(recipe)
-            ok = _pqx_direct_source_ok(records[source], records[scale] if scale else None, o, i)
+            a, b = rows.get(recipe, (0, o))
+            ok = b - a == o and _pqx_direct_source_ok(records[source], records[scale] if scale else None, grouped[source][-1][1] if recipe in rows else o, i)
             if source in packed or "source_slice" in rec or not ok:
                 raise ValueError(f"invalid direct source for {recipe}")
             direct.add(source)
@@ -340,27 +361,35 @@ def build_physical_owner_map(plan, src_headers, *, excluded_keys=None, replaced_
         packed[source].sort()
     claimed = set(paired.values())
     if claimed & (hidden | direct | packed.keys()) or any(
-            owning_leaf(s, leaves) != leaf or s not in (leaf + ".scale", leaf + ".weight_scale_inv")
+            owning_leaf(s, held) != origin[leaf] or s not in (origin[leaf] + ".scale", origin[leaf] + ".weight_scale_inv")
             for leaf, s in paired.items()):
         raise ValueError("invalid source_scales")
-    parents = tuple(p + "." for p in ({k.rpartition(".")[0] for k in excluded} - {""}))
+    parents = tuple(p + "." for p in ({k.rpartition(".")[0] for k in excluded if not k.endswith(tuple(strip_suffixes))} - {""}))
     if parents and (split := sorted(k for k in records.keys() - excluded if k.startswith(parents))):
         raise ValueError(f"partial component exclusion at {split[:3]}")
-    copied = []
+    copied, fixed, changes = [], {}, artifact["fixed_tensors"] if artifact else {}
+    widened = {k.removesuffix("weight") + "scale": k for k, change in changes.items() if "dtype" in change}
     for k in sorted(records.keys() - direct - packed.keys() - hidden - claimed):
-        if (owner := owning_leaf(k, leaves)) is not None:
-            if k != owner + ".bias" or not leaves[owner].get("has_bias"):
+        if (owner := owning_leaf(k, held)) is not None:
+            if k != owner + ".bias" or not held[owner].get("has_bias"):
                 raise ValueError(f"unclaimed source tensor {k} under linear leaf {owner}")
             continue
-        if k in leaves:
-            raise ValueError(f"source tensor conflicts with leaf {k}")
-        leaves[k] = dict(kind="tensor", shape=list(records[k]["shape"]), dtype=records[k]["dtype"])
         copied.append(k)
+        if k in widened:
+            continue
+        change = changes.get(k, {})
+        name, dtype = change.get("name", k), change.get("dtype", records[k]["dtype"])
+        if name in leaves:
+            raise ValueError(f"source tensor conflicts with leaf {name}")
+        leaves[name] = dict(kind="tensor", shape=list(records[k]["shape"]), dtype=dtype)
+        fixed[name] = dict(source=k, **({"scale": k.removesuffix("weight") + "scale"} if "dtype" in change else {}))
     _check_surviving_scales(copied, records)
+    if not changes.keys() | widened.keys() <= set(copied):
+        raise ValueError("the artifact changes a tensor that the release does not copy")
     return dict(expected_leaves=leaves, recipe_to_leaf=recipe_to_leaf, leaf_to_recipe=leaf_to_recipe,
                 packed_source_tensors=packed, direct_source_keys=sorted(direct), copied_source_keys=copied,
-                gated=gated, has_separate_lm_head=bool(head and head.endswith(".weight")
-                                                      and head.removesuffix(".weight") in leaves),
+                gated=gated, has_separate_lm_head=bool(head and head.endswith(".weight") and head.removesuffix(".weight") in held),
+                **({"fixed_tensors": fixed} if artifact else {}),
                 **({"paired_source_scales": paired} if paired else {}),
                 **({"excluded_source_keys": sorted(excluded)} if declared is not None else {}))
 
@@ -416,10 +445,17 @@ def _strip_provenance(node):
     return node
 
 
-def _read_regular(path):
+@contextmanager
+def _regular_handle(path):
+    """A binary handle of a regular file. A link as the last part of the path is refused."""
     with os.fdopen(os.open(path, _OPEN), "rb") as handle:
         if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
             raise ValueError(f"{path} is not a regular file")
+        yield handle
+
+
+def _read_regular(path):
+    with _regular_handle(path) as handle:
         return handle.read()
 
 
@@ -434,15 +470,12 @@ def _publish_bytes(path, data):
 
 def _publish_copy(source, destination):
     io_rs.library()  # Resolve before creating the destination.
-    with os.fdopen(os.open(source, _OPEN), "rb") as src:
-        info = os.fstat(src.fileno())
-        if not stat.S_ISREG(info.st_mode):
-            raise ValueError(f"{source} is not a regular file")
-        with open(destination, "xb") as dst:
-            digest = io_rs.copy_hash(src.fileno(), dst.fileno(), 0, info.st_size)
-            os.fsync(dst.fileno())
+    with _regular_handle(source) as src, open(destination, "xb") as dst:
+        size = os.fstat(src.fileno()).st_size
+        digest = io_rs.copy_hash(src.fileno(), dst.fileno(), 0, size)
+        os.fsync(dst.fileno())
     os.chmod(destination, 0o444)
-    return dict(sha256=digest, bytes=info.st_size)
+    return dict(sha256=digest, bytes=size)
 
 
 def _fsync_dir(path):
@@ -1164,7 +1197,7 @@ def _private_values(private):
 def scan_provenance(release, private):
     """Refuse encoder provenance in every metadata surface of a release.
 
-    The scan reads ``config.json``, the decoded sidecar, the index, each shard ``__metadata__`` and every tensor name.
+    The scan reads ``config.json``, the decoded sidecar, the index, and the ``__metadata__`` and every tensor name of each tensor file, also in a folder.
     It refuses a denied or private field name, an absolute or ``file:`` path, an IPv4 address and every value of
     ``private``, the run's own identifiers. Receipts stay in the run directory."""
     from .pqx_spec import read_pqx_sidecar
@@ -1173,10 +1206,11 @@ def scan_provenance(release, private):
     docs = {"config.json": json.loads(_read_regular(release / "config.json")), "sidecar": read_pqx_sidecar(release)}
     if (release / INDEX).exists():
         docs[INDEX] = json.loads(_read_regular(release / INDEX))
-    shards, _, _, _ = read_checkpoint_headers(release)
-    for name, shard in shards.items():
-        docs[f"{name} __metadata__"] = shard.get("__metadata__", {})
-        docs[f"{name} tensor names"] = sorted(shard["tensors"])
+    for path in sorted(release.rglob("*.safetensors")):
+        with _regular_handle(path) as handle:
+            header, _, _ = read_descriptor_header(handle.fileno())
+        name = path.relative_to(release)
+        docs[f"{name} __metadata__"], docs[f"{name} tensor names"] = header.pop("__metadata__", {}), sorted(header)
     refuse_provenance(docs, private)
 
 
@@ -1203,8 +1237,18 @@ def refuse_provenance(docs, private):
 
 
 @dataclass(frozen=True)
+class Plane:
+    """One tensor of a release as a byte range of a file. The writer copies the range and never loads the tensor."""
+    dtype: str
+    shape: tuple
+    path: str
+    begin: int
+    end: int
+
+
+@dataclass(frozen=True)
 class PqxLeaf:
-    """One selected leaf: its public descriptor, wire planes by suffix, the pin of every plane, and its logical
+    """One selected leaf: its public descriptor, wire planes by suffix (tensors or ``Plane`` ranges), the pin of every plane, and its logical
     quantizable parameter count (the bpp denominator)."""
     descriptor: dict
     tensors: dict
@@ -1249,28 +1293,59 @@ def plane_sha256(tensor):
     return bytes_sha256hex(tensor.detach().contiguous().cpu().reshape(-1).view(torch.uint8).numpy().tobytes())
 
 
+def _stage_planes(path, tensors):
+    """Write tensors to one scratch file and return their planes."""
+    import torch
+
+    planes, end = {}, 0
+    with open(path, "xb") as output:
+        for name, t in tensors.items():
+            t = t.detach().contiguous().cpu()
+            begin, end = end, end + t.numel() * t.element_size()
+            output.write(t.reshape(-1).view(torch.uint8).numpy())
+            planes[name] = Plane(TORCH_TO_WIRE_DTYPE[str(t.dtype)], tuple(t.shape), str(path), begin, end)
+    return planes
+
+
+def _write_planes(destination, planes, pins):
+    """Write one file from its planes. The bytes on disk are read back: the whole file against the digest of the write, and each plane against its pin."""
+    destination.parent.mkdir(exist_ok=True)
+    _, header, length, written = write_aligned_shard(
+        destination, {k: (dict(dtype=p.dtype, shape=list(p.shape)), (p.path, p.begin, p.end)) for k, p in planes.items()})
+    del header["__metadata__"]
+    found = _shard_digests(destination, written["bytes"], 8 + length, dict(tensors=header), written["sha256"], pins.keys())
+    if bad := sorted(k for k, pin in pins.items() if found[k] != pin):
+        raise ValueError(f"{bad[0]}: written span differs from its selected pin")
+    return written
+
+
 def compile_pqx_release(output_dir, leaves, *, config, private, passthrough=None, sidecar_compression="zstd",
-                        shard_size_mb=4096, assets=None):
+                        shard_size_mb=4096, assets=None, asset_sha256=None, tokens=(), sections=None, files=None, authenticate=None, late=(),
+                        workers=None):
     """Publish a native ``pqx-1.0`` release: ``quant_method: "pqx"``, ``compat_profile: "pqx-1.0"``.
 
-    ``leaves`` maps each selected leaf to a ``PqxLeaf``; ``passthrough`` maps plain tensor names to tensors;
-    ``assets`` maps file names to source paths. Fail-closed rules: a physical name may come from one place only; every
-    selected plane must match its pin before the write and again in the written shard before the atomic rename; every
+    ``leaves`` maps each selected leaf to a ``PqxLeaf``; ``passthrough`` maps plain tensor names to tensors or planes;
+    ``assets`` maps file names to source paths, and ``asset_sha256`` pins the copy of each one; ``files`` maps other tensor files to their planes, outside the index. Fail-closed rules: a
+    physical name may come from one place only; every selected plane must match its pin in the written shard before the atomic rename; every
     descriptor uses its public field allowlist; every physical owner gets a descriptor (plain owners an explicit
     ``bf16``/``fp16`` override); ``must_understand``, the codebook and ``bits`` (payload bytes over logical quantizable
-    parameters, BF16 leaves included) derive from the emitted tensors; and the metadata scan refuses ``private``."""
+    parameters, BF16 leaves included) derive from the emitted tensors, and ``tokens`` adds what the model needs; and the metadata scan
+    refuses ``private``.
+
+    The release is a stream. Each of ``workers`` threads takes one shard: it gets the pins that are None from ``authenticate(keys)``, copies the
+    byte ranges and reads the shard back, in bounded blocks. ``late`` names plain tensors that take a pin in this way too. ``sections`` lists the groups of tensor names of consecutive shards: a shard has
+    tensors of one section and never splits a group. By default one section has every owner. The bytes do not depend on ``workers``."""
     import torch
-    from safetensors.torch import save_file
     from .urtq_spec import (DESCRIPTOR_FIELDS, PQX_SUMMARY, QUANT_FORMAT, derive_pqx_tokens,
                             summary_codebook, tensor_owner, validate_pqx_1_0)
 
-    output_dir, passthrough = Path(output_dir), dict(passthrough or {})
+    output_dir, passthrough, files = Path(output_dir), dict(passthrough or {}), dict(files or {})
     sidecar = SIDECAR_NAME_BY_COMPRESSION[require_sidecar_compression(sidecar_compression)]
     if os.path.lexists(output_dir) or not leaves:
         raise FileExistsError(f"{output_dir} exists or the release has no leaves")
     if not isinstance(private, dict) or not private:
         raise ValueError("the provenance scan needs the run's private identifiers")
-    planes = {}
+    planes, pins = {}, {}
     for leaf, entry in leaves.items():
         fmt = entry.descriptor.get("quant_format")
         if fmt not in DESCRIPTOR_FIELDS or not entry.descriptor.keys() <= DESCRIPTOR_FIELDS[fmt]:
@@ -1278,65 +1353,61 @@ def compile_pqx_release(output_dir, leaves, *, config, private, passthrough=None
         if entry.pins.keys() != entry.tensors.keys() or type(entry.params) is not int or entry.params <= 0:
             raise ValueError(f"{leaf}: every plane needs a pin and the leaf a parameter count")
         for suffix, tensor in entry.tensors.items():
-            if plane_sha256(tensor) != entry.pins[suffix]:
+            if not isinstance(tensor, Plane) and plane_sha256(tensor) != entry.pins[suffix]:
                 raise ValueError(f"{leaf}.{suffix}: plane differs from its selected pin")
-            planes[f"{leaf}.{suffix}"] = tensor
+            planes[f"{leaf}.{suffix}"], pins[f"{leaf}.{suffix}"] = tensor, entry.pins[suffix]
     plain = {}
     for name, tensor in passthrough.items():
         owner = tensor_owner(name)[0]
         if name in planes or owner in leaves:
             raise ValueError(f"duplicate physical tensor {name}: passthrough cannot replace a selected plane")
-        plain.setdefault(owner, set()).add("fp16" if tensor.dtype == torch.float16 else "bf16")
+        plain.setdefault(owner, set()).add("fp16" if tensor.dtype in (torch.float16, "F16") else "bf16")
     if any(len(formats) > 1 for formats in plain.values()):
         raise ValueError("a plain owner mixes FP16 and other float planes")
     storage = {leaf: copy.deepcopy(entry.descriptor) for leaf, entry in leaves.items()}
     storage |= {owner: dict(quant_format=formats.pop()) for owner, formats in plain.items()}
     # Refuse before any write; the scan of the written release below covers every published surface again.
     refuse_provenance({"config": _strip_provenance(config), "descriptors": storage,
-                       "tensor names": sorted(planes | passthrough)}, private)
+                       "tensor names": sorted([*planes, *passthrough, *(k for table in files.values() for k in table)])}, private)
     codecs = {e.descriptor["quant_format"] for e in leaves.values()} & {QUANT_FORMAT, "rtq1", "mul1"}
-    payload = sum(t.numel() * t.element_size() for e in leaves.values() for s, t in e.tensors.items()
-                  if s not in ("urtq1", "mul1"))
-    tensors = {k: t.detach().contiguous().cpu() for k, t in (planes | passthrough).items()}
+    planes |= passthrough
     with TemporaryDirectory(dir=output_dir.parent, prefix=f".{output_dir.name}-") as tmp:
-        raw, release = Path(tmp, "raw.safetensors"), Path(tmp, "release")
+        release = Path(tmp, "release")
         release.mkdir()
-        save_file(tensors, str(raw))
-        with open(raw, "rb") as handle:
-            length = int.from_bytes(handle.read(8), "little")
-            header = json.loads(handle.read(length))
-        header.pop("__metadata__", None)
-        parts = {k: (h, (str(raw), 8 + length + h["data_offsets"][0], 8 + length + h["data_offsets"][1]))
-                 for k, h in header.items()}
-        order = tiered_tensor_order({k: end - begin for k, (_, (_, begin, end)) in parts.items()})
-        owners = {}
-        for k in order:  # Each owner at the tier position of its first tensor, with all of its tensors.
-            owners.setdefault(tensor_owner(k)[0], []).append(k)
-        groups = _shard_plan([(names, sum(parts[k][1][2] - parts[k][1][1] for k in names)) for names in owners.values()],
-                             shard_size_mb << 20)
+        planes |= _stage_planes(Path(tmp, "tensors"), {k: t for k, t in planes.items() if not isinstance(t, Plane)})
+        sizes = {k: p.end - p.begin for k, p in planes.items()}
+        payload = sum(sizes[f"{leaf}.{s}"] for leaf, e in leaves.items() for s in e.tensors if s not in ("urtq1", "mul1"))
+        if sections is None:
+            owners = {}
+            for k in tiered_tensor_order(sizes):  # Each owner at the tier position of its first tensor, with all of its tensors.
+                owners.setdefault(tensor_owner(k)[0], []).append(k)
+            sections = [owners.values()]
+        groups = [g for section in sections for g in _shard_plan([(names, sum(sizes[k] for k in names)) for names in section], shard_size_mb << 20)]
+        if sorted(k for g in groups for k in g) != sorted(planes):
+            raise ValueError("the sections do not hold each tensor once")
         names = (["model.safetensors"] if len(groups) == 1
                  else [f"model-{i:05}-of-{len(groups):05}.safetensors" for i in range(1, len(groups) + 1)])
-        files, weight_map = {}, {}
-        for name, group in zip(names, groups, strict=True):
-            _, _, _, files[name] = write_aligned_shard(release / name, {k: parts[k] for k in group})
-            weight_map |= dict.fromkeys(group, name)
-        shards, markers, starts, _ = read_checkpoint_headers(release)
-        for name, shard in shards.items():  # The written spans of every selected plane match their pins.
-            data = (release / name).read_bytes()
-            for key, h in shard["tensors"].items():
-                if key in planes:
-                    leaf, suffix = key.rsplit(".ext.", 1) if ".ext." in key else key.rsplit(".", 1)
-                    suffix = "ext." + suffix if ".ext." in key else suffix
-                    begin, end = h["data_offsets"]
-                    if bytes_sha256hex(data[starts[name] + begin:starts[name] + end]) != leaves[leaf].pins[suffix]:
-                        raise ValueError(f"{key}: written span differs from its selected pin")
+
+        pins |= dict.fromkeys(late)
+
+        def write(item):
+            name, table = item
+            want = {k: pins[k] for k in table if k in pins}
+            if open_pins := [k for k, pin in want.items() if pin is None]:
+                want |= authenticate(open_pins)
+            return _write_planes(release / name, table, want)
+
+        jobs = files | {name: {k: planes[k] for k in group} for name, group in zip(names, groups, strict=True)}
+        files = dict(zip(jobs, ordered_thread_map(write, jobs.items(), max_workers=workers), strict=True))
+        weight_map = {k: name for name, group in zip(names, groups) for k in group}
+        shards, markers, _, _ = read_checkpoint_headers(release)
         storage = compact_leaf_storage(storage)
-        required, _ = derive_pqx_tokens(storage, shards, markers)
+        derived, _ = derive_pqx_tokens(storage, shards, markers)
         summary = dict(PQX_SUMMARY, bits=8 * payload / sum(e.params for e in leaves.values()),
-                       codebook=summary_codebook(codecs), must_understand=required)
+                       codebook=summary_codebook(codecs), must_understand=sorted({*derived, *tokens}))
         cfg = _strip_provenance(config) | {"quantization_config": summary}
         qcfg = summary | storage
-        if validate_pqx_1_0(cfg, qcfg, shards, markers) != summary["must_understand"]:
+        if validate_pqx_1_0(cfg, qcfg, shards, markers) != derived:
             raise RuntimeError("pqx-1.0 must_understand is not stable")
         files["config.json"] = _publish_bytes(release / "config.json", doc_codec.encoded(cfg) + b"\n")
         body = codec.encoded(qcfg)
@@ -1346,18 +1417,22 @@ def compile_pqx_release(output_dir, leaves, *, config, private, passthrough=None
             index = dict(metadata=dict(total_size=sum(shards[n]["data_size"] for n in names)), weight_map=weight_map)
             files[INDEX] = _publish_bytes(release / INDEX, doc_codec.encoded(index) + b"\n")
         for name, source in sorted((assets or {}).items()):
-            if name in files or Path(name).name != name:
-                raise ValueError(f"asset {name} collides with a release file or is not a file name")
+            if name in files or Path(name).is_absolute() or ".." in Path(name).parts:
+                raise ValueError(f"asset {name} collides with a release file or is not a path below it")
+            (release / name).parent.mkdir(exist_ok=True)
             files[name] = _publish_copy(source, release / name)
+            if asset_sha256 is not None and files[name]["sha256"] != asset_sha256.get(name):
+                raise ValueError(f"asset {name} differs from its pin")
         scan_provenance(release, private)
         sums = "".join(f"{files[name]['sha256']}  {name}\n" for name in sorted(files)).encode()
-        _publish_bytes(release / SUMS, sums)
-        _fsync_dir(release)
+        manifest = _publish_bytes(release / SUMS, sums)
+        for folder in {(release / name).parent for name in files}:
+            _fsync_dir(folder)
         if os.path.lexists(output_dir):
             raise FileExistsError(f"{output_dir} appeared during the compile")
         os.rename(release, output_dir)
         _fsync_dir(output_dir.parent)
-    return dict(output_dir=str(output_dir), summary=summary, files=files, shards=names)
+    return dict(output_dir=str(output_dir), summary=summary, files=files, shards=names, sha256sums_sha256=manifest["sha256"])
 
 
 def _key_format(key):
@@ -1373,72 +1448,74 @@ def _key_format(key):
     return format_exl3_name(key.rate)
 
 
+def source_planes(source_dir, headers, starts):
+    """``{tensor: Plane}`` of the model shards of a checkpoint, from ``read_checkpoint_headers``."""
+    return {k: Plane(h["dtype"], tuple(h["shape"]), str(source_dir / name), *(starts[name] + n for n in h["data_offsets"]))
+            for name, shard in headers.items() for k, h in shard["tensors"].items()}
+
+
+def source_assets(source_dir):
+    """The files of a checkpoint that a release copies: no weights, no metadata that the release makes, no folder."""
+    return {f.name: f for f in source_dir.iterdir()
+            if f.is_file() and not f.is_symlink() and f.name not in _REGENERATED and not f.name.endswith(_WEIGHT_SUFFIXES)}
+
+
 def compile_pqx_checkpoint(source_dir, pool, allocation, output_dir, *, private, sidecar_compression="zstd",
                            shard_size_mb=4096):
     """Compile a selected PQX allocation over a source checkpoint into a ``pqx-1.0`` release.
 
     ``allocation`` maps each selected leaf to ``{"format", "cache_key"?, "size"?, "sha256"?}``. A trellis leaf (URTQ1
-    or the mul1/RTQ1 comparison control) reads its winning pool entry, the Stage 1b fold included, and pins each plane
+    or the mul1/RTQ1 comparison control) streams from its winning pool entry, the Stage 1b fold included, and pins each plane
     to the pool's own digests; a native leaf (``BF16``, ``FP8_E4M3``, ``FP8_E4M3_BLOCK``)
     encodes deterministically from the source weight and pins every emitted plane. Every other source tensor
     passes through as a plain owner, and non-weight source files are copied as assets."""
-    import torch
     from safetensors import safe_open
-    from .pqx_pool import PqxReader
+    from .digests import file_range_sha256hex
     from .pqx_spec import NATIVE_LEAF_FORMATS
     from .pqx_native_encode import encode_native_pqx_leaf
 
-    source_dir = Path(source_dir)
+    source_dir, output_dir = Path(source_dir), Path(output_dir)
     config = json.loads(_read_regular(source_dir / "config.json"))
-    src_headers, _, _, _ = read_checkpoint_headers(source_dir)
-    owner_file = {k: name for name, shard in src_headers.items() for k in shard["tensors"]}
+    headers, _, starts, _ = read_checkpoint_headers(source_dir)
+    source = source_planes(source_dir, headers, starts)
 
-    def source(key):
-        with safe_open(str(source_dir / owner_file[key]), framework="pt") as handle:
+    def load(key):
+        with safe_open(source[key].path, framework="pt") as handle:
             return handle.get_tensor(key)
 
     reader, leaves, consumed = PqxReader(pool), {}, set()
-    for leaf, entry in sorted(allocation.items()):
-        weight_key = f"{leaf}.weight"
-        if weight_key not in owner_file:
-            raise ValueError(f"{leaf}: no source weight")
-        shape = src_headers[owner_file[weight_key]]["tensors"][weight_key]["shape"]
-        params = shape[0] * shape[1]
-        bias = {"bias": source(f"{leaf}.bias")} if f"{leaf}.bias" in owner_file else {}
-        consumed |= {weight_key} | ({f"{leaf}.bias"} if bias else set())
-        fmt = entry["format"]
-        if fmt == "BF16":
-            # P1-7: always canonically encode as bfloat16 (never label FP16/F32 source tensors as bf16).
-            desc, tensors = encode_native_pqx_leaf("BF16", source(weight_key), bias=bias.get("bias"))
-            leaves[leaf] = PqxLeaf(desc, tensors, {k: plane_sha256(t) for k, t in tensors.items()}, params)
-            continue
-        if fmt in NATIVE_LEAF_FORMATS:
-            if "cache_key" in entry:
-                raise ValueError(f"{leaf}: native leaf {fmt} takes no pool cache_key")
-            desc, tensors = encode_native_pqx_leaf(fmt, source(weight_key), bias=bias.get("bias"))
-            leaves[leaf] = PqxLeaf(desc, tensors, {k: plane_sha256(t) for k, t in tensors.items()}, params)
-            continue
-        if "cache_key" not in entry:
-            raise ValueError(f"{leaf}: {fmt} needs a pool entry or supported native format")
-        key = CacheKey(**entry["cache_key"])
-        # Bind the selection before any read: its own owner, its own format and the selected file's digest.
-        if key.unit != leaf or _key_format(key) != entry["format"] or not is_sha256hex(entry.get("sha256")):
-            raise ValueError(f"{leaf}: the pool entry is not the selected {entry['format']} of this leaf, "
-                             "or the selection pins no file digest")
-        fields = dict(size=entry.get("size"), sha256=entry["sha256"])
-        loaded = reader.read_tensors(key, shape=list(shape), **fields)
-        found = reader.entry_digests(key, **fields)
-        if loaded is None or found is None:
-            raise FileNotFoundError(key.path)
-        tensors = {k: t.clone() for k, t in loaded[1].items()}
-        pins = dict(found[1])
-        if bias:
-            tensors |= bias
-            pins["bias"] = plane_sha256(bias["bias"])
-        leaves[leaf] = pqx_leaf(key, tensors, pins, params)
-    passthrough = {k: source(k) for k in owner_file if k not in consumed}
-    skip = {"config.json", INDEX, SUMS, *SIDECAR_CONFIG_NAMES}
-    assets = {f.name: f for f in source_dir.iterdir()
-              if f.is_file() and not f.is_symlink() and f.name not in skip and not f.name.endswith(_WEIGHT_SUFFIXES)}
-    return compile_pqx_release(output_dir, leaves, config=config, private=private, passthrough=passthrough,
-                               sidecar_compression=sidecar_compression, shard_size_mb=shard_size_mb, assets=assets)
+    with TemporaryDirectory(dir=output_dir.parent, prefix=f".{output_dir.name}-native-") as tmp:
+        for i, (leaf, entry) in enumerate(sorted(allocation.items())):
+            weight_key, bias_key = f"{leaf}.weight", f"{leaf}.bias"
+            if weight_key not in source:
+                raise ValueError(f"{leaf}: no source weight")
+            shape, bias = source[weight_key].shape, source.get(bias_key)
+            params = shape[0] * shape[1]
+            consumed |= {weight_key, bias_key}
+            fmt = entry["format"]
+            if fmt in NATIVE_LEAF_FORMATS:  # P1-7: BF16 is always encoded as bfloat16, whatever the source type.
+                if "cache_key" in entry:
+                    raise ValueError(f"{leaf}: native leaf {fmt} takes no pool cache_key")
+                desc, tensors = encode_native_pqx_leaf(fmt, load(weight_key), bias=load(bias_key) if bias else None)
+                leaves[leaf] = PqxLeaf(desc, _stage_planes(Path(tmp, str(i)), tensors), {k: plane_sha256(t) for k, t in tensors.items()}, params)
+                continue
+            if "cache_key" not in entry:
+                raise ValueError(f"{leaf}: {fmt} needs a pool entry or supported native format")
+            key = CacheKey(**entry["cache_key"])
+            # Bind the selection before any read: its own owner, its own format and the selected file's digest.
+            if key.unit != leaf or _key_format(key) != entry["format"] or not is_sha256hex(entry.get("sha256")):
+                raise ValueError(f"{leaf}: the pool entry is not the selected {entry['format']} of this leaf, "
+                                 "or the selection pins no file digest")
+            located = reader.locate_header(key, size=entry.get("size"), shape=list(shape))
+            found = reader.entry_digests(key, size=entry.get("size"), sha256=entry["sha256"])
+            if located is None or found is None:
+                raise FileNotFoundError(key.path)
+            where, pin, header = located
+            start = pin["size"] - max(h["data_offsets"][1] for h in header.values())
+            planes = {k: Plane(h["dtype"], tuple(h["shape"]), os.path.join(where, key.path), *(start + n for n in h["data_offsets"])) for k, h in header.items()}
+            pins = dict(found[1])
+            if bias:
+                planes["bias"], pins["bias"] = bias, file_range_sha256hex(bias.path, bias.begin, bias.end - bias.begin)
+            leaves[leaf] = pqx_leaf(key, planes, pins, params)
+        return compile_pqx_release(output_dir, leaves, config=config, private=private, passthrough={k: p for k, p in source.items() if k not in consumed},
+                                   sidecar_compression=sidecar_compression, shard_size_mb=shard_size_mb, assets=source_assets(source_dir))
