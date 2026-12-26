@@ -102,7 +102,8 @@ class Folder:
             record["reason"] = "scale_dtype_escalation"
             return None
         theta = tensor_sha256(torch.cat((fold.out_scale, fold.in_scale)).double())
-        folded = dict(tensors, **{names[0]: new_su.cpu(), names[1]: new_sv.cpu()})
+        stored_su, stored_sv = torch.cat((new_su, new_sv)).cpu().split([len(new_su), len(new_sv)])  # One transfer.
+        folded = dict(tensors, **{names[0]: stored_su.clone(), names[1]: stored_sv.clone()})
         fold_key = replace(key, scale_fit=f"kl_kfac_{self.sigma}", scale_dtype=dtype)
         meta = dict(raw_sha256=raw_sha256, theta_sha256=theta, **self.metric.digests)
         self.cache.put_tensors(fold_key, folded, meta)
