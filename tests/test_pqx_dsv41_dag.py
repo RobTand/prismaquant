@@ -930,6 +930,36 @@ def test_the_gate_needs_each_layer_on_both_families(judged, tmp_path):
             D.depth_gate(dict(depth_layers=[0, 2], parity=lost, limits=LIMITS), tmp_path)
 
 
+def test_pool_returns_only_verified_marker_rows(tmp_path, monkeypatch):
+    unit = dict(id="head", kind="head", layer=-1)
+    plan = dict(units=[unit], menus=MENUS)
+    root = tmp_path / "pool"
+    here = root / "head"
+    bound = dict(pool=str(root))
+    bind = dict(bound, unit="head", claim="owned")
+    unit_files(here, unit, plan, {}, bind)
+    got = D.check_unit_files(here, unit, plan, GUARD, {}, bind)
+    ref = put(here / "COMPLETE.json", dict(got, bind=bind, job=dict(exit=0)))
+    pin = put(root / "POOL_MANIFEST.json", dict(schema="dsv41.pool_manifest.v1", native_fallback=[], bound=bound, units=dict(head=ref["sha256"])))
+    pool = D.Pool(root, pin["sha256"], plan, GUARD, {})
+    load = D.load
+    marker = here / "part0.json"
+
+    def replace_marker(path, sha256=None):
+        doc, sha = load(path, sha256)
+        if path == marker:
+            put(marker, dict(doc, rows=[dict(row, admitted=False) for row in doc["rows"]]))
+        return doc, sha
+
+    monkeypatch.setattr(D, "load", replace_marker)
+    assert [r["admitted"] for r, *_ in pool.unit(unit)] == [True, True]
+    assert not load(marker)[0]["rows"][0]["admitted"]
+    pool.records["head"] = None
+    (here / "COMPLETE.json").unlink()
+    with pytest.raises(ValueError, match="unit digest"):
+        pool.unit(unit)
+
+
 def test_a_unit_without_an_admitted_rate_never_enters_the_pool(world, tmp_path):
     plan = D.make_plan(world.gen["plan"], world.encode)
     unit = plan["units"][2]

@@ -428,7 +428,7 @@ def check_unit(doc):
     need(doc["peak_bytes"] == process and 0 < doc["wall_s"] <= SOFT_S, f"{doc['unit']['id']}: invalid process peak or duration")
 
 
-def check_unit_files(here, unit, plan, guard, digests, bind):
+def check_unit_files(here, unit, plan, guard, digests, bind, *, rows=None):
     """``{files, markers, cells}`` of the output of one encode job. Its worker read each file again after the write, and compared the tensor
     digest. This reads each marker and header. Parity and B2 hash the payload that they use."""
     have = {str(p.relative_to(here)) for p in here.rglob("*") if p.is_file()} - {"unit.json", "COMPLETE.json"}
@@ -440,6 +440,8 @@ def check_unit_files(here, unit, plan, guard, digests, bind):
         need(sum(b - a for a, b in (h["data_offsets"] for h in head.values())) == m["files"][file]["bytes"], f"{unit['id']}/{file}: payload bytes")
         check_rows(name, m["rows"], head, guard)
         out["files"][file] = m["files"][file]
+        if rows is not None:
+            rows[file] = m["rows"]
         out["cells"] += [[r["leaf"], r["rate"], r["admitted"]] for r in m["rows"]]
     need(have == set(out["files"]) | set(out["markers"]), f"{unit['id']}: foreign files {sorted(have ^ (set(out['files']) | set(out['markers'])))[:4]}")
     out["cells"].sort()
@@ -664,10 +666,12 @@ class Pool:
         """``[(marker row, file, tensor digest)]`` of one unit."""
         here, bind = self.root / u["id"], self.bound | dict(unit=u["id"])
         need(not any(p.is_symlink() for p in (here, *here.rglob("*"))), f"{u['id']}: a symbolic link in the pool")
-        d, _ = load(here / "COMPLETE.json", self.records[u["id"]])
-        got = check_unit_files(here, u, self.plan, self.guard, self.digests, d["bind"])
+        sha, rows = self.records[u["id"]], {}
+        need(is_digest(sha), f"{u['id']}: missing unit digest")
+        d, _ = load(here / "COMPLETE.json", sha)
+        got = check_unit_files(here, u, self.plan, self.guard, self.digests, d["bind"], rows=rows)
         need(d["bind"] == bind | dict(claim=d["bind"]["claim"]) and d["job"]["exit"] == 0 and all(got[k] == d[k] for k in ("files", "markers", "cells")), f"{u['id']}: the record is not that of its files")
-        return [(r, f"{u['id']}/{file}", d["files"][file]["tensors_sha256"]) for name in d["markers"] for file in [name.removesuffix(".json") + ".safetensors"] for r in read(here / name)["rows"]]
+        return [(r, f"{u['id']}/{file}", d["files"][file]["tensors_sha256"]) for file, group in rows.items() for r in group]
 
     def layer(self, layer):
         """``({leaf: {format: marker row}}, {(leaf, format): file}, {file: tensor digest})`` of one layer, or of the head (-1)."""

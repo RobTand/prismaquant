@@ -692,8 +692,9 @@ def encode(spec, output, telemetry, device="cuda:0"):
             tail_s = time.perf_counter() - t0
     with telemetry.span("verify"):
         read_back = store.read_back()
-        got = D.check_unit_files(output, unit, plan, guard, digests, bind)
-    rows = [r for name in got["markers"] for r in D.read(output / name)["rows"]]
+        groups = {}
+        got = D.check_unit_files(output, unit, plan, guard, digests, bind, rows=groups)
+    rows = [r for group in groups.values() for r in group]
     key = lambda r: (r["leaf"], r["rate"])
     need(sorted(rows, key=key) == json.loads(json.dumps(sorted(records, key=key))), "the markers on disk are not the records of this job")
     sample = gpu_memory(spec, common, peak)
