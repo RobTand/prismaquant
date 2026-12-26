@@ -533,7 +533,7 @@ def test_stage1_decode_always_a16_identity_binding_across_join_and_prices(tmp_pa
             k_probes=2,
             seed_base=0,
             temperature=1.0,
-            probe_distribution="rademacher",
+            gate_estimator="swiglu_finite_delta_v1", probe_distribution="rademacher",
             components=["W", "A", "WA"],
             weight_delta_contract="fp32_render_and_delta_with_fp32_accumulation",
             per_unit={unit_name: {"URTQ1_KA3_M0000": dict(b2=1.0, wire_sha256=wblob["sha256"], shape=[128, 128])}},
@@ -589,7 +589,7 @@ def test_stage1_decode_always_a16_identity_binding_across_join_and_prices(tmp_pa
         plan_inputs_sha256=plan_ref["sha256"], weights_sha256="1" * 64, routing_traces_sha256=None,
         fit_ids_sha256=fit_ref["sha256"], token_scope="completion", completion_tokens=5,
         total_seqs=2, seq_len=4, k_probes=2, seed_base=0, temperature=1.0,
-        probe_distribution="rademacher", components=["W", "A", "WA"],
+        gate_estimator="swiglu_finite_delta_v1", probe_distribution="rademacher", components=["W", "A", "WA"],
     )
     ct_fmt = "TESSERA_BF16_K1_R768"
     c0_on = write(jroot, "c0_on.json", codec.encoded(
@@ -857,7 +857,7 @@ def test_assemble_prices_unconditionally_cross_checks_joined_catalog_and_binds_s
         plan_inputs_sha256=inputs["plan_inputs"]["sha256"], weights_sha256="1" * 64,
         routing_traces_sha256=traces["sha256"], fit_ids_sha256=inputs["fit_ids"]["sha256"],
         total_seqs=1, k_probes=1, seed_base=42, seq_len=2, token_scope="completion", completion_tokens=1,
-        probe_distribution="fixture", temperature=1, components=["W", "A", "WA"],
+        gate_estimator="swiglu_finite_delta_v1", probe_distribution="fixture", temperature=1, components=["W", "A", "WA"],
         per_unit={u: {fmt: dict(b2=i, shape=[256, 256], wire_sha256=r["cached_blob_sha256"])}
                   for i, (u, r) in enumerate(zip(units, roles))},
     )

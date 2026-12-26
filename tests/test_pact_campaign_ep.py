@@ -530,7 +530,7 @@ def test_routed_ep2_prices_keep_world_rank_vectors(tmp_path):
                                                 for u, r in zip(units, roles)}}})
     b2 = put("b2", dict(plan_inputs_sha256=inputs["plan_inputs"]["sha256"], weights_sha256="1" * 64,
                         routing_traces_sha256=traces["sha256"], fit_ids_sha256=inputs["fit_ids"]["sha256"], total_seqs=1,
-                        k_probes=1, seed_base=42, seq_len=1, token_scope="fixture", probe_distribution="fixture",
+                        k_probes=1, seed_base=42, seq_len=1, token_scope="fixture", gate_estimator="swiglu_finite_delta_v1", probe_distribution="fixture",
                         temperature=1, components=["W", "A", "WA"],
                         per_unit={u: {fmt: dict(b2=i, shape=[256, 256], wire_sha256=r["cached_blob_sha256"])}
                                   for i, (u, r) in enumerate(zip(units, roles))}))

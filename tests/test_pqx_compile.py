@@ -117,6 +117,7 @@ def test_mixed_rate_legacy_cohort_requires_the_extended_suffix(tmp_path):
 
 
 SURFACES = {
+    "wire verdicts": dict(config=CONFIG | {"wire_health_escapes": {"x": {"q": "damaged"}}}),
     "config value": dict(config=CONFIG | {"note": "trained on worker-node-3"}),
     "config key": dict(config=CONFIG | {"theta_sha256": "0" * 64}),
     "config digest value": dict(config=CONFIG | {"lineage": "7e" * 32}),

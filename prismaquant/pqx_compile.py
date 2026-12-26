@@ -867,8 +867,6 @@ def _pool_collection(main, reader, keys, sizes=None, hidden_keys=frozenset(), po
 
 
 
-
-
 def _key_format(key):
     """The PACT format name that a pool key encodes."""
     from .urtq_spec import QUANT_FORMAT, format_urtq_name

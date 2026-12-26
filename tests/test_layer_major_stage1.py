@@ -1290,3 +1290,29 @@ def test_tuple_view_reuses_the_producer_and_adds_both_consumer_gradients():
     assert placed.count("boundary.1.0") == 1
     for actual, expected in zip(windows, reference, strict=True):
         assert torch.equal(actual[0][-1], expected[0][-1]) and actual[0][-1].any()
+
+
+def test_lfm2_moe_swiglu_matches_the_module_without_act_fn():
+    from types import SimpleNamespace
+    from prismaquant.pact_campaign_probe import _swiglu_taps
+    from transformers.models.lfm2_moe.modeling_lfm2_moe import Lfm2MoeMLP
+
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(6363)
+        block = Lfm2MoeMLP(SimpleNamespace(hidden_size=1, intermediate_size=1)).requires_grad_(False)
+    for layer, value in zip((block.w1, block.w3, block.w2), (-8., 3., 2.)):
+        layer.weight.fill_(value)
+    gate = "mlp.w1"
+    dense = {gate: block.w1}
+    pairs = _swiglu_taps(dense, [], dict(block.named_modules(prefix="mlp")), {gate})
+    x = torch.ones(1, 1, requires_grad=True)
+    taps = []
+    with projection_taps(dense, [], lambda *t: taps.append(t)):
+        before = block(x)
+    grads = torch.autograd.grad(before.sum(), [t[-1] for t in taps])
+    window = [(*t[:-1], g[None]) for t, g in zip(taps, grads)]
+    render = torch.tensor([[4.]])
+    scores, _ = measure_b2(x.detach(), dense, {(gate, "BF16"): render}, {gate: ["BF16"]}, {}, 1,
+                           windows=[window], swiglu=pairs)
+    block.w1.weight.copy_(render)
+    assert scores[gate, "BF16"] == pytest.approx(float((block(x.detach()) - before.detach()).square() / 2))

@@ -26,11 +26,12 @@ for native in menu[1:]:  # Outside the PQX plan a native name is no trellis or T
         pass
     else:
         raise AssertionError(native)
-weight = torch.randn(32, 64, generator=torch.Generator().manual_seed(3)).bfloat16()
+torch.manual_seed(3)
 key = CacheKey("p", 4, "urtq1_cubic", "src", "cal", "enc", 0.025, 19021, "refit_p2", "ieee_fp32", quant_format="urtq1")
 tensors = {"ext.trellis": torch.randint(-2**15, 2**15, (4, 2, 64), dtype=torch.int16),
            "urtq1": torch.tensor(urtq_spec.URTQ1_MARKER, dtype=torch.int32),
            "su": torch.full((64,), 0.01, dtype=torch.float16), "sv": torch.ones(32, dtype=torch.float16)}
+weight = (1.1 * urtq_spec.render_urtq1(tensors["ext.trellis"], tensors["su"], tensors["sv"], 4)).bfloat16()
 root = sys.argv[1]
 cache = PqxCache(root)
 cache.put_tensors(key, tensors)

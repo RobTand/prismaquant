@@ -222,7 +222,7 @@ def draw(tmp_path):
                       source_wire_sha256=blob["sha256"], identity=dict(unit=unit))
         cache = put(unit + "-cache", dict(catalog={"BF16": {unit: record}}))
         cost = put(unit + "-cost", dict(total_seqs=1, seq_len=2, k_probes=1, seed_base=42, token_scope="all",
-                   probe_distribution="rademacher", temperature=1., components=["W", "A", "WA"],
+                   gate_estimator="swiglu_finite_delta_v1", probe_distribution="rademacher", temperature=1., components=["W", "A", "WA"],
                    weights_sha256="c" * 64, routing_traces_sha256=None, plan_inputs_sha256=plan["sha256"],
                    fit_ids_sha256=ids["sha256"], per_unit={unit: {"BF16": dict(b2=i + 1, wire_sha256=blob["sha256"])}}))
         bounds = dict(block="dense", start=i, end=i + 1)

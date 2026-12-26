@@ -869,6 +869,16 @@ def campaign_label(value):
     return value
 
 
+GATE_ESTIMATOR = "swiglu_finite_delta_v1"
+
+
+def wire_health(row):
+    if "wire_health" in row:
+        msg = row["wire_health"]
+        require(isinstance(msg, str) and msg.strip(), "invalid wire_health")
+        return msg
+
+
 def sensitivity_shards_digest(refs):
     """Identify the joined Stage 1 shard contents across bundle layouts."""
     return codec.sha256(sorted(ref["sha256"] for ref in refs))

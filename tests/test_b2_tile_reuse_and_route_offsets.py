@@ -21,6 +21,149 @@ W = "TESSERA_BF16_K1_R1024"
 A = "TESSERA_E4M3_K1_R1024@e4m3_per_row_unfloored_t2"
 
 
+@pytest.mark.parametrize("base,changed", [(-40.35, 44.93), (-120., 45.), (0., 1e-5)])
+def test_sparse_swiglu_gate_matches_forward_and_smooth_limit(base, changed):
+    from torch import nn
+
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(6363)
+        block = nn.Module()
+        for role, value in (("gate_proj", base), ("up_proj", 2.), ("down_proj", 3.)):
+            layer = nn.Linear(1, 1, bias=False).requires_grad_(False)
+            layer.weight.fill_(value)
+            setattr(block, role, layer)
+    block.act_fn = nn.SiLU()
+    name = "shared_expert.gate_proj"
+    dense = {name: block.gate_proj}
+    modules = dict(block.named_modules(prefix="shared_expert"))
+    gates = probe._swiglu_taps(dense, [], modules, {name})
+    assert set(dense) == {name, "shared_expert.up_proj", "shared_expert.down_proj"}
+    x = torch.ones(1, 1, requires_grad=True)
+    captured = []
+    with probe.projection_taps(dense, [], lambda *tap: captured.append(tap)):
+        out = block.down_proj(block.act_fn(block.gate_proj(x)) * block.up_proj(x))
+    grads = torch.autograd.grad(out.sum(), [t[-1] for t in captured])
+    window = [(*tap[:-1], g[None]) for tap, g in zip(captured, grads)]
+    rendered = torch.tensor([[changed]])
+    after = block.down_proj(block.act_fn(x @ rendered.T) * block.up_proj(x))
+    expected = float((after - out).detach().double().square() / 2)
+    linear = float((grads[0] * (changed - base)).double().square() / 2)
+    args = x.detach(), dense, {(name, W): rendered}, {name: [W]}, {}, 1
+    prices, seen = probe.measure_b2(*args, windows=[window], swiglu=gates)
+    assert seen == {name: 1} and prices == pytest.approx({(name, W): expected}, rel=2e-6, abs=0)
+    if base == 0:
+        assert expected == pytest.approx(linear, rel=2e-5, abs=0)
+    else:
+        assert linear < 1e-20 and expected > 30_000
+    if base == -120:
+        assert grads[0].item() == 0
+        part = probe.measure_b2(*args, windows=[window], swiglu=gates, shard=range(1), identity="gate")
+        assert probe.measure_b2(*args, parts=[part], identity="gate") == (prices, seen)
+    block.act_fn = nn.GELU()
+    assert not probe._swiglu_taps({name: block.gate_proj}, [], modules, {name})
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_packed_swiglu_uses_live_slot_order_clamps_and_pre_down_weight(grouped):
+    model, _, _, _ = boundary_draw(grouped=grouped)
+    module = model.model.layers[5].ffn.experts
+    module.gate_up_proj.zero_()
+    module.down_proj.zero_()
+    module.gate_up_proj[0, 0, 0] = -120
+    module.gate_up_proj[0, 32, 0] = 30
+    module.down_proj[0, 0, 0] = 2
+    ids = torch.tensor([[1, 0], [0, 1]])
+    weights = torch.tensor([[0.75, 0.25], [0.5, 0.5]])
+    x = torch.ones(2, 32, requires_grad=True)
+    gate = "experts.0.w1"
+    groups = {"gate_up_proj": {0: (gate, "experts.0.w3")}}
+    pairs = probe._swiglu_taps({}, [(module, groups, 0)], {}, {gate})
+    captured = []
+    def observe(names, inputs, matrices, output, **kw):
+        captured.append((names, inputs.detach(), matrices, output, kw.get("rows")))
+    with probe.projection_taps({}, [(module, groups, lambda: (ids, weights))], observe):
+        before = module(x, ids, weights)
+    probe_rows = torch.tensor([[1., -3.], [2., 1.]])
+    window = []
+    for names, inputs, matrices, output, rows in captured:
+        grad = torch.stack([torch.autograd.grad(before[:, 0] @ p, output, retain_graph=True)[0] for p in probe_rows])
+        window.append((names, inputs, matrices, grad if rows is None else grad[:, slice(*rows)]))
+    rendered = module.gate_up_proj[0, :32].clone()
+    rendered[0, 0] = 45
+    trace = dict(topk_ids=ids[None], topk_weights=weights[None])
+    prices, seen = probe.measure_b2(torch.zeros(1, 2), {}, {(gate, W): rendered}, {gate: [W]}, {}, 2,
+                                    windows=[window], swiglu=pairs, route_trace=trace)
+    module.gate_up_proj[0, :32].copy_(rendered)
+    after = module(x.detach(), ids, weights)
+    expected = (probe_rows @ (after - before.detach())[:, 0]).double().square().mean() / 2
+    assert expected > 1_000 and seen == {gate: 1}
+    assert prices == pytest.approx({(gate, W): expected.item()}, rel=2e-6)
+
+
+def test_swiglu_activation_and_weight_deltas_are_separate(monkeypatch):
+    monkeypatch.setattr(probe, "STAGE1_TILE_ELEMENTS", 2)
+    # Two nonmaximal inputs leave distinct residuals for the second FP8 term.
+    x = torch.tensor([[1., .19, .6234], [.25, 1., .4321]])
+    qx = x.clone()
+    qx[:1] = get_format(A).activation_quantize_dequantize(x[:1])
+    assert not torch.equal(x, qx)
+    w = torch.tensor([[1., -4., .75], [.5, .25, -.5]])
+    rendered = w + .125
+    gate, up, down = "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"
+    window = [((n,), x, (matrix,), torch.ones(1, 2, 2)) for n, matrix in
+              ((gate, w), (up, torch.eye(2, 3)), (down, torch.eye(2)))]
+    key = gate, A
+    part = probe.measure_b2(torch.zeros(1, 2), {}, {key: rendered}, {gate: [A]}, {}, 1, windows=[window],
+                            swiglu={gate: probe._SwiGLU(up, down, None)}, decode_always_a16=True,
+                            completion_mask=torch.tensor([[False, True]]), shard=range(1), identity="joint")
+    def score(rows):
+        silu = torch.nn.functional.silu
+        return float(((silu(rows @ rendered.T) - silu(x @ w.T)) * x[:, :2]).sum().double().square() / 2)
+    assert score(x) != score(qx)
+    for table, rows in (("total", qx), ("a16", x)):
+        assert part.terms[table][key][0][1] == pytest.approx(score(rows), rel=2e-6)
+
+
+def test_swiglu_delta_rounds_in_the_render_dtype_and_ignores_masked_rows():
+    x = torch.ones(1, 1, dtype=torch.bfloat16)
+    source = x * -1
+    gate = "mlp.w1"
+    pair = {gate: probe._SwiGLU("mlp.w3", "mlp.w2", None)}
+    native, fp32 = x / 256, x.float() / 256
+    renders = {(gate, W): native, (gate, "EXL3_K2"): fp32}
+    def score(grad):
+        window = [((name,), x, (matrix,), torch.full((1, 1, 1), grad)) for name, matrix in
+                  ((gate, source), ("mlp.w3", x), ("mlp.w2", x))]
+        return probe.measure_b2(x, {}, renders, {gate: [W, "EXL3_K2"]}, {}, 1, windows=[window], swiglu=pair,
+                                unscored={gate} if not grad else set())
+    prices, seen = score(1.)
+    # 1 + 1/256 is a BF16 midpoint. The rounded delta takes the gate to zero.
+    silu = torch.nn.functional.silu
+    base = silu(source.float())
+    assert seen == {gate: 1}
+    assert prices[gate, W] == float(base.double().square() / 2)
+    assert prices[gate, "EXL3_K2"] == float((silu(fp32) - base).double().square() / 2)
+    assert score(0.) == (dict.fromkeys(renders, 0.), {gate: 0})
+
+
+def test_stage1_charges_gate_siblings_cotangents_and_metric():
+    from prismaquant.pact_campaign_workspace import stage1_space
+
+    config = SimpleNamespace(num_hidden_layers=1, hidden_size=64, vocab_size=32)
+    gate = "mlp.gate_proj"
+    dense = {gate: SimpleNamespace(out_features=128)}
+    def charge(pairs=None):
+        return probe._stage1_layer_bytes(config, 0, 32, 64, dense, [], {}, 3, 0, streams=1, swiglu=pairs)
+    single = charge()
+    dense.update({"mlp.up_proj": dense[gate], "mlp.down_proj": SimpleNamespace(out_features=64)})
+    assert charge() - single == 4 * 32 * 4 * (128 + 64)
+    assert charge({gate: probe._SwiGLU("mlp.up_proj", "mlp.down_proj", None)}) - charge() >= 4 * 3 * 32 * 64
+    weight = torch.empty((8, 1024), device="meta")
+    space = stage1_space({gate: weight}, {}, graph_bytes=single, sigma_bytes=0, cuda=True,
+                         entry_bytes={gate: 5 << 20})
+    assert space.decode >= 4 * 1024**2 + 4 * weight.numel() and space.host >= 2 * (5 << 20)
+
+
 def reference(x, g, source, rendered, groups, joint):
     """The original one-sequence reductions for seven outputs, tiled 3 + 3 + 1."""
     rows = x.reshape(-1, 16).float()
