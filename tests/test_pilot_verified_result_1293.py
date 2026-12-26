@@ -17,6 +17,8 @@ from pathlib import Path
 
 import pytest
 
+from native_dispatch_fixture import PlanEvidence
+
 from test_dispatch_joint_quanta import campaign, records_dir
 from test_joint_dispatch_pilot import _argv, _published_pilots, _ready, _pilot_spec
 from tools import dispatch_joint_quanta as dispatch
@@ -97,8 +99,8 @@ def test_shared_read_guard_allows_installed_distribution_metadata(tmp_path, monk
     assert path.read_bytes() == b'[torch.backends]'
 
 
-class _ProductionPilotGateway(dispatch.FakeGateway):
-    """Fixture submit/terminal behaviour with the production pilot reader."""
+class _ProductionPilotGateway(PlanEvidence):
+    """Use the production pilot reader with fixture evidence."""
     read_verified_result = dispatch.Gateway.read_verified_result
 
 
@@ -169,7 +171,7 @@ _REFUSALS = {
 def test_production_gateway_admits_only_the_reviewed_source_and_invocation(
         tmp_path, campaign, records_dir, monkeypatch, capsys, fault):
     receipt = _ready(tmp_path, campaign, records_dir)
-    canned = dispatch.FakeGateway()
+    canned = PlanEvidence()
     args = _published_pilots(tmp_path, records_dir, monkeypatch, gateway=canned)
     _mutate(canned, fault)
     _install_native_reader(monkeypatch, canned, fault)
@@ -197,7 +199,7 @@ def test_a_changed_counter_byte_is_not_the_published_counters(
         tmp_path, campaign, records_dir, monkeypatch, capsys):
     """The counters the operator supplies must be exactly the counters the native result published."""
     receipt = _ready(tmp_path, campaign, records_dir)
-    canned = dispatch.FakeGateway()
+    canned = PlanEvidence()
     args = _published_pilots(tmp_path, records_dir, monkeypatch, gateway=canned)
     for result in canned.results.values():
         result["counters_bytes"] = result["counters_bytes"] + b" "
@@ -211,7 +213,7 @@ def test_a_changed_counter_byte_is_not_the_published_counters(
 def test_production_gateway_reads_a_consumer_copy_not_the_producer_path(
         tmp_path, campaign, records_dir, monkeypatch, capsys):
     receipt = _ready(tmp_path, campaign, records_dir)
-    canned = dispatch.FakeGateway()
+    canned = PlanEvidence()
     args = _published_pilots(tmp_path, records_dir, monkeypatch, gateway=canned)
     for result in canned.results.values():
         completion = json.loads(result["payload"])

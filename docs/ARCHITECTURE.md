@@ -182,7 +182,8 @@ Source: `prismaquant/pact_campaign_reconcile.py`, `prismaquant/g3_dag.py`,
 PACT, DeepSeek-V4.1 and G3 use one campaign controller. The controller schedules
 ready nodes on eligible hosts and records telemetry for each campaign. The separate Stage B preparation
 launcher is retired. The Stage A, capture, joint and fleet tools can prepare
-plans or check saved results. They cannot submit new jobs. Materialization
+plans or check saved results. They cannot submit new jobs.
+`tools/dispatch_joint_quanta.py` requires `--dry-run` and prints one JSON plan. Materialization
 and the planners still use `tessera_campaign_rows` for resource estimates,
 row validation and saved job records. The prefill driver checks saved scientific
 measurements. The dated submission descriptions below record prior behavior.

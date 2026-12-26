@@ -13,7 +13,7 @@ render files and sealed verified cells, loaded once by the generator):
    awaits the window's exact sealed entries through the existing
    strict readiness API before the loading pool reads its immutable inputs.
 3. The integrated fixture runs normal generator CLI -> normal
-   dispatcher CLI (FakeGateway submission seam only, no private
+   dispatcher CLI (saved producer fixture only, no private
    validator) -> immutable staged inputs -> the production readiness
    body -> strict PWC reads, with exact tensor bytes, reader closure and
    zero pool bytes. The separate native bridge proof delays second-window
@@ -33,6 +33,8 @@ import sys
 from pathlib import Path
 
 import pytest
+
+from native_dispatch_fixture import PlanEvidence
 import torch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -362,7 +364,7 @@ def _offset_files(tmp_path):
 
 
 def _dispatch_bridge(tmp_path, monkeypatch):
-    """Normal generator/dispatcher CLI, replacing only native submission."""
+    """Inspect the dry-run plan for the generated records."""
     import dispatch_joint_quanta as dispatch
 
     layout, records = _run_regen(tmp_path)
@@ -370,22 +372,22 @@ def _dispatch_bridge(tmp_path, monkeypatch):
     spec.write_text(json.dumps({"container": {"image": "sha256:" + "0" * 64},
                                 "env": {}}))
     monkeypatch.setattr(dispatch, "SPEC_PATH", spec)
-    gateway = dispatch.FakeGateway()
+    gateway = PlanEvidence()
     # Four fake quanta and no pilot run: the explicit, recorded override
     # (production pilot admission is unchanged; PQ #1811 did the same).
-    assert dispatch.main([
+    assert gateway.plan(dispatch.main, [
         "--timeout-s", "3600", "--records", str(records), "--output-root", str(tmp_path / "dispatch"),
         "--adjoint-receipt", str(layout["receipt_path"]),
-        "--force-unverified-pilot"], _gateway=gateway,
+        "--force-unverified-pilot"],
         # No checkpoint behind the fixture; coverage is tested on its own
         # (test_readset_coverage_1095).
         _coverage=lambda rows: []) == 0
-    assert len(gateway.submitted) == len(LAYERS)
+    assert len(gateway.rows) == len(LAYERS)
     record = json.loads((records / "layer-002.json").read_text())
     block = record["executable_readset"]
     wire = Path(block["manifest_path"]).read_bytes()
     digest = hashlib.sha256(wire).hexdigest()
-    submitted = next(row for row in gateway.submitted
+    submitted = next(row for row in gateway.rows
                      if row["quantum_id"] == record["quantum_id"])
     application_row = submitted["row"]
     argv = application_row["argv"]

@@ -20,6 +20,8 @@ from pathlib import Path
 
 import pytest
 
+from native_dispatch_fixture import PlanEvidence
+
 ROOT = Path(__file__).resolve().parents[1]
 for _entry in (ROOT, ROOT / "tests", ROOT / "tools"):
     if str(_entry) not in sys.path:
@@ -142,15 +144,15 @@ def test_binder_carries_the_mode_and_refuses_the_other(tmp_path):
 def test_dispatch_main_accepts_a_spill_sealed_row(tmp_path, monkeypatch, capsys):
     (dispatch, bound, _receipt, _manifest, records, receipt_path,
      out) = _dispatch_prepared(tmp_path, monkeypatch, replay_mode="spill")
-    gateway = dispatch.FakeGateway()
-    code = dispatch.main(
+    gateway = PlanEvidence()
+    code = gateway.plan(dispatch.main,
         ["--timeout-s", "3600", "--records", str(records), "--output-root", str(out),
-         "--adjoint-receipt", str(receipt_path)], _gateway=gateway,
+         "--adjoint-receipt", str(receipt_path)],
         # No checkpoint behind the fixture; coverage is tested on its own
         # (test_readset_coverage_1095).
         _coverage=lambda rows: [])
     assert code == 0, capsys.readouterr().err
-    argv = gateway.submitted[0]["row"]["argv"]
+    argv = gateway.rows[0]["row"]["argv"]
     assert argv[argv.index("--data-manifest-sha256") + 1] == (
         bound["executable_readset"]["manifest_sha256"])
 
@@ -165,9 +167,9 @@ def test_dispatch_refuses_a_row_whose_mode_disagrees_with_its_manifest(
     tampered["identity_sha256"] = jl.canonical_sha256(
         body, where=f"quantum record {tampered['quantum_id']}")
     (records / "layer-002.json").write_text(json.dumps(tampered))
-    gateway = dispatch.FakeGateway()
-    code = dispatch.main(
+    gateway = PlanEvidence()
+    code = gateway.plan(dispatch.main,
         ["--timeout-s", "3600", "--records", str(records), "--output-root", str(out),
-         "--adjoint-receipt", str(receipt_path)], _gateway=gateway)
-    assert code != 0 and not gateway.submitted
+         "--adjoint-receipt", str(receipt_path)])
+    assert code != 0 and not gateway.rows
     assert "replay mode" in capsys.readouterr().err

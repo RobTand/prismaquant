@@ -1,14 +1,4 @@
-"""Dispatcher gates for the distributed joint-AURA cost campaign (§5 of
-``docs/design/distributed_campaign_2026-09-19.md``).
-
-RED-first: these tests fixture the producer (§3) record shapes and the
-stage-A receipt (§3.3) per the contract's schemas and pin the dispatcher's
-behavior before ``tools/dispatch_joint_quanta.py`` exists. The dispatcher
-is a receipt-driven submitter, never a scheduler: no test here lets it
-choose a box, read capacity, or steer at runtime. Real dispatch is the
-coordinator's call; these tests use fixtures and a fake submission
-gateway, and ``--dry-run`` submits nothing.
-"""
+"""Check joint-AURA dry-run rows, saved execution evidence and receipt gates."""
 from __future__ import annotations
 
 import hashlib
@@ -18,6 +8,8 @@ import sys
 from pathlib import Path
 
 import pytest
+
+from native_dispatch_fixture import PlanEvidence
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 
@@ -36,7 +28,6 @@ from dispatch_joint_quanta import (  # noqa: E402
     HEAD_PROGRESS_GRACE_S,
     SUBMISSION_PRIORITY,
     DispatchRefused,
-    FakeGateway,
     main,
     quantum_argv,
     stage_a_argv as _dispatch_stage_a_argv,
@@ -213,9 +204,9 @@ def test_dispatch_refuses_edited_record_before_publishing(tmp_path, records_dir,
     record = json.loads(path.read_text())
     record["campaign"]["plan_path"] = "/edited-plan"
     path.write_text(json.dumps(record))
-    gateway = FakeGateway()
-    assert main(_argv(records_dir, tmp_path / "out"), _gateway=gateway) == 3
-    assert gateway.submitted == []
+    gateway = PlanEvidence()
+    assert gateway.plan(main, _argv(records_dir, tmp_path / "out")) == 3
+    assert gateway.rows == []
 
 
 @pytest.mark.parametrize("defect", ["edited", "schema", "campaign", "receipt"])
@@ -283,12 +274,20 @@ def test_quantum_argv_matches_the_pinned_submission_shape(tmp_path, campaign):
     assert inner[inner.index("--output-root") + 1] == "/out/root"
 
 
-def _submit_stage_a_fixture(tmp_path, campaign, records_dir, out, gateway, *, terminal=True):
+def _saved_stage_a(campaign, records_dir, out, gateway, *, terminal=True):
     manifest = _adjoint_manifest(records_dir, campaign, name="adjoint.data-manifest.json.gz", gzip_bytes=True)
-    assert main(_argv(records_dir, out, None, ("--adjoint-manifest", str(manifest))), _gateway=gateway) == 0
+    assert gateway.plan(main, _argv(records_dir, out, None, ("--adjoint-manifest", str(manifest)))) == 0
+    gateway.seed(out)
     if terminal:
-        gateway.mark_terminal(gateway.submitted[-1]["job_id"])
-    gateway.submitted.clear()
+        gateway.terminal.add("stage-a")
+
+
+def test_joint_dispatch_requires_explicit_dry_run(tmp_path, records_dir, capsys):
+    out = tmp_path / "out"
+    with pytest.raises(SystemExit) as refusal:
+        main(_argv(records_dir, out))
+    assert refusal.value.code == 2 and "planning requires --dry-run" in capsys.readouterr().err
+    assert not out.exists()
 
 
 def test_plan_consumer_tags_override_reaches_every_quantum_row(
@@ -301,16 +300,16 @@ def test_plan_consumer_tags_override_reaches_every_quantum_row(
     pins that the plan's list is not silently reordered or truncated."""
     receipt_path = tmp_path / "adjoint-capture.json"
     _stamp_receipt(records_dir, receipt_path, proof=_receipt(campaign))
-    gateway = FakeGateway(terminal=True)
+    gateway = PlanEvidence()
     out = tmp_path / "out"
-    _submit_stage_a_fixture(tmp_path, campaign, records_dir, out, gateway)
+    _saved_stage_a(campaign, records_dir, out, gateway)
     plan_path = tmp_path / "plan-with-block.json"
     plan_path.write_text(json.dumps(
         {"output_root": str(tmp_path / "campaign-root"),
          "distributed_campaign": {"consumer_tags": ["gb10", "progress-v1"]}}))
-    assert main(_argv(records_dir, out, receipt_path,
-                      ("--plan", str(plan_path))), _gateway=gateway) == 0
-    quantum_rows = [row for row in gateway.submitted
+    assert gateway.plan(main, _argv(records_dir, out, receipt_path,
+                      ("--plan", str(plan_path)))) == 0
+    quantum_rows = [row for row in gateway.rows
                     if row["kind"] == "quantum"]
     assert len(quantum_rows) == N_LAYERS
     for row in quantum_rows:
@@ -330,11 +329,11 @@ def test_ill_typed_plan_consumer_tags_refuse_before_publishing(
     plan_path.write_text(json.dumps(
         {"output_root": str(tmp_path / "campaign-root"),
          "distributed_campaign": {"consumer_tags": blocked_tags}}))
-    gateway = FakeGateway()
+    gateway = PlanEvidence()
     out = tmp_path / "out"
-    assert main(_argv(records_dir, out, None,
-                      ("--plan", str(plan_path))), _gateway=gateway) == 3
-    assert gateway.submitted == []
+    assert gateway.plan(main, _argv(records_dir, out, None,
+                      ("--plan", str(plan_path)))) == 3
+    assert gateway.rows == []
 
 
 def test_stage_a_argv_prefetch_override_is_payload_flagged(tmp_path, campaign):
@@ -365,38 +364,30 @@ def test_stage_a_argv_prefetch_override_is_payload_flagged(tmp_path, campaign):
 
 def test_main_threads_stage_a_prefetch_override(tmp_path, campaign, records_dir,
                                                 capsys):
-    """``--stage-a-prefetch-override`` reaches the published stage-A row and
-    is recorded in the campaign state's submission event (the deviation is
-    the dispatcher's provenance too, not only the run's)."""
     override = tmp_path / "prefetch-override-v10.json"
     override.write_text("{}")
-    gateway = FakeGateway()
+    gateway = PlanEvidence()
     out = tmp_path / "out"
-    code = main(_argv(records_dir, out) + [
+    code = gateway.plan(main, _argv(records_dir, out) + [
                  "--state", str(tmp_path / "state.json"),
                  "--adjoint-manifest", str(_adjoint_manifest(tmp_path, campaign)),
-                 "--stage-a-prefetch-override", str(override)],
-                _gateway=gateway)
+                 "--stage-a-prefetch-override", str(override)])
     assert code == 0
-    stage_a_rows = [row for row in gateway.submitted if row["kind"] == "stage-a"]
+    stage_a_rows = [row for row in gateway.rows if row["kind"] == "stage-a"]
     assert len(stage_a_rows) == 1
     argv = stage_a_rows[0]["row"]["argv"]
     assert argv[argv.index("--prefetch-override") + 1] == str(override)
-    events = [json.loads(line) for line
-              in (tmp_path / "state.json").read_text().splitlines() if line]
-    events = [event for event in events if event["event"] == "stage-a-submitted"]
-    assert events[0]["event"] == "stage-a-submitted"
-    assert events[0]["prefetch_override"] == str(override)
+    assert not (tmp_path / "state.json").exists()
 
 
 def test_publication_order_is_descending_layer_id(tmp_path, campaign, records_dir):
     """Deterministic order, fronts the cutover gate: high layers first."""
     receipt_path = tmp_path / "adjoint-capture.json"
     _stamp_receipt(records_dir, receipt_path, proof=_receipt(campaign))
-    gateway = FakeGateway(terminal=True)
+    gateway = PlanEvidence()
     out = tmp_path / "out"
-    assert main(_argv(records_dir, out, receipt_path), _gateway=gateway) == 0
-    published = [call["quantum_id"] for call in gateway.submitted
+    assert gateway.plan(main, _argv(records_dir, out, receipt_path)) == 0
+    published = [call["quantum_id"] for call in gateway.rows
                  if call["kind"] == "quantum"]
     assert published == ["layer-002", "layer-001", "layer-000"]
 
@@ -408,25 +399,24 @@ def test_no_quanta_before_the_stage_a_receipt(tmp_path, campaign, records_dir):
     """Stage A first: quanta publish only once the receipt lands and
     validates. Without it the tool submits stage A and stops."""
     manifest = _adjoint_manifest(tmp_path, campaign)
-    gateway = FakeGateway(terminal=False)
+    gateway = PlanEvidence()
     out = tmp_path / "out"
-    assert main(_argv(records_dir, out) + ["--adjoint-manifest", str(manifest)],
-                _gateway=gateway) == 0
-    kinds = [call["kind"] for call in gateway.submitted]
+    assert gateway.plan(main, _argv(records_dir, out) + ["--adjoint-manifest", str(manifest)]) == 0
+    kinds = [call["kind"] for call in gateway.rows]
     assert kinds == ["stage-a"]
-    assert gateway.submitted[0]["row"]["tags"][0] == "sparky"
+    assert gateway.rows[0]["row"]["tags"][0] == "sparky"
 
 
 def test_stale_stage_a_receipt_refuses(tmp_path, campaign, records_dir):
     """A receipt from another plan revision fails closed, exit 3, and
     publishes nothing."""
-    gateway = FakeGateway(terminal=True)
+    gateway = PlanEvidence()
     receipt_path = tmp_path / "adjoint-capture.json"
     _stamp_receipt(records_dir, receipt_path, proof=_receipt(campaign, plan_sha256="f" * 64))
     out = tmp_path / "out"
-    _submit_stage_a_fixture(tmp_path, campaign, records_dir, out, gateway)
-    assert main(_argv(records_dir, out, receipt_path), _gateway=gateway) == 3
-    assert gateway.submitted == []
+    _saved_stage_a(campaign, records_dir, out, gateway)
+    assert gateway.plan(main, _argv(records_dir, out, receipt_path)) == 3
+    assert gateway.rows == []
     assert not (out / "layer-quanta" / "layer-002").exists()
 
 
@@ -437,20 +427,19 @@ def test_real_gateway_refuses_receipt_without_native_producer(tmp_path, campaign
     receipt_path = tmp_path / 'adjoint-capture.json'
     _stamp_receipt(records_dir, receipt_path, proof=_receipt(campaign))
     with patch.object(flux_jobs, 'submit_job') as submit:
-        assert main(_argv(records_dir, tmp_path/'out', receipt_path), _gateway=Gateway()) == 3
+        assert main(_argv(records_dir, tmp_path/'out', receipt_path, ('--dry-run',)), _gateway=Gateway()) == 3
         submit.assert_not_called()
     assert 'no saved native producer' in capsys.readouterr().err
 
 
 def test_quanta_publish_once_the_receipt_lands(tmp_path, campaign, records_dir):
-    gateway = FakeGateway(terminal=True)
+    gateway = PlanEvidence()
     receipt_path = tmp_path / "adjoint-capture.json"
     _stamp_receipt(records_dir, receipt_path, proof=_receipt(campaign))
     out = tmp_path / "out"
-    _submit_stage_a_fixture(tmp_path, campaign, records_dir, out, gateway)
-    assert main(_argv(records_dir, out, receipt_path), _gateway=gateway) == 0
-    kinds = [call["kind"] for call in gateway.submitted]
-    assert kinds == ["quantum", "quantum", "quantum"]
+    _saved_stage_a(campaign, records_dir, out, gateway)
+    assert gateway.plan(main, _argv(records_dir, out, receipt_path)) == 0
+    assert [r["quantum_id"] for r in gateway.rows if r["kind"] == "quantum"] == ["layer-002", "layer-001", "layer-000"]
 
 
 # -- checkpoint bands (PQ #993): publish a band's layers before the receipt ------
@@ -468,18 +457,16 @@ def test_a_band_waits_for_native_success_even_if_its_bytes_arrived_early(
     receipt = _receipt(campaign)
     _stamp_receipt(records_dir, proof=receipt)
     band = _write_band(tmp_path, receipt, N_LAYERS)
-    gateway = FakeGateway(terminal=False)
+    gateway = PlanEvidence()
     out = tmp_path / "out"
-    _submit_stage_a_fixture(tmp_path, campaign, records_dir, out, gateway, terminal=False)
+    _saved_stage_a(campaign, records_dir, out, gateway, terminal=False)
     argv = _argv(records_dir, out, None, ("--adjoint-band", str(band)))
-    assert main(argv, _gateway=gateway) == 0
-    resumed, = gateway.submitted
+    assert gateway.plan(main, argv) == 0
+    resumed, = gateway.rows
     assert resumed["kind"] == "stage-a"
-    assert resumed["job_id"] == next(iter(gateway._saved.values()))["job_id"]
-    gateway.submitted.clear()
-    gateway.mark_terminal(next(iter(gateway._saved.values()))["job_id"])
-    assert main(argv, _gateway=gateway) == 0
-    assert [call.get("quantum_id") for call in gateway.submitted] == ["layer-002"]
+    gateway.terminal.add("stage-a")
+    assert gateway.plan(main, argv) == 0
+    assert [r["quantum_id"] for r in gateway.rows if r["kind"] == "quantum"] == ["layer-002"]
 
 
 def test_bands_of_another_run_or_slice_refuse(tmp_path, campaign, records_dir):
@@ -494,12 +481,12 @@ def test_bands_of_another_run_or_slice_refuse(tmp_path, campaign, records_dir):
     (tmp_path / "other").mkdir()
     mixed = ("--adjoint-band", str(_write_band(tmp_path, receipt, N_LAYERS)),
              "--adjoint-band", str(_write_band(tmp_path / "other", other, N_LAYERS - 1)))
-    gateway = FakeGateway(terminal=False)
-    assert main(_argv(records_dir, out, None, mixed), _gateway=gateway) == 3
-    assert gateway.submitted == []
+    gateway = PlanEvidence()
+    assert gateway.plan(main, _argv(records_dir, out, None, mixed)) == 3
+    assert gateway.rows == []
     foreign = ("--adjoint-band", str(_write_band(tmp_path / "other", other, N_LAYERS)))
-    assert main(_argv(records_dir, out, None, foreign), _gateway=gateway) == 3
-    assert gateway.submitted == []
+    assert gateway.plan(main, _argv(records_dir, out, None, foreign)) == 3
+    assert gateway.rows == []
 
 
 def test_a_proof_whose_stride_places_a_record_elsewhere_refuses(
@@ -516,10 +503,9 @@ def test_a_proof_whose_stride_places_a_record_elsewhere_refuses(
     assert receipt["stride"]["boundaries"] == [3, 2]
     receipt_path = tmp_path / "adjoint-capture.json"
     _stamp_receipt(records_dir, receipt_path, proof=receipt)
-    gateway = FakeGateway(terminal=True)
-    assert main(_argv(records_dir, tmp_path / "out", receipt_path),
-                _gateway=gateway) == 3
-    assert gateway.submitted == []
+    gateway = PlanEvidence()
+    assert gateway.plan(main, _argv(records_dir, tmp_path / "out", receipt_path)) == 3
+    assert gateway.rows == []
 
 
 # -- dry-run: plan with digests, submits nothing ---------------------------------
@@ -530,11 +516,10 @@ def test_dry_run_prints_plan_with_digests_and_submits_nothing(
     receipt_path = tmp_path / "adjoint-capture.json"
     _stamp_receipt(records_dir, receipt_path, proof=_receipt(campaign))
     digest = hashlib.sha256(receipt_path.read_bytes()).hexdigest()
-    gateway = FakeGateway(terminal=True)
+    gateway = PlanEvidence()
     out = tmp_path / "out"
-    assert main(_argv(records_dir, out, receipt_path, ("--dry-run",)),
-                _gateway=gateway) == 0
-    assert gateway.submitted == []
+    assert main(_argv(records_dir, out, receipt_path, ("--dry-run",)), _gateway=gateway) == 0
+    assert not out.exists()
     printed = capsys.readouterr().out
     for layer in range(N_LAYERS):
         assert f"layer-{layer:03d}" in printed
@@ -549,25 +534,6 @@ def test_dry_run_prints_plan_with_digests_and_submits_nothing(
         assert row["checkpoint_boundary"] == record["layer"] + 1
         assert row["chain_layers"] == []
     assert digest not in printed
-
-
-# -- idempotency: re-running publishes nothing already terminal -----------------
-
-
-def test_rerun_publishes_nothing_already_terminal(tmp_path, campaign, records_dir):
-    receipt_path = tmp_path / "adjoint-capture.json"
-    _stamp_receipt(records_dir, receipt_path, proof=_receipt(campaign))
-    gateway = FakeGateway(terminal=True)
-    out = tmp_path / "out"
-    _submit_stage_a_fixture(tmp_path, campaign, records_dir, out, gateway)
-    assert main(_argv(records_dir, out, receipt_path), _gateway=gateway) == 0
-    first = list(gateway.submitted)
-    assert len(first) == N_LAYERS
-    for call in first:
-        gateway.mark_terminal(call["job_id"])
-    gateway.submitted.clear()
-    assert main(_argv(records_dir, out, receipt_path), _gateway=gateway) == 0
-    assert gateway.submitted == []
 
 
 # -- stage-A manifest binding: payload digests + progress phases (#835) -------
@@ -836,31 +802,19 @@ def test_stage_a_argv_refuses_malformed_manifest(tmp_path, campaign, defect):
         stage_a_argv(manifest, campaign)
 
 
-def test_main_publishes_bound_stage_a_row(tmp_path, campaign, records_dir):
-    """The published stage-A row carries the manifest binding end to end:
-    payload digests and the
-    state event recording both digests for the launch record."""
+def test_plan_binds_stage_a_manifest(tmp_path, campaign, records_dir):
     manifest = _adjoint_manifest(tmp_path, campaign)
-    gateway = FakeGateway()
+    gateway = PlanEvidence()
     out = tmp_path / "out"
-    assert main(_argv(records_dir, out) + ["--adjoint-manifest", str(manifest)],
-                _gateway=gateway) == 0
-    rows = [row for row in gateway.submitted if row["kind"] == "stage-a"]
+    assert gateway.plan(main, _argv(records_dir, out) + ["--adjoint-manifest", str(manifest)]) == 0
+    rows = [row for row in gateway.rows if row["kind"] == "stage-a"]
     assert len(rows) == 1
     argv = rows[0]["row"]
     inner = _payload_inner(argv)
     data_id = hashlib.sha256(manifest.read_bytes()).hexdigest()
     assert inner[inner.index("--data-manifest-sha256") + 1] == data_id
     assert inner[inner.index("--read-manifest-sha256") + 1] == "d" * 64
-    events = [json.loads(line) for line
-              in (out / "layer-quanta" / "campaign-state.json").read_text().splitlines()
-              if line]
-    intent, submitted = events
-    assert intent["event"] == "native-intent"
-    assert intent["row"] == argv
-    assert submitted["event"] == "stage-a-submitted"
-    assert submitted["data_manifest_sha256"] == data_id
-    assert submitted["read_manifest_sha256"] == "d" * 64
+    assert not out.exists()
 
 
 # -- quantum slice binding + v2 read plans (#835, root extension) --------------

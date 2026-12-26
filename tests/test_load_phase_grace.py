@@ -16,6 +16,8 @@ import sys
 from pathlib import Path
 
 import pytest
+
+from native_dispatch_fixture import PlanEvidence
 from staged_native_fixtures import native_staged_state
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -204,14 +206,9 @@ def _checkpoint_bytes(record):
     return {p["name"]: p["bytes"] for p in phases}["checkpoint-load"]
 
 
-def _events(out):
-    path = out / "layer-quanta" / dispatch.STATE_FILENAME
-    return [json.loads(line) for line in path.read_text().splitlines()]
-
-
 def test_a_filtered_dispatch_counts_only_its_own_rows(tmp_path, monkeypatch):
     _, bound, records, receipt_path, out = _dispatch_layout(tmp_path, monkeypatch)
-    gateway = dispatch.FakeGateway()
+    gateway = PlanEvidence()
     assert _main(dispatch, gateway, records, receipt_path, out,
                  "--quantum", "layer-003") == 0
     assert sorted(_by_id(gateway)) == ["layer-003"]
@@ -223,7 +220,7 @@ def test_a_filtered_dispatch_counts_only_its_own_rows(tmp_path, monkeypatch):
     assert (stamp["mode"], stamp["readers"], stamp["grace_s"]) == (
         "derived", 1, expected)
     assert stamp["readers_source"] == "the quantum rows this dispatch publishes"
-    (event,) = [e for e in _events(out) if e.get("event") == "quantum-submitted"]
+    (event,) = gateway.rows
     assert event["quantum_id"] == "layer-003"
     assert event["link"]["readers"] == 1
     assert event["progress_grace"] == _stamps(argv)
@@ -231,7 +228,7 @@ def test_a_filtered_dispatch_counts_only_its_own_rows(tmp_path, monkeypatch):
 
 def test_an_unfiltered_dispatch_counts_every_row_it_publishes(tmp_path, monkeypatch):
     _, bound, records, receipt_path, out = _dispatch_layout(tmp_path, monkeypatch)
-    gateway = dispatch.FakeGateway()
+    gateway = PlanEvidence()
     assert _main(dispatch, gateway, records, receipt_path, out) == 0
     rows = _by_id(gateway)
     assert len(rows) == len(bound) > 1
@@ -249,22 +246,22 @@ def test_an_unfiltered_dispatch_counts_every_row_it_publishes(tmp_path, monkeypa
 
 def test_an_unknown_quantum_id_refuses(tmp_path, monkeypatch, capsys):
     _, _bound, records, receipt_path, out = _dispatch_layout(tmp_path, monkeypatch)
-    gateway = dispatch.FakeGateway()
+    gateway = PlanEvidence()
     assert _main(dispatch, gateway, records, receipt_path, out,
                  "--quantum", "layer-003", "--quantum", "layer-999") == (
         EXIT_PRECONDITION_REFUSED)
     assert "layer-999" in capsys.readouterr().err
-    assert gateway.submitted == []
+    assert gateway.rows == []
 
 
 def test_a_resubmitted_row_keeps_the_link_it_was_first_submitted_with(
         tmp_path, monkeypatch):
     """The same row stays the same sealed action whatever else a run holds."""
     _, _bound, records, receipt_path, out = _dispatch_layout(tmp_path, monkeypatch)
-    gateway = dispatch.FakeGateway()
+    gateway = PlanEvidence()
     assert _main(dispatch, gateway, records, receipt_path, out) == 0
     first = _by_id(gateway)["layer-003"]["row"]
-    gateway.submitted = []
+    gateway.seed(out)
     assert _main(dispatch, gateway, records, receipt_path, out,
                  "--quantum", "layer-003") == 0
     assert _by_id(gateway)["layer-003"]["row"] == first
@@ -276,7 +273,7 @@ def test_a_floor_document_at_the_dispatch_count_derives_every_row(
     _, bound, records, receipt_path, out = _dispatch_layout(tmp_path, monkeypatch)
     floor = tmp_path / "floor.json"
     floor.write_text(json.dumps(_floor_document(len(bound), floor=1000)))
-    gateway = dispatch.FakeGateway()
+    gateway = PlanEvidence()
     assert _main(dispatch, gateway, records, receipt_path, out,
                  "--checkpoint-load-floor", str(floor)) == 0
     stamps = [stamp for row in _by_id(gateway).values()
@@ -290,11 +287,11 @@ def test_a_floor_document_at_another_count_refuses_the_dispatch(
     _, _bound, records, receipt_path, out = _dispatch_layout(tmp_path, monkeypatch)
     floor = tmp_path / "floor.json"
     floor.write_text(json.dumps(_floor_document(2)))
-    gateway = dispatch.FakeGateway()
+    gateway = PlanEvidence()
     assert _main(dispatch, gateway, records, receipt_path, out,
                  "--checkpoint-load-floor", str(floor)) == EXIT_PRECONDITION_REFUSED
     assert "measured at 2 link reader" in capsys.readouterr().err
-    assert gateway.submitted == []
+    assert gateway.rows == []
 
 
 def test_the_quantum_parses_the_stamps_and_keeps_a_malformed_value(capsys):

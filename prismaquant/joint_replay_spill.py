@@ -602,7 +602,7 @@ def require_sealed_spill_bound(bound, geometry, *, capture_batch, element_dtype,
     seal_check("spill ceiling", reservation, ceiling, where="Stage B spill bound",
                refusal=SpillBoundRefused(
                    f"the spill ceiling is {ceiling} bytes, but the record seals "
-                   f"{reservation}; dispatch the row with tools/dispatch_joint_quanta.py, "
+                   f"{reservation}; check the plan with tools/dispatch_joint_quanta.py --dry-run, "
                    "which sets the ceiling from the record"))
     return bound["block"]
 

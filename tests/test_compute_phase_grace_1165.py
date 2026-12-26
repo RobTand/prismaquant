@@ -29,6 +29,8 @@ from pathlib import Path
 
 import pytest
 
+from native_dispatch_fixture import PlanEvidence
+
 from prismaquant import joint_quantum_row as quantum_row
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -67,14 +69,14 @@ def _dispatch(tmp_path, monkeypatch, capsys=None, *, replay_mode, ceilings,
      out) = _dispatch_prepared(tmp_path, monkeypatch, replay_mode=replay_mode)
     monkeypatch.setattr(dispatch, "COMPUTE_UNIT_CEILINGS", tuple(ceilings),
                         raising=False)
-    gateway = dispatch.FakeGateway()
-    code = dispatch.main(
+    gateway = PlanEvidence()
+    code = gateway.plan(dispatch.main,
         ["--timeout-s", "3600", "--records", str(records), "--output-root", str(out),
-         "--adjoint-receipt", str(receipt_path), *extra], _gateway=gateway,
+         "--adjoint-receipt", str(receipt_path), *extra],
         # No checkpoint behind the fixture; coverage has its own tests.
         _coverage=lambda rows: [])
     assert code == 0
-    (row,) = gateway.submitted
+    (row,) = gateway.rows
     return dispatch, manifest, row["row"]
 
 

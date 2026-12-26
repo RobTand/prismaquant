@@ -28,6 +28,8 @@ import sys
 from pathlib import Path
 
 import pytest
+
+from native_dispatch_fixture import PlanEvidence
 import torch
 
 from prismaquant import joint_projection_contract
@@ -280,7 +282,7 @@ def _main(dispatch, argv, capsys):
     # The source-coverage check reads the plan's model for the loader's
     # layer spans; this checkpoint holds only the targets' headers, and the
     # coverage check is not under test here.
-    code = dispatch.main(argv, _gateway=dispatch.FakeGateway(), _coverage=lambda rows: [])
+    code = dispatch.main(argv, _gateway=PlanEvidence(), _coverage=lambda rows: [])
     captured = capsys.readouterr()
     return code, captured.out, captured.err
 
@@ -292,13 +294,10 @@ def _shape_lines(out):
 
 def test_certified_mode_refuses_glm_shapes_before_the_row_runs(tmp_path, dispatch, capsys, dispatch_inputs):
     argv = _campaign(tmp_path, dispatch_inputs, projection_backend=FUSED)
-    gateway = dispatch.FakeGateway()
-    code = dispatch.main([arg for arg in argv if arg != "--dry-run"], _gateway=gateway,
-                         _coverage=lambda rows: [])
+    code = dispatch.main(argv, _gateway=PlanEvidence(), _coverage=lambda rows: [])
     captured = capsys.readouterr()
     assert code == dispatch.EXIT_PRECONDITION_REFUSED, captured.err
-    # Nothing reached PrismaBuild: the refusal comes before the submission.
-    assert gateway.submitted == []
+    assert not captured.out
     assert "[DEV-MODE]" not in captured.out + captured.err
     assert "outside the packaged qualification" in captured.err
     # The message names the unqualified shapes and the qualified set.

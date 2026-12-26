@@ -25,6 +25,8 @@ from pathlib import Path
 
 import pytest
 
+from native_dispatch_fixture import PlanEvidence
+
 ROOT = Path(__file__).resolve().parents[1]
 for _entry in (ROOT, ROOT / "tools"):
     if str(_entry) not in sys.path:
@@ -129,7 +131,7 @@ def dispatch(tmp_path, monkeypatch):
 
 
 def _main(dispatch, argv, capsys):
-    code = dispatch.main(argv, _gateway=dispatch.FakeGateway())
+    code = dispatch.main(argv, _gateway=PlanEvidence())
     captured = capsys.readouterr()
     return code, captured.out, captured.err
 
