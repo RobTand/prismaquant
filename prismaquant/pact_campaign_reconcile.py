@@ -8,7 +8,7 @@ options. Execution supplies common resources and per-stage overrides.
 """
 
 import argparse
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import asdict, replace
 from functools import lru_cache, partial
 from math import ceil
@@ -20,13 +20,14 @@ import subprocess
 import sys
 import time
 
-from . import dag_flux_backend, pact_checkpoint_catalog
+from . import dag_flux_backend, pact_checkpoint_catalog, pqx_dsv41_dag
 from .artifact_store import ArtifactStore, SourceFence, artifact_tree_fingerprint, artifact_tree_sha256, publish_atomic
 from .catalog_rs import rs_hash_files_parallel
 from .io_buffers import rename_new_at
 from .cost_stage_checkpoint import atomic_write_bytes
 from .dag_graph import CAPTURES, CampaignGraph, Node, TARGETS, stage3_joins, stage_of, tier_node
-from .dag_protocol import FailureClass, JobState, ResourceReq, SubmissionRecord, check, placement_limits
+from .dag_protocol import RETRYABLE, FailureClass, HostYield, JobState, ResourceReq, SubmissionRecord, check, placement_limits
+from .dag_telemetry import WorkerTelemetry
 from .dag_reconciler import ControllerLedger, Reconciler, _request_file, require_share, storage_claims
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
 from .pact_campaign_io import (
@@ -63,7 +64,7 @@ CONTROLLER_KEYS = {"roster_kind", "tiers", "tier_sources", "default_tier", "arm_
 
 
 # These stages write absolute references. Keep their private version paths stable.
-PRIVATE = (GPU - {"measure"}) | EXPORT
+PRIVATE = (GPU - {"measure"}) | EXPORT | pqx_dsv41_dag.STAGES
 
 
 # Release trees carry a content digest and are sealed. Every other stage tree is a path and size fingerprint.
@@ -777,12 +778,11 @@ def _preflight(graph, docs, backend, verified, *, map_fn=None):
     inventory = capacities or dag_flux_backend.fleet_capacity(_fleet(docs))
     compute = {}
     for name, node in graph.nodes.items():
-        stage = stage_of(name)
-        container = stage in GPU | EXPORT and name not in JOINS and node.resource_req.gpus
+        container = name not in JOINS and node.resource_req.gpus
         hosts = dag_flux_backend.worker_hosts(node.resource_req, capacities, inventory)
         for host in hosts:
             compute[host] = compute.get(host, False) or not container
-    launcher = graph.nodes["plan"].argv[:-2]
+    launcher = next(iter(graph.nodes.values())).argv[:-2]
     checks = [(host, worker_python(paths, host, inventory[host].arch), "host" if host_compute else "container")
               for host, host_compute in compute.items()]
 
@@ -1577,10 +1577,18 @@ def run_worker(run_stage, stage, request_path, digest, attempt):
             directory = directory.with_name(f"{attempt}-rank-{rank}")
         directory.mkdir()
         output = directory / ("result" if stage in PRIVATE else "stage")
-        _execute(run_stage, stage, request["spec"], output)
+        telemetry = WorkerTelemetry(native if not rank else directory)
+        with telemetry.hardware() if os.environ.get("CUDA_VISIBLE_DEVICES", "-1") not in ("", "-1") else nullcontext():
+            if stage in pqx_dsv41_dag.STAGES:  # These workers time their own reads, encoding and writes.
+                pqx_dsv41_dag.execute(stage, request["spec"], output, telemetry)
+            else:
+                with telemetry.span("compute"):
+                    _execute(run_stage, stage, request["spec"], output)
         if not rank:
+            with telemetry.span("verify"):
+                tree = _campaign_tree(output, stage, sync=True)
             publish_staged_json(directory / "completion.json", dict(key=path.parent.name, request=digest,
-                                attempt=int(attempt), tree=_campaign_tree(output, stage, sync=True)))
+                                attempt=int(attempt), tree=tree))
         return 0
     except (SystemExit, ImportError, OSError, RuntimeError, ValueError, KeyError, TypeError, MemoryError,
             subprocess.CalledProcessError) as exc:
@@ -1590,7 +1598,9 @@ def run_worker(run_stage, stage, request_path, digest, attempt):
             code = RESOURCE_EXIT
         if code in (137, 142, 143, 255) or code < 0:
             return 128 - code if code < 0 else code
-        if code == RESOURCE_EXIT or resource_refusal(cause):
+        if isinstance(cause, HostYield):
+            code, failure = 75, FailureClass.HOST_YIELD
+        elif code == RESOURCE_EXIT or resource_refusal(cause):
             code, failure = RESOURCE_EXIT, FailureClass.RESOURCE_REFUSAL
         elif isinstance(cause, (TimeoutError, ConnectionError)) or code == 75:
             code, failure = 75, FailureClass.TRANSIENT_INFRA
@@ -1605,7 +1615,7 @@ def run_worker(run_stage, stage, request_path, digest, attempt):
 def campaign_status(out):
     """Read the last observation without opening SQLite or querying the scheduler."""
     saved = campaign_json(read_document(Path(out).resolve() / "status.json", 16 << 20)[0])
-    require(saved["schema"] == "prismaquant.pact_status.v1" and saved["target"] in TARGETS
+    require(saved["schema"] == "prismaquant.pact_status.v1" and saved["target"] in (*TARGETS, *pqx_dsv41_dag.TARGETS)
             and saved["exit_code"] in (0, 2, 3, 4, 5), "unknown status")
     if saved["exit_code"] == 0:
         require(saved["target"] in saved["nodes"] and saved["nodes"].keys() == saved["attempts"].keys()
@@ -1633,7 +1643,7 @@ def campaign_snapshot(plan, result, records):
             reason = "UNCLASSIFIED"
     elif not missing:
         code, reason = 0, "VERIFIED"
-    elif any(j.failure == FailureClass.TRANSIENT_INFRA for j in result.jobs.values()):
+    elif any(j.failure in RETRYABLE for j in result.jobs.values()):
         reason = "RETRIES_EXHAUSTED"
     elif any("byte ceiling" in w for w in result.waiting.values()) and not any(j.active for j in result.jobs.values()):
         code, reason = 3, "RESOURCE_REFUSAL"
@@ -1685,16 +1695,28 @@ def _limits(profile, live):
     A recipe value is always checked, so ``max_concurrent: null`` is refused rather than read as no limit.
     """
     caps = {} if live else {p["placement"]: len(p["allowed_hosts"]) for p in WIRE_PLACEMENT.values()}
-    concurrent = check.integer(profile["max_concurrent"], where="max_concurrent", minimum=1) if (
+    # The fleet runs in parallel. A recipe can lower the width, but it cannot ask for the serial controller of old.
+    concurrent = check.integer(profile["max_concurrent"], where="max_concurrent", minimum=2 if live else 1) if (
         "max_concurrent" in profile) else None if live else 8
     return dict(max_concurrent=concurrent,
                 max_concurrent_per_placement=caps | placement_limits(profile.get("max_concurrent_per_placement", {})),
                 max_retries=check.integer(profile.get("max_retries", 2), where="max_retries", minimum=0))
 
 
-def run_campaign(spec, out, *, until="verify", dry_run=False, backend=None, ledger=LEDGER, records=RECORDS):
+def _family(spec, until):
+    """``(raw recipe, documents, graph builder, target, all targets)`` of a recipe. Each family runs on the one controller below."""
+    schema = campaign_json(spec.read_bytes()).get("schema")
+    dsv41 = schema == pqx_dsv41_dag.SCHEMA
+    targets = pqx_dsv41_dag.TARGETS if dsv41 else TARGETS
+    until = until or targets[-1]
+    require(until in targets, f"{until} is not a target of {schema}")
+    raw, docs = (pqx_dsv41_dag.recipe if dsv41 else _recipe)(spec, until)
+    return raw, docs, pqx_dsv41_dag.graph if dsv41 else _graph, until, targets
+
+
+def run_campaign(spec, out, *, until=None, dry_run=False, backend=None, ledger=LEDGER, records=RECORDS):
     spec, out = Path(spec).resolve(), Path(out).resolve()
-    raw, docs = _recipe(spec, until)
+    raw, docs, build, until, targets = _family(spec, until)
     profile = docs["execution"]
     saved = campaign_status(out) if dry_run and (out / "status.json").exists() else {}
     checkout = Path(__file__).resolve().parents[1]
@@ -1707,10 +1729,10 @@ def run_campaign(spec, out, *, until="verify", dry_run=False, backend=None, ledg
     capacities = getattr(backend, "host_capacity", dict)() or None
     limits = _limits(profile, capacities is not None)
     require(profile.get("commit", source) == source, "different source checkout")
-    graph = _graph(docs, out, until, capacities)
+    graph = build(docs, out, until, capacities)
     nodes = {n: dict(after=node.after, resources=asdict(node.resource_req)) for n, node in graph.nodes.items()}
     plan = dict(schema="prismaquant.pact_status.v1", recipe=bytes_sha256hex(raw), target=until, source=source,
-                targets=list(TARGETS[:TARGETS.index(until) + 1]), nodes=nodes, limits=limits)
+                targets=list(targets[:targets.index(until) + 1]), nodes=nodes, limits=limits)
     if "host_eligibility" in profile:
         plan["host_eligibility"] = profile["host_eligibility"]
 
@@ -1720,8 +1742,7 @@ def run_campaign(spec, out, *, until="verify", dry_run=False, backend=None, ledg
         doc = priced.get(name)
         return coverage(_solve_spec(doc, accepted["stage2"], accepted[name])) if doc else {}
 
-    world = world_size(docs["plan"])
-    if "measurement" in docs and world > 1:
+    if "measurement" in docs and (world := world_size(docs["plan"])) > 1:
         name = f"measure[{docs['measurement']['canary']}]"
         if name in nodes and world > (available := graph.nodes[name].resource_req.nodes):
             return plan | dict(exit_code=3, reason="RESOURCE_REFUSAL", first_unmet=name,
@@ -1742,30 +1763,35 @@ def run_campaign(spec, out, *, until="verify", dry_run=False, backend=None, ledg
     publish_atomic(out / "revisions", raw, name=plan["recipe"])
 
     with closing(ControllerLedger(ledger)) as db:
-        controller = Reconciler(graph, backend, db, records / "pins", gate=gate, **limits)
+        controller = Reconciler(graph, backend, db, records / "pins", gate=gate, out=out, **limits)
         previous, seen = set(), None
-        while True:
-            result = controller.reconcile()
-            snapshot = campaign_snapshot(plan, result, records)
-            atomic_write_bytes(out / "status.json", codec.encoded(snapshot))
-            if snapshot["exit_code"] != 4:
-                return snapshot
-            unknown = {n for n, j in result.jobs.items() if j.state == JobState.UNKNOWN}
-            if not any(j.state in (JobState.PENDING, JobState.RUNNING) for j in result.jobs.values()):
-                if not result.waiting_for_lease and unknown <= previous:
+        try:
+            while True:
+                result = controller.reconcile()
+                snapshot = campaign_snapshot(plan, result, records)
+                atomic_write_bytes(out / "status.json", codec.encoded(snapshot))
+                if snapshot["exit_code"] != 4:
                     return snapshot
-            previous = unknown
-            seen = _await_change(backend, result.watched, seen)
+                unknown = {n for n, j in result.jobs.items() if j.state == JobState.UNKNOWN}
+                if not any(j.state in (JobState.PENDING, JobState.RUNNING) for j in result.jobs.values()):
+                    if not result.waiting_for_lease and result.retry_after_s is None and unknown <= previous:
+                        return snapshot
+                previous = unknown
+                seen = _await_change(backend, result.watched, seen, result.retry_after_s)
+        finally:
+            controller.telemetry.summarize()
 
 
-def _await_change(backend, watched, seen=None):
+def _await_change(backend, watched, seen=None, retry_after_s=None):
     """Sleep until a watched job ends or the fallback expires. Reconciliation alone decides what happened.
 
     Return the watched jobs after a wake. If the next call has the same jobs (``seen``), that wake changed nothing: pause
     after the next one, so that false wakes cannot become a busy loop.
     """
     woken = watched and hasattr(backend, "wait") and backend.wait(watched, RECONCILE_FALLBACK_S)
-    if not woken or watched == seen:
+    if not watched and retry_after_s:
+        time.sleep(retry_after_s)  # Only a host that yielded can take work, and not before this time.
+    elif not woken or watched == seen:
         time.sleep(1)  # Also the pace after a watcher fault, a fallback, or with nothing to watch.
     return watched if woken else None
 
@@ -1777,7 +1803,7 @@ def resolve_campaign(out, node, *, backend=None, ledger=LEDGER, records=RECORDS)
     with closing(ControllerLedger(ledger)) as db:
         saved = campaign_status(out)
         attempt = saved["attempts"][node]
-        job = Reconciler(None, backend, db, records / "pins").abandon(node, attempt, out / "objects")
+        job = Reconciler(None, backend, db, records / "pins", out=out).abandon(node, attempt, out / "objects")
         attempt.update(asdict(job))
         saved.update(reason="ABANDONED", first_unmet=node, exit_code=2, observed_at=time.time())
         atomic_write_bytes(out / "status.json", codec.encoded(saved))
@@ -1802,7 +1828,7 @@ def main(argv):
     start = commands.add_parser("run", help="Start or resume a pinned campaign")
     start.add_argument("spec", type=Path)
     start.add_argument("out", type=Path)
-    start.add_argument("--until", choices=TARGETS, default="verify")
+    start.add_argument("--until", choices=(*TARGETS, *pqx_dsv41_dag.TARGETS), help="Default: the last target of the recipe")
     start.add_argument("--dry-run", action="store_true")
     commands.add_parser("status", help="Read the last saved observation").add_argument("out", type=Path)
     resolve = commands.add_parser("resolve", help="Confirm that an unknown job and all its processes have stopped")

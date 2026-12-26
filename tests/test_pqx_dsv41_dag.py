@@ -1,0 +1,740 @@
+"""DeepSeek-V4.1 on the fleet DAG: the capture input, the depth gate, the hosts, the pool, B2 and one whole campaign.
+
+The campaign test runs the real recipe reader, graph, controller, ledger, Flux backend, worker entry and acceptance. Only the broker and
+the GPU containers are fakes, on virtual time. One CPU and under 512 MiB. The tests of real fleet files have the ``fleet_data`` mark."""
+from copy import deepcopy
+import hashlib
+import json
+import math
+from pathlib import Path
+import shutil
+import subprocess
+import threading
+from types import SimpleNamespace
+
+import pytest
+
+from prismaquant import dag_flux_backend as adapter, dag_reconciler, dag_telemetry as tel, flux_jobs as flux
+from prismaquant import pact_campaign_reconcile as controller, pqx_dsv41_dag as D, pqx_dsv41_workers as K
+from prismaquant.dag_protocol import HOST_YIELD_PAUSE_S, HostYield
+from prismaquant.urtq_names import format_urtq_name
+from prismaquant.urtq_spec import urtq_linear_bytes
+
+CAMPAIGN = Path("/mnt/shared/flux-jobs/dsv41-urtq1-campaign-20261225")
+LIVE = CAMPAIGN / "ws-c-pact-encode/data/capture_v2"
+LIVE_SHA = "088493e86e48cc1e162e9d006f8029a59acae716d6cc3be30f8b7561c9cfdaed"
+LIVE_PINS = CAMPAIGN / "integration/ws-c-multi-gpu/scripts/dsv41_pins.json"
+NUMERICS = "688e008ef1c18b60ea0b4d35d0e2bb4e0e0956eea316e3305e952d3a49e4bcda"
+A, SPARKS = "a" * 64, ("sparky", "sparklina")
+MENUS = dict(routed=[1, 1.5], shared=[3], attn=[3], head=[5, 6])
+GUARD = dict(version="dsv41-campaign-2", max_row_rel_frob=2.0, base=dict(rel_frob=0.5, row_rel_frob=2.0, row_min_rel_frob=0.35))
+LIMITS = dict(rel_m1=2 ** -8, rel_m32=2 ** -8, rel_post_down=2 ** -8, rel_teacher_pre_down=2 ** -7)
+
+
+def put(path, doc):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(doc if isinstance(doc, bytes) else D.text(doc))
+    return dict(path=str(path), sha256=D.file_sha(path))
+
+
+def tensor_file(path, tensors):
+    """A safetensors file of zeros from ``{name: (dtype, shape, bytes)}``. Returns its payload size."""
+    head, at = {}, 0
+    for k, (dtype, shape, size) in sorted(tensors.items()):
+        head[k], at = dict(dtype=dtype, shape=list(shape), data_offsets=[at, at + size]), at + size
+    raw = json.dumps(head).encode()
+    put(path, len(raw).to_bytes(8, "little") + raw + bytes(at))
+    return at
+
+
+# ---- a small capture with the form of the live one -------------------------------------------------------------------------
+
+LAYERS = 3
+
+
+@pytest.fixture
+def world(tmp_path):
+    """Pins, a finished capture of 3 layers and a recipe with trixie as an added host."""
+    data = tmp_path / "data"
+    mask = [[0, 0, 1, 1], [0, 1, 1, 1], [0, 0, 0, 1], [1, 1, 1, 1]]
+    raw = json.dumps(dict(completion_mask=dict(dtype="BOOL", shape=[4, 4], data_offsets=[0, 16]))).encode()
+    draw = put(data / "draws/b2.safetensors", len(raw).to_bytes(8, "little") + raw + bytes(sum(mask, [])))
+    sources, wheel = put(data / "sources.json", dict(tensors={})), {k: put(data / f"{k}.whl", k.encode()) for k in D.KINDS}
+    plan = dict(layers=LAYERS, blocks=[[0, 2], [2, 4]], fishers=[dict(rows=[0, 2], parts=[[1, 3], [0, 1]])], active={"0:2": 5, "2:4": 4})
+    fleet = {h: dict(kind="spark", model=m, stages=["capture", "encode", "parity"]) for h, m in zip(SPARKS, ("staged", "shared"))}
+    fleet |= dict(celestia=dict(kind="celestia", model="shared", stages=["encode", "parity"]), trixie=dict(kind="trixie", model="shared", stages=["encode"], kinds=["experts"], max_experts=16, nap_s=120))
+    pins = dict(source=dict(config_sha256="1" * 64, index_sha256="2" * 64), draws={"b2.safetensors": dict(sha256=draw["sha256"], mask_sha256=hashlib.sha256(bytes(sum(mask, []))).hexdigest(), rows=4, active_targets=9)},
+                engram={}, harness=dict(src_tree_sha256="3" * 64), method=dict(seed=17, probes=1, seq_len=4), hosts={k: dict(image_id=k * 3, wheel_sha256=wheel[k]["sha256"], pq_io_rs_sha256="4" * 64) for k in D.KINDS}, capture=plan, guard=GUARD,
+                continuation=dict(parts={}), source_tensors_sha256=sources["sha256"], shared_source=dict(path="/m", shards={}), fleet=fleet, parity=dict(LIMITS, families=["celestia", "spark"], source="text"))
+    pins["numerics_sha256"] = NUMERICS
+    root = data / "capture"
+    identity = D.capture_identity(pins, NUMERICS)
+    gen = dict(schema="dsv41.generation.v1", generation_id="b" * 32, identity=identity, identity_sha256=D.digest(identity), plan=plan)
+    manifest = dict(schema="dsv41.capture_manifest.v1", generation_id="b" * 32, identity_sha256=gen["identity_sha256"], generation_sha256=put(root / "GENERATION.json", gen)["sha256"], parts={})
+    for name, part in D.parts(plan).items():
+        files, markers = D.expected_files(part, LAYERS)
+        doc = dict(schema="dsv41.complete.v2", part=name, **part, generation_id="b" * 32, identity_sha256=gen["identity_sha256"], jobs=dict(sweep=dict(exit=0, free="status=FREE x", host="sparky"), verify=dict(exit=0)),
+                   files={f: dict(bytes=tensor_file(root / name / f, {"v": ("F32", [2], 8)}), tensors_sha256=A) for f in files}, markers={m: put(root / name / m, dict(m=m))["sha256"] for m in markers},
+                   active_targets=plan["active"]["{}:{}".format(*part["rows"])], observed_active_targets=plan["active"]["{}:{}".format(*part["rows"])], peak_bytes=1, wall_s=1.0)
+        put(root / name / "sweep_x.json", {})
+        manifest["parts"][name] = put(root / name / "COMPLETE.json", doc)["sha256"]
+    sha = put(root / "CAPTURE_MANIFEST.json", manifest)["sha256"]
+
+    image = {k: f"reg/{k}@sha256:" + "a" * 64 for k in D.KINDS}
+    card = dict(host="trixie", platform="x86_64-cuda", device="sm_86", gpus=1, shares_per_gpu=1, uma=False, device_bytes=9 << 30, host_bytes=10 << 30)
+    claim = dict(numeric_class="sm_86", rate=1.05, image=image["trixie"], kernel=wheel["trixie"]["sha256"])
+    proof = put(data / "trixie-evidence.json", dict(card, schema="prismaquant.host_evidence.v1", role="encode", **claim))
+    admitted = put(data / "eligibility.json", dict(schema="prismaquant.host_eligibility.v1", generation=2, hosts=[dict(card, cores=4, memory_gib=10, scratch=["/var/tmp", "ext4"], qualifications=dict(encode=dict(claim, evidence=dict(proof, path="trixie-evidence.json"))))]))
+    runtime = dict(numerics="/n", numerics_sha256=NUMERICS, src="/s", model="/m", staged_model="/sm", harness="/h", sizing="/z", source_tensors=sources["path"], io_rs_root="/r", io_rs={}, draws=str(data / "draws"), engram="/e/b2", images=image, wheels={k: v["path"] for k, v in wheel.items()})
+    encode = dict(menus=MENUS, experts=32, experts_per_unit=16, o_groups=2, depth_layers=[0, 2])
+    execution = dict(python="/usr/bin/python3", resources=dict(output_bytes=1 << 20, filesystem=str(tmp_path)), host_eligibility=admitted, max_retries=0)
+
+    def recipe(b2=None, **changes):
+        docs = dict(pins={k: v for k, v in pins.items() if k != "numerics_sha256"}, runtime=runtime, encode=encode, execution=execution) | changes | ({"b2": b2} if b2 else {})
+        doc = dict(schema=D.SCHEMA, capture=dict(root=str(root), sha256=sha, generation_id="b" * 32))
+        return put(tmp_path / "recipe.json", doc | {k: put(tmp_path / f"{k}.json", v) for k, v in docs.items()})["path"]
+
+    tuning = dict(hosts=dict(sparky="staged", sparklina="shared"), draw="b2.safetensors", draw_role="b2_fit", probe_distribution="rademacher", temperature=1.0, roster_sha256=None, active={"0:2": 5, "2:4": 4}, cuts=["2:3", "0:2"], experts_per_token=2)
+    return SimpleNamespace(root=root, sha=sha, pins=pins, gen=gen, recipe=recipe, tuning=tuning, runtime=runtime, encode=encode, execution=execution, tmp=tmp_path)
+
+
+# ---- the capture ------------------------------------------------------------------------------------------------------------
+
+
+def snapshot(root):
+    return {str(p.relative_to(root)): (s.st_size, s.st_mtime_ns, s.st_ino) for p in root.rglob("*") for s in [p.stat()]}
+
+
+def test_the_capture_is_read_and_never_written(world):
+    before = snapshot(world.root)
+    g, done = D.open_capture(world.root, world.sha, world.pins, files=True)
+    assert g["generation_id"] == "b" * 32 and set(done) == {"rows_000_002", "rows_002_004", "fisher_000_002_L01_03", "fisher_000_002_L00_01"}
+    assert snapshot(world.root) == before
+
+
+@pytest.mark.parametrize("where", ["part", "generation_sha256", "identity_sha256"])
+@pytest.mark.parametrize("bad", [None, "", "A" * 64, "a" * 63, 7])
+def test_a_digest_of_the_manifest_is_never_optional(world, where, bad):
+    """Astra WS-C R2 P1-1. A null disabled the comparison, so one manifest digest accepted changed part bytes."""
+    path = world.root / "CAPTURE_MANIFEST.json"
+    m = D.read(path)
+    if where == "part":
+        m["parts"]["rows_002_004"] = bad
+        doc = D.read(world.root / "rows_002_004/COMPLETE.json")
+        doc["files"]["layer_01/dense.safetensors"]["tensors_sha256"] = "c" * 64
+        put(world.root / "rows_002_004/COMPLETE.json", doc)
+    else:
+        m[where] = bad
+    with pytest.raises(ValueError, match="no SHA-256 for"):
+        D.open_capture(world.root, put(path, m)["sha256"], world.pins)
+    with pytest.raises(ValueError, match="needs a SHA-256"):
+        D.open_capture(world.root, None, world.pins)
+
+
+def test_changed_missing_or_foreign_capture_bytes_are_refused(world):
+    good = world.root / "rows_000_002/COMPLETE.json"
+    raw = good.read_bytes()
+    good.write_bytes(raw.replace(b'"wall_s": 1.0', b'"wall_s": 2.0'))
+    with pytest.raises(ValueError, match="SHA-256"):
+        D.open_capture(world.root, world.sha, world.pins)
+    good.write_bytes(raw)
+    marker = world.root / "rows_000_002/head.meta.json"
+    held = marker.read_bytes()
+    marker.write_bytes(b"{}")
+    with pytest.raises(ValueError, match="a marker changed"):
+        D.open_capture(world.root, world.sha, world.pins, files=True)
+    marker.write_bytes(held)
+    (world.root / "rows_004_006").mkdir()
+    with pytest.raises(ValueError, match="missing or foreign parts"):
+        D.open_capture(world.root, world.sha, world.pins)
+    (world.root / "rows_004_006").rmdir()
+    with pytest.raises(ValueError, match="another identity in .*numerics_sha256"):
+        D.open_capture(world.root, world.sha, dict(world.pins, numerics_sha256="d" * 64))
+
+
+def test_the_manifest_of_the_live_capture_has_the_approved_form():
+    """The bytes of the live manifest are in the fixture data, so this runs on each machine."""
+    raw = (Path(__file__).parent / "fixture-data/dsv41/capture_manifest.json").read_bytes()
+    m = D.parse(raw)
+    assert hashlib.sha256(raw).hexdigest() == LIVE_SHA and m["generation_id"] == "b53b34388fd04f83908ac093e543ecd6"
+    assert len(m["parts"]) == 16 and all(map(D.is_digest, [*m["parts"].values(), m["generation_sha256"], m["identity_sha256"]]))
+
+
+@pytest.mark.fleet_data
+def test_the_live_capture_opens_as_the_input_of_the_dag():
+    """All 16 parts of generation b53b3438, with the numerics of the live tree. Nothing there may change."""
+    before = {p: p.stat().st_mtime_ns for p in LIVE.iterdir()}
+    assert D.tree_sha(CAMPAIGN / "ws-c-pact-encode/scripts", D.NUMERICS) == NUMERICS
+    pins = dict(D.read(LIVE_PINS), numerics_sha256=NUMERICS)
+    g, done = D.open_capture(LIVE, LIVE_SHA, pins, files=True)
+    assert g["generation_id"] == "b53b34388fd04f83908ac093e543ecd6" and len(done) == 16
+    blocks = [d for n, d in done.items() if n.startswith("rows_")]
+    assert sum(d["rows"][1] - d["rows"][0] for d in blocks) == 256 and sum(d["active_targets"] for d in blocks) == 478_750
+    plan = D.make_plan(g["plan"], dict(menus=dict(MENUS, routed=[1, 1.5, 2, 2.5, 3, 3.5]), experts=384, experts_per_unit=16, o_groups=8))
+    leaves = [x for u in plan["units"] for x in D.leaves_of(u, plan)]
+    assert len(leaves) == len(set(leaves)) == 46_681 and len(plan["units"]) == 40 * 24 + 40 + 1
+    assert {p: p.stat().st_mtime_ns for p in LIVE.iterdir()} == before
+
+
+# ---- hosts and requests -----------------------------------------------------------------------------------------------------
+
+
+def build(world, until="dsv41_encode", b2=None, **changes):
+    raw, docs = D.recipe(world.recipe(b2, **changes), until)
+    return D.graph(docs, world.tmp / "out", until), docs
+
+
+def test_trixie_gets_only_routed_units_that_it_is_qualified_for(world):
+    graph, docs = build(world)
+    hosts = {n: set(v.resource_req.eligible_hosts) for n, v in graph.nodes.items() if v.resource_req.gpus}
+    routed = {n for n in hosts if n.startswith("dsv41_encode[L") and "-e" in n}
+    assert len(routed) == 6 and all(hosts[n] == {*SPARKS, "celestia", "trixie"} for n in routed)
+    assert all("trixie" not in v for n, v in hosts.items() if n not in routed)
+    assert hosts["dsv41_encode[head]"] == hosts["dsv41_encode[L00-dense]"] == set(SPARKS)  # Only the Sparks have a measured rate.
+    assert hosts["dsv41_parity[L00-spark]"] == set(SPARKS) and hosts["dsv41_parity[head-celestia]"] == {"celestia"}
+    policy = docs["pins"]["fleet"]
+    D.admits(policy, "trixie", "encode", "experts", [0, 16])
+    for stage, kind, span in (("encode", "experts", [0, 17]), ("encode", "experts", [0, 0]), ("encode", "dense", None), ("encode", "head", None), ("parity", "experts", [0, 8]), ("capture", "experts", [0, 8])):
+        with pytest.raises(ValueError, match="trixie may not run"):
+            D.admits(policy, "trixie", stage, kind, span)
+    # The size of a unit, another wheel, and no document each take trixie out. The other hosts stay.
+    big, _ = build(world, encode=dict(world.encode, experts_per_unit=32))
+    assert set(big.nodes["dsv41_encode[L01-e000-032]"].resource_req.eligible_hosts) == {*SPARKS, "celestia"}
+    pins = deepcopy({k: v for k, v in world.pins.items() if k != "numerics_sha256"})
+    pins["hosts"]["trixie"]["wheel_sha256"] = "e" * 64
+    none = {k: v for k, v in world.execution.items() if k != "host_eligibility"}
+    for change in (dict(pins=pins), dict(execution=none)):
+        assert set(build(world, **change)[0].nodes["dsv41_encode[L01-e000-016]"].resource_req.eligible_hosts) == {*SPARKS, "celestia"}
+
+
+def test_each_host_gets_its_own_amounts_and_settings(world):
+    graph, _ = build(world)
+    node = graph.nodes["dsv41_encode[L01-e000-016]"]
+    assert [(h, node.resource_req.on(h).cores, node.resource_req.on(h).memory_gib) for h in ("sparky", "celestia", "trixie")] == [("sparky", 10, 36), ("celestia", 6, 24), ("trixie", 4, 10)]
+    request = dict(name="x", spec=dict(op="encode"))
+    card, spark = (node.bind_host(deepcopy(request), (h,))["spec"] for h in ("trixie", "sparky"))
+    assert (card["host"]["batch"], card["host"]["bank_cache"], card["host"]["lab"], card["host"]["model"]) == (4, True, True, "shared") and "host_eligibility" in card
+    assert (spark["host"]["batch"], spark["host"]["unified"], spark["host"]["model"]) == (8, True, "staged") and "host_eligibility" not in spark
+
+
+def keys(graph, accepted):
+    bound = {}
+    for name in graph.nodes:
+        if all(p in accepted for p in graph.parents[name]):
+            bound[name] = graph.bind(name, bound, accepted)
+    return {n: b.spec.node_key for n, b in bound.items()}
+
+
+def decision(world, **b2):
+    evidence = dict({k: A for k in D.EVIDENCE["top"] - {"bound", "guard", "b2"}}, bound={k: A for k in D.EVIDENCE["bound"]}, guard=GUARD,
+                    b2=dict({k: A for k in ("writer_sha256", "draw_sha256", "mask_sha256")}, contract=D.CONTRACT, seed=17, probes=1, seq_len=4, draw_role="b2_fit", probe_distribution="rademacher", temperature=1.0) | b2)
+    return put(world.tmp / "decision.json", dict(schema="prismaquant.pqx_release_decision.v1", plans=dict(tp1=A), evidence=evidence))
+
+
+def test_a_b2_setting_changes_no_key_of_the_encode(world):
+    ref = dict(path=str(world.tmp / "x"), sha256=A)
+    accepted = dict(dsv41_capture=dict(capture=ref, plan=ref))
+    b2 = dict(world.tuning, roster_sha256=A, decision=decision(world))
+    base = keys(build(world)[0], accepted)
+    for change in ({}, dict(cuts=["0:3"]), dict(hosts=dict(sparky="staged")), dict(experts_per_token=3)):
+        assert {n: k for n, k in keys(build(world, "dsv41_b2", dict(b2, **change))[0], accepted).items() if n in base} == base
+    assert keys(build(world, encode=dict(world.encode, menus=dict(MENUS, routed=[1])))[0], accepted) != base
+
+
+@pytest.mark.parametrize("field,value", [("seed", 17.0), ("probes", 1.0), ("probes", True), ("seq_len", 4.0), ("seed", True), ("probes", 0), ("temperature", True), ("temperature", 0.0)])
+def test_a_decision_of_another_number_type_stops_before_any_job(world, field, value):
+    """Astra WS-C R2 P1-3. ``17.0 == 17`` let the whole B2 run pass, and the reader of PrismaQuant refused its receipts."""
+    b2 = dict(world.tuning, roster_sha256=A, decision=decision(world, **{field: value}))
+    with pytest.raises(ValueError, match="exact integers"):
+        D.recipe(world.recipe(b2), "dsv41_b2")
+    good = D.read(decision(world)["path"])["evidence"]
+    facts = deepcopy(good)
+    facts["b2"][field] = value
+    with pytest.raises(ValueError, match=rf"differs in \['b2.{field}'\]"):
+        D.decided(good, facts)
+    D.decided(good, deepcopy(good))
+
+
+def test_wrong_limits_sections_and_targets_are_refused(world):
+    pins = {k: v for k, v in world.pins.items() if k != "numerics_sha256"}
+    with pytest.raises(ValueError, match="approved BF16 limits"):
+        D.recipe(world.recipe(pins=dict(pins, parity=dict(LIMITS, rel_m1=2 ** -7))), "dsv41_encode")
+    with pytest.raises(ValueError, match="only the Sparks score"):
+        D.recipe(world.recipe(dict(world.tuning, hosts=dict(trixie="shared"), decision=decision(world))), "dsv41_b2")
+    with pytest.raises(ValueError, match="do not tile"):
+        build(world, "dsv41_b2", dict(world.tuning, cuts=["2:3", "0:1"], roster_sha256=A, decision=decision(world)))
+    spec = world.recipe()
+    with pytest.raises(ValueError, match="not a target"):
+        controller.run_campaign(spec, world.tmp / "out", until="verify", dry_run=True)
+
+
+# ---- synthetic GPU results --------------------------------------------------------------------------------------------------
+
+
+def shape_of(leaf):
+    return [16, 32] if leaf.endswith("w2") else [32, 16]
+
+
+def unit_files(output, unit, plan, digests, bind, refuse=()):
+    """The files that the encoder writes for ``unit``: zeros with true shapes, rows and digests."""
+    groups = {}
+    for x in D.leaves_of(unit, plan):
+        groups.setdefault((x.endswith("w2"), ".shared_experts." in x), []).append(x)
+    for i, leaves in enumerate(groups.values()):
+        rows, tensors = [], {}
+        for x in leaves:
+            for rate in D.menu_of(x, plan["menus"]):
+                n, k = shape_of(x)
+                lay, name = urtq_linear_bytes(k, n, rate), format_urtq_name(rate)
+                tensors |= {f"{x}|{name}.ext.trellis": ("I16", lay.trellis_shape, 2 * math.prod(lay.trellis_shape)), f"{x}|{name}.urtq1": ("I32", [], 4), f"{x}|{name}.su": ("F16", [k], 2 * k), f"{x}|{name}.sv": ("F16", [n], 2 * n)}
+                bad = (x, rate) in refuse
+                guard = dict(rel_frob=0.3, max_row_rel_frob=2.4 if bad else 1.0, reasons=[])
+                why = D.rejections(0.5, guard, 2.0)
+                rows.append(dict(leaf=x, format=name, rate=rate, shape=[n, k], scale_dtype="fp16", guard=guard, guard_version=GUARD["version"], admitted=not why, rejected=why, proxy_error=0.5, unit_price=False, wire_bytes=lay.disk_bytes, resident_bytes=lay.resident_bytes))
+        size = tensor_file(output / f"part{i}.safetensors", tensors)
+        put(output / f"part{i}.json", dict(rows=rows, digests=digests, inputs=[], guard=GUARD, bind=bind, files={f"part{i}.safetensors": dict(bytes=size, tensors_sha256=hashlib.sha256(json.dumps([bind["unit"], i]).encode()).hexdigest())}))
+
+
+def fake_encode(spec, output, env, refuse=()):
+    unit, plan = spec["unit"], spec["plan_doc"]
+    bind = dict(unit=unit["id"], claim=f"{output.parent.parent.name}.{output.parent.name}")
+    unit_files(output, unit, plan, spec["digests"], bind, refuse)
+    got = D.check_unit(output, unit, plan, GUARD, spec["digests"], bind)
+    put(output / "unit.json", dict(got, schema="dsv41.encode_unit.v1", unit=unit, bind=bind, host=env["WSC_HOST"], job=dict(exit=0, job=env["WSC_JOB"]), read_back=len(got["files"]), capture=spec["capture"], env=env, code_sha256=A, peak_bytes=5 << 30, wall_s=100.0, unit_price_leaves=[],
+                                   timings=dict(setup_s=20.0, io_read_s=15.0, io_wait_s=2.0, compute_s=70.0, write_s=5.0, cells=len(got["cells"]), units=1, peak_vram_bytes=4 << 30)))
+
+
+def live_result(cell_list):
+    rates, _ = D.picked(cell_list)
+    routed = [x for x in rates if ".experts." in x]
+    moe = dict(experts=len({x.rpartition(".")[0] for x in routed}), rates=sorted({rates[x] for x in routed}), resident_delta=0, **{m: dict(rel_post_down=0.002, rel_teacher_pre_down=0.003) for m in ("m6", "m64")}) if routed else None
+    return rates, dict(linear={x: dict(rate=r, resident_delta=0, rel_m1=0.001, rel_m32=0.0015) for x, r in rates.items() if ".experts." not in x}, moe=moe)
+
+
+def fake_parity(spec, output, env):
+    units = D._units(spec["units"])
+    listed = sorted(c for u in units.values() for c in u["cells"])
+    rates, live = live_result(listed)
+    put(output / "parity.json", dict(schema="dsv41.parity.v6", layer=spec["layer"], guard=spec["guard"], units={n: D.digest(u) for n, u in units.items()}, cell_list=listed, stored_guard_checked=sum(ok for *_, ok in listed), native_fallback=[], rates=rates, live=live, env=env,
+                                     resident_delta_bytes=[0] * (len(live["linear"]) + bool(live["moe"])), timings=dict(setup_s=20.0, compute_s=60.0, cells=len(listed), units=1)))
+
+
+def fake_b2(spec, output, env, state):
+    part, e, files = spec["part"], spec["evidence_doc"], {}
+    expected = D.read(spec["expected"]["path"])
+    tokens = (part["rows"][1] - part["rows"][0]) * e["b2"]["seq_len"]
+    for l in range(*part["layers"] or (0, 0)):
+        layers = ([-1] if l == spec["layers"] - 1 else []) + [l]
+        menu, renders = {}, {}
+        for x in layers:
+            menu, renders = menu | expected[str(x)]["menu"], renders | expected[str(x)]["renders"]
+        # Each token goes to two experts of the 32: the first two.
+        visits = {x: tokens if ".experts." not in x or int(x.split(".")[4]) < 2 else 0 for x in menu}
+        doc = dict(layers=layers, b2={x: {f: 0.25 if visits[x] else 0.0 for f in fs} for x, fs in menu.items()}, contributing=visits, visits=visits, renders=renders)
+        put(output / f"b2_{l:02d}.json", dict(rows=part["rows"], probes=1, contract=D.CONTRACT, b2=doc | dict(sha256=D.digest(doc))))
+    if part["layers"] is None:
+        put(output / "head.safetensors", b"x"), put(output / "head.meta.json", {})
+    put(output / "sweep_x.json", dict(identity=dict(generation_id=spec["generation_id"], identity_sha256=e["identity_sha256"], draw=dict(sha256=e["b2"]["draw_sha256"], rows=part["rows"], role="b2_fit")), rows=part["rows"], seed=17, probes=1, seq_len=4,
+                                      digests=spec["pins"]["source"], active_targets=spec["b2"]["active"]["{}:{}".format(*part["rows"])], peaks=dict(conservative_uma=30 << 30), wall_s=400.0))
+    files = {p.name: D.file_sha(p) for p in output.iterdir()}
+    last = part["layers"] is not None and part["layers"][0] == 0
+    put(output / "part.json", dict(schema="dsv41.b2_part.v2", part=part, files=files, sweep="sweep_x.json", env=env, state=None if last else dict(sha256=hashlib.sha256(part["name"].encode()).hexdigest(), dir=f"/nvme/{state}"), timings=dict(setup_s=20.0, compute_s=300.0, tokens=tokens, units=1)))
+
+
+# ---- the depth gate ---------------------------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def judged(tmp_path, world):
+    """The request and the receipt of the parity of one layer: a dense unit and an expert unit."""
+    plan = D.make_plan(world.gen["plan"], world.encode)
+    spec = dict(op="parity", layer=0, family="spark", limits=LIMITS, guard=GUARD, policy=world.pins["fleet"], hosts={k: world.pins["hosts"][k] for k in D.KINDS}, digests=D.checkpoint(world.pins["source"]), units={})
+    for u in plan["units"]:
+        if u["id"] in ("L00-dense", "L00-e000-016"):
+            here = tmp_path / u["id"]
+            fake_encode(dict(unit=u, plan_doc=plan, digests=spec["digests"], capture={}), here, dict(WSC_HOST="sparky", WSC_JOB="f1"), refuse={("layers.0.ffn.experts.3.w2", 1.5)})
+            spec["units"][u["id"]] = dict(path=str(here / "unit.json"), sha256=D.file_sha(here / "unit.json"))
+    env = dict(WSC_HOST="sparklina", WSC_JOB="f2", WSC_IMAGE_ID=world.pins["hosts"]["spark"]["image_id"], WSC_WHEEL_SHA=world.pins["hosts"]["spark"]["wheel_sha256"])
+    fake_parity(spec, tmp_path / "judge", env)
+    return SimpleNamespace(spec=spec, doc=D.read(tmp_path / "judge/parity.json"), units=D._units(spec["units"]), check=lambda doc, spec=spec: D.check_parity("p", doc, spec, D._units(spec["units"])))
+
+
+def test_the_depth_gate_takes_a_good_receipt_and_its_limits_are_exact(judged):
+    judged.check(judged.doc)
+    assert LIMITS == dict(rel_m1=0.00390625, rel_m32=0.00390625, rel_post_down=0.00390625, rel_teacher_pre_down=0.0078125)
+    leaf = next(iter(judged.doc["live"]["linear"]))
+    for path, limit in ((("linear", leaf, "rel_m1"), 2 ** -8), (("linear", leaf, "rel_m32"), 2 ** -8), (("moe", "m6", "rel_post_down"), 2 ** -8), (("moe", "m64", "rel_teacher_pre_down"), 2 ** -7)):
+        for value, good in ((limit, True), (math.nextafter(limit, 1), False), (None, False), (-1e-9, False), (True, False)):
+            doc = deepcopy(judged.doc)
+            doc["live"][path[0]][path[1]][path[2]] = value
+            if good:
+                judged.check(doc)
+            else:
+                with pytest.raises(ValueError, match="live errors over the limits"):
+                    judged.check(doc)
+
+
+def test_a_depth_receipt_without_a_routed_or_dense_measurement_is_refused(judged):
+    """Astra WS-C R2 P1-2. A receipt that rejected its own experts had no MoE plan and passed."""
+    lost = deepcopy(judged.doc)  # The attack of the audit: mark each w2 cell rejected, drop the MoE plan, keep the rest consistent.
+    lost["cell_list"] = [[x, r, ok and not (".experts." in x and x.endswith("w2"))] for x, r, ok in lost["cell_list"]]
+    lost |= dict(live=dict(lost["live"], moe=None), stored_guard_checked=sum(ok for *_, ok in lost["cell_list"]))
+    lost["rates"], lost["native_fallback"] = D.picked(lost["cell_list"])
+    lost["resident_delta_bytes"] = [0] * len(lost["live"]["linear"])
+    with pytest.raises(ValueError, match="not of each cell"):
+        judged.check(lost)
+    no_moe, no_dense = deepcopy(judged.doc), deepcopy(judged.doc)
+    no_moe["live"]["moe"], no_dense["live"]["linear"] = None, {}
+    with pytest.raises(ValueError, match="needs a live MoE measurement"):
+        judged.check(no_moe)
+    with pytest.raises(ValueError, match="not those of each dense leaf"):
+        judged.check(no_dense)
+    with pytest.raises(ValueError, match="native fallback that the plan does not have"):
+        judged.check(dict(judged.doc, native_fallback=["layers.0.attn.wq_a"]))
+    # The units themselves decide which kinds are there, so a gate over only one kind is no gate.
+    for drop in judged.spec["units"]:
+        spec = dict(judged.spec, units={k: v for k, v in judged.spec["units"].items() if k != drop})
+        listed = sorted(c for u in D._units(spec["units"]).values() for c in u["cells"])
+        rates, live = live_result(listed)
+        doc = dict(judged.doc, units={n: D.digest(u) for n, u in D._units(spec["units"]).items()}, cell_list=listed, stored_guard_checked=sum(ok for *_, ok in listed), rates=rates, live=live)
+        with pytest.raises(ValueError, match="needs a dense and an expert unit"):
+            judged.check(doc, spec)
+
+
+def test_a_receipt_of_another_host_unit_or_resident_size_is_refused(judged):
+    env = judged.doc["env"]
+    for change, why in ((dict(env=dict(env, WSC_HOST="celestia")), "another host"), (dict(env=dict(env, WSC_HOST="trixie")), "another host"), (dict(env=dict(env, WSC_WHEEL_SHA=A)), "another host"),
+                        (dict(units={k: A for k in judged.doc["units"]}), "another layer, guard or unit"), (dict(layer=2), "another layer"), (dict(resident_delta_bytes=[0]), "resident delta")):
+        with pytest.raises(ValueError, match=why):
+            judged.check(dict(judged.doc, **change))
+    doc = deepcopy(judged.doc)
+    doc["live"]["moe"]["resident_delta"] = 4
+    doc["resident_delta_bytes"][-1] = 4
+    with pytest.raises(ValueError, match="resident delta"):
+        judged.check(doc)
+
+
+def test_the_gate_needs_each_layer_on_both_families(judged, tmp_path):
+    item = lambda layer, family: dict(parity=A, spec=dict(layer=layer, family=family))
+    full = {str(l): {f: item(l, f) for f in D.FAMILIES} for l in (0, 2, -1)}
+    for lost in ({k: v for k, v in full.items() if k != "-1"}, full | {"2": dict(spark=full["2"]["spark"])}):
+        with pytest.raises(ValueError, match="needs a parity receipt of the layers"):
+            D.depth_gate(dict(depth_layers=[0, 2], parity=lost, limits=LIMITS), tmp_path)
+
+
+def test_a_unit_without_an_admitted_rate_never_enters_the_pool(world, tmp_path):
+    plan = D.make_plan(world.gen["plan"], world.encode)
+    unit = plan["units"][2]
+    leaf = "layers.2.ffn.experts.0.w1"
+    with pytest.raises(ValueError, match="leaves without an admitted rate.*w1.*native fallback"):
+        fake_encode(dict(unit=unit, plan_doc=plan, digests={}, capture={}), tmp_path / "u", dict(WSC_HOST="sparky", WSC_JOB="f"), refuse={(leaf, 1), (leaf, 1.5)})
+
+
+# ---- the launch -------------------------------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def job(world, tmp_path, monkeypatch):
+    """One GPU job on trixie up to its container. ``busy`` is what the lab runs."""
+    state = SimpleNamespace(busy="", commands=[], code=0, state=tmp_path / "state")
+    for name in ("scratch", "native", "io"):
+        (tmp_path / name).mkdir()
+    (tmp_path / "io/lib.so").write_bytes(b"rs")
+    import zipfile
+    with zipfile.ZipFile(tmp_path / "t.whl", "w") as z:
+        z.writestr("pqx_ext/__init__.py", "")
+    for k, v in dict(TMPDIR=tmp_path / "scratch", OUT=tmp_path / "native", FLUX_JOB_ID="f9").items():
+        monkeypatch.setenv(k, str(v))
+    monkeypatch.setattr(D, "STATE", state.state)
+
+    def run(command, **_kwargs):
+        state.commands.append(command)
+        text = dict(image="trixie-image\n").get(command[1], state.busy if command[0] == "nvidia-smi" else "")
+        return subprocess.CompletedProcess(command, 0, text, "")
+
+    def start(command):
+        state.commands.append(command)
+        state.during and state.during()
+        return SimpleNamespace(wait=lambda timeout: state.code)
+
+    state.during = None
+    host = dict(D.KINDS["trixie"], name="trixie", kind="trixie", model="shared", image="reg/t", wheel=str(tmp_path / "t.whl"), pins=dict(wheel_sha256=D.file_sha(tmp_path / "t.whl"), image_id="trixie-image"))
+    spec = dict(op="encode", unit=dict(kind="experts", experts=[0, 16]), policy=world.pins["fleet"], host=host, capture=dict(root=str(world.root)), runtime=dict(world.runtime, io_rs_root=str(tmp_path / "io"), io_rs=dict(trixie="lib.so", spark="lib.so")))
+    state.launch = lambda spec=spec, n=1: K.launch(spec, tmp_path / f"{'k' * 64}/{n}/result", SimpleNamespace(work=lambda **k: state.__dict__.update(work=k)), run, start)
+    state.spec, state.native, state.tmp = spec, tmp_path / "native", tmp_path
+    return state
+
+
+def test_a_job_yields_to_the_lab_before_and_after_its_container(job, monkeypatch):
+    monkeypatch.setattr(K, "lab_work", lambda memory, run: "a GPU process: 77" if job.busy else None)
+    job.busy = "77"
+    with pytest.raises(HostYield, match="trixie has other work: a GPU process: 77"):
+        job.launch()
+    assert not any(c[:2] == ["podman", "run"] for c in job.commands)
+    job.busy, job.code, job.during = "", 1, lambda: setattr(job, "busy", "77")  # The lab came during the run, and our container lost.
+    with pytest.raises(HostYield, match="ended with 1 beside other work"):
+        job.launch()
+    shutil.rmtree(job.tmp / "scratch/site"), [shutil.rmtree(job.tmp / "scratch" / d) for d in ("home", "tmp", "out")]
+    job.busy, job.during = "", None
+    with pytest.raises(subprocess.CalledProcessError):  # The same exit without other work is a failure of the job.
+        job.launch(n=2)
+
+
+def test_what_counts_as_lab_work(tmp_path):
+    memory = tmp_path / "meminfo"
+    memory.write_text("MemTotal: 1 kB\nMemAvailable: 20971520 kB\n")
+    found = lambda gpu="", pods="", rc=0: lambda command, **_k: subprocess.CompletedProcess(command, rc, gpu if command[0] == "nvidia-smi" else pods, "")
+    assert K.lab_work(10, found(), memory) is None
+    assert "GPU process: 5" in K.lab_work(10, found(gpu="5\n"), memory) and "container: abc" in K.lab_work(10, found(pods="abc\n"), memory)
+    assert "a GPU process" in K.lab_work(10, found(rc=9), memory) and "only 20 GiB" in K.lab_work(21, found(), memory)  # No answer is not a free host.
+
+
+def test_the_container_command_mounts_inputs_read_only(job, monkeypatch):
+    monkeypatch.setattr(K, "lab_work", lambda *_: None)
+    job.during = lambda: put(job.tmp / f"{'k' * 64}/1/result/unit.json", dict(timings=dict(cells=3)))
+    job.launch()
+    run, = [c for c in job.commands if c[:2] == ["podman", "run"]]
+    mounts = [run[i + 1] for i, x in enumerate(run) if x == "-v"]
+    writable = {m.split(":")[1] for m in mounts if not m.endswith(":ro")}
+    assert writable == {"/scratch", "/bank", str(job.native), str(job.tmp / f"{'k' * 64}/1/result")} and any(m.startswith(str(job.spec["capture"]["root"])) and m.endswith(":ro") for m in mounts)
+    env = dict(run[i + 1].split("=", 1) for i, x in enumerate(run) if x == "-e")
+    assert env["PYTHONPATH"] == "/scratch/site:/s:/n" and env["WSC_MODEL_DIR"] == "/m" and env["WSC_HOST"] == "trixie" and "--pull=never" in run and "--network=none" in run
+    assert job.work == dict(cells=3, host_budget_bytes=10 << 30) and D.read(job.native / "container.json")["removed"] is True
+    with pytest.raises(ValueError, match="trixie may not run"):
+        job.launch(dict(job.spec, unit=dict(kind="dense", experts=None)))
+    with pytest.raises(ValueError, match="not the pinned wheel"):
+        job.launch(dict(job.spec, host=dict(job.spec["host"], pins=dict(job.spec["host"]["pins"], wheel_sha256=A))))
+
+
+def test_the_state_of_a_failed_forward_job_is_removed(job):
+    host = dict(job.spec["host"], **D.KINDS["spark"], name="sparky", kind="spark", lab=False)
+    ref = dict(path="/p/x", sha256=A)
+    spec = dict(job.spec, op="b2", host=host, part=dict(layers=None), pool=ref, plan=ref, decision=ref, expected=ref, evidence=ref)
+    old, other = job.state / f"b2-{'k' * 12}-1", job.state / "b2-aaaaaaaaaaaa-1"
+    old.mkdir(parents=True), other.mkdir()
+    seen, job.code = [], 137
+    job.during = lambda: seen.extend(sorted(p.name for p in job.state.iterdir()))
+    with pytest.raises(subprocess.CalledProcessError):
+        job.launch(spec, 2)
+    assert seen == ["b2-aaaaaaaaaaaa-1", f"b2-{'k' * 12}-2"]  # The rest of attempt 1 left first. Another shard keeps its state.
+    assert [p.name for p in job.state.iterdir()] == ["b2-aaaaaaaaaaaa-1"]
+    (job.state / "b2-aaaaaaaaaaaa-2").mkdir()
+    out = job.tmp / "drop"
+    out.mkdir()
+    D.drop_state(dict(state="/nvme/b2-aaaaaaaaaaaa-2", shard="s"), out)
+    assert not list(job.state.iterdir()) and D.read(out / "dropped.json")["shard"] == "s"
+    with pytest.raises(ValueError, match="not the state of a B2 shard"):
+        D.drop_state(dict(state="/nvme/../../home", shard="s"), out)
+
+
+# ---- one whole campaign on the one controller -------------------------------------------------------------------------------
+
+
+class Broker:
+    """Flux on virtual time. A job computes its output at its submission and ends ``seconds`` later. Its host can yield."""
+
+    def __init__(self, tmp, monkeypatch):
+        self.now, self.jobs, self.yields, self.tmp = 1_000_000.0, {}, {"trixie": 1}, tmp
+        self.lock = threading.RLock()
+        self.source = dict(checkout=str(Path(controller.__file__).resolve().parents[1]), commit="c" * 40, tree="d" * 40)
+        self.patch = monkeypatch
+        clock = lambda: self.now
+        for module in (dag_reconciler, controller):
+            monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=clock, time=clock, sleep=self.sleep))
+        real = tel.DagTelemetryCollector.__init__
+        monkeypatch.setattr(tel.DagTelemetryCollector, "__init__", lambda s, *a, **k: real(s, *a, **k | dict(clock=clock, mono=clock)))
+        monkeypatch.setattr(controller, "WorkerTelemetry", lambda directory: self.worker(directory))
+        monkeypatch.setattr(flux, "_SHARED_ROOT", tmp)
+        monkeypatch.setattr(flux, "_source_identity", lambda _root: self.source)
+        monkeypatch.setattr(flux, "_source_git", lambda *_: self.source["commit"])
+        monkeypatch.setattr(flux, "_profile_identity", lambda _resources=None: dict(profile=flux._PROFILE, uri="local:///t", broker_starttime="42"))
+        monkeypatch.setattr(flux, "_instance_uri", lambda: "local:///t")
+        monkeypatch.setattr(flux, "_flux_run", self.run)
+        monkeypatch.setattr(flux, "wait_any", self.wait)
+        monkeypatch.setattr(K, "launch", self.launch)
+        monkeypatch.setattr(dag_reconciler, "available", lambda *_: 1 << 50)
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+    def worker(self, directory):
+        t = tel.WorkerTelemetry(directory, clock=lambda: self.at, mono=lambda: self.at)
+        sampler = SimpleNamespace(samples=[330.0 if self.host == "trixie" else 65.0], envelope_w=370.0 if self.host == "trixie" else 140.0, error=None, start=lambda: None, stop=lambda: None)
+        real = t.hardware
+        t.hardware = lambda **k: real(sampler=sampler, **k)
+        return t
+
+    def launch(self, spec, output, telemetry):
+        host = self.host
+        if self.yields.get(host):
+            self.yields[host] -= 1
+            self.at += 2
+            raise HostYield(f"{host} has other work")
+        output.mkdir(parents=True)
+        env = dict(WSC_HOST=host, WSC_JOB=self.id, WSC_IMAGE_ID=spec["host"]["pins"]["image_id"], WSC_WHEEL_SHA=spec["host"]["pins"]["wheel_sha256"])
+        assert spec["host"]["name"] == host
+        telemetry.event("container_ready")
+        with telemetry.span("io_read", tier="shared_fs", bytes=6 << 30):
+            self.at += 20
+        with telemetry.span("compute"):
+            self.at += {"sparky": 100, "sparklina": 110, "celestia": 80, "trixie": 95}[host]
+            if spec["op"] == "b2":
+                fake_b2(spec, output, env, K.state_name(output))
+            else:
+                dict(encode=fake_encode, parity=fake_parity)[spec["op"]](spec, output, env)
+        doc = D.read(output / dict(encode="unit.json", parity="parity.json", b2="part.json")[spec["op"]])
+        telemetry.work(**doc["timings"], host_budget_bytes=spec["host"]["memory_gib"] << 30)
+
+    def run(self, args, **_kwargs):
+        with self.lock:  # The preflight of several hosts overlaps.
+            return self.reply(args)
+
+    def reply(self, args):
+        done = lambda text="", rc=0: subprocess.CompletedProcess(args, rc, text, "")
+        if args[0] == "submit":
+            return done(self.submit(args))
+        if args[:2] == ["getattr", "broker.starttime"]:
+            return done("42")
+        if args[0] == "jobs":
+            return done("".join(f"{i} {'RUN' if self.jobs[int(i)]['end'] > self.now else 'INACTIVE'}\n" for i in args[3:]))
+        if args[:2] == ["kvs", "get"]:
+            hosts = ["dl380g10", *SPARKS, "celestia", "trixie"]
+            return done(json.dumps(dict(version=1, execution=dict(nodelist=[",".join(hosts)], R_lite=[dict(rank=str(i), children=dict(core="0-9", **({"gpu": "0-3" if h in SPARKS else "0"} if i else {}))) for i, h in enumerate(hosts)]))))
+        if args[0] == "hostlist":
+            return done(args[-1].replace(",", " "))
+        job = self.jobs[int(args[2] if args[1] in ("info", "wait-event") else args[-1])]
+        if args[1] == "wait-event":
+            self.now = max(self.now, job["end"])
+            return done()
+        events = [e for e in job["events"] if e["timestamp"] <= self.now]
+        if args[1] == "eventlog":
+            return done("\n".join(map(json.dumps, events)))
+        if args[1] == "info":
+            return done(json.dumps(dict(version=1, execution=dict(R_lite=[dict(rank="1")]))))
+        if args[1] == "status":
+            code = job["code"]
+            return done(json.dumps(dict(id=job["id"], exception_occurred=False, result=2 if code else 1, waitstatus=code << 8)), code)
+        raise AssertionError(args)
+
+    def submit(self, args):
+        env = dict(a[6:].split("=", 1) for a in args if a.startswith("--env=") and "=" in a[6:])
+        need = next(a for a in args if a.startswith("--requires="))
+        self.host = need.partition("host:")[2].split(",")[0].split(" ")[0]
+        number = 100 + len(self.jobs)
+        self.id, gpu = str(number), "gpu=" in next(a for a in args if "shape" in a)
+        start = self.now + 1
+        self.at = start
+        record = Path(env["OUT"])
+        if "--check-worker" in args:
+            (record / "stdout").write_text(f"{self.host} /usr/bin/python3")
+            code = 0
+        else:
+            at = args.index("--worker")
+            with self.patch.context() as m:
+                for k, v in dict(env, FLUX_JOB_ID=self.id, CUDA_VISIBLE_DEVICES="0" if gpu else "-1").items():
+                    m.setenv(k, v)
+                m.setattr(D, "STATE", self.tmp / "state" / self.host)
+                code = controller.run_worker(None, *args[at + 1:])
+            self.at += 3
+        for name, doc in (("scratch", dict(host=self.host, job_id=self.id, path="/s", memory_peak_bytes=1 << 30)), ("cleanup", dict(job_id=self.id, path="/s", removed=True, process_group_empty=True))):
+            (record / f"{name}.json").write_text(json.dumps(doc))
+        ends = dict(submit=self.now, alloc=start, start=start, finish=self.at, clean=self.at)
+        self.jobs[number] = dict(id=number, end=self.at, code=code, host=self.host, gpu=gpu, start=start, args=args, events=[dict(name=n, timestamp=t, **({"context": dict(status=code << 8)} if n == "finish" else {})) for n, t in ends.items()])
+        return self.id
+
+    def wait(self, submissions, timeout):
+        ends = [self.jobs[int(s.job_id)]["end"] for s in submissions]
+        self.now = min((e for e in ends if e > self.now), default=self.now)
+        return True
+
+
+@pytest.fixture
+def broker(tmp_path, monkeypatch):
+    monkeypatch.setattr(controller, "require_share", lambda _p: None)
+    return Broker(tmp_path, monkeypatch)
+
+
+def campaign(world, broker, until, b2=None):
+    fleet = controller._fleet(D.recipe(world.recipe(b2), until)[1])
+    backend = adapter.FluxBackend(Path(broker.source["checkout"]), world.tmp / "records", fleet=fleet)
+    return controller.run_campaign(world.recipe(b2), world.tmp / "out", until=until, backend=backend, ledger=world.tmp / "ledger.db", records=world.tmp / "records")
+
+
+def test_the_whole_campaign_runs_on_the_one_controller_with_telemetry(world, broker):
+    end = campaign(world, broker, "dsv41_encode")
+    assert end["exit_code"] == 0, (end["reason"], end["first_unmet"], [a["detail"] for a in end["attempts"].values() if a["detail"]])
+    events, bad = tel.read_events(world.tmp / "out" / tel.EVENTS_FILE)
+    summary = D.read(world.tmp / "out" / tel.SUMMARY_FILE)
+    at = lambda name, event: [e["utc"] for e in events if e.get("node") == name and e["event"] == event]
+    assert bad == 0
+
+    # The gate: only the pilots and their parity ran before it passed.
+    gate, = at("dsv41_depth_gate", "completed")
+    before = {e["node"] for e in events if e["event"] == "dispatched" and e["utc"] < gate}
+    pilots = {"dsv41_encode[head]", *(f"dsv41_encode[L{l:02d}-{k}]" for l in (0, 2) for k in ("dense", "e000-016"))}
+    assert before == {"dsv41_capture", "dsv41_depth_gate", *pilots, *(f"dsv41_parity[{l}-{f}]" for l in ("L00", "L02", "head") for f in D.FAMILIES)}
+
+    # Each GPU host took work by itself, and trixie only routed units.
+    ran = {}
+    for e in events:
+        if e["event"] == "completed" and e["node"].startswith("dsv41_encode["):
+            ran.setdefault(e["host"], set()).add(e["node"])
+    assert set(ran) == {*SPARKS, "celestia", "trixie"} and all("-e" in n for n in ran["trixie"]) and sum(map(len, ran.values())) == 10
+
+    # trixie yielded one time. That used no retry (max_retries is 0), and the host then had 120 s without a job.
+    (gone,), more = [e for e in events if e["event"] == "host_lab_yield"], [e for e in events if e["event"] == "dispatched" and "trixie" in e["hosts"]]
+    assert gone["host"] == "trixie" and gone["failure"] == "HOST_YIELD" and gone["retry_after_s"] == HOST_YIELD_PAUSE_S == 120
+    assert min(e["utc"] for e in more if e["utc"] > gone["utc"]) >= gone["utc"] + 120 and summary["host_lab_yields"] == 1 and summary["failed"] == 0
+    retried = [a for a in end["attempts"].values() if a["attempt"] == 2]
+    assert len(retried) == 1 and retried[0]["state"] == "SUCCEEDED"
+
+    # Each unit has its phases, its power and its work per joule.
+    for name in ran["trixie"]:
+        hw, = [e for e in events if e.get("node") == name and e["event"] == "hardware" and e.get("cells")]
+        assert {"setup_s", "io_read_s", "compute_s", "write_s", "mean_power_w", "cells_per_joule", "peak_vram_bytes", "io_wait_s"} <= hw.keys() and hw["mean_power_w"] == 330 and hw["power_envelope_w"] == 370
+    assert summary["hosts"].keys() == {*SPARKS, "celestia", "trixie"} and summary["hosts"]["trixie"]["idle_by_cause"]["host_lab_yield"] >= 0
+    assert summary["stages"]["dsv41_encode"]["completed"] == 11 and {a["metric"] for a in summary["alerts"]} >= {"power_envelope_fraction"}
+    assert summary["storage_tiers"]["shared_fs/read"]["gb_per_s"] == pytest.approx((6 << 30) / 20 / 1e9)
+
+    # The pool has the form of its reader, and it holds links to the accepted bytes.
+    ref = D.read(end["attempts"]["dsv41_encode"]["pin"]["path"])["outputs"]["pool"]
+    m = D.read(ref["path"])
+    pool = Path(ref["path"]).parent
+    assert m["schema"] == "dsv41.pool_manifest.v1" and set(m["bound"]) == D.EVIDENCE["bound"] and m["bound"]["pool"] == str(pool) and len(m["units"]) == 10
+    assert (pool / "L01-dense/part0.safetensors").stat().st_nlink == 2 and not any(p.is_symlink() for p in pool.rglob("*"))
+
+    # B2 on the same controller, records and event file. The decision comes from a person, after the encode.
+    plan = D.read(D.read(end["attempts"]["dsv41_capture"]["pin"]["path"])["outputs"]["plan"]["path"])
+    held = D.Pool(pool, ref["sha256"], plan, GUARD, D.checkpoint(world.pins["source"]))
+    tuning = dict(world.tuning, roster_sha256=D.roster_sha256([held.layer(l)[0] for l in range(-1, LAYERS)], world.pins["source"]))
+    facts = D.b2_facts(dict(b2=tuning, pins=world.pins, runtime=world.runtime), plan, held, world.gen["identity_sha256"], tuning["roster_sha256"])
+    record = lambda e: put(world.tmp / "decision.json", dict(schema="prismaquant.pqx_release_decision.v1", plans=dict(tp1=A), evidence=e))
+    jobs = len(broker.jobs)
+    wrong = campaign(world, broker, "dsv41_b2", dict(tuning, decision=record(dict(facts, identity_sha256=A))))
+    assert wrong["exit_code"] == 2 and wrong["first_unmet"] == "dsv41_b2_decision"
+    assert not any(j["gpu"] for n, j in broker.jobs.items() if n >= 100 + jobs)  # No forward work before the decision holds.
+
+    good = dict(tuning, decision=record(facts))
+    pilot = campaign(world, broker, "dsv41_b2_pilot", good)
+    assert pilot["exit_code"] == 0 and {n for n in pilot["attempts"] if n.startswith("dsv41_b2[")} == {"dsv41_b2[000_002-forward]", "dsv41_b2[000_002-L02_03]"}
+    end = campaign(world, broker, "dsv41_b2", good)
+    assert end["exit_code"] == 0, (end["reason"], end["first_unmet"], [a["detail"] for a in end["attempts"].values() if a["detail"]])
+    done = {e["node"]: e["host"] for e in tel.read_events(world.tmp / "out" / tel.EVENTS_FILE)[0] if e["event"] == "completed"}
+    for shard in ("000_002", "002_004"):
+        homes = {done[f"dsv41_b2[{shard}-{p}]"] for p in ("forward", "L02_03", "L00_02", "drop")}
+        assert len(homes) == 1 and homes <= set(SPARKS)  # The state of a shard is on the NVMe of one host.
+    receipts = D.read(end["attempts"]["dsv41_b2"]["pin"]["path"])["outputs"]
+    doc = D.read(receipts["receipt/002_004"]["path"])
+    assert set(doc) == {"schema", "evidence", "rows", "active_targets", "renders", "contributing", "b2"} and doc["schema"] == "prismaquant.pqx_b2_pool.v2" and doc["evidence"] == facts
+    assert (doc["rows"], doc["active_targets"]) == ([2, 4], 4) and len(doc["b2"]) == len(doc["contributing"]) == 3 * (6 + 3 + 96) + 1
+    assert all(type(facts["b2"][k]) is int for k in ("seed", "probes", "seq_len"))
+
+
+def test_only_a_host_without_other_work_uses_up_a_retry(world, broker, monkeypatch):
+    """Five yields are no failure. One transient fault is, because ``max_retries`` is 0."""
+    broker.yields = dict(trixie=5, celestia=2)
+    assert campaign(world, broker, "dsv41_depth_gate")["exit_code"] == 0
+    assert max(a["attempt"] for a in D.read(world.tmp / "out/status.json")["attempts"].values()) > 1
+    monkeypatch.setattr(K, "launch", lambda *_: (_ for _ in ()).throw(ConnectionError("lost")))
+    end = campaign(world, broker, "dsv41_encode")
+    assert end["exit_code"] == 4 and end["reason"] == "RETRIES_EXHAUSTED"
