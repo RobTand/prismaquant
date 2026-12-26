@@ -1,0 +1,670 @@
+"""Opt-in pull worker. Run the reference encoder in a separate process per leaf."""
+
+import argparse
+import base64
+from contextlib import suppress
+from dataclasses import asdict, dataclass, replace
+import ctypes
+import http.client
+import importlib
+from threading import Event
+import os
+from pathlib import Path
+import re
+import secrets
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Protocol
+from urllib.parse import urlsplit
+import xml.etree.ElementTree as ET
+
+from .dag_federated_protocol import (
+    ALLOWED_OPERATIONS, CanaryChallenge, CanaryResult, CapabilityTier, CompletionReceipt, LeaseGrant,
+    LeaseFailure, LeaseYield, WorkerProfile, WorkUnitSpec, check, check_transport, codec, envelope, loads, number,
+    sign_payload,
+)
+from .dag_federated_verify import (
+    canary_case, cost_report, evaluate, output_leaf, parity_report, reference_encode, resolve,
+)
+from .digests import bytes_sha256hex, file_digest_sha256hex
+from .file_identity import file_stat_signature
+from .staged_manifest import open_regular
+
+
+@dataclass(frozen=True)
+class GpuSample:
+    free_vram_gib: float
+    temp_c: float
+    power_watts: float
+    processes: tuple[tuple[int, str], ...]
+    driver_version: str | None = None
+
+
+def _meminfo():
+    return Path("/proc/meminfo").read_text()
+
+
+def _available(reader):
+    return int(re.search(r"^MemAvailable:\s+(\d+) kB", reader(), re.M)[1]) / 2**20
+
+
+def detect_runtime_identity(probe, profile, sample=None, *, image_file="/etc/pq-worker-image-digest"):
+    sample = sample or probe.sample()
+    check.require(sample is not None, "missing device sample")
+    image = os.getenv("PQ_WORKER_IMAGE_DIGEST")
+    if not image and Path(image_file).exists():
+        image = Path(image_file).read_text().strip()
+    arch = getattr(probe, "arch", None) or profile.arch
+    return replace(profile, driver_version=sample.driver_version or profile.driver_version,
+                   image_digest=image or profile.image_digest, arch=arch,
+                   platform=arch + profile.platform[len(profile.arch):])
+
+
+class GpuProbe(Protocol):
+    def sample(self) -> GpuSample: ...
+
+
+class NvmlProbe:
+    def __init__(self, index=0, *, nvml=None, meminfo_reader=_meminfo):
+        self.meminfo_reader = meminfo_reader
+        if nvml is None:
+            import pynvml as nvml
+        self.api = nvml
+        nvml.nvmlInit()
+        self.device = nvml.nvmlDeviceGetHandleByIndex(index)
+
+    def sample(self):
+        api, gpu = self.api, self.device
+        processes = (*api.nvmlDeviceGetComputeRunningProcesses(gpu), *api.nvmlDeviceGetGraphicsRunningProcesses(gpu))
+        try:
+            free = api.nvmlDeviceGetMemoryInfo(gpu).free / 2**30
+        except api.NVMLError_NotSupported:
+            free = _available(self.meminfo_reader)
+        return GpuSample(free,
+                         api.nvmlDeviceGetTemperature(gpu, api.NVML_TEMPERATURE_GPU),
+                         api.nvmlDeviceGetPowerUsage(gpu) / 1000,
+                         tuple((p.pid, os.fsdecode(api.nvmlSystemGetProcessName(p.pid))) for p in processes),
+                         os.fsdecode(api.nvmlSystemGetDriverVersion()))
+
+
+def _smi(*args):
+    return subprocess.check_output(args, timeout=4, text=True)
+
+
+class NvidiaSmiProbe:
+    def __init__(self, index=0, *, run=_smi, meminfo_reader=_meminfo):
+        self.index, self.run, self.meminfo_reader = index, run, meminfo_reader
+
+    def sample(self):
+        root = ET.fromstring(self.run("nvidia-smi", "-i", str(self.index), "-q", "-x"))
+        gpu = root.find("gpu")
+        processes = gpu.find("processes")
+        check.require(processes is not None and (processes.text or "").strip() in ("", "None"), "no process data")
+        power = next(value for tag in ("gpu_power_readings/instant_power_draw", "gpu_power_readings/average_power_draw",
+                                        "gpu_power_readings/power_draw", "power_readings/power_draw")
+                     if (value := gpu.findtext(tag, "").strip()) not in ("", "N/A", "Not Supported"))
+        free = gpu.findtext("fb_memory_usage/free").strip()
+        return GpuSample(_available(self.meminfo_reader) if free == "N/A" else float(free.split()[0]) / 1024,
+                         float(gpu.findtext("temperature/gpu_temp").split()[0]), float(power.split()[0]),
+                         tuple((int(p.findtext("pid")), p.findtext("process_name")) for p in processes),
+                         root.findtext("driver_version"))
+
+
+def _graphics():
+    result = subprocess.run(["fuser", "/dev/dri/renderD128"], capture_output=True, text=True, timeout=4)
+    check.require(result.returncode in (0, 1) and not (result.returncode and result.stderr), "no graphics data")
+    return [(int(pid), Path(f"/proc/{pid}/comm").read_text().strip()) for pid in result.stdout.split()]
+
+
+class RocmSmiProbe:
+    def __init__(self, index=0, *, run=_smi, graphics_probe=None):
+        self.index, self.run, self.graphics = index, run, graphics_probe
+
+    def sample(self):
+        data = loads(self.run("rocm-smi", "-d", str(self.index), "--showmeminfo", "vram", "--showtemp",
+                              "--showpower", "--showdriverversion", "--showpids", "--json"))
+        card, system = data[f"card{self.index}"], data.get("system", {})
+        def metric(*names):
+            return float(next(card[k] for k in names if k in card))
+        free = metric("VRAM Total Memory (B)") - metric("VRAM Total Used Memory (B)")
+        processes = list(self.graphics()) if self.graphics else []
+        driver = None
+        for key, value in (card | system).items():
+            if key.startswith("PID"):
+                name = value.split(",")[0].strip() if isinstance(value, str) else value["Process Name"]
+                processes.append((int(key[3:]), name))
+            elif "version" in key.lower() and ("driver" in key.lower() or "rocm" in key.lower()):
+                driver = str(value)
+            elif key in system:
+                check.require(key == "Processes" and not value, "unsupported process report")
+        if not driver and self.run is _smi:
+            with suppress(FileNotFoundError):
+                driver = Path("/sys/module/amdgpu/version").read_text().strip()
+        return GpuSample(free / 2**30, metric("Temperature (Sensor edge) (C)", "Temperature (Sensor junction) (C)"),
+                         metric("Average Graphics Package Power (W)", "Current Socket Graphics Package Power (W)"),
+                         tuple(processes), driver)
+
+
+class IdleGuard:
+    """Quiet hours are a half-open UTC interval. Equal endpoints permit all hours."""
+
+    def __init__(self, probe: GpuProbe, *, user_reserve_gib=1, max_temp_c=75, max_power_watts=140,
+                 run_max_temp_c=None, run_max_power_watts=None, power_envelope_w=0,
+                 quiet_hours=(0, 0), compositors=(), clock=time.time):
+        self.probe, self.clock = probe, clock
+        self.last_probe_ok = False
+        self.reserve = number(user_reserve_gib)
+        self.temp, self.power = number(max_temp_c, positive=True), number(max_power_watts, positive=True)
+        self.run_temp = self.temp if run_max_temp_c is None else number(run_max_temp_c, positive=True)
+        self.envelope = number(power_envelope_w)
+        self.run_power = None if run_max_power_watts is None else number(run_max_power_watts, positive=True)
+        self.start, self.end = quiet_hours
+        for hour in quiet_hours:
+            check.integer(hour, where="hour", minimum=0, maximum=23)
+        self.compositors = set(compositors)
+
+    def idle(self, unit_peak_vram_gib, own_pids=()):
+        self.last_probe_ok = False
+        try:
+            sample = self.probe.sample()
+            if sample is None:
+                return None
+            free, temp_c, watts = number(sample.free_vram_gib), number(sample.temp_c), number(sample.power_watts)
+            self.last_probe_ok = True
+            hour = time.gmtime(self.clock()).tm_hour
+            quiet = self.start == self.end or (hour - self.start) % 24 < (self.end - self.start) % 24
+            temp = self.run_temp if own_pids else self.temp
+            power = (self.run_power or max(self.power, self.envelope)) if own_pids else self.power
+            if (quiet and free >= number(unit_peak_vram_gib) + self.reserve and temp_c <= temp and watts <= power
+                    and all(pid in own_pids or Path(name).name in self.compositors for pid, name in sample.processes)):
+                return sample
+        except Exception:
+            self.last_probe_ok = False
+        return None
+
+
+class RelayAuthError(PermissionError):
+    pass
+
+
+class RelayHttpError(ConnectionError):
+    def __init__(self, status):
+        super().__init__(f"relay returned HTTP {status}")
+        self.status = status
+
+
+class SourceAccessError(ValueError):
+    pass
+
+
+class RelayClient:
+    """Keep signed requests on the configured origin. Never follow redirects."""
+
+    def __init__(self, origin, worker_id, key=None, *, clock=time.time, allow_insecure_tunnel=False, ssl_context=None):
+        self.origin = urlsplit(origin)
+        check.require(self.origin.scheme in ("http", "https") and self.origin.hostname
+                      and self.origin.path in ("", "/") and not self.origin.username, "invalid relay")
+        check_transport(self.origin.hostname, self.origin.scheme == "https", allow_insecure_tunnel)
+        self.ssl_context = ssl_context
+        self.worker_id, self.key, self.clock = worker_id, key, clock
+
+    def headers(self, method, path, raw, byte_range="", nonce=None, stamp=None):
+        nonce = nonce or secrets.token_hex(16)
+        stamp = str(int(self.clock()) if stamp is None else stamp)
+        payload = envelope(method, path, self.worker_id, stamp, nonce, raw, byte_range)
+        return {"X-PQ-Worker-Id": self.worker_id, "X-PQ-Timestamp": stamp, "X-PQ-Nonce": nonce,
+                "X-PQ-Signature": sign_payload(payload, self.key)}
+
+    def request(self, method, path, raw=b"", *, byte_range="", limit=32 << 20):
+        connection = http.client.HTTPSConnection if self.origin.scheme == "https" else http.client.HTTPConnection
+        options = {"context": self.ssl_context} if self.ssl_context else {}
+        conn = connection(self.origin.hostname, self.origin.port, timeout=30, **options)
+        headers = {} if path == "/v1/enroll" else self.headers(method, path, raw, byte_range)
+        if byte_range:
+            headers["Range"] = byte_range
+        try:
+            try:
+                conn.request(method, path, raw, headers)
+            except (BrokenPipeError, ConnectionResetError) as exc:
+                # The relay can send 413 before the client finishes the upload.
+                try:
+                    response = conn.getresponse()
+                except (OSError, http.client.HTTPException):
+                    raise exc
+            else:
+                response = conn.getresponse()
+            if response.status in (401, 403):
+                raise RelayAuthError("relay refused worker")
+            if response.status not in ((206,) if byte_range else (200, 204)):
+                raise RelayHttpError(response.status)
+            if byte_range:
+                check.require(response.getheader("Content-Range", "").startswith("bytes " + byte_range[6:] + "/"),
+                              "unexpected range")
+            data = response.read(limit + 1)
+            check.require(len(data) <= limit, "response too large")
+            return data
+        finally:
+            conn.close()
+
+    def post(self, action, **data):
+        raw = self.request("POST", "/v1/" + action, codec.encoded(data))
+        return loads(raw) if raw else None
+
+    def fetch(self, url, start, end):
+        source = urlsplit(url)
+        check.require((source.scheme, source.netloc) == (self.origin.scheme, self.origin.netloc)
+                      and source.path.startswith("/v1/blob/") and not source.query, "foreign blob origin")
+        check.sha256(source.path[9:], where="blob")
+        return self.request("GET", source.path, byte_range=f"bytes={start}-{end}", limit=end - start + 1)
+
+
+def read_source(ref, *, allowed_local_roots=(), client=None):
+    local = ref.local_path and any(Path(ref.local_path).is_relative_to(root) for root in allowed_local_roots)
+    size = getattr(ref, "byte_length", None)
+    if local:
+        with os.fdopen(open_regular(ref.local_path), "rb") as stream:
+            data = stream.read(size + 1 if size else -1)
+    else:
+        if not ref.url or not client:
+            raise SourceAccessError("source outside allowed roots")
+        start, end = (0, size - 1) if size else (ref.byte_start, ref.byte_end)
+        data = client.fetch(ref.url, start, end)
+        size = end - start + 1
+    digest = ref.sidecar_sha256 if hasattr(ref, "sidecar_sha256") else ref.expected_sha256
+    check.require((size is None or len(data) == size) and bytes_sha256hex(data) == digest, "source mismatch")
+    return data
+
+
+class SidecarLruCache:
+    """A private directory for one daemon. Keep recency in directory metadata across restarts."""
+
+    def __init__(self, cache_dir, max_cache_gib):
+        self.root = Path(cache_dir).absolute()
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.limit = int(number(max_cache_gib) * 2**30)
+        self.verified = {}
+        self._evict(0)
+
+    def entries(self):
+        files = []
+        for p in self.root.iterdir():
+            if re.fullmatch("[a-f0-9]{64}", p.name):
+                with os.fdopen(open_regular(p), "rb") as stream:
+                    stat = os.fstat(stream.fileno())
+                    identity = file_stat_signature(stat)
+                    if self.verified.get(p) != identity:
+                        if not stat.st_size or file_digest_sha256hex(stream) != p.name:
+                            p.unlink()
+                            self.verified.pop(p, None)
+                            continue
+                        self.verified[p] = identity
+                files.append(p)
+        return sorted(files, key=lambda p: p.lstat().st_mtime_ns)
+
+    def _evict(self, incoming):
+        files = self.entries()
+        used = sum(p.lstat().st_size for p in files)
+        for p in files:
+            if used + incoming <= self.limit:
+                break
+            used -= p.lstat().st_size
+            p.unlink()
+            self.verified.pop(p, None)
+
+    def get(self, ref, **transport):
+        path = self.root / ref.sidecar_sha256
+        try:
+            with os.fdopen(open_regular(path), "rb") as stream:
+                data = stream.read(ref.byte_length + 1)
+            if len(data) == ref.byte_length and bytes_sha256hex(data) == path.name:
+                os.utime(path, follow_symlinks=False)
+                self.verified[path] = file_stat_signature(path.stat())
+                return data, True
+            path.unlink()
+        except FileNotFoundError:
+            pass
+        data = read_source(ref, **transport)
+        if len(data) <= self.limit:
+            self._evict(len(data))
+            tmp = self.root / (".tmp-" + secrets.token_hex(16))
+            try:
+                with tmp.open("x+b") as stream:
+                    stream.write(data)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                    stream.seek(0)
+                    check.require(file_digest_sha256hex(stream) == path.name, "cache mismatch")
+                os.replace(tmp, path)
+                self.verified[path] = file_stat_signature(path.stat())
+            finally:
+                tmp.unlink(missing_ok=True)
+        return data, False
+
+
+class ParityMismatch(ValueError):
+    code = os.EX_DATAERR
+
+
+def dispatch(unit, encoder_fn=reference_encode):
+    check.require(unit.operation in ALLOWED_OPERATIONS, "unknown operation")
+    unit = resolve(unit)
+    if unit.operation == "parity_verify":
+        report = parity_report(unit)
+        if not report["passed"]:
+            raise ParityMismatch("parity failed")
+        return codec.encoded(report)
+    leaf = encoder_fn(unit)
+    return cost_report(unit, leaf) if unit.operation == "routed_expert_cost_eval" else leaf
+
+
+def _stop_pgid(pgid, proc):
+    with suppress(ProcessLookupError):
+        os.killpg(pgid, signal.SIGTERM)
+    with suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=2)
+    with suppress(ProcessLookupError):
+        os.killpg(pgid, signal.SIGKILL)
+    proc.wait()
+    # The Linux daemon adopts helpers if the encoder exits first.
+    with suppress(ChildProcessError):
+        while os.waitpid(-pgid, 0)[0]:
+            pass
+
+
+def _owner(parent):
+    if sys.platform == "linux":
+        if ctypes.CDLL(None).prctl(1, signal.SIGKILL, 0, 0, 0) or os.getppid() != parent:
+            raise SystemExit(75)
+
+
+def _encoder(path):
+    module, name = path.split(":")
+    return getattr(importlib.import_module(module), name)
+
+
+class EncoderFailure(ValueError):
+    def __init__(self, reason, code=1):
+        super().__init__(reason)
+        self.code = code
+
+
+def _sources(unit):
+    return (r for r in (*unit.tensor_slices, unit.sidecar, unit.hessian_ref, unit.candidate_leaf) if r)
+
+
+def _digest(ref):
+    return getattr(ref, "expected_sha256", None) or ref.sidecar_sha256
+
+
+def run_child(unit, guard, *, heartbeat=lambda: None, clock=time.monotonic, sleep_fn=time.sleep,
+              poll_s=.25, popen=subprocess.Popen, walltime_s=600, stop_event=None, encoder_fn=reference_encode,
+              sources=None, on_pid=lambda pid: None):
+    """Only the operator selects the encoder. Stage authenticated inputs in the private child directory."""
+    check.require(unit.operation in ALLOWED_OPERATIONS, "unknown operation")
+    sample = guard.idle(unit.vram_estimate_gib)
+    if not sample or stop_event and stop_event.is_set():
+        return None
+    with tempfile.TemporaryDirectory() as tmp:
+        spec = Path(tmp) / "unit.json"
+        spec.write_bytes(codec.encoded(asdict(unit)))
+        for digest, data in (sources or {}).items():
+            (spec.parent / digest).write_bytes(data)
+            heartbeat()
+        start = previous = clock()
+        energy = 0.
+        proc = popen([sys.executable, "-B", "-m", "prismaquant.pq_worker_daemon", "--run-child-spec", str(spec),
+                      "--parent-pid", str(os.getpid()), "--encoder", encoder_fn.__module__ + ":" + encoder_fn.__name__],
+                     start_new_session=True, stdin=subprocess.DEVNULL)
+        try:
+            on_pid(proc.pid)
+            while proc.poll() is None:
+                if stop_event and stop_event.is_set():
+                    return None
+                current = guard.idle(0, (proc.pid,))
+                if not current:
+                    return None
+                now = clock()
+                if now - start >= walltime_s:
+                    raise EncoderFailure("walltime_exceeded", 124)
+                energy += (now - previous) * sample.power_watts
+                previous, sample = now, current
+                heartbeat()
+                sleep_fn(poll_s)
+            if proc.returncode == 75 or stop_event and stop_event.is_set():
+                return None
+            if unit.operation == "parity_verify" and proc.returncode == ParityMismatch.code:
+                # A child exit code alone cannot establish a comparison failure.
+                dispatch(resolve(unit, lambda ref: sources[_digest(ref)]))
+            if proc.returncode:
+                raise EncoderFailure("encoder failed", proc.returncode)
+            now = clock()
+            if now - start >= walltime_s:
+                raise EncoderFailure("walltime_exceeded", 124)
+            return spec.with_suffix(".leaf").read_bytes(), energy + (now - previous) * sample.power_watts, now - start
+        finally:
+            _stop_pgid(proc.pid, proc)
+
+
+class Regrade(Exception):
+    pass
+
+
+class WorkerDaemon:
+    def __init__(self, client, profile, guard, cache, *, allowed_local_roots=(), clock=time.monotonic,
+                 sleep_fn=time.sleep, child=run_child, encoder_fn=reference_encode, stop_event=None, beat_interval_s=15):
+        self.client, self.guard, self.cache = client, guard, cache
+        self.profile = replace(profile, encoder_backend="reference_cpu" if encoder_fn is reference_encode
+                               else "gpu_production")
+        guard.envelope = max(guard.envelope, profile.power_envelope_w)
+        self.pending = None
+        self.transport = dict(client=client, allowed_local_roots=allowed_local_roots)
+        self.clock, self.sleep, self.child = clock, sleep_fn, child
+        self.stop, self.encoder = stop_event or Event(), encoder_fn
+        self._busy_beat = self.beat_interval = number(beat_interval_s, positive=True)
+        self._last_beat = float("-inf")
+        self._busy = False
+
+    def _run(self, unit, **options):
+        return self.child(unit, self.guard, sleep_fn=self.sleep, clock=self.clock, stop_event=self.stop,
+                          encoder_fn=self.encoder, **options)
+
+    def qualify(self, challenge):
+        if self.client.clock() >= challenge.expires_at:
+            challenge = CanaryChallenge.parse(self.client.post("canary/refresh")["challenge"])
+            self.pending = challenge
+        cases = {}
+        for unit in challenge.cases:
+            result = self._run(unit)
+            if result is None:
+                return False
+            cases[unit.unit_id] = canary_case(unit, result[0])
+        verdict = CanaryResult(challenge.challenge_id, self.profile.worker_id, cases).signed(self.client.key)
+        grade = self.client.post("canary", **asdict(verdict))
+        if "challenge" in grade:
+            self.pending = CanaryChallenge.parse(grade["challenge"])
+            return False
+        if grade["tier"] == CapabilityTier.QUARANTINED:
+            raise RelayAuthError("canary refused")
+        return True
+
+    def _heartbeat(self, sample=None, *, user_active=False, **fields):
+        if not user_active:
+            self.profile = detect_runtime_identity(self.guard.probe, self.profile, sample)
+            fields["profile"] = asdict(self.profile)
+        state = self.client.post("heartbeat", user_active=user_active, **fields)
+        if "lease_s" in state:
+            self._busy_beat = min(self.beat_interval, max(.1, state["lease_s"] / 3))
+        self._last_beat, self._busy = self.clock(), user_active
+        if "challenge" in state:
+            self.pending = CanaryChallenge.parse(state["challenge"])
+            raise Regrade
+
+    def step(self):
+        sample = self.guard.idle(0)
+        if self.stop.is_set():
+            return
+        if not sample:
+            if self.guard.last_probe_ok and not self.pending and (
+                    not self._busy or self.clock() - self._last_beat >= self._busy_beat):
+                with suppress(Regrade):
+                    self._heartbeat(free_vram_gib=0.0, user_active=True)
+            return
+        if self.pending:
+            if self.qualify(self.pending):
+                self.pending = None
+            return
+        self.profile = replace(self.profile, cached_sidecar_digests=tuple(p.name for p in self.cache.entries())[:512])
+        try:
+            self._heartbeat(sample, free_vram_gib=sample.free_vram_gib - self.guard.reserve, user_active=False)
+            data = self.client.post("lease", max_units=self.profile.max_batch_units)
+            if data:
+                return self.execute(LeaseGrant.parse(data))
+        except Regrade:
+            return
+
+    def execute(self, grant):
+        check.require(grant.worker_id == self.profile.worker_id, "foreign grant")
+        beat = min(self.beat_interval, max(.1, (grant.expires_at - self.client.clock()) / 3))
+        def heartbeat():
+            if self.clock() - self._last_beat >= beat:
+                self._heartbeat(lease_ids=[grant.lease_id])
+
+        for unit in grant.units:
+            pids = []
+            start, hit, sources = self.clock(), False, {}
+            try:
+                heartbeat()
+                for ref in _sources(unit):
+                    if ref == unit.sidecar:
+                        data, hit = self.cache.get(ref, **self.transport)
+                    else:
+                        data = read_source(ref, **self.transport)
+                    sources[_digest(ref)] = data
+                    heartbeat()
+                inputs = resolve(unit, lambda ref: sources[_digest(ref)])
+                fetch = self.clock() - start
+                result = self._run(unit, heartbeat=heartbeat, sources=sources, walltime_s=grant.unit_walltime_s,
+                                   on_pid=pids.append)
+                if result is None or self.stop.is_set():
+                    released = False
+                    with suppress(Exception):
+                        released = not any(pid in pids for pid, _ in self.guard.probe.sample().processes)
+                    notice = LeaseYield(grant.lease_id, grant.worker_id, "wake or exit 75", released)
+                    return self.client.post("yield", **asdict(notice))
+                raw, energy, elapsed = result
+                heartbeat()
+                header, distortion = evaluate(inputs, output_leaf(inputs, raw))
+                encoded = base64.b64encode(raw).decode()
+                receipt = CompletionReceipt(grant.lease_id, grant.worker_id, unit.unit_id, bytes_sha256hex(raw),
+                                            len(raw), distortion, header["bpp"], header, fetch, elapsed,
+                                            0, energy, energy / elapsed if elapsed else 0,
+                                            "cache" if hit else self.profile.locality, hit, self.client.clock()).signed(self.client.key)
+                heartbeat()
+                verdict = self.client.post("complete", receipt=asdict(receipt), output_b64=encoded)
+                if verdict["quarantine_worker"]:
+                    raise RelayAuthError("verification refused")
+            except (Regrade, RelayAuthError):
+                raise
+            except (ValueError, TypeError, KeyError, ArithmeticError, RuntimeError, subprocess.SubprocessError,
+                    FileNotFoundError, PermissionError, RelayHttpError) as exc:
+                if isinstance(exc, RelayHttpError) and not 400 <= exc.status < 500:
+                    raise
+                local = isinstance(exc, (FileNotFoundError, PermissionError, subprocess.SubprocessError))
+                reason = type(exc).__name__ if local else re.sub(r"[\s\x00-\x1f]+", " ", str(exc))[:256].strip()
+                code = exc.returncode if isinstance(exc, subprocess.CalledProcessError) else getattr(exc, "code", 1)
+                failure = LeaseFailure(grant.lease_id, grant.worker_id, unit.unit_id, reason or "encoder failed",
+                                       code if type(code) is int and -255 <= code <= 255 else 1,
+                                       not isinstance(exc, ParityMismatch))
+                return self.client.post("fail", **asdict(failure))
+            if not verdict["accepted"] and verdict["reason"] != "superseded":
+                return verdict
+        return verdict
+
+
+def _serve(config, stop):
+    profile = WorkerProfile.parse(config["profile"])
+    client = RelayClient(config["relay"], profile.worker_id, allow_insecure_tunnel=config.get("allow_insecure_tunnel", False))
+    probe = {"nvml": NvmlProbe, "nvidia-smi": NvidiaSmiProbe,
+             "rocm-smi": lambda: RocmSmiProbe(graphics_probe=_graphics)}[config["probe"]]()
+    guard = IdleGuard(probe, **config.get("idle", {}))
+    cache = SidecarLruCache(config.get("cache_dir", "/cache"), config["max_cache_gib"])
+    encoder = _encoder(config["encoder"]) if "encoder" in config else reference_encode
+    worker = WorkerDaemon(client, profile, guard, cache, allowed_local_roots=config.get("allowed_local_roots", ()),
+                          encoder_fn=encoder, stop_event=stop, sleep_fn=stop.wait)
+    session = cache.root / ".session"
+    data = {}
+    if session.exists():
+        with os.fdopen(open_regular(session), "rb") as stream:
+            data = loads(stream.read())
+        client.key = bytes.fromhex(data["session_key"])
+        if "challenge" in data:
+            worker.pending = CanaryChallenge.parse(data["challenge"])
+    delay = 1
+    while not stop.is_set():
+        try:
+            if not client.key:
+                sample = guard.idle(.01)
+                if not sample:
+                    stop.wait(5)
+                    continue
+                worker.profile = detect_runtime_identity(probe, worker.profile, sample)
+                enrolled = client.post("enroll", profile=asdict(worker.profile), invite_token=config["invite_token"])
+                client.key = bytes.fromhex(enrolled["session_key"])
+                worker.pending = CanaryChallenge.parse(enrolled["challenge"])
+            else:
+                worker.step()
+            updated = dict(session_key=client.key.hex())
+            if worker.pending:
+                updated["challenge"] = asdict(worker.pending)
+            if updated != data:
+                with tempfile.NamedTemporaryFile(dir=cache.root, delete=False) as tmp:
+                    tmp.write(codec.encoded(updated))
+                    tmp.flush()
+                    os.fsync(tmp.fileno())
+                os.replace(tmp.name, session)
+                data = updated
+            delay = 1
+            stop.wait(min(5, worker._busy_beat) if worker._busy else 5)
+        except RelayAuthError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        except (OSError, http.client.HTTPException, EncoderFailure, SourceAccessError, subprocess.SubprocessError):
+            stop.wait(delay)
+            delay = min(delay * 2, 60)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--run-child-spec", type=Path)
+    parser.add_argument("--parent-pid", type=int)
+    parser.add_argument("--encoder")
+    parser.add_argument("--config", type=Path)
+    args = parser.parse_args()
+    if args.run_child_spec:
+        _owner(args.parent_pid)
+        path = args.run_child_spec
+        unit = WorkUnitSpec.parse(loads(path.read_bytes()))
+        inputs = resolve(unit, lambda ref: (path.parent / _digest(ref)).read_bytes())
+        try:
+            raw = dispatch(inputs, _encoder(args.encoder))
+        except ParityMismatch:
+            return ParityMismatch.code
+        path.with_suffix(".leaf").write_bytes(raw)
+        return
+    if not args.config:
+        parser.error("supply --config")
+    if os.getenv("PQ_REQUIRE_HOST_PID") and os.readlink("/proc/self/ns/pid") != "pid:[4026531836]":
+        parser.error("start this container with --pid=host")
+    if sys.platform == "linux":
+        check.require(ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0, "cannot adopt child helpers")
+    stop = Event()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda *_: stop.set())
+    return _serve(loads(args.config.read_bytes()), stop)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

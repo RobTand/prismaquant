@@ -1,0 +1,15 @@
+# Use --pid=host so the probe can see other GPU users. Install rocm-smi and fuser for AMD.
+# Mount /cache and /tmp writable by 65532. Mount the config read-only.
+FROM python:3.12.12-slim-bookworm
+ENV PQ_REQUIRE_HOST_PID=1 PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/tmp
+WORKDIR /opt/pq
+RUN pip install --no-cache-dir nvidia-ml-py==13.580.82
+COPY prismaquant/__init__.py prismaquant/contract_checks.py prismaquant/digests.py \
+     prismaquant/file_identity.py prismaquant/io_buffers.py prismaquant/io_rs.py \
+     prismaquant/rust_engines.py prismaquant/staged_manifest.py prismaquant/staged_tier_policy.py \
+     prismaquant/dag_federated_protocol.py prismaquant/dag_federated_verify.py \
+     prismaquant/pq_worker_daemon.py ./prismaquant/
+USER 65532:65532
+VOLUME ["/cache", "/tmp"]
+ENTRYPOINT ["python", "-m", "prismaquant.pq_worker_daemon"]
+CMD ["--config", "/run/secrets/pq-worker.json"]
