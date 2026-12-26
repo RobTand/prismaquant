@@ -38,7 +38,7 @@ from .urtq_spec import check_urtq_tensors
 SCHEMA = "prismaquant.dsv41_campaign.v1"
 TARGETS = ("dsv41_capture", "dsv41_depth_gate", "dsv41_encode", "dsv41_b2_pilot", "dsv41_b2")
 STAGES = frozenset((*TARGETS, "dsv41_parity", "dsv41_b2_decision"))
-SECTIONS = dict(pins="dsv41_capture", runtime="dsv41_capture", encode="dsv41_capture", b2="dsv41_b2_pilot", execution="dsv41_capture")
+SECTIONS = dict(pins="dsv41_capture", runtime="dsv41_capture", encode="dsv41_capture", b2="dsv41_b2_pilot", execution="dsv41_capture", pool="dsv41_b2_pilot")
 check = Contract(ValueError, "DSV4.1: ")
 need = check.require
 
@@ -53,7 +53,7 @@ CONTRACT = "fp32_render_and_delta"
 PLANES = ("ext.trellis", "urtq1", "su", "sv")
 #: How a kind of host encodes. The batch and the tile limit are those of the qualified runs of that kind.
 KINDS = {"spark": dict(cores=10, batch=8, max_tiles=2048, unified=True, bank_cache=False),
-         "celestia": dict(cores=6, batch=8, max_tiles=1024, unified=False, bank_cache=True),
+         "celestia": dict(cores=6, batch=4, max_tiles=1024, unified=False, bank_cache=True),
          "trixie": dict(cores=4, batch=4, max_tiles=1024, unified=False, bank_cache=True, lab=True)}
 #: Measured seconds of one unit on a Spark: 16 experts at 23.6 s, a dense unit and the head, each with 30 s to start.
 ESTIMATE_S = dict(experts=410, dense=175, head=230, parity=200, b2=500)
@@ -257,8 +257,12 @@ def check_final_memory(sample, budget, final_peak):
          f"final cgroup peak {peak} B exceeds the attempt limits")
 
 
-def encode_shape(unit):
-    return "head" if unit["kind"] == "head" else "encode"
+def encode_shape(unit, memory_bounds=None):
+    if unit["kind"] == "head":
+        return "head"
+    if unit["kind"] == "dense" and memory_bounds and "dense" in memory_bounds:
+        return "dense"
+    return "encode"
 
 
 def b2_shape(part):
@@ -303,6 +307,8 @@ def encode_hosts(docs, fleet, unit):
 
 
 def check_depth_layers(layers, depths):
+    need(isinstance(depths, (list, tuple)) and depths and all(type(l) is int and 0 <= l < layers for l in depths)
+         and len(set(depths)) == len(depths), "depth_layers must name distinct body layers")
     need(layers <= max(DEPTH_LAYERS) or set(DEPTH_LAYERS) <= set(depths), f"depth_layers must include {DEPTH_LAYERS}")
 
 
@@ -314,8 +320,6 @@ def make_plan(capture_plan, encode):
         units.append(dict(id=f"L{l:02d}-dense", kind="dense", layer=l, experts=None))
         units += [dict(id=f"L{l:02d}-e{lo:03d}-{min(lo + size, experts):03d}", kind="experts", layer=l, experts=[lo, min(lo + size, experts)]) for lo in range(0, experts, size)]
     depths = encode.get("depth_layers", DEPTH_LAYERS)
-    need(isinstance(depths, (list, tuple)) and depths and all(type(l) is int and 0 <= l < layers for l in depths)
-         and len(set(depths)) == len(depths), "depth_layers must name distinct body layers")
     check_depth_layers(layers, depths)
     return dict(schema="dsv41.dag.v4", units=units, menus=encode["menus"], native_fallback=[], layers=layers, experts=experts, groups=check.integer(encode["o_groups"], where="o_groups", minimum=1), depth_layers=list(depths))
 
@@ -653,14 +657,27 @@ def seal_pool(spec, output):
     write_dsv41_json(pool / "POOL_MANIFEST.json", dict(schema="dsv41.pool_manifest.v1", bound=bound, native_fallback=[], units=dict(ordered_thread_map(seal, records.items(), max_workers=8))))
 
 
+def _pool_file(path):
+    """Check the original components before any normalization can hide a link."""
+    p = Path(path).absolute()
+    canonical = Path(os.path.abspath(p))
+    need(all(not d.is_symlink() and d.is_dir() for d in reversed(p.parents))
+         and not p.is_symlink() and p.is_file() and p.resolve() == canonical, f"missing or linked pool input {p}")
+    return canonical
+
+
 class Pool:
     """A sealed pool, from the pinned SHA-256 of ``POOL_MANIFEST.json``: unit records, then markers, then tensor files. It refuses all that
     the reader of PrismaQuant refuses, but before a GPU job starts."""
 
     def __init__(self, root, sha256, plan, guard, digests):
-        self.root, self.plan, self.guard, self.digests = Path(root), plan, guard, digests
-        m, self.sha256 = load_dsv41_json(self.root / "POOL_MANIFEST.json", sha256)
-        need(m["schema"] == "dsv41.pool_manifest.v1" and m["bound"]["pool"] == str(root) and m["native_fallback"] == [], f"{root}: the pool is of another place, or has a native fallback without a B2")
+        need(is_digest(sha256), "the pool manifest needs a SHA-256")
+        manifest = _pool_file(Path(root) / "POOL_MANIFEST.json")
+        self.root, self.plan, self.guard, self.digests = manifest.parent, plan, guard, digests
+        m, self.sha256 = load_dsv41_json(manifest, sha256)
+        need(isinstance(m, dict) and m.get("schema") == "dsv41.pool_manifest.v1" and isinstance(m.get("bound"), dict)
+             and m["bound"].get("pool") == str(self.root) and m.get("native_fallback") == [] and isinstance(m.get("units"), dict),
+             f"{root}: the pool is of another place, or has a native fallback without a B2")
         self.bound, self.records, self.units = m["bound"], m["units"], {u["id"]: u for u in plan["units"]}
         have = {p.name for p in self.root.iterdir()} - {"POOL_MANIFEST.json"}
         need(set(self.records) == set(self.units) == have, f"{root}: missing or foreign units {sorted(have ^ set(self.units))[:4]}")
@@ -750,6 +767,70 @@ def b2_shards(tuning, layers, rows):
     return {f"{a:03d}_{b:03d}": dict(rows=[a, b], cuts=cuts) for a, b in shards}
 
 
+def _fit_name(name):
+    return ((name == "b2_fit" or name.startswith("b2_fit_")) and "heldout" not in name.lower()
+            and name.isprintable() and not any(c in name for c in "/\\:"))
+
+
+def check_b2_draw(b2, draws=None):
+    """Select one fit draw by name and role without inspecting its siblings."""
+    name = check.string(check.mapping(b2, where="B2").get("draw"), where="B2 draw")
+    path = Path(name)
+    need(path.name == name and path.suffix == ".safetensors" and _fit_name(path.stem), f"B2 draw needs a plain b2_fit .safetensors filename: {name}")
+    need(b2.get("draw_role") == "b2_fit", "B2 method requires the b2_fit draw")
+    if draws is not None:
+        pin = check.mapping(draws, where="B2 draws").get(name)
+        need(isinstance(pin, dict) and pin.get("role", "b2_fit") == "b2_fit", f"B2 draw {name} needs a fit pin")
+    return name
+
+
+def check_b2_engram(engram, pinned_engram=None):
+    """Return the exact pinned files for this fit prefix. An empty list means there are no pins."""
+    need(isinstance(engram, (str, Path)) and engram, "B2 Engram needs a prefix")
+    prefix = Path(engram)
+    need(_fit_name(prefix.name) and str(engram).isprintable() and ":" not in str(engram) and "\\" not in str(engram), f"invalid B2 Engram prefix {prefix}")
+    if pinned_engram is None or not check.mapping(pinned_engram, where="B2 Engram pins"):
+        return []
+    files = [f for f in sorted(pinned_engram) if f.startswith(f"{prefix.name}_L")]
+    need(files and all(_fit_name(f) and f.endswith(".safetensors") for f in files), f"missing or invalid B2 Engram files for {prefix}")
+    return [prefix.parent / f for f in files]
+
+
+RUNTIME_MOUNTS = ("model", "numerics", "src", "harness", "sizing", "source_tensors", "io_rs_root")
+
+
+def check_b2_mounts(runtime, mounts):
+    """Reject a mount that equals, contains, or lies inside the draw or Engram directory through either spelling."""
+    protected = [Path(runtime["draws"])] if "draws" in runtime else []
+    if "engram" in runtime:
+        protected.append(Path(runtime["engram"]).parent)
+    paths = lambda p: (Path(os.path.abspath(p)), Path(p).resolve())
+    dirs = {d for p in protected for d in paths(p)}
+    ancestors = {a for d in dirs for a in (d, *d.parents)}
+    for mount in mounts:
+        need(":" not in str(mount), f"unsafe B2 mount {mount}")
+        mpaths = paths(mount)
+        need(ancestors.isdisjoint(mpaths) and dirs.isdisjoint(a for m in mpaths for a in (m, *m.parents)), f"unsafe B2 mount {mount}")
+
+
+def check_b2_inputs(spec):
+    pins, runtime = spec.get("pins", {}), spec.get("runtime", {})
+    draws = check.mapping(pins["draws"], where="B2 draws") if "draws" in pins else None
+    name = check_b2_draw(spec.get("b2"), draws)
+    files = check_b2_engram(runtime["engram"], pins.get("engram")) if "engram" in runtime else []
+    mounts = [runtime[k] for k in (*RUNTIME_MOUNTS, "staged_model") if k in runtime]
+    if "capture" in spec:
+        mounts.append(spec["capture"]["root"])
+    check_b2_mounts(runtime, mounts)
+    return name, files
+
+
+def b2_draw_disjoint_provenance(capture_manifest_sha256, generation_id):
+    return dict(source="pinned_capture_markers", capture_manifest_sha256=capture_manifest_sha256,
+                generation_id=generation_id, encode_verified_distinct_draws=3,
+                note="B2 is isolated from sealed draws; draw disjointness is proven by the pinned capture markers verified during encode")
+
+
 def mask_facts(path):
     """The SHA-256 of the raw completion mask of a draw, its shape, and its scored targets for each row, after the shift to the next token."""
     with open(path, "rb") as f:
@@ -770,10 +851,12 @@ def sweep_method(pins, b2):
 
 def b2_facts(spec, plan, pool, capture_identity_sha256, roster):
     """The evidence of this run, from the bytes that are here now."""
+    name, _ = check_b2_inputs(spec)
     b2, pins, runtime = spec["b2"], spec["pins"], spec["runtime"]
-    draw = Path(runtime["draws"]) / b2["draw"]
+    pinned = pins["draws"][name]
+    draw = Path(runtime["draws"]) / name
+    need(not draw.is_symlink(), f"B2 draw {draw} is a symlink")
     mask, shape, active = mask_facts(draw)
-    pinned = pins["draws"][b2["draw"]]
     need((file_sha(draw), mask, shape) == (pinned["sha256"], pinned["mask_sha256"], [pinned["rows"], pins["method"]["seq_len"]]), "the draw or its mask is not the pinned one")
     for a, b in active_spans(b2["active"], len(active)):
         span = f"{a}:{b}"
@@ -786,9 +869,64 @@ def b2_facts(spec, plan, pool, capture_identity_sha256, roster):
                 bound=pool.bound, guard=pool.guard, b2=dict(method, contract=CONTRACT, writer_sha256=writer_sha256(), draw_sha256=pinned["sha256"], mask_sha256=mask))
 
 
-def open_pool(spec):
-    plan, _ = load_dsv41_json(spec["plan"]["path"], spec["plan"]["sha256"])
-    return plan, Pool(Path(spec["pool"]["path"]).parent, spec["pool"]["sha256"], plan, spec["pins"]["guard"], checkpoint(spec["pins"]["source"]))
+def _file_pin(ref, name, base=Path()):
+    check.mapping(ref, where=name)
+    need(ref.keys() == {"path", "sha256"} and is_digest(ref["sha256"]), f"{name} must be a file pin with a SHA-256")
+    return dict(ref, path=str(base / check.string(ref["path"], where=f"{name} path")))
+
+
+def _check_pool_plan(plan, capture_plan):
+    need(isinstance(plan, dict) and plan.get("schema") == "dsv41.dag.v4" and plan.get("native_fallback") == []
+         and plan.keys() <= {"schema", "units", "menus", "native_fallback", "layers", "experts", "groups", "depth_layers"}
+         and isinstance(plan.get("units"), list) and plan["units"] and isinstance(plan.get("menus"), dict)
+         and plan["menus"].keys() == {"head", "attn", "shared", "routed"}, "invalid B2 pool plan")
+    layers, experts, _ = (check.integer(plan.get(k), where=k, minimum=1) for k in ("layers", "experts", "groups"))
+    need(layers == capture_plan["layers"], "pool plan differs from capture layers")
+    for key in ("head", "attn", "shared", "routed"):
+        rates = plan["menus"].get(key)
+        need(isinstance(rates, list) and rates and len({format_urtq_name(r) for r in rates}) == len(rates), f"invalid pool menu for {key}")
+    seen, dense, spans = set(), set(), {}
+    for u in plan["units"]:
+        need(isinstance(u, dict) and u.keys() == {"id", "kind", "layer", "experts"} and type(u["layer"]) is int
+             and isinstance(u["id"], str) and u["id"] not in seen, "invalid or repeated pool unit")
+        name, kind, layer, span = (u[k] for k in ("id", "kind", "layer", "experts"))
+        seen.add(name)
+        if kind == "head":
+            need(name == "head" and layer == -1 and span is None, "invalid pool head")
+        elif kind == "dense":
+            need(0 <= layer < layers and name == f"L{layer:02d}-dense" and span is None, "invalid dense pool unit")
+            dense.add(layer)
+        else:
+            need(kind == "experts" and 0 <= layer < layers and isinstance(span, list) and len(span) == 2
+                 and all(type(i) is int for i in span) and 0 <= span[0] < span[1] <= experts
+                 and name == f"L{layer:02d}-e{span[0]:03d}-{span[1]:03d}", "invalid expert pool unit")
+            spans.setdefault(layer, []).append(span)
+    need("head" in seen and len(dense) == layers and spans.keys() == dense, "incomplete pool plan")
+    for cuts in spans.values():
+        tiles(sorted(cuts, reverse=True), experts, "pool expert spans")
+    if "depth_layers" in plan:
+        check_depth_layers(layers, plan["depth_layers"])
+        pilots(plan)
+
+
+def open_pool(spec, gen=None):
+    """Check the seal against the pinned capture and plan. The seal names the encoder that made the pool."""
+    plan_ref, pool_ref = (_file_pin(spec.get(k), k) for k in ("plan", "pool"))
+    manifest = Path(pool_ref["path"])
+    need(manifest.name == "POOL_MANIFEST.json", "pool must pin POOL_MANIFEST.json")
+    plan, sha = load_dsv41_json(_pool_file(plan_ref["path"]), plan_ref["sha256"])
+    pins, capture = spec["pins"], spec["capture"]
+    capture_plan = gen["plan"] if gen is not None else pins["capture"]
+    _check_pool_plan(plan, capture_plan)
+    if "encode" in spec:
+        need(plan == make_plan(capture_plan, spec["encode"]), "pool plan differs from encode")
+    pool = Pool(manifest.parent, pool_ref["sha256"], plan, pins["guard"], checkpoint(pins["source"]))
+    bound = pool.bound
+    need(bound.keys() == EVIDENCE["bound"] and all(is_digest(v) for k, v in bound.items() if k.endswith("_sha256"))
+         and bound["capture_manifest_sha256"] == capture["sha256"] and bound["plan_sha256"] == sha
+         and bound["generation_id"] == spec["generation_id"] and (gen is None or gen["generation_id"] == spec["generation_id"]),
+         "pool binding differs from capture, generation or plan")
+    return plan, pool
 
 
 def checkpoint(source):
@@ -797,12 +935,13 @@ def checkpoint(source):
 
 def b2_decision(spec, output):
     """Prove the whole decision before the first forward job. Then list what each layer must score."""
+    check_b2_inputs(spec)
     from .io_engine import ordered_thread_map
 
     decision = read_dsv41_decision(spec["decision"]["path"], spec["decision"]["sha256"])
-    plan, pool = open_pool(spec)
-    need(not plan["native_fallback"], "B2 refuses a native fallback")
     g, _ = open_capture(spec["capture"]["root"], spec["capture"]["sha256"], spec["pins"])
+    plan, pool = open_pool(spec, g)
+    check_b2_mounts(spec["runtime"], (pool.root, spec["plan"]["path"], spec["decision"]["path"]))
     layers = list(ordered_thread_map(pool.layer, range(-1, plan["layers"]), max_workers=8))
     roster = dsv41_roster_sha256([rows for rows, *_ in layers], spec["pins"]["source"])
     need(roster == spec["b2"]["roster_sha256"], f"the pool has the roster {roster}, not the pinned {spec['b2']['roster_sha256']}")
@@ -865,6 +1004,10 @@ def check_part(spec, here):
     need(have == set(doc["files"]) == want | {doc["sweep"]} and all(file_sha(here / k) == v for k, v in doc["files"].items()), f"{name}: a file is missing, foreign or changed")
     sweep, _ = part_memory(doc, here)
     pins, method, d = spec["pins"], spec["evidence_doc"]["b2"], sweep["identity"]["draw"]
+    provenance = b2_draw_disjoint_provenance(spec["capture"]["sha256"], spec["generation_id"])
+    need("disjoint" in d and d["disjoint"] is None and codec.encoded(d.get("disjoint_provenance"))
+         == codec.encoded(doc.get("draw_disjoint_provenance")) == codec.encoded(provenance),
+         f"{name}: invalid draw disjointness provenance")
     check_method(method)
     actual = sweep_method(pins, spec["b2"])
     need(codec.encoded(actual) == codec.encoded({k: method[k] for k in actual}), f"{name}: method differs from decision")
@@ -926,8 +1069,11 @@ def joined_receipts(spec):
         receipt = dict(got, schema="prismaquant.pqx_b2_pool.v2", evidence=spec["evidence_doc"], rows=rows, active_targets=active)
         receipts[f"b2_{shard}"] = bytes_sha256hex(encode_dsv41_json(receipt))
         yield f"receipt/{shard}", f"receipts/b2_{shard}.json", receipt
-    yield "manifest", "B2_MANIFEST.json", dict(schema="dsv41.b2_manifest.v2", decision_sha256=spec["decision"]["sha256"],
-                                                active_targets=total, receipts=receipts)
+    manifest = dict(schema="dsv41.b2_manifest.v2", decision_sha256=spec["decision"]["sha256"], active_targets=total, receipts=receipts)
+    if "bound" in spec["evidence_doc"]:
+        bound = spec["evidence_doc"]["bound"]
+        manifest["draw_disjoint_provenance"] = b2_draw_disjoint_provenance(bound["capture_manifest_sha256"], bound["generation_id"])
+    yield "manifest", "B2_MANIFEST.json", manifest
 
 
 def b2_receipts(spec, output):
@@ -1035,19 +1181,55 @@ def accept_dsv41(stage, spec, output):
 # ---- the recipe and the graph --------------------------------------------------------------------------------------------
 
 
+def _check_target(docs, until):
+    if "pool" in docs:
+        need(until in ("dsv41_b2_pilot", "dsv41_b2") and "b2" in docs, "pool requires a B2 target and b2 settings")
+    else:
+        need("encode" in docs, "missing encode section")
+
+
+def _check_dsv41_encode(encode):
+    required = {"menus", "experts", "experts_per_unit", "o_groups"}
+    need(required <= check.mapping(encode, where="encode").keys() <= required | {"depth_layers", "paired_l2"}, "missing or unknown encode setting")
+
+
+def _pool_input(docs, base=Path(), gen=None):
+    section = check.mapping(docs["pool"], where="pool")
+    need({"plan", "pool"} <= section.keys() <= {"schema", "plan", "pool"}
+         and section.get("schema", "dsv41.pool_input.v1") == "dsv41.pool_input.v1", "invalid pool input schema or fields")
+    refs = {k: _file_pin(section[k], k, base) for k in ("plan", "pool")}
+    for ref in refs.values():
+        ref["path"] = str(_pool_file(ref["path"]))
+    check_b2_mounts(docs["runtime"], (Path(refs["pool"]["path"]).parent, refs["plan"]["path"]))
+    if "encode" in docs:
+        _check_dsv41_encode(docs["encode"])
+    plan, _ = open_pool(dict(docs, **refs, generation_id=docs["capture"]["generation_id"]), gen)
+    docs["pool"] = refs
+    return plan
+
+
 def recipe(path, until):
     """``(raw recipe, documents)``. Each section is a file pin, and only the sections of the target are read."""
     raw = Path(path).read_bytes()
     doc, docs = parse_dsv41_json(raw, str(path)), {}
     need(isinstance(doc, dict) and doc["schema"] == SCHEMA and doc.keys() <= {"schema", "capture", *SECTIONS}, "unknown recipe section")
+    base = Path(path).parent
+    pool_base = base
+    _check_target(doc, until)
     for name, first in SECTIONS.items():
+        if name in ("pool", "encode") and name not in doc:
+            continue
         if TARGETS.index(first) <= TARGETS.index(until):
-            ref = check.mapping(doc[name], where=name)
-            need(ref.keys() == {"path", "sha256"} and is_digest(ref["sha256"]), f"{name} must be a file pin")
-            docs[name], _ = load_dsv41_json(Path(path).parent / ref["path"], ref["sha256"])
+            ref = _file_pin(doc.get(name), name, base)
+            if name == "pool":
+                pool_base = _pool_file(ref["path"]).parent
+            docs[name], _ = load_dsv41_json(**ref)
     capture = check.mapping(doc["capture"], where="capture")
     need(capture.keys() == {"root", "sha256", "generation_id"} and is_digest(capture["sha256"]), "capture needs a root, the SHA-256 of its manifest and a generation_id")
-    docs["capture"] = dict(capture, root=str((Path(path).parent / capture["root"]).resolve()))
+    docs["capture"] = dict(capture, root=str(base / capture["root"]))
+    if "b2" in docs:
+        check_b2_inputs(docs)
+    docs["capture"]["root"] = str(Path(docs["capture"]["root"]).resolve())
     from .dag_flux_backend import GpuAdmission
 
     pins = docs["pins"]
@@ -1057,17 +1239,19 @@ def recipe(path, until):
     pins["numerics_sha256"] = check.sha256(docs["runtime"]["numerics_sha256"], where="numerics_sha256")
     limits = {k: pins["parity"][k] for k in ("rel_m1", "rel_m32", "rel_post_down", "rel_teacher_pre_down")}
     need(limits == dict(rel_m1=2 ** -8, rel_m32=2 ** -8, rel_post_down=2 ** -8, rel_teacher_pre_down=2 ** -7), f"the parity limits are not the approved BF16 limits: {limits}")
-    need(docs["encode"].keys() <= {"menus", "experts", "experts_per_unit", "o_groups", "depth_layers", "paired_l2"}, "unknown encode setting")
-    if "paired_l2" in docs["encode"]:
-        ref = check.mapping(docs["encode"]["paired_l2"], where="paired_l2")
-        need(ref.keys() == {"path", "sha256"} and is_digest(ref["sha256"]), "paired_l2 must be a file pin")
-        docs["encode"]["paired_l2"] = dict(ref, path=str((Path(path).parent / check.string(ref["path"], where="paired_l2 path")).resolve()))
+    if "pool" in docs:
+        _pool_input(docs, pool_base)
+    else:
+        _check_dsv41_encode(docs["encode"])
+    if "paired_l2" in docs.get("encode", {}):
+        ref = _file_pin(docs["encode"]["paired_l2"], "paired_l2", base)
+        docs["encode"]["paired_l2"] = dict(ref, path=str(Path(ref["path"]).resolve()))
     if "b2" in docs:
         b2 = docs["b2"]
         need({"hosts", "draw", "draw_role", "probe_distribution", "temperature", "roster_sha256", "active", "cuts", "experts_per_token", "decision"} <= b2.keys(), "b2 needs its tuning and a release decision")
-        ref = check.mapping(b2["decision"], where="decision")
-        need(ref.keys() == {"path", "sha256"} and is_digest(ref["sha256"]), "decision must be a file pin with a SHA-256")
-        ref = b2["decision"] = dict(ref, path=str((Path(path).parent / check.string(ref["path"], where="decision path")).resolve()))
+        ref = _file_pin(b2["decision"], "decision", base)
+        check_b2_mounts(docs["runtime"], (ref["path"],))
+        ref = b2["decision"] = dict(ref, path=str(Path(ref["path"]).resolve()))
         sweep_method(pins, b2)
         read_dsv41_decision(ref["path"], ref["sha256"])  # Its form, before anything runs. The decision node proves its content.
         need(set(b2["hosts"]) <= {h for h, v in pins["fleet"].items() if v["kind"] == "spark"}, "only the Sparks score")
@@ -1090,18 +1274,16 @@ def _bind_dsv41(docs, documents):
 
 def graph(docs, out, until, fleet, documents, launcher, store):
     """Build the DSV4.1 nodes with the fleet and storage policy of the campaign controller."""
+    _check_target(docs, until)
+    if "b2" in docs:
+        check_b2_inputs(docs)
     execution = docs["execution"]
     revisions = execution.get("revisions", {})
     pins, runtime, capture = docs["pins"], docs["runtime"], docs["capture"]
     g = generation(Path(capture["root"]) / "GENERATION.json", pins)
-    plan = make_plan(g["plan"], docs["encode"])
-    if until != "dsv41_capture" and plan["layers"] > max(DEPTH_LAYERS):
+    plan = _pool_input(docs, gen=g) if "pool" in docs else make_plan(g["plan"], docs["encode"])
+    if "pool" not in docs and until != "dsv41_capture" and plan["layers"] > max(DEPTH_LAYERS):
         need(docs["encode"].get("paired_l2"), "production depth needs paired_l2")
-    by_id, first, limits = {u["id"]: u for u in plan["units"]}, pilots(plan), {k: v for k, v in pins["parity"].items() if k.startswith("rel_")}
-    unit_name = "dsv41_encode[{}]".format
-    label = lambda layer: "head" if layer == -1 else f"L{layer:02d}"
-    kinds = {v["kind"]: v for v in pins["fleet"].values()}
-    host_pins = {k: pins["hosts"][k] for k in sorted(kinds)}
     base = ResourceReq.from_dict(dict(dict(cores=4, memory_gib=8, walltime_s=1800, ttl_s=1800, placement="x86_64"), **execution["resources"]))
     need(base.output_bytes > 0 and not base.gpus, "execution.resources needs the output bytes of a CPU stage")
     shared = dict(capture={k: capture[k] for k in ("root", "sha256")} | dict(kept=pins["continuation"]["parts"]), runtime={k: runtime[k] for k in sorted(set(runtime) - {"images", "wheels"})}, guard=pins["guard"], digests=checkpoint(pins["source"]))
@@ -1141,11 +1323,29 @@ def graph(docs, out, until, fleet, documents, launcher, store):
                           output_bytes=output_bytes, eligible_hosts=tuple(hosts), estimated_duration_s=estimate, per_host={h: a for h, a in amounts.items() if a != default})
         return req, _bind_dsv41(docs, documents)
 
-    add("dsv41_capture", (), lambda p: dict(op="capture", capture=capture, pins=pins, plan=plan))
-    if until == "dsv41_capture":
-        return CampaignGraph(nodes, root=Path(out) / "objects", prepare=lambda name, parents: prepare[name](parents), accept=accept_dsv41, store=store)
-    plan_ref = lambda p: p["dsv41_capture"]["plan"]
+    if "pool" not in docs:
+        add("dsv41_capture", (), lambda p: dict(op="capture", capture=capture, pins=pins, plan=plan))
+        if until == "dsv41_capture":
+            return CampaignGraph(nodes, root=Path(out) / "objects", prepare=lambda name, parents: prepare[name](parents), accept=accept_dsv41, store=store)
+        _encode_nodes(docs, plan, add, gpu, shared, fleet, worker_sha)
+    if "b2" in docs:
+        _b2_nodes(docs, plan, add, gpu, shared)
+    required = {until}
+    for name in reversed(CampaignGraph(nodes).nodes):
+        if name in required:
+            required.update(nodes[name].after)
+    unknown = revisions.keys() - nodes.keys()
+    need(not unknown, f"unknown execution.revisions nodes: {sorted(unknown)}")
+    return CampaignGraph({n: v for n, v in nodes.items() if n in required}, root=Path(out) / "objects", prepare=lambda name, parents: prepare[name](parents), accept=accept_dsv41, store=store)
 
+
+def _encode_nodes(docs, plan, add, gpu, shared, fleet, worker_sha):
+    pins, capture, execution = docs["pins"], docs["capture"], docs["execution"]
+    by_id, first, limits = {u["id"]: u for u in plan["units"]}, pilots(plan), {k: v for k, v in pins["parity"].items() if k.startswith("rel_")}
+    unit_name = "dsv41_encode[{}]".format
+    label = lambda layer: "head" if layer == -1 else f"L{layer:02d}"
+    host_pins = {k: pins["hosts"][k] for k in sorted({v["kind"] for v in pins["fleet"].values()})}
+    plan_ref = lambda p: p["dsv41_capture"]["plan"]
     code = digest([worker_sha, pins["numerics_sha256"], pins["harness"]])
 
     def encode(unit, **pilot):
@@ -1160,7 +1360,7 @@ def graph(docs, out, until, fleet, documents, launcher, store):
         need(hosts, f"no host may encode {name}")
         gate = () if name in first.values() or name in producers else ("dsv41_depth_gate",)
         make = encode(u, pilot_host=hosts[0]) if name in producers else encode(u)
-        add(unit_name(name), ("dsv41_capture", *gate), make, *gpu(hosts, encode_shape(u), ESTIMATE_S[u["kind"]], 2 << 30 if u["kind"] == "experts" else 4 << 30))
+        add(unit_name(name), ("dsv41_capture", *gate), make, *gpu(hosts, encode_shape(u, execution.get("memory_bounds")), ESTIMATE_S[u["kind"]], 2 << 30 if u["kind"] == "experts" else 4 << 30))
 
     def parity(layer, family, ids):
         def make(p):
@@ -1189,15 +1389,6 @@ def graph(docs, out, until, fleet, documents, launcher, store):
     add("dsv41_depth_gate", ("dsv41_capture", *(n for n, _ in judged.values()), *map(unit_name, first.values()), *map(unit_name, producers)), depth)
     add("dsv41_encode", ("dsv41_capture", "dsv41_depth_gate", *map(unit_name, by_id)), lambda p: dict(
         op="seal", plan=plan_ref(p), capture=capture, generation_id=capture["generation_id"], depth=p["dsv41_depth_gate"]["depth"], units={i: p[unit_name(i)]["unit"] for i in by_id}))
-    if "b2" in docs:
-        _b2_nodes(docs, plan, add, gpu, shared)
-    required = {until}
-    for name in reversed(CampaignGraph(nodes).nodes):
-        if name in required:
-            required.update(nodes[name].after)
-    unknown = revisions.keys() - nodes.keys()
-    need(not unknown, f"unknown execution.revisions nodes: {sorted(unknown)}")
-    return CampaignGraph({n: v for n, v in nodes.items() if n in required}, root=Path(out) / "objects", prepare=lambda name, parents: prepare[name](parents), accept=accept_dsv41, store=store)
 
 
 def _b2_nodes(docs, plan, add, gpu, shared):
@@ -1205,10 +1396,17 @@ def _b2_nodes(docs, plan, add, gpu, shared):
 
     The first part and the first cut of the first shard are the pilot. No other forward job starts before it passed."""
     b2, pins, capture = docs["b2"], docs["pins"], docs["capture"]
-    shards = b2_shards(b2, plan["layers"], pins["draws"][b2["draw"]]["rows"])
+    name, _ = check_b2_inputs(docs)
+    shards = b2_shards(b2, plan["layers"], pins["draws"][name]["rows"])
     tuning = {k: v for k, v in b2.items() if k != "decision"}
-    common = lambda p: dict(shared, pins=pins, b2=tuning, decision=b2["decision"], plan=p["dsv41_capture"]["plan"], pool=p["dsv41_encode"]["pool"], generation_id=capture["generation_id"])
-    add("dsv41_b2_decision", ("dsv41_capture", "dsv41_encode"), lambda p: dict(common(p), op="decision"))
+    pinned = docs.get("pool")
+    parents = () if pinned else ("dsv41_capture", "dsv41_encode")
+
+    def common(p):
+        refs = pinned or dict(plan=p["dsv41_capture"]["plan"], pool=p["dsv41_encode"]["pool"])
+        return dict(shared, pins=pins, b2=tuning, decision=b2["decision"], generation_id=capture["generation_id"], **refs)
+
+    add("dsv41_b2_decision", parents, lambda p: dict(common(p), op="decision"))
     requests = {k: gpu(sorted(b2["hosts"]), k, ESTIMATE_S["b2"], 1 << 30) for k in ("b2_forward", "b2_reverse")}
     parts_of = {}
     drop_gib = check.integer(docs["execution"].get("drop_memory_gib", 2), where="drop_memory_gib", minimum=1, maximum=90)
@@ -1229,7 +1427,7 @@ def _b2_nodes(docs, plan, add, gpu, shared):
     for shard, v in shards.items():
         gate = ("dsv41_b2_pilot",) if parts_of else ()
         names = [f"dsv41_b2[{shard}-forward]", *(f"dsv41_b2[{shard}-L{lo:02d}_{hi:02d}]" for lo, hi in v["cuts"])]
-        inputs = ("dsv41_capture", "dsv41_encode", "dsv41_b2_decision")
+        inputs = (*parents, "dsv41_b2_decision")
         add(names[0], (*inputs, *gate), part(shard, v["rows"], None, None), *requests["b2_forward"])
         for above, name, cut in zip(names, names[1:], v["cuts"]):
             pilot = ("dsv41_b2_pilot",) if not parts_of and above == names[1] else ()

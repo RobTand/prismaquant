@@ -111,25 +111,45 @@ def _model(spec):
     return Path(spec["runtime"]["staged_model" if where == "staged" else "model"])
 
 
+def _b2_mounts(spec):
+    name, files = D.check_b2_inputs(spec)
+    runtime = spec["runtime"]
+    draw = Path(runtime["draws"]) / name
+    need(not draw.is_symlink() and draw.is_file(), f"B2 draw {draw} must be a regular file")
+    if "engram" in runtime and not files:
+        prefix = Path(runtime["engram"])
+        need(prefix.parent.is_dir() and not prefix.parent.is_symlink(), f"B2 Engram directory missing for {prefix}")
+        names = {p.name: None for p in prefix.parent.iterdir()}
+        need(names and not any("heldout" in n.lower() for n in names), f"B2 Engram needs pins for {prefix}")
+        files = D.check_b2_engram(prefix, names)
+    for path in files:
+        need(not path.is_symlink() and path.is_file(), f"B2 Engram {path} must be a regular file")
+    return {draw, *files}
+
+
 def _container(spec, output, scratch, name, image, state):
     """The ``podman run`` command of a job. Every input is read-only, except the output, the scratch and the local NVMe directories."""
+    fit_mounts = _b2_mounts(spec) if spec["op"] == "b2" else set()
     host, runtime = spec["host"], spec["runtime"]
     checkout, native, model = Path(__file__).resolve().parents[1], Path(os.environ["OUT"]), _model(spec)
     cpus = next(line.split()[1] for line in Path("/proc/self/status").read_text().splitlines() if line.startswith("Cpus_allowed_list"))
     gpu = dict(spark=["--device", "nvidia.com/gpu=all", "--userns=keep-id", "--user=1000:1000"], trixie=["--device", "nvidia.com/gpu=all"],
                celestia=["--device=/dev/kfd", "--device=/dev/dri", "--group-add=keep-groups", "--security-opt=seccomp=unconfined"])[host["kind"]]
-    read_only = {checkout, *(Path(runtime[k]) for k in ("model", "numerics", "src", "harness", "sizing", "source_tensors", "io_rs_root")), model, Path(spec["capture"]["root"])}
+    other_ro = {checkout, *(Path(runtime[k]) for k in D.RUNTIME_MOUNTS), model, Path(spec["capture"]["root"])}
     if spec["op"] == "parity":
-        read_only |= {Path(ref["path"]).parent for ref in spec["units"].values()}
+        other_ro |= {Path(ref["path"]).parent for ref in spec["units"].values()}
     if spec["op"] == "b2":
-        read_only |= {Path(runtime["draws"]), Path(spec["pool"]["path"]).parent, *(Path(spec[k]["path"]) for k in ("plan", "decision", "expected", "evidence"))}
-        if "engram" in runtime:
-            read_only.add(Path(runtime["engram"]).parent)
-    mounts = [f"{p}:{p}:ro" for p in sorted(read_only)] + [f"{output}:{output}", f"{native}:{native}", f"{scratch}:/scratch"]
+        other_ro |= {Path(spec["pool"]["path"]).parent, *(Path(spec[k]["path"]) for k in ("plan", "decision", "expected", "evidence"))}
+    writable = [(output, output), (native, native), (scratch, "/scratch")]
     if state is not None:
-        mounts.append(f"{D.STATE}:/nvme")
+        writable.append((D.STATE, "/nvme"))
     if host["bank_cache"]:
-        mounts.append(f"{D.STATE}/bank:/bank")
+        writable.append((D.STATE / "bank", "/bank"))
+    if spec["op"] == "b2":
+        need(all(":" not in str(p) for p in fit_mounts), "unsafe B2 fit mount")
+        D.check_b2_mounts(runtime, [*other_ro, *(p for p, _ in writable)])
+    read_only = fit_mounts | other_ro
+    mounts = [f"{p}:{p}:ro" for p in sorted(read_only)] + [f"{p}:{dest}" for p, dest in writable]
     env = dict(HOME="/scratch/home", TMPDIR="/scratch/tmp", OUT="/scratch/out", PYTHONPATH=f"/scratch/site:{runtime['src']}:{runtime['numerics']}", PYTHONDONTWRITEBYTECODE=1, HF_HUB_OFFLINE=1, TRANSFORMERS_OFFLINE=1,
                OMP_NUM_THREADS=1, MKL_NUM_THREADS=1, OPENBLAS_NUM_THREADS=1, PYTORCH_ALLOC_CONF=f"expandable_segments:{host['kind'] != 'celestia'}", WSC_BASE=runtime["harness"], WSC_MODEL_DIR=model,
                WSC_KIND=host["kind"], WSC_HOST=host["name"], WSC_JOB=os.environ["FLUX_JOB_ID"], WSC_IMAGE_ID=image, WSC_WHEEL_SHA=D.file_sha(host["wheel"]), PQ_TELEMETRY_DIR=native)
@@ -141,6 +161,8 @@ def _container(spec, output, scratch, name, image, state):
 
 def launch_dsv41(spec, output, telemetry, run=subprocess.run, start=subprocess.Popen):
     """Run one GPU job in its pinned container. Work of the lab on the host gives :class:`HostYield`: nothing failed, so no retry is used."""
+    if spec["op"] == "b2":
+        D.check_b2_inputs(spec)
     host, scratch = spec["host"], Path(os.environ["TMPDIR"])
     if spec["op"] == "encode":
         D.admits(spec["policy"], host["name"], "encode", spec["unit"]["kind"], spec["unit"]["experts"])
@@ -221,7 +243,10 @@ class SweepGate:
             need(env.get(k) == host[v], f"{k} is {env.get(k)}, not {host[v]}")
 
     def verify_staged(self, identity, model, draws):
-        """The sweep code, the source and the draws against the identity of the generation."""
+        """Check the sweep code, source and active fit draw against the generation."""
+        D.check_b2_inputs(self.spec)
+        active = D.check_b2_draw(self.spec["b2"], identity["draws"])
+        _verify_draw(Path(draws) / active, identity["draws"][active])
         src, model, where = identity["source"], Path(model), self.spec["host"]["model"]
         need(D.tree_sha(self.spec["runtime"]["numerics"], D.NUMERICS) == identity["numerics_sha256"], "the sweep code is not that of the generation")
         for name, want in ((("staged.json", "staged_manifest_sha256"),) if where == "staged" else ()) + (("config.json", "config_sha256"), ("model.safetensors.index.json", "index_sha256"), ("tokenizer.json", "tokenizer_sha256")):
@@ -235,8 +260,29 @@ class SweepGate:
             with open(model / name, "rb") as f:
                 f.seek(want["offset"])
                 need(bytes_sha256hex(f.read(want["bytes"])) == want["sha256"], f"{name}: the retained projections changed")
-        for name, want in identity["draws"].items():
-            need(D.file_sha(Path(draws) / name) == want["sha256"], f"draw {name} changed")
+
+
+def _verify_draw(path, pin):
+    need(not path.is_symlink(), f"B2 draw {path} is a symlink")
+    sha = D.file_sha(path)
+    need(sha == pin["sha256"], f"draw {path.name} changed")
+    return sha
+
+
+def _b2_draw_identity(spec):
+    """The pinned helper scans sibling draws. B2 can identify only its mounted file."""
+    name, _ = D.check_b2_inputs(spec)
+    target = Path(spec["runtime"]["draws"]) / name
+    expected = target.parent.resolve() / name
+
+    def identity(path, rows):
+        path = Path(path)
+        need(path == target and not path.is_symlink() and path.resolve() == expected, f"unexpected B2 draw {path}")
+        sha = _verify_draw(target, spec["pins"]["draws"][name])
+        return dict(role=spec["b2"]["draw_role"], sha256=sha, rows=list(rows), disjoint=None,
+                    disjoint_provenance=D.b2_draw_disjoint_provenance(spec["capture"]["sha256"], spec["generation_id"]))
+
+    return identity
 
 
 def check_shared(shared, model):
@@ -751,6 +797,99 @@ def _unique_bytes(tensors):
     return sum({t.untyped_storage().data_ptr(): t.untyped_storage().nbytes() for t in tensors}.values())
 
 
+PARITY_N_TILE_CHUNK = 256  # 256 N-tiles = 4,096 output rows (~0.47 GiB decode / ~0.64 GiB FP64 chunk peak on lm_head).
+
+
+def _render_urtq1_chunked(trellis, su, sv, rate, dev, tile_chunk=PARITY_N_TILE_CHUNK):
+    """Bit-identical to ``U.render_urtq1`` on ``dev``, decoded in N-tile chunks to bound peak VRAM."""
+    import torch
+    from . import urtq_spec as U
+
+    need(tile_chunk > 0, "tile_chunk must be positive")
+    k_tiles, n_tiles, _ = trellis.shape
+    k, n = k_tiles * U.TILE, n_tiles * U.TILE
+    need(su.shape == (k,) and sv.shape == (n,), "scale tensors")
+    with torch.no_grad():
+        if n_tiles <= tile_chunk:
+            return U.render_urtq1(trellis.to(dev), su.to(dev), sv.to(dev), rate)
+        su_dev = su.to(dev)
+        out = torch.empty((n, k), dtype=torch.float32, device=dev)
+        for c0 in range(0, n_tiles, tile_chunk):
+            c1 = min(c0 + tile_chunk, n_tiles)
+            r0, r1 = c0 * U.TILE, c1 * U.TILE
+            chunk = U.render_urtq1(trellis[:, c0:c1, :].to(dev), su_dev, sv[r0:r1].to(dev), rate)
+            out[r0:r1].copy_(chunk)
+            del chunk
+        return out
+
+
+def _guard_render_chunked(common, ref, trellis, su, sv, rate, dev, tile_chunk=PARITY_N_TILE_CHUNK):
+    """Bit-identical to ``common.Q.guard_render(ref, U.render_urtq1(...), rate)``, streamed in N-tile chunks."""
+    import torch
+    from . import urtq_spec as U
+
+    need(tile_chunk > 0, "tile_chunk must be positive")
+    k_tiles, n_tiles, _ = trellis.shape
+    k, n = k_tiles * U.TILE, n_tiles * U.TILE
+    need(su.shape == (k,) and sv.shape == (n,) and tuple(ref.shape) == (n, k), "guard_render_chunked shape mismatch")
+    with torch.no_grad():
+        if n_tiles <= tile_chunk:
+            w_hat = U.render_urtq1(trellis.to(dev), su.to(dev), sv.to(dev), rate)
+            return common.Q.guard_render(ref.to(dev), w_hat, rate)
+        su_dev = su.to(dev)
+        row_ref_sq = torch.empty(n, dtype=torch.float64, device=dev)
+        row_err_sq = torch.empty(n, dtype=torch.float64, device=dev)
+        for c0 in range(0, n_tiles, tile_chunk):
+            c1 = min(c0 + tile_chunk, n_tiles)
+            r0, r1 = c0 * U.TILE, c1 * U.TILE
+            w_chunk = U.render_urtq1(trellis[:, c0:c1, :].to(dev), su_dev, sv[r0:r1].to(dev), rate)
+            r_chunk = ref[r0:r1].to(dev, dtype=torch.float64)
+            row_ref_sq[r0:r1] = r_chunk.square().sum(1)
+            row_err_sq[r0:r1] = (w_chunk.double() - r_chunk).square().sum(1)
+            del w_chunk, r_chunk
+        return common.Q.row_collapse_guard(row_ref_sq, row_err_sq, rate)
+
+
+def _live_linear_chunked(trellis, su, sv, rate, ref, xs_ys, dev, tile_chunk=PARITY_N_TILE_CHUNK):
+    """Compute ``rel_m{m}`` and ``source_rel`` for a dense leaf without materializing full ``[N, K]`` ``w`` or ``ref`` on GPU."""
+    import torch
+    from torch.nn import functional as F
+    from . import urtq_spec as U
+
+    need(tile_chunk > 0, "tile_chunk must be positive")
+    k_tiles, n_tiles, _ = trellis.shape
+    k, n = k_tiles * U.TILE, n_tiles * U.TILE
+    need(su.shape == (k,) and sv.shape == (n,) and tuple(ref.shape) == (n, k), "live_linear_chunked shape mismatch")
+    with torch.no_grad():
+        row = {}
+        if n_tiles <= tile_chunk:
+            w = U.render_urtq1(trellis.to(dev), su.to(dev), sv.to(dev), rate)
+            for m, x, y in xs_ys:
+                row[f"rel_m{m}"] = _rel(y, F.linear(x.float(), w))
+            row["source_rel"] = _rel(w, ref.to(dev))
+            del w
+            return row
+        su_dev = su.to(dev)
+        y_refs = {m: torch.empty(m, n, dtype=torch.float32, device=dev) for m, _, _ in xs_ys}
+        err_sq = torch.zeros((), dtype=torch.float64, device=dev)
+        ref_sq = torch.zeros((), dtype=torch.float64, device=dev)
+        for c0 in range(0, n_tiles, tile_chunk):
+            c1 = min(c0 + tile_chunk, n_tiles)
+            r0, r1 = c0 * U.TILE, c1 * U.TILE
+            w_chunk = U.render_urtq1(trellis[:, c0:c1, :].to(dev), su_dev, sv[r0:r1].to(dev), rate)
+            for m, x, _ in xs_ys:
+                y_refs[m][:, r0:r1] = F.linear(x.float(), w_chunk)
+            r_chunk = ref[r0:r1].to(dev, dtype=torch.float64)
+            err_sq += (w_chunk.double() - r_chunk).square().sum()
+            ref_sq += r_chunk.square().sum()
+            del w_chunk, r_chunk
+        for m, _, y in xs_ys:
+            row[f"rel_m{m}"] = _rel(y, y_refs[m])
+        row["source_rel"] = float(err_sq.sqrt() / ref_sq.sqrt().clamp_min(1e-300))
+        del y_refs, su_dev
+        return row
+
+
 def live(sweep, picks, source, dev, limit, topk, ext=None):
     """Each dense leaf through ``Urtq1LinearPlan`` and the experts through ``Urtq1MoePlan``: the error against the FP32 render, and the
     resident delta. ``pqx_dsv41_dag.check_live`` judges the result."""
@@ -760,57 +899,67 @@ def live(sweep, picks, source, dev, limit, topk, ext=None):
     if ext is None:
         import pqx_ext as ext
 
-    gen, out = torch.Generator(dev).manual_seed(20261225), dict(linear={}, moe=None)
-    render = lambda leaf: U.render_urtq1(*(picks[leaf][1][k].to(dev) for k in ("ext.trellis", "su", "sv")), picks[leaf][0])
-    workspace = lambda size: torch.empty(max(256, size), dtype=torch.uint8, device=dev)
-    experts = sorted({int(x.split(".")[4]) for x in picks if ".experts." in x})
-    for leaf in [x for x in picks if ".experts." not in x]:
-        rate, v, _ = picks[leaf]
-        planes = [v[k].to(dev).contiguous() for k in ("ext.trellis", "su", "sv")]
-        plan, k, n, w = ext.Urtq1LinearPlan(*([p] for p in planes), [U.k2_of(rate)]), len(planes[1]), len(planes[2]), render(leaf)
-        row = dict(rate=rate, resident_delta=_unique_bytes(plan.resident_tensors()) - U.urtq_linear_bytes(k, n, rate).resident_bytes, source_rel=_rel(w, source(leaf)))
-        for m in (1, 32):
-            x, y = torch.randn(m, k, device=dev, generator=gen).bfloat16(), torch.empty(m, n, dtype=torch.bfloat16, device=dev)
-            plan.run_into(x, y, workspace(plan.workspace_bytes(m, -1)))
-            row[f"rel_m{m}"] = _rel(y, F.linear(x.float(), w))
-        out["linear"][leaf] = row
-    if experts:
-        p = next(x for x in picks if ".experts." in x).split(".experts.")[0] + ".experts."
-        names = [f"{p}{e}.{r}" for e in experts for r in ("w1", "w3", "w2")]
-        planes = [[picks[n][1][k].to(dev).contiguous() for n in names] for k in ("ext.trellis", "su", "sv")]
-        k2, H, I, E = [U.k2_of(picks[n][0]) for n in names], len(planes[1][0]), len(planes[2][0]), len(experts)
-        plan = ext.Urtq1MoePlan(*planes, [1] * len(names), k2, [0] * len(names), torch.arange(E, device=dev), H, I, topk, "silu", limit)
-        leaf_bytes = sum(U.urtq_linear_bytes(len(s), len(v), picks[n][0]).resident_bytes for n, s, v in zip(names, *planes[1:]))
-        w = {n: render(n) for n in names}
-        out["moe"] = dict(experts=E, rates=sorted({picks[n][0] for n in names}), limit=limit, resident_delta=_unique_bytes(plan.resident_tensors()) - leaf_bytes - U.moe_plan_table_bytes(E, 3, E))
-        for m in (6, 64):  # Both sides of the staged-decode and matrix-unit boundary of a 16-expert plan.
-            x = (torch.randn(m, H, device=dev, generator=gen) * 3).bfloat16()
-            ids = torch.rand(m, E, device=dev, generator=gen).topk(topk).indices
-            wr = torch.rand(m, topk, device=dev, generator=gen)
-            wr = 1.5 * wr / wr.sum(1, keepdim=True)
-            y = torch.empty(m, H, dtype=torch.bfloat16, device=dev)
-            plan.run_into(x, ids.int().contiguous(), wr.contiguous(), y, workspace(plan.workspace_bytes(m)))
-            post, pre, hit = torch.zeros(m, H, device=dev), torch.zeros(m, H, device=dev), 0
-            for e in range(E):
-                tok, sl = (ids == e).nonzero(as_tuple=True)
-                g, u = (F.linear(x[tok].float(), w[f"{p}{experts[e]}.{r}"]) for r in ("w1", "w3"))
-                s, a = sweep.swiglu(g, u, limit)[2], wr[tok, sl, None]
-                hit += int((g > limit).sum() + (u.abs() > limit).sum())
-                post.index_add_(0, tok, a * F.linear(s, w[f"{p}{experts[e]}.w2"]))
-                pre.index_add_(0, tok, F.linear((a * s).bfloat16().float(), w[f"{p}{experts[e]}.w2"]))  # The teacher weights come before the w2 cast.
-            out["moe"][f"m{m}"] = dict(rel_post_down=_rel(y, post), rel_teacher_pre_down=_rel(y, pre), pre_vs_post=_rel(pre, post), clamped=hit)
+    with torch.no_grad():
+        gen, out = torch.Generator(dev).manual_seed(20261225), dict(linear={}, moe=None)
+        render = lambda leaf: _render_urtq1_chunked(*(picks[leaf][1][k] for k in ("ext.trellis", "su", "sv")), picks[leaf][0], dev)
+        workspace = lambda size: torch.empty(max(256, size), dtype=torch.uint8, device=dev)
+        experts = sorted({int(x.split(".")[4]) for x in picks if ".experts." in x})
+        for leaf in [x for x in picks if ".experts." not in x]:
+            rate, v, _ = picks[leaf]
+            planes = [v[k].to(dev).contiguous() for k in ("ext.trellis", "su", "sv")]
+            plan, k, n = ext.Urtq1LinearPlan(*([p] for p in planes), [U.k2_of(rate)]), len(planes[1]), len(planes[2])
+            row = dict(rate=rate, resident_delta=_unique_bytes(plan.resident_tensors()) - U.urtq_linear_bytes(k, n, rate).resident_bytes)
+            xs_ys = []
+            for m in (1, 32):
+                x, y = torch.randn(m, k, device=dev, generator=gen).bfloat16(), torch.empty(m, n, dtype=torch.bfloat16, device=dev)
+                plan.run_into(x, y, workspace(plan.workspace_bytes(m, -1)))
+                xs_ys.append((m, x, y))
+            del plan, planes
+            if str(dev).startswith("cuda") and torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            ref = source(leaf)
+            row.update(_live_linear_chunked(*(v[k] for k in ("ext.trellis", "su", "sv")), rate, ref, xs_ys, dev))
+            del ref, xs_ys
+            out["linear"][leaf] = row
+        if experts:
+            p = next(x for x in picks if ".experts." in x).split(".experts.")[0] + ".experts."
+            names = [f"{p}{e}.{r}" for e in experts for r in ("w1", "w3", "w2")]
+            planes = [[picks[n][1][k].to(dev).contiguous() for n in names] for k in ("ext.trellis", "su", "sv")]
+            k2, H, I, E = [U.k2_of(picks[n][0]) for n in names], len(planes[1][0]), len(planes[2][0]), len(experts)
+            plan = ext.Urtq1MoePlan(*planes, [1] * len(names), k2, [0] * len(names), torch.arange(E, device=dev), H, I, topk, "silu", limit)
+            leaf_bytes = sum(U.urtq_linear_bytes(len(s), len(v), picks[n][0]).resident_bytes for n, s, v in zip(names, *planes[1:]))
+            w = {n: render(n) for n in names}
+            out["moe"] = dict(experts=E, rates=sorted({picks[n][0] for n in names}), limit=limit, resident_delta=_unique_bytes(plan.resident_tensors()) - leaf_bytes - U.moe_plan_table_bytes(E, 3, E))
+            for m in (6, 64):  # Both sides of the staged-decode and matrix-unit boundary of a 16-expert plan.
+                x = (torch.randn(m, H, device=dev, generator=gen) * 3).bfloat16()
+                ids = torch.rand(m, E, device=dev, generator=gen).topk(topk).indices
+                wr = torch.rand(m, topk, device=dev, generator=gen)
+                wr = 1.5 * wr / wr.sum(1, keepdim=True)
+                y = torch.empty(m, H, dtype=torch.bfloat16, device=dev)
+                plan.run_into(x, ids.int().contiguous(), wr.contiguous(), y, workspace(plan.workspace_bytes(m)))
+                post, pre, hit = torch.zeros(m, H, device=dev), torch.zeros(m, H, device=dev), 0
+                for e in range(E):
+                    tok, sl = (ids == e).nonzero(as_tuple=True)
+                    g, u = (F.linear(x[tok].float(), w[f"{p}{experts[e]}.{r}"]) for r in ("w1", "w3"))
+                    s, a = sweep.swiglu(g, u, limit)[2], wr[tok, sl, None]
+                    hit += int((g > limit).sum() + (u.abs() > limit).sum())
+                    post.index_add_(0, tok, a * F.linear(s, w[f"{p}{experts[e]}.w2"]))
+                    pre.index_add_(0, tok, F.linear((a * s).bfloat16().float(), w[f"{p}{experts[e]}.w2"]))  # The teacher weights come before the w2 cast.
+                out["moe"][f"m{m}"] = dict(rel_post_down=_rel(y, post), rel_teacher_pre_down=_rel(y, pre), pre_vs_post=_rel(pre, post), clamped=hit)
     return out
 
 
 def parity(spec, output, telemetry, device="cuda:0", ext=None):
     """Judge the stored bytes of the units of one layer: guard each admitted cell again, bundle one rate for each leaf, and run the live plans."""
-    from . import urtq_spec as U
+    import torch
 
     start = time.perf_counter()
     common, sweep = _attach(spec)
     t, reader, *_ = _open_source(spec, common, spec["layer"])
     leaves = {"head": ("head", 0, (t["vocab_size"], t["hidden_size"]), "head")} if spec["layer"] < 0 else common.leaves(t, spec["layer"])
-    source = lambda leaf: reader.fp32(leaves[leaf], device)
+    # Keep the 2.47 GiB FP32 lm_head source on CPU and transfer N-tile chunks on demand so 12 GiB discrete GPUs stay well below cap.
+    source_device = "cpu" if spec["layer"] < 0 else device
+    source = lambda leaf: reader.fp32(leaves[leaf], source_device)
     units = D._units(spec["units"])
     listed = sorted(c for u in units.values() for c in u["cells"])
     (rates, lost), picks, judged = D.picked(listed), {}, 0
@@ -822,15 +971,23 @@ def parity(spec, output, telemetry, device="cuda:0", ext=None):
             for marker, sha in unit["markers"].items():
                 (m, _), file = D.load_dsv41_json(here / marker, sha), marker.removesuffix(".json") + ".safetensors"
                 tensors = common.read_tensors(here / file, unit["files"][file]["tensors_sha256"])
+                refs = {}
                 for r in m["rows"]:
                     if r["admitted"]:  # Every admitted cell, not only the one of the bundle.
                         planes = {k: tensors[f"{r['leaf']}|{r['format']}.{k}"] for k in D.PLANES}
-                        g = common.Q.guard_render(source(r["leaf"]), U.render_urtq1(*(planes[k].to(device) for k in ("ext.trellis", "su", "sv")), r["rate"]), r["rate"]).record()
+                        if r["leaf"] not in refs:
+                            refs.clear()
+                            refs[r["leaf"]] = source(r["leaf"])
+                        g = _guard_render_chunked(common, refs[r["leaf"]], planes["ext.trellis"], planes["su"], planes["sv"], r["rate"], device).record()
                         why, where = D.rejections(r["proxy_error"], g, spec["guard"]["max_row_rel_frob"]), f"stored render {r['leaf']} {r['rate']}"
                         need(not why and all(abs(g[k] - r["guard"][k]) <= 1e-3 * max(1.0, r["guard"][k]) for k in ("rel_frob", "max_row_rel_frob")), f"{where}: {why} {g} against the record {r['guard']}")
                         judged += 1
                         if r["rate"] == rates[r["leaf"]]:
                             picks[r["leaf"]] = r["rate"], {k: v.clone() for k, v in planes.items()}, r["scale_dtype"]
+                refs.clear()
+                del tensors
+        if str(device).startswith("cuda") and torch.cuda.is_available():
+            torch.cuda.empty_cache()
         experts = {x.split(".")[4] for x in picks if ".experts." in x}
         result = live(sweep, picks, source, device, t["swiglu_limit"], min(t["num_experts_per_tok"], len(experts) or 1), ext)
     doc = dict(schema="dsv41.parity.v6", layer=spec["layer"], guard=spec["guard"], units={n: D.digest(u) for n, u in units.items()}, cell_list=listed, stored_guard_checked=judged, native_fallback=[], rates={k: v[0] for k, v in picks.items()},
@@ -1018,6 +1175,7 @@ class RenderB2:
 def b2(spec, output, telemetry, device="cuda:0", request=Path("/scratch/request.json"), extra=()):
     """One part of a B2 shard: the pinned sweep, forward or one reverse cut, with the scores of this file."""
     start = time.perf_counter()
+    D.check_b2_inputs(spec)
     D.sweep_method(spec["pins"], spec["b2"])
     common, sweep = _attach(spec)
     part, runtime, method, model = spec["part"], spec["runtime"], spec["pins"]["method"], _model(spec)
@@ -1037,8 +1195,13 @@ def b2(spec, output, telemetry, device="cuda:0", request=Path("/scratch/request.
         PoolDeltas.span = [*([-1] if hi == spec["layers"] else []), *range(hi - 1, lo - 1, -1)]
     RenderB2.made.clear()
     setup_s = time.perf_counter() - start
-    with telemetry.span("compute"):
-        sweep.main(list(map(str, argv)))
+    original = common.draw_identity, sweep.draw_identity
+    common.draw_identity = sweep.draw_identity = _b2_draw_identity(spec)
+    try:
+        with telemetry.span("compute"):
+            sweep.main(list(map(str, argv)))
+    finally:
+        common.draw_identity, sweep.draw_identity = original
     files = {}
     with telemetry.span("verify"):
         for path in sorted(output.iterdir()):
@@ -1054,6 +1217,7 @@ def b2(spec, output, telemetry, device="cuda:0", request=Path("/scratch/request.
         check_shared(spec["pins"]["shared_source"], model)  # No shard was written while the job read it.
     sample = gpu_memory(spec, common, doc["peaks"]["cuda_reserved"], doc["peaks"]["rss"])
     D.write_dsv41_json(output / "part.json", dict(schema="dsv41.b2_part.v2", part=part, files=files, sweep=name, env=_dsv41_environment(), state=dict(sha256=None if last else doc["handoff"]["sha256"], dir=spec["state_dir"]),
+                                            draw_disjoint_provenance=doc["identity"]["draw"]["disjoint_provenance"],
                                             timings=dict(setup_s=setup_s, compute_s=doc["loop_s"], tokens=doc["tokens"], peak_vram_bytes=sample["gpu_envelope_bytes"], units=1), **sample))
 
 
