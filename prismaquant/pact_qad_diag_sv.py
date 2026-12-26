@@ -259,7 +259,7 @@ def rewrite_diag_sv_wires(root, manifest_doc, mapping, digests, tables, slots, n
         if not torch.equal(slot.old_sv, sv):
             changes[slot.wire_key].append((slot, sv))
     require(not changes or "vocab_swap" not in manifest_doc, "cannot change a vocab_swap checkpoint")
-    files, failures, updates, changed, dirty = defaultdict(list), {}, {}, 0, False
+    files, failures, changed, dirty = defaultdict(list), {}, 0, False
     for key, (_, span) in tensor_parts(root, mapping, changes, {}).items():
         stat = Path(span[0]).stat()
         files[stat.st_dev, stat.st_ino].append((key, span))
@@ -267,13 +267,8 @@ def rewrite_diag_sv_wires(root, manifest_doc, mapping, digests, tables, slots, n
         _rewrite_file, wires, failures, changes, manifest_doc["modules"], digests, tables, codec_fns).result, FILE_WORKERS)]
     if failures:
         raise failures[min(failures)]
-    for key, digest, pins in sorted(chain.from_iterable(results), key=itemgetter(0)):
-        updates[key] = digest
-        for role, pin in pins:
-            if pin is not None:
-                role["cached_blob_sha256"], dirty = pin, True
-            changed += 1
-
+    rows = sorted(chain.from_iterable(results), key=itemgetter(0))
+    updates = {key: digest for key, digest, _ in rows}
     if updates:
         names = {mapping[key] for key in updates.keys() | set(retained_updates)}
         sections = [pins for section in ("release", "export_partition")
@@ -285,4 +280,10 @@ def rewrite_diag_sv_wires(root, manifest_doc, mapping, digests, tables, slots, n
             fresh = {name: hashes[name] for name in pins.keys() & hashes.keys()}
             pins.update(fresh)
             dirty = dirty or bool(fresh)
+    for _, _, pins in rows:
+        for role, pin in pins:
+            if pin is not None:
+                role["cached_blob_sha256"], dirty = pin, True
+            changed += 1
+
     return updates, changed, dirty

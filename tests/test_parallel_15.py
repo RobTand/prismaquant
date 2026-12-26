@@ -4,6 +4,7 @@ No test reads a clock. The reference values come from the serial calls or from t
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from copy import deepcopy
 from functools import partial
+import json
 import math
 import multiprocessing
 import os
@@ -73,7 +74,7 @@ def urtq1_leaf(k, n):
 
 
 THREADS = {"one": partial(thread_map, 1), "two": partial(thread_map, 2), "all": partial(thread_map, 8), "reversed": reversed_map}
-FAULTS = dict(duplicate=lambda fn, items: (lambda r: r[:1] * len(r))(list(map(fn, items))), short=lambda fn, items: list(map(fn, items))[:-1],
+FAULTS = dict(cut=lambda fn, items: (items.pop(), list(map(fn, items)))[1], duplicate=lambda fn, items: (lambda r: r[:1] * len(r))(list(map(fn, items))), short=lambda fn, items: list(map(fn, items))[:-1],
               swapped=lambda fn, items: list(map(fn, items))[::-1], extra=lambda fn, items: (lambda r: r + r[-1:])(list(map(fn, items))))
 
 
@@ -646,3 +647,99 @@ def test_the_live_model_scores_one_candidate_at_a_time(fit, monkeypatch):
     monkeypatch.setattr(gn, "apply_log_scale_update", tracked)
     fit(*args, **options | dict(eval_select_kl=score, n_steps=1))
     assert len(live) >= 5 and max(live) <= 3 and order == ["score", *["make", "score"] * len(live)]
+
+
+def test_one_writer_commits_both_arm_hashes_together(tmp_path, monkeypatch):
+    arms, replace = _arms(tmp_path), os.replace
+    commit = tmp_path / ".s.safetensors.pair.json"
+    first = pqx_qad.fit_selected_and_uniform_arms(arms)
+    old = commit.read_bytes()
+    for arm in arms.values():
+        arm[2]["p"].fill_(1.25)
+
+    def overlap(src, dst, **kwargs):
+        replace(src, dst, **kwargs)
+        if dst == arms["selected"][1]:
+            assert commit.read_bytes() == old
+            assert file_sha256hex(dst) != first["selected"].after_sha256
+            with pytest.raises(BlockingIOError):
+                pqx_qad.fit_selected_and_uniform_arms(arms)
+
+    monkeypatch.setattr(os, "replace", overlap)
+    new = pqx_qad.fit_selected_and_uniform_arms(arms)
+    pair = json.loads(commit.read_bytes())
+    assert pair.keys() == new.keys() == arms.keys()
+    for name, entry in pair.items():
+        assert file_sha256hex(tmp_path / entry["path"]) == entry["sha256"] == new[name].after_sha256
+
+
+def test_failed_arm_rollback_keeps_a_recovery_link(tmp_path, monkeypatch):
+    arms, replace = _arms(tmp_path), os.replace
+    arms["selected"][1].write_bytes(b"recover this")
+
+    def fail(src, dst, **kwargs):
+        if dst == arms["control"][1] or str(src).endswith(".old"):
+            raise OSError("restore failed" if str(src).endswith(".old") else "commit failed")
+        return replace(src, dst, **kwargs)
+
+    monkeypatch.setattr(os, "replace", fail)
+    with pytest.raises(OSError, match="restore failed"):
+        pqx_qad.fit_selected_and_uniform_arms(arms)
+    backup, = tmp_path.glob("*.old")
+    assert backup.read_bytes() == b"recover this"
+    assert not list(tmp_path.glob("*.pair.json"))
+
+
+def test_partial_arm_submission_drains_running_and_excludes_late_writes(tmp_path, monkeypatch):
+    arms, fit = _arms(tmp_path), pqx_qad.fit_output_scales
+    started, closing, ended = Event(), Event(), Event()
+    flock = pqx_qad.fcntl.flock
+    late = []
+
+    def lock(fd, flags):
+        if flags == pqx_qad.fcntl.LOCK_EX:
+            closing.set()
+        flock(fd, flags)
+
+    def held(*args):
+        started.set()
+        assert closing.wait(60)
+        result = fit(*args)
+        ended.set()
+        return result
+
+    monkeypatch.setattr(pqx_qad.fcntl, "flock", lock)
+    monkeypatch.setattr(pqx_qad, "fit_output_scales", held)
+    with ThreadPoolExecutor(1) as pool:
+        def submit(fn, tasks):
+            pool.submit(fn, tasks[0])
+            assert started.wait(60)
+            late.append(partial(fn, tasks[1]))
+            raise OSError("submission")
+
+        _refuse_arms(tmp_path, arms, submit, "submission", OSError)
+        assert ended.is_set() and isinstance(late[0]()[2], FileNotFoundError)
+    assert list(_files(tmp_path)) == ["in.safetensors"]
+
+
+@pytest.mark.parametrize("fit", [gn.fit_urtq_dual_gn, gn.fit_urtq_woodbury_gn])
+def test_false_finite_winner_refuses_on_the_live_model(fit):
+    args, options, *_ = _dual_case()
+    with pytest.raises(ValueError, match="winning KL differs"):
+        fit(*args, **options, evaluate=lambda candidates: [(i, 0.) for i, *_ in candidates])
+
+
+def test_late_file_hash_error_leaves_all_manifest_pins_intact(tmp_path, unit, monkeypatch):
+    root = tmp_path / "c"
+    manifest, mapping, digests, slots, news, _ = _checkpoint(root, unit)
+    before, sha = deepcopy(manifest), diag.file_sha256hex
+
+    def fail(path):
+        if path.name == "1.safetensors":
+            raise OSError("file pin")
+        return sha(path)
+
+    monkeypatch.setattr(diag, "file_sha256hex", fail)
+    with pytest.raises(OSError, match="file pin"):
+        diag.rewrite_diag_sv_wires(root, manifest, mapping, digests, {}, slots, news, codec_fns=DIAG_SV_CODEC)
+    assert manifest == before

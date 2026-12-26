@@ -247,8 +247,8 @@ def fit_shared_experts(fits, *, ordered_map=map) -> dict[str, SharedExpertFitRes
 
     Each expert keeps its own closed-form solve, ridge and diagnostics. ``ordered_map`` runs the fits. Each fit names its
     expert, so a map that loses, repeats or moves one refuses."""
-    tasks = [(i, expert, inputs) for i, (expert, inputs) in enumerate(fits.items())]
-    results = list(ordered_map(_fit_one, tasks))
+    tasks = tuple((i, expert, inputs) for i, (expert, inputs) in enumerate(fits.items()))
+    results = list(ordered_map(_fit_one, list(tasks)))
     require([r[:2] for r in results] == [t[:2] for t in tasks], "the map lost, repeated or moved an expert fit")
     return {expert: result for _, expert, result in results}
 

@@ -527,7 +527,7 @@ def fit_urtq_dual_gn(
     evaluate: Evaluator | None = None,
 ) -> tuple[dict[str, Tensor], dict[str, Tensor], dict]:
     """Run whole-model closed-form Dual Gauss-Newton scale fit with held-out line search. See ``_best_candidate`` for ``evaluate``."""
-    evaluate = _evaluator(evaluate, render_fn, eval_select_kl)
+    score = _evaluator(evaluate, render_fn, eval_select_kl)
     _check_dual(n_probes >= 1 and n_folds >= 2 and n_steps >= 1, "n_probes/n_folds/n_steps")
     s_count = int(train_ids.shape[0])
     _check_dual(s_count >= n_folds, "need at least n_folds training sequences")
@@ -551,7 +551,10 @@ def fit_urtq_dual_gn(
         sol = dual_gn_solve(v_cpu, z_vec, row_folds, rel_grid=rel_grid, gram_device=device)
         steps = [("0.0" if alpha == 0.0 else str(alpha), sol.theta, float(alpha)) for alpha in alphas]
         chosen, cur_su, cur_sv, best_kl, select_kls = _best_candidate(
-            keys, cur_su, cur_sv, slices, steps, best_kl, trust_clip, evaluate)
+            keys, cur_su, cur_sv, slices, steps, best_kl, trust_clip, score)
+        if evaluate is not None and chosen is not None:
+            render_fn(cur_su, cur_sv)
+            _check_dual(_held_out_kl(eval_select_kl()) == best_kl, "winning KL differs on the live model")
         chosen_alpha = 0.0 if chosen is None else steps[chosen][2]
         step_reports.append(dict(
             step=step_idx,
@@ -601,7 +604,7 @@ def fit_urtq_woodbury_gn(
     evaluate: Evaluator | None = None,
 ) -> tuple[dict[str, Tensor], dict[str, Tensor], dict]:
     """Run whole-model Exact-Gradient Woodbury Dual Gauss-Newton scale fit. See ``_best_candidate`` for ``evaluate``."""
-    evaluate = _evaluator(evaluate, render_fn, eval_select_kl)
+    score = _evaluator(evaluate, render_fn, eval_select_kl)
     _check_dual(n_probes >= 1 and n_steps >= 1, "n_probes/n_steps")
     device = head_weight.device
     slices, total_d = build_scale_slices(model, keys, freeze_qk_sv=freeze_qk_sv)
@@ -622,7 +625,10 @@ def fit_urtq_woodbury_gn(
         steps_by_lam, top_eig = woodbury_dual_gn_steps(grad_cpu, v_cpu, rel_grid, gram_device=device)
         steps = [(f"{lam / top_eig:.0e}" if top_eig > 0.0 else f"{lam:.4g}", theta, 1.0) for lam, theta in steps_by_lam.items()]
         chosen, cur_su, cur_sv, best_kl, select_kls = _best_candidate(
-            keys, cur_su, cur_sv, slices, steps, best_kl, trust_clip, evaluate)
+            keys, cur_su, cur_sv, slices, steps, best_kl, trust_clip, score)
+        if evaluate is not None and chosen is not None:
+            render_fn(cur_su, cur_sv)
+            _check_dual(_held_out_kl(eval_select_kl()) == best_kl, "winning KL differs on the live model")
         chosen_lam = None if chosen is None else list(steps_by_lam)[chosen]
         step_reports.append(dict(
             step=step_idx,
