@@ -2518,6 +2518,7 @@ def tessera_group_composites(
     # existing explicit memory guard, until the runtime solver can price them.
     out: list["Candidate"] = []
     index = 0
+    parameters = max(int(n_params), 1)
     for cell in sorted(shared_classes):
         family, signature = cell
         menus = [cells[cell] for cells in by_member]
@@ -2531,8 +2532,9 @@ def tessera_group_composites(
             work = {"fold_frontier": sizes}
         option_name = fr.whole_group_option_namer(family)
         for total_bytes, total_cost, fmts in frontier:
+            name = option_name(index)
+            index += 1
             member_formats = dict(zip(members, fmts))
-            trade = None
             if paired:
                 missing = sorted(set(members) - baseline_assignment.keys())
                 if missing:
@@ -2542,8 +2544,7 @@ def tessera_group_composites(
                     profile=profile, ucb_z=float(ucb_z))
                 total_cost = trade["predicted_dloss"]
                 if report is not None:
-                    report.setdefault("__paired_trades__", {})[
-                        option_name(index)] = summarize_paired_rate_trade(trade)
+                    report.setdefault("__paired_trades__", {})[name] = summarize_paired_rate_trade(trade)
                 # Subgroup verdicts reprice without pruning (#2288): a fused
                 # group can be a strict subgroup of its routed layer, so only
                 # a group covering the complete layer drops an option here.
@@ -2551,21 +2552,19 @@ def tessera_group_composites(
                 # expanded-assignment guard refuses genuinely dominant trades.
                 if trade["refused"] and _priced_trade_covers_complete_routed_layers(
                         trade, baseline_assignment, profile):
-                    index += 1
                     continue
             out.append(Candidate(
-                fmt=option_name(index),
-                bits_per_param=8.0 * total_bytes / max(int(n_params), 1),
+                fmt=name,
+                bits_per_param=8.0 * total_bytes / parameters,
                 memory_bytes=int(total_bytes),
                 predicted_dloss=max(float(total_cost), 0.0),
                 member_formats=member_formats,
             ))
-            index += 1
         if report is not None:
             # Keyed by the CELL, not the family: one family can carry more than
             # one shared signature, and reporting them under one key would hide
             # the partition the licence forced.
-            report[_fold_cell_label(family, signature)] = {
+            report[label] = {
                 "member_menu": [len(c[cell]) for c in by_member],
                 **work,
                 "options": len(frontier),

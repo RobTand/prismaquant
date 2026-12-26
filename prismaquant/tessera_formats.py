@@ -60,6 +60,7 @@ import json
 import re
 import threading
 
+from . import activation_operators as operators
 from .activation_operators import (
     FP8_MX_SCALE_GROUP_KS, LUT_SCALE_GROUP_K, MX_SCALE_GROUP_KS, base_rate_format,
     candidate_scale_group_k, family_default_scale_group_k,
@@ -1801,17 +1802,13 @@ def enumerate_grid_space(
 
 def is_tessera_group_option(fmt: object) -> bool:
     """True for a whole-group option name (one family, a rung per member)."""
-    from .activation_operators import weight_format
-
-    return isinstance(fmt, str) and _GROUP_NAME.match(weight_format(fmt)) is not None
+    return isinstance(fmt, str) and _GROUP_NAME.match(operators.weight_format(fmt)) is not None
 
 
 def tessera_group_option_name(family: str, index: int) -> str:
     """The name for the ``index``-th option of ``family`` on one group."""
-    from .activation_operators import candidate_activation, weight_format
-
-    operator = candidate_activation(family)
-    key = f"{weight_format(family)}_G{int(index)}"
+    operator = operators.candidate_activation(family)
+    key = f"{operators.weight_format(family)}_G{int(index)}"
     return key if operator is None else f"{key}@{operator}"
 
 
@@ -1828,15 +1825,14 @@ def parse_tessera_format_name(
     """
     if not isinstance(name, str):
         return None
-    from .activation_operators import candidate_activation, resolve_activation_contract
     match = _FORMAT_NAME.match(base_rate_format(name))
     if match is None:
         return None
     base, arity, rung = match.group(1), int(match.group(2)), int(match.group(3))
     spec = tessera_family(base, arity)
-    operator = candidate_activation(name)
+    operator = operators.candidate_activation(name)
     if operator is not None:
-        resolve_activation_contract(spec.name, operator)
+        operators.resolve_activation_contract(spec.name, operator)
     if recipe is None and structure is not None:
         recipe = tessera_served_wire_recipe(spec, rung, structure=structure, refuse_unattested=False)
     return (spec, validate_body_rate_q256(spec, rung, recipe=recipe))
@@ -1962,7 +1958,6 @@ def fused_shared_signature(
     """
     if not isinstance(fmt, str):
         return None
-    from .activation_operators import candidate_activation, resolve_activation_contract
 
     match = _FORMAT_NAME.match(base_rate_format(fmt))
     if match is None:
@@ -1989,7 +1984,7 @@ def fused_shared_signature(
         elif field == FUSED_MODULE_RATE_FIELD:
             out.append((field, str(rung)))
         elif field == "activation_contract":
-            out.append((field, resolve_activation_contract(spec.name, candidate_activation(fmt))))
+            out.append((field, operators.resolve_activation_contract(spec.name, operators.candidate_activation(fmt))))
         else:
             if recipe is None:
                 recipe = tessera_served_wire_recipe(spec, rung, structure=structure, refuse_unattested=False)
@@ -2045,11 +2040,9 @@ def format_promotion_class(fmt: object) -> str:
     """
     if not isinstance(fmt, str):
         return str(fmt)
-    from .activation_operators import candidate_activation, weight_format
-
-    match = _FORMAT_NAME.match(base_rate_format(fmt)) or _GROUP_NAME.match(weight_format(fmt))
+    match = _FORMAT_NAME.match(base_rate_format(fmt)) or _GROUP_NAME.match(operators.weight_format(fmt))
     if match is None:
         return fmt
     family = f"TESSERA_{match.group(1)}_K{int(match.group(2))}"
-    operator = candidate_activation(fmt)
+    operator = operators.candidate_activation(fmt)
     return family if operator is None else f"{family}@{operator}"
