@@ -1164,7 +1164,7 @@ class Broker:
         monkeypatch.setattr(adapter, "_fv1e", self.fv1e)
         monkeypatch.setattr(dag_reconciler, "available", lambda *_: 1 << 50)
 
-    peak = 1 << 30
+    peak = gpu_peak = 1 << 30
 
     def fv1e(self, host, *args):
         if args[0] == "jobs":
@@ -1258,7 +1258,7 @@ class Broker:
                 m.setattr(D, "STATE", self.tmp / "state" / self.host)
                 code = controller.run_worker(None, *args[at + 1:])
             self.at += 3
-        for name, doc in (("scratch", dict(host=self.host, job_id=self.id, path="/s", memory_peak_bytes=self.peak)), ("cleanup", dict(job_id=self.id, path="/s", removed=True, process_group_empty=True))):
+        for name, doc in (("scratch", dict(host=self.host, job_id=self.id, path="/s", memory_peak_bytes=self.gpu_peak if gpu else self.peak)), ("cleanup", dict(job_id=self.id, path="/s", removed=True, process_group_empty=True))):
             (record / f"{name}.json").write_text(json.dumps(doc))
         ends = dict(submit=self.now, alloc=start, start=start, finish=self.at, clean=self.at)
         self.jobs[number] = dict(id=number, end=self.at, code=code, host=self.host, gpu=gpu, start=start, args=args, events=[dict(name=n, timestamp=t, **({"context": dict(status=code << 8)} if n == "finish" else {})) for n, t in ends.items()])
@@ -1290,6 +1290,16 @@ def test_campaign_refuses_missing_or_excessive_final_peak(world, broker, peak):
     attempt = result["attempts"]["dsv41_capture"]
     assert "final cgroup peak" in attempt["detail"] and not attempt.get("pin")
     assert all(not job["gpu"] for job in broker.jobs.values())
+
+
+@pytest.mark.parametrize("peak", [None, 200 * GIB])
+def test_controller_refuses_gpu_success_without_a_valid_final_peak(world, broker, peak):
+    broker.gpu_peak = peak
+    result = campaign(world, broker, "dsv41_encode")
+    assert result["exit_code"] == 2 and result["first_unmet"].startswith("dsv41_encode[")
+    failed = result["attempts"][result["first_unmet"]]
+    assert "final cgroup peak" in failed["detail"] and not failed.get("pin")
+    assert "dsv41_depth_gate" not in result["attempts"]
 
 
 def test_final_peak_keeps_the_worker_peak_and_full_uma_envelope():
