@@ -1937,7 +1937,7 @@ def run_parity(tmp_path, monkeypatch):
     budget = D.booking(True, **bounds(12, 16))
     memory = dict(sample(28), budget=budget)
     monkeypatch.setenv("TMPDIR", str(tmp_path))
-    monkeypatch.setattr(K, "_environment", lambda: env)
+    monkeypatch.setattr(K, "_dsv41_environment", lambda: env)
     monkeypatch.setattr(K, "gpu_memory", lambda *args: memory)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     guard, live = K._guard_render_chunked, K.live
