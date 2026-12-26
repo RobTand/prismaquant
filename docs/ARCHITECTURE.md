@@ -35841,7 +35841,7 @@ and this gate does not scan it.
 
 **PQX lane (#6494).** `prismaquant/lane_specs/pqx.json:1` declares PQX safetensors 1.0.
 One release can hold URTQ1 trellis, native FP8 E4M3 and BF16 leaves.
-`prismaquant/pqx_compile.py:1322` writes it, and the `vllm-pqx` plugin serves it with
+`prismaquant/pqx_compile.py:1272` writes it, and the `vllm-pqx` plugin serves it with
 the `pqx_ext` kernels (`quant_method: "pqx"`). The `EXL3_*` names are the legacy
 trellis formats of the lane, `mul1` and RTQ1. They are comparison controls.
 The profile vocabulary includes `pqx`, but no model profile declares the lane and
@@ -35859,7 +35859,7 @@ release does not change.
 `prismaquant/pqx_spec.py:1` prices each padded linear, token embedding and
 PLE ring. The validator checks parsed physical headers, the model index and
 each four-byte marker. A PLE sidecar requires an index even for one model shard.
-`prismaquant/pqx_compile.py:1` reads the shard files. A malformed checkpoint fails both profiles.
+`prismaquant/pqx_checkpoint.py:16` reads the shard files. A malformed checkpoint fails both profiles.
 The strict profile requires integer DSV4 attention rates and one rate per
 MoE layer and projection. Gate and up share a rate. Down is independent.
 Extended checkpoints must declare all required extensions in `must_understand`.
@@ -35898,7 +35898,7 @@ receipt. A capacity-only schedule makes no latency claim. Container specs
 with `pact_lane="pqx"` omit Tessera mounts. The default still requires the
 pinned read-only mount.
 
-PR 4 compiles a pool of legacy entries into a release. `prismaquant/pqx_compile.py:1056` runs the
+PR 4 compiles a pool of legacy entries into a release. `prismaquant/pqx_compile.py:1006` runs the
 exllamav3 1.7.4 `compile_model` with `model_stc=True` over a
 `VariantSafetensorsCollection` that serves each allocated linear from the pool.
 That mode skips the upstream dropped-tensor guard, so the compiler compares the
@@ -35954,7 +35954,7 @@ PR 7 lets extended schedules declare `per_expert_mixed_k` and
 `split_gate_up_k` independently. `prismaquant/pact_v2_binder.py:236` keeps
 gate and up together unless the schedule declares the split. A bucket limit
 on mixed rates requires one block per MoE layer. The 11 rates stay the same.
-`prismaquant/pqx_compile.py:712` writes `.ext.trellis` for every expert in
+`prismaquant/pqx_compile.py:662` writes `.ext.trellis` for every expert in
 each mixed projection, including expert zero. The pool keeps its original keys.
 `prismaquant/pqx_spec.py:1` checks both expert naming schemes, integer masks,
 half-bit flags and the inverse scales for 128 by 128 FP8 blocks.
@@ -35968,7 +35968,7 @@ PACT prices `EXL3_EXT` separately from `EXL3_MUL1` (`prismaquant/pact_v2_binder.
 A release of `compile_checkpoint` keeps the legacy `exl3` method and `mul1` codebook in
 both profiles.
 
-PR 8b adds two options to `compile_checkpoint` (`prismaquant/pqx_compile.py:738`).
+PR 8b adds two options to `compile_checkpoint` (`prismaquant/pqx_compile.py:688`).
 Only the `extended` profile accepts `sidecar_compression="gzip"` or `"zstd"`
 and `compact_leaves=True`. The options work independently. Compact sidecars
 use `leaf_defaults` and `leaf_overrides`. The validator derives omitted
@@ -35984,16 +35984,16 @@ cache key (`prismaquant/pact_campaign_wire.py:1216`).
 PR 8c rejects every extended format in strict Stage 0 menus, including
 integer rates (`prismaquant/pact_campaign_plan.py:814`).
 `build_physical_owner_map` binds recipes to source leaves and requires one
-owner per packed expert slice (`prismaquant/pqx_compile.py:249`).
+owner per packed expert slice (`prismaquant/pqx_compile.py:207`).
 The compiler can omit declared groups in text mode or replace raw ring
 embedding tensors with one pinned sidecar outside the model index.
 It rejects dual ownership and records each requested change in the receipt.
 By default, the compiler checks each output tensor against its source or pool
-SHA-256 before publication, even after a rename (`prismaquant/pqx_compile.py:1042`).
+SHA-256 before publication, even after a rename (`prismaquant/pqx_compile.py:992`).
 Digest pins require this check. File and tensor hashes share one pass in
 blocks of at most 4 MiB (`prismaquant/pqx_pool.py:242`).
 
-PR 8d extends `component_selection` (`prismaquant/pqx_compile.py:568`) so text
+PR 8d extends `component_selection` (`prismaquant/pqx_compile.py:518`) so text
 mode can delete nested dotted `config_keys` inside `text_config` and other dicts
 (still forbidding deletion of protected core keys or `text_config` itself) and
 apply opt-in `config_overrides` (recording non-empty overrides in the receipt).
@@ -36122,6 +36122,11 @@ compact/Zstd-compressed `compile_pqx_release` checkpoints while refreshing
 `vllm_pqx.runtime_contract.URTQ1_RUNTIME_CONTRACT["activation_precision"]`, so
 older readers fail closed rather than silently promoting to A16). The
 assignment must name every URTQ1 leaf, and older declarations are removed.
+Grouped projections with a suffix such as `.g0` or `.g12` require A16.
+PACT, Stage 4 and the wire validator use the same rule
+(`prismaquant/urtq_spec.py:202`). PACT recreates nested directories and
+links or copies their files before one atomic rename. It rejects symlinks
+and special files (`prismaquant/pact_activation_modes.py:201`).
 The token covers URTQ1 leaves only: it does not change a native FP8 leaf of the
 same checkpoint. A native FP8 leaf has no activation field, so `vllm-pqx` runs a
 dense one, other than an output head, at the precision that PrismaQuant prices: channel `FP8_E4M3` can use A8
@@ -36264,7 +36269,7 @@ execution (`--enforce-eager`). Unified-memory and unknown topologies
 because device and host share one physical memory pool.
 
 **Stage 3 `pqx-1.0` emission (URTQ step 7).** `compile_pqx_release`
-(`prismaquant/pqx_compile.py:1322`) writes a `pqx-1.0` release from `pqx_leaf`
+(`prismaquant/pqx_compile.py:1272`) writes a `pqx-1.0` release from `pqx_leaf`
 records with a complete owner map, an allowlisted descriptor per leaf, and pins
 checked again on the written spans. A plane can be a tensor or a byte range of a file (`Plane`). Worker threads
 write the shards and never load a range, and the bytes do not depend on their number. `scan_provenance`
@@ -36284,7 +36289,12 @@ shard divisibility for native 8-bit leaves, and `include_moe_tables=True` /
 share this byte check). A shard
 never splits a leaf, so Stage 4 reads each leaf from one file.
 
-**Stage 4 SVH-QAD and promotion (URTQ step 8).** The QAD leaf inventory
+**Stage 4 SVH-QAD and promotion (URTQ step 8).** Before the first fit,
+the opt-in v2 stage checks the proposed PQX 1.0 metadata, calibration headers,
+supplied digests and norm weights (`prismaquant/pqx_svhqad_v2.py:603`).
+It tests hardlinks from each applicable source directory to the nearest
+existing destination parent (`prismaquant/pqx_svhqad_v2.py:469`).
+The QAD leaf inventory
 (`prismaquant/pqx_qad.py:1`) dispatches on the `.urtq1` marker before any mul1
 rule. Fitting is SV-only by default; joint input and output scale fitting needs
 explicit balances. Scale rewrites keep the dtype of each leaf.
@@ -36349,19 +36359,19 @@ keep their bytes.
 The compiler takes this plan with no new wire field. In a plan with an `artifact` block the owner map names each leaf
 by its unit, so the groups `wo_a.g0` to `wo_a.g7` share one source. Group K must have the K-th of the equal row ranges. The map also gives
 the renamed and widened fixed tensors. `build_physical_owner_map`
-binds each `source_scales` plane to its direct linear (`prismaquant/pqx_compile.py:249`).
+binds each `source_scales` plane to its direct linear (`prismaquant/pqx_compile.py:207`).
 A packed MXFP4 weight needs half the logical width and a 1 x 32 E8M0 or U8 scale grid.
 A block FP8 weight needs its logical shape and a 2D scale grid. An I8, U8 or FP8
 weight without a scale, a forged scale under a BF16 linear, or an orphan scale stops
-the map and compile (`prismaquant/pqx_compile.py:179`, `prismaquant/pqx_compile.py:216`).
+the map and compile (`prismaquant/pqx_compile.py:137`, `prismaquant/pqx_compile.py:174`).
 Any other tensor under a linear leaf, except a declared bias, also stops the map. The
 plan's `excluded_source_bytes` sets the excluded keys and their sizes, including empty
 exclusion sets. An exclusion that splits a module or sub-prefix stops the map
-(`prismaquant/pqx_compile.py:367`). `compile_checkpoint` requires `component_selection`
-to exclude the exact same keys (`prismaquant/pqx_compile.py:797`). Each paired scale
+(`prismaquant/pqx_compile.py:325`). `compile_checkpoint` requires `component_selection`
+to exclude the exact same keys (`prismaquant/pqx_compile.py:747`). Each paired scale
 must belong to an allocated linear. All supported `weight_block_size` declarations must
-agree and fix the live FP8 scale grid (`prismaquant/pqx_compile.py:200`), and live
-weight and scale planes are revalidated before compile (`prismaquant/pqx_compile.py:848`).
+agree and fix the live FP8 scale grid (`prismaquant/pqx_compile.py:158`), and live
+weight and scale planes are revalidated before compile (`prismaquant/pqx_compile.py:798`).
 The scales leave with their weights. The backend gets them as `replaced_scale_keys`, and
 the receipt counts them. A source tensor under an allocated linear, other than its weight
 or declared bias, stops the compile.
@@ -36371,13 +36381,13 @@ or declared bias, stops the compile.
 It reports the source total only when all tables supply `raw_bytes`.
 
 `ring_replacement` also takes a list of tables, for example the two Engram tables
-of layers 1 and 14 (`prismaquant/pqx_compile.py:799`). Each table names its own leaf
+of layers 1 and 14 (`prismaquant/pqx_compile.py:749`). Each table names its own leaf
 and sidecar file, `ngram_embedding-<table>.safetensors` (`prismaquant/pqx_spec.py:74`).
 Each `mul1_ring` replacement must replace its leaf's exact source pair and each `ple`
-replacement stays under its leaf (`prismaquant/pqx_compile.py:624`); replaced keys
+replacement stays under its leaf (`prismaquant/pqx_compile.py:574`); replaced keys
 across tables must be disjoint. The compiler checks the digest, pin, row count and
-exclusive 1-to-1 leaf/sidecar ownership of each file (`prismaquant/pqx_compile.py:819`),
-writes each sidecar outside the model index (`prismaquant/pqx_compile.py:941`) and lists
+exclusive 1-to-1 leaf/sidecar ownership of each file (`prismaquant/pqx_compile.py:769`),
+writes each sidecar outside the model index (`prismaquant/pqx_compile.py:891`) and lists
 each table in `ring_replacements`. One table in a dict keeps the `ring_replacement`
 receipt. A `mul1_ring` table has no PLE head tensors (`prismaquant/pqx_spec.py:635`). A
 `mul1_ring` table or a named sidecar makes the release `extended`

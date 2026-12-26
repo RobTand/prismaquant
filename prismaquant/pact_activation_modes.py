@@ -11,11 +11,12 @@ probe values: ``fit_leaf_costs`` gets them from the measured loss of whole alloc
 from __future__ import annotations
 
 import argparse
-import copy
 import importlib.util
 import json
 import math
 import os
+import shutil
+import stat
 from collections.abc import Mapping, Sequence
 from decimal import Decimal
 from pathlib import Path
@@ -26,7 +27,7 @@ from scipy.optimize import nnls
 from .allocator_solver import Candidate, solve_runtime_frontier
 from .digests import DIRECT_ASCII_LAX, bytes_sha256hex
 from .exact_mckp import exact_integer_costs, solve_exact_mckp
-from .pqx_compile import read_checkpoint_headers
+from .pqx_checkpoint import checkpoint_entries, read_checkpoint_headers, refresh_checkpoint_sums, staged_checkpoint
 from .pqx_spec import (
     compact_leaf_storage,
     compress_pqx_sidecar,
@@ -198,7 +199,7 @@ def declare(tensor_storage: dict, must_understand: Sequence[str], modes: Mapping
         raise ValueError(f"unknown activation format in {sorted(set(modes.values()))}")
     bad_a16 = sorted(leaf for leaf, fmt in modes.items() if fmt != A16 and is_urtq1_a16_only_leaf(leaf))
     if bad_a16:
-        raise ValueError(f"output heads and routed experts require A16 activations, got low-bit modes for {bad_a16[:3]}")
+        raise ValueError(f"output heads, routed experts and grouped projections require A16 activations, got low-bit modes for {bad_a16[:3]}")
     for leaf, fmt in modes.items():
         for field in ("activation_bits", "activation_format"):
             tensor_storage[leaf].pop(field, None)
@@ -216,39 +217,22 @@ def _sidecar_compression_of(name: str) -> str:
     return "none"
 
 
-def _rewrite_checksums(base_sums: Path, out_sums: Path, replaced: Mapping[str, bytes]) -> None:
-    """Copy unchanged file entries from ``base_sums`` and refresh SHA-256 digests for rewritten metadata files."""
-    updated = {name: bytes_sha256hex(raw) for name, raw in replaced.items()}
-    lines = []
-    seen = set()
-    for line in base_sums.read_text().splitlines():
-        if not line.strip():
-            continue
-        parts = line.split("  ", 1)
-        if len(parts) == 2 and parts[1] in updated:
-            lines.append(f"{updated[parts[1]]}  {parts[1]}")
-            seen.add(parts[1])
-        else:
-            lines.append(line)
-    for name in sorted(set(updated) - seen):
-        lines.append(f"{updated[name]}  {name}")
-    out_sums.write_text("\n".join(lines) + "\n")
-
-
 def write_checkpoint(base: Path, out: Path, modes: Mapping[str, str], *, verify_runtime: bool | None = None) -> None:
     """Write ``base`` with declared activation formats, supporting expanded, compact, and compressed sidecars.
 
     When ``vllm_pqx`` is installed (or ``verify_runtime=True``) and any low-bit activation format is declared,
     verifies the pinned ``vllm-pqx`` v2 activation capability first so older readers fail closed.
     """
+    if os.path.lexists(out):
+        raise FileExistsError(out)
     if out.resolve().is_relative_to(base.resolve()):
         raise ValueError(f"{out} is inside the input checkpoint")
+    entries = checkpoint_entries(base)
     has_low = any(fmt != A16 for fmt in modes.values())
     should_verify = has_low and (verify_runtime is True or (verify_runtime is None and importlib.util.find_spec("vllm_pqx") is not None))
     if should_verify:
         pqx_runtime.require_activation_precision_contract()
-    sidecar_path = find_pqx_sidecar(base)
-    sidecar_name = sidecar_path.name
+    sidecar_name = find_pqx_sidecar(base).name
     side = read_pqx_sidecar(base)
     config = json.loads((base / "config.json").read_text())
     was_compact = "tensor_storage" not in side
@@ -257,36 +241,33 @@ def write_checkpoint(base: Path, out: Path, modes: Mapping[str, str], *, verify_
         owners = sorted({tensor_owner(key)[0] for shard in shards.values() for key in shard["tensors"]})
         storage = expand_leaf_storage(side.get("leaf_defaults", {}), side.get("leaf_overrides", {}), owners)
     else:
-        storage = copy.deepcopy(side["tensor_storage"])
+        storage = side["tensor_storage"]
     understand = declare(storage, side.get("must_understand", ()), modes)
     if was_compact:
-        compacted = compact_leaf_storage(storage)
-        side["leaf_defaults"] = compacted["leaf_defaults"]
-        side["leaf_overrides"] = compacted["leaf_overrides"]
-    else:
-        side["tensor_storage"] = storage
+        side.update(compact_leaf_storage(storage))
     side["must_understand"] = config["quantization_config"]["must_understand"] = understand
-    out.mkdir()
-    skip = {sidecar_name, "config.json", "SHA256SUMS"}
-    for path in base.iterdir():
-        if path.name not in skip:
-            target = path.resolve()
-            dst = out / path.name
-            if target.is_file():
-                try:
-                    os.link(target, dst)
-                    continue
-                except OSError:
-                    pass
-            dst.symlink_to(target)
     compression = _sidecar_compression_of(sidecar_name)
     side_json = DIRECT_ASCII_LAX.encoded(side)
     side_bytes = side_json + b"\n" if compression == "none" else compress_pqx_sidecar(side_json, compression)
-    cfg_bytes = (json.dumps(config, indent=2) + "\n").encode()
-    (out / sidecar_name).write_bytes(side_bytes)
-    (out / "config.json").write_bytes(cfg_bytes)
-    if (base / "SHA256SUMS").exists():
-        _rewrite_checksums(base / "SHA256SUMS", out / "SHA256SUMS", {sidecar_name: side_bytes, "config.json": cfg_bytes})
+    metadata = {sidecar_name: side_bytes, "config.json": (json.dumps(config, indent=2) + "\n").encode()}
+    with staged_checkpoint(out) as stage:
+        for name, info in entries.items():
+            src, dst = base / name, stage / name
+            if stat.S_ISDIR(info.st_mode):
+                dst.mkdir()
+                dst.chmod(0o755)
+            elif name in metadata:
+                dst.write_bytes(metadata[name])
+                dst.chmod(0o644)
+            elif name != "SHA256SUMS":
+                try:
+                    os.link(src, dst)
+                except OSError:
+                    shutil.copyfile(src, dst)
+                    dst.chmod(0o644)
+        if "SHA256SUMS" in entries:
+            changed = {name: bytes_sha256hex(raw) for name, raw in metadata.items()}
+            refresh_checkpoint_sums(base / "SHA256SUMS", stage / "SHA256SUMS", changed)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

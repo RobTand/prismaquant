@@ -21,18 +21,17 @@ import stat
 from tempfile import TemporaryDirectory
 
 import torch
-from safetensors import safe_open
+from safetensors import SafetensorError, safe_open
 from safetensors.torch import load
 from torch import nn
 
 from . import pqx_qad as qad, pqx_spec, urtq_spec
 from .contract_checks import Contract
 from .cost_stage_checkpoint import atomic_write_json
-from .digests import DIRECT_ASCII_STRICT, bytes_sha256hex, indent2_json_file_bytes
-from .io_buffers import rename_new_at
+from .digests import DIRECT_ASCII_STRICT, bytes_sha256hex, file_sha256hex, indent2_json_file_bytes
 from .pact_scale_projection import TRUST_REGION
 from .pqx_a8_fake_quant import ACT_MODES, A8UrtqLinear, is_a16_only_leaf
-from .pqx_checkpoint_headers import read_checkpoint_headers
+from .pqx_checkpoint import checkpoint_entries, read_checkpoint_headers, refresh_checkpoint_sums, staged_checkpoint
 
 SCHEMA = "prismaquant.pqx_svhqad_v2.v1"
 RECEIPT = "prismaquant.pqx_svhqad_v2_receipt.v1"
@@ -283,14 +282,7 @@ def declare_a8_activation_modes(tensor_storage, must_understand, modes):
 
 
 def _headers(root):
-    _need(root.is_dir() and not root.is_symlink(), f"missing directory or symlink in {root}")
-    entries = {}
-    for parent, dirs, files in os.walk(root, onerror=lambda exc: _check.fail(str(exc))):
-        for name in dirs + files:
-            path = Path(parent) / name
-            info = path.lstat()
-            _need(stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode), f"symlink or special file at {path}")
-            entries[path.relative_to(root).as_posix()] = info
+    entries = checkpoint_entries(root)
     return *read_checkpoint_headers(root)[:2], entries
 
 
@@ -366,19 +358,36 @@ class _Checkpoint:
         return _modes(self.leaves, overrides, default)
 
     def overlay(self, modes):
-        tokens = declare_a8_activation_modes(self.storage, self.side.get("must_understand", ()), modes)
-        self.side["must_understand"] = self.config["quantization_config"]["must_understand"] = tokens
-        if self.form == "leaf_defaults":
-            self.side.update(pqx_spec.compact_leaf_storage(self.storage))
-        if self.side.get("compat_profile") == "pqx-1.0":
-            side = dict(self.side)
+        """Validate the proposed declarations without changing the source descriptors."""
+        storage = {name: meta.copy() for name, meta in self.storage.items()}
+        tokens = declare_a8_activation_modes(storage, self.side.get("must_understand", ()), modes)
+        summary = dict(self.config["quantization_config"], must_understand=tokens)
+        config = dict(self.config, quantization_config=summary)
+        side = dict(self.side, must_understand=tokens)
+        side.update(pqx_spec.compact_leaf_storage(storage) if self.form == "leaf_defaults" else {self.form: storage})
+        if "pqx-1.0" in (side.get("compat_profile"), summary.get("compat_profile")):
+            wire = side.copy()
             if self.form == "leaves":
-                side["tensor_storage"] = side.pop("leaves")
-            urtq_spec.validate_pqx_1_0(self.config, side, self.shards, self.markers)
-        raw = DIRECT_ASCII_STRICT.encoded(self.side)
+                wire["tensor_storage"] = wire.pop("leaves")
+            urtq_spec.validate_pqx_1_0(config, wire, self.shards, self.markers)
+        return side, config
+
+    def metadata(self, modes):
+        side, config = self.overlay(modes)
+        raw = DIRECT_ASCII_STRICT.encoded(side)
         compression = {".gz": "gzip", ".zst": "zstd"}.get(Path(self.name).suffix)
         return {self.name: pqx_spec.compress_pqx_sidecar(raw, compression) if compression else raw + b"\n",
-                "config.json": indent2_json_file_bytes(self.config)}
+                "config.json": indent2_json_file_bytes(config)}
+
+    def check_norm(self, name, key, eps):
+        _need(isinstance(key, str) and key.endswith("norm.weight")
+              and type(eps) in (int, float) and 0 < eps < math.inf, f"invalid RMSNorm key or eps at {name}")
+        _need(key in self.paths, f"missing norm weight {key}")
+        weight = self.shards[self.paths[key].name]["tensors"][key]
+        su = name + ".su"
+        shape = self.shards[self.paths[su].name]["tensors"][su]["shape"]
+        _need(weight["dtype"] in ("F16", "BF16", "F32") and len(shape) == 1 and weight["shape"] == shape,
+              f"invalid norm weight {key} at {name}")
 
     def tensor(self, key):
         _need(key in self.paths, f"missing tensor {key}")
@@ -397,11 +406,8 @@ class _Checkpoint:
                               fp16_ste=False, leaf_name=name).to(device)
         if norm_key is None:
             return linear
-        _need(isinstance(norm_key, str) and norm_key.endswith("norm.weight")
-              and type(eps) in (int, float) and 0 < eps < math.inf, "invalid RMSNorm")
-        weight = self.tensor(norm_key)
-        _need(weight.shape == (len(c),) and weight.is_floating_point(), "invalid norm weight")
-        return nn.Sequential(_WireRMSNorm(weight, eps).to(device), linear)
+        self.check_norm(name, norm_key, eps)
+        return nn.Sequential(_WireRMSNorm(self.tensor(norm_key), eps).to(device), linear)
 
 
 @torch.no_grad()
@@ -444,23 +450,20 @@ def _rewrite_shard(source, path, target, ratios, norms):
                                                   logical_shapes=shapes, norm_keys=norms).after_sha256
 
 
-def _refresh_sums(src, dst, changed):
-    entries = {}
-    for line in src.read_text().splitlines():
-        if line.strip():
-            digest, sep, name = line.partition("  ")
-            _need(sep and name and name not in entries, "invalid SHA256SUMS")
-            entries[name] = digest
-    entries.update(changed)
-    dst.write_text("".join(f"{digest}  {name}\n" for name, digest in entries.items()))
-
-
 def _sync(path):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
     try:
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+def _link_shard(path, target):
+    try:
+        os.link(path, target)
+    except OSError as exc:
+        raise ValueError(f"cannot hardlink {path} to {target}: {exc}") from exc
+    _need(not target.is_symlink() and path.samefile(target), f"expected hardlink at {path}")
 
 
 def _preflight_publish(source, dst, *, joint_leaves=(), sv_only_leaves=(), norm_keys=(), may_keep_source=False):
@@ -470,6 +473,7 @@ def _preflight_publish(source, dst, *, joint_leaves=(), sv_only_leaves=(), norm_
           "unsafe checkpoint destination")
     parent = next(p for p in dst.absolute().parents if p.exists() or p.is_symlink())
     _need(parent.is_dir(), "invalid checkpoint destination parent")
+    _need(os.access(parent, os.W_OK | os.X_OK), f"checkpoint destination parent is not writable: {parent}")
     device = parent.stat().st_dev
     joint = set(joint_leaves)
     updates = joint | set(sv_only_leaves)
@@ -484,9 +488,16 @@ def _preflight_publish(source, dst, *, joint_leaves=(), sv_only_leaves=(), norm_
             dtype = tensors[name + suffix]["dtype"]
             _need(dtype in allowed, f"{name}{suffix} needs {' or '.join(allowed)} wire scales, got {dtype}")
         rewrite.add(path.name)
+    samples = {}
     for name, info in source.entries.items():
         if name.endswith(".safetensors") and (may_keep_source or name not in rewrite) and stat.S_ISREG(info.st_mode):
             _need(info.st_dev == device, "destination must be on the same filesystem as source for zero-copy shard hardlinks")
+            path = source.root / name
+            samples.setdefault(path.parent, path)
+    # Two bind mounts can report the same device and still refuse a hardlink.
+    with TemporaryDirectory(dir=parent, prefix=f".{dst.name}.preflight.") as tmp:
+        for i, path in enumerate(samples.values()):
+            _link_shard(path, Path(tmp) / f"{i}.safetensors")
     return rewrite
 
 
@@ -499,12 +510,11 @@ def write_svhqad_checkpoint_atomic(src_dir, dst_dir, scale_ratios=None, *, norm_
     joint = {name for name, (ru, _) in ratios.items() if ru is not None}
     rewrite = _preflight_publish(source, dst, joint_leaves=joint, sv_only_leaves=ratios.keys() - joint, norm_keys=norms)
     chosen = source.modes(modes, default_mode, preserve_existing_modes)
-    metadata = source.overlay(chosen)
+    metadata = source.metadata(chosen)
     changed = {name: bytes_sha256hex(raw) for name, raw in metadata.items()}
     dst.parent.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=dst.parent, prefix=f".{dst.name}.") as tmp:
-        stage = Path(tmp)
-        directories = [stage]
+    with staged_checkpoint(dst) as stage:
+        directories = []
         for name, info in source.entries.items():
             path, target = src / name, stage / name
             if stat.S_ISDIR(info.st_mode):
@@ -521,16 +531,14 @@ def write_svhqad_checkpoint_atomic(src_dir, dst_dir, scale_ratios=None, *, norm_
                 local = {key: norms[key] for key in norms.keys() & keys.keys()}
                 changed[name] = _rewrite_shard(source, path, target, active, local)
             elif name.endswith(".safetensors"):
-                os.link(path, target)
-                _need(not target.is_symlink() and path.samefile(target), f"expected hardlink at {name}")
+                _link_shard(path, target)
                 continue
             else:
                 shutil.copyfile(path, target)
             target.chmod(0o644)
             _sync(target)
         if "SHA256SUMS" in source.entries:
-            _refresh_sums(src / "SHA256SUMS", stage / "SHA256SUMS", changed)
-            (stage / "SHA256SUMS").chmod(0o644)
+            refresh_checkpoint_sums(src / "SHA256SUMS", stage / "SHA256SUMS", changed)
             _sync(stage / "SHA256SUMS")
         receipt = verify_zero_resident_delta(src, stage)
         fresh = _Checkpoint(stage)
@@ -539,12 +547,6 @@ def write_svhqad_checkpoint_atomic(src_dir, dst_dir, scale_ratios=None, *, norm_
         for directory in reversed(directories):
             directory.chmod(0o755)
             _sync(directory)
-        parent = os.open(dst.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            rename_new_at(parent, stage.name, dst.name)
-            os.fsync(parent)
-        finally:
-            os.close(parent)
     return dict(receipt, activation_format_counts=dict(Counter(chosen.values())), fresh_reload=parity,
                 changed_sha256=changed)
 
@@ -554,14 +556,32 @@ def emit_a8_overlay_checkpoint(src_dir, dst_dir, modes=None, *, default_mode="fp
                                           preserve_existing_modes=preserve_existing_modes)
 
 
+def _check_calibration_keys(keys):
+    required = {"inputs", "teacher_logits", "eval_inputs", "eval_teacher_logits"}
+    optional = {"prompt_logits", "prompt_mask", "eval_prompt_logits", "eval_prompt_mask"}
+    _need(required <= keys <= required | optional, "invalid calibration tensors, need fit and held-out rows")
+
+
+def _preflight_calibration(source, name, entry):
+    path = Path(_check.string(entry["path"], where="calibration path"))
+    _need(not path.is_symlink() and path.is_file(), f"missing or non-regular calibration file at {name}: {path}")
+    if "sha256" in entry:
+        _need(file_sha256hex(path) == entry["sha256"], f"calibration digest mismatch at {name}")
+    try:
+        with safe_open(path, framework="pt") as header:
+            _check_calibration_keys(set(header.keys()))
+    except SafetensorError as exc:
+        raise ValueError(f"invalid calibration header at {name}: {exc}") from exc
+    if "norm_key" in entry:
+        source.check_norm(name, entry["norm_key"], entry["eps"])
+
+
 def _fit_leaf(source, name, entry, device, config, mode):
-    raw = Path(_check.string(entry["path"], where="calibration path")).read_bytes()
+    raw = Path(entry["path"]).read_bytes()
     digest = bytes_sha256hex(raw)
     _need(entry.get("sha256", digest) == digest, f"calibration digest mismatch at {name}")
     batch = {key: tensor.to(device) for key, tensor in load(raw).items()}
-    required = {"inputs", "teacher_logits", "eval_inputs", "eval_teacher_logits"}
-    optional = {"prompt_logits", "prompt_mask", "eval_prompt_logits", "eval_prompt_mask"}
-    _need(required <= batch.keys() <= required | optional, "invalid calibration tensors, need fit and held-out rows")
+    _check_calibration_keys(batch.keys())
     norm_key, eps = entry.get("norm_key"), entry.get("eps")
     model = source.layer(name, norm_key, eps, device=device, mode=mode)
     fit = optimize_svhqad_v2(model, **batch, modes={name: mode}, config=config)
@@ -612,6 +632,9 @@ def run_svhqad_v2_stage(spec, output_dir):
             _need(key not in norm_keys, "a norm cannot have two independent fits")
             norm_keys.add(key)
     _preflight_publish(source, output / "checkpoint", joint_leaves=data, norm_keys=norm_keys, may_keep_source=True)
+    source.overlay(modes)
+    for name, entry in data.items():
+        _preflight_calibration(source, name, entry)
     ratios, norms, probes, fits = {}, {}, {}, {}
     with torch.random.fork_rng(devices=[torch.cuda.current_device()] if device == "cuda" else []):
         torch.manual_seed(config.seed)

@@ -1,4 +1,5 @@
 """CPU oracles for Stage 4. One worker and one child share four cores and 8 GiB."""
+import errno
 import hashlib
 import json
 import math
@@ -6,6 +7,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -273,9 +275,12 @@ def _checkpoint(root, *, form="tensor_storage", stem="quantization_config", suff
 
 
 def _check_hashes(root):
+    remaining = {str(p.relative_to(root)) for p in root.rglob("*") if p.is_file() and p != root / "SHA256SUMS"}
     for line in (root / "SHA256SUMS").read_text().splitlines():
         digest, name = line.split("  ")
+        remaining.remove(name)
         assert hashlib.sha256((root / name).read_bytes()).hexdigest() == digest
+    assert not remaining
 
 
 @pytest.mark.parametrize("form,stem", [("compact", "quantization_config"), ("leaves", "quantization_manifest"),
@@ -314,17 +319,20 @@ def test_reject_invalid_overrides_before_mutation():
 
 def test_all_grouped_projections_stay_a16_on_disk_and_in_training(tmp_path):
     groups = [f"model.layers.0.attn.wo_a.g{i}" for i in range(8)]
+    dense = ["wo_a", "wo_a.g01", "wo_a.gate_proj", groups[0] + "1"]
     src, dst = tmp_path / "src", tmp_path / "dst"
-    name = _checkpoint(src, extra=groups)
+    name = _checkpoint(src, extra=groups + dense)
     r = stage.emit_a8_overlay_checkpoint(src, dst)
-    assert r["activation_format_counts"] == {"a16": 9, "fp8_e4m3": 1}
+    assert r["activation_format_counts"] == {"a16": 9, "fp8_e4m3": 5}
     storage = json.loads((dst / name).read_bytes())["tensor_storage"]
     for leaf in groups:
         assert _student(leaf).act_mode == "a16" and storage[leaf] == urtq_spec.leaf_descriptor(2)
         for mode in ("fp8_e4m3", "int8", "nvfp4", "iu4"):
             with pytest.raises(ValueError, match="requires A16"):
                 stage.declare_a8_activation_modes({leaf: storage[leaf]}, [], {leaf: mode})
-    assert not a8.is_a16_only_leaf(groups[0] + "1")
+    for leaf in dense:
+        assert not a8.is_a16_only_leaf(leaf)
+        assert _student(leaf).act_mode == storage[leaf]["activation_format"] == "fp8_e4m3"
     x = torch.eye(2)
     held = dict(eval_inputs=-x, eval_teacher_logits=-x)
     with pytest.raises(ValueError, match="requires A16"):
@@ -360,9 +368,7 @@ def test_preserve_wire_formats_and_only_train_supported_modes(tmp_path):
             a8.A8UrtqLinear(torch.eye(2), None, torch.ones(2), fmt)
 
 
-def test_nested_checkpoint_links_shards_and_copies_metadata_with_readable_modes(tmp_path):
-    src, dst = tmp_path / "src", tmp_path / "dst"
-    _checkpoint(src, form="compact", suffix=".zst")
+def _nested_assets(src):
     (src / "engram").mkdir()
     (src / "encoding").mkdir()
     (src / "encoding/encoding.py").write_text("version = 1")
@@ -373,6 +379,12 @@ def test_nested_checkpoint_links_shards_and_copies_metadata_with_readable_modes(
     with (src / "SHA256SUMS").open("a") as sums:
         for rel in ("encoding/encoding.py", "model.safetensors.index.json", "engram/L1.safetensors", "engram/L14.safetensors"):
             sums.write(f"{hashlib.sha256((src / rel).read_bytes()).hexdigest()}  {rel}\n")
+
+
+def test_nested_checkpoint_links_shards_and_copies_metadata_with_readable_modes(tmp_path):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    _checkpoint(src, form="compact", suffix=".zst")
+    _nested_assets(src)
     receipt = stage.write_svhqad_checkpoint_atomic(src, dst, {"q_proj": (None, torch.full((16,), 1.125))})
     assert receipt["resident_delta_bytes"] == receipt["symlink_count"] == 0 and receipt["tensor_count"] == 9
     assert dst.stat().st_mode & 0o777 == 0o755
@@ -438,6 +450,97 @@ def test_publication_refuses_invalid_tree_or_late_leaf_before_first_fit(tmp_path
         save_file({"block": torch.ones(1)}, path)
         with pytest.raises(ValueError, match="same filesystem"):
             stage.write_svhqad_checkpoint_atomic(src, out, {"q_proj": (None, torch.ones(16))})
+
+
+def test_preflight_overlay_keeps_the_original_modes_and_tokens(tmp_path):
+    src = tmp_path / "src"
+    sidecar = src / _checkpoint(src)
+    source = stage._Checkpoint(src)
+    side, config = source.overlay({"q_proj": "fp8_e4m3", "lm_head": "a16"})
+    assert side["tensor_storage"]["q_proj"]["activation_format"] == "fp8_e4m3"
+    assert urtq_spec.URTQ1_ACTIVATION_TOKEN in config["quantization_config"]["must_understand"]
+    assert source.mode("q_proj") == "int8"
+    assert source.side == json.loads(sidecar.read_text())
+    assert source.config == json.loads((src / "config.json").read_text())
+
+
+@pytest.mark.parametrize("fault,match", [
+    ("wire", "rotation"), ("missing", "calibration file"), ("directory", "regular calibration file"),
+    ("digest", "digest"), ("eval_inputs", "held-out"), ("extra", "held-out"), ("header", "header"),
+    ("norm_key", "missing norm"), ("eps", "RMSNorm"), ("shape", "norm weight"), ("dtype", "norm weight"),
+    ("readonly", "writable"), ("bind", "hardlink"),
+])
+def test_preflight_checks_every_leaf_and_mount_before_fitting(tmp_path, monkeypatch, fault, match):
+    src, parent = tmp_path / "src", tmp_path / "parent"
+    parent.mkdir()
+    out = parent / "missing" / "out"
+    sidecar = src / _checkpoint(src)
+    _nested_assets(src)
+    x = torch.eye(16)
+    batch = dict(inputs=x, teacher_logits=2 * x, eval_inputs=-x, eval_teacher_logits=-2 * x)
+    first, second = tmp_path / "first.safetensors", tmp_path / "second.safetensors"
+    save_file(batch, first)
+    entry = dict(path=str(second), norm_key="input_norm.weight", eps=1e-6)
+    data = {"lm_head": dict(path=str(first), sha256=hashlib.sha256(first.read_bytes()).hexdigest()), "q_proj": entry}
+    if fault == "eval_inputs":
+        del batch["eval_inputs"]
+    elif fault == "extra":
+        batch["unexpected"] = x.clone()
+    if fault == "directory":
+        second.mkdir()
+    elif fault in ("header", "digest"):
+        second.write_bytes(b"invalid")
+        if fault == "digest":
+            entry["sha256"] = "0" * 64
+    elif fault != "missing":
+        save_file(batch, second)
+    if fault == "wire":
+        side = json.loads(sidecar.read_text())
+        side["tensor_storage"]["q_proj"]["rotation"]["kind"] = "invalid"
+        sidecar.write_text(json.dumps(side))
+    elif fault == "norm_key":
+        entry["norm_key"] = "missing_norm.weight"
+    elif fault == "eps":
+        entry["eps"] = 0
+    elif fault in ("shape", "dtype"):
+        shard = src / "model.safetensors"
+        tensors = {k: v.clone() for k, v in load_file(shard).items()}
+        tensors["input_norm.weight"] = torch.ones(15).half() if fault == "shape" else torch.ones(16).int()
+        save_file(tensors, shard)
+        if fault == "dtype":
+            # Exercise the norm check even on a checkpoint without a PQX 1.0 profile.
+            for path in (sidecar, src / "config.json"):
+                doc = json.loads(path.read_text())
+                doc.get("quantization_config", doc).pop("compat_profile")
+                path.write_text(json.dumps(doc))
+    elif fault == "readonly":
+        parent.chmod(0o555)
+    elif fault == "bind":
+        link, probed = os.link, set()
+
+        def cross_mount(path, target):
+            assert path.stat().st_dev == parent.stat().st_dev
+            assert target.parent.parent == parent and target.parent.name.startswith(".checkpoint.preflight.")
+            probed.add(path.parent)
+            if path.parent == src / "engram":
+                raise OSError(errno.EXDEV, "cross-device link")
+            link(path, target)
+
+        monkeypatch.setattr(os, "link", cross_mount)
+    fit = Mock(side_effect=AssertionError("fit started before preflight"))
+    monkeypatch.setattr(stage, "_fit_leaf", fit)
+    try:
+        with pytest.raises(ValueError, match=match):
+            stage.run_svhqad_v2_stage(dict(schema=stage.SCHEMA, src_dir=str(src), calibration=data), out)
+        if fault in ("wire", "readonly", "bind"):
+            with pytest.raises(ValueError, match=match):
+                stage.write_svhqad_checkpoint_atomic(src, out / "checkpoint")
+    finally:
+        parent.chmod(0o755)
+    fit.assert_not_called()
+    assert not out.exists() and not list(parent.iterdir())
+    if fault == "bind":
+        assert probed == {src, src / "engram"}
 
 
 @pytest.mark.parametrize("mutation", ["dtype", "shape", "keys", "symlink"])

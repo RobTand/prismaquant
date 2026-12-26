@@ -1,12 +1,19 @@
-"""PACT activation formats of URTQ1 linears: exact against brute force, measured group prices only, fail closed."""
+"""CPU tests of PACT activation formats. One worker uses at most four cores and 8 GiB."""
+import errno
 import itertools
 import json
 import math
+import os
 import random
+from unittest.mock import Mock
 
 import pytest
+import torch
+from safetensors.torch import load_file, save_file
 
-from prismaquant.pact_activation_modes import A16, allocate, allocate_joint, declare, fit_leaf_costs, group_options, main
+from prismaquant import pqx_spec, pqx_svhqad_v2 as stage, urtq_spec
+from prismaquant.pact_activation_modes import A16, allocate, allocate_joint, declare, fit_leaf_costs, group_options, main, write_checkpoint
+from tests.test_pqx_svhqad_v2 import _check_hashes, _checkpoint, _nested_assets
 
 FORMATS = (A16, "fp8_e4m3", "int8", "nvfp4")
 SPEED = {A16: 100, "int8": 75, "fp8_e4m3": 60, "nvfp4": 40}
@@ -144,29 +151,118 @@ def test_declare_sets_each_leaf_to_the_assignment_and_removes_old_declarations()
     assert storage["q"] == storage["k"] == leaf
 
 
-def test_output_heads_and_routed_experts_refuse_low_bit_activation_modes():
-    """Astra P1 #2: declare() and group_options() fail closed on low-bit modes for lm_head and routed experts."""
+def test_a16_only_leaves_refuse_low_bit_activation_modes():
     leaf = {"quant_format": "urtq1", "bits_per_weight": 4.0, "stored_tensors": {"w.su": {"n_bytes": 32}}}
     dense = "model.layers.0.mlp.shared_expert.gate_proj"
-    for a16_leaf in ("lm_head", "model.lm_head", "model.layers.0.mlp.experts.0.gate_proj", "experts.0.w2"):
+    for a16_leaf in ("lm_head", "model.lm_head", "model.layers.0.mlp.experts.0.gate_proj", "experts.0.w2",
+                     *(f"layers.0.attn.wo_a.g{i}" for i in range(8))):
         storage = {dense: dict(leaf), a16_leaf: dict(leaf)}
         for bad_fmt in ("int8", "fp8_e4m3", "nvfp4", "iu4"):
             with pytest.raises(ValueError, match="A16 activations"):
                 declare(storage, ["urtq1"], {dense: "int8", a16_leaf: bad_fmt})
             # Failure must not partially mutate storage.
             assert storage[dense] == leaf and storage[a16_leaf] == leaf
+            groups, costs = {"g": (a16_leaf,)}, {a16_leaf: {bad_fmt: 0.1}}
+            prices, formats = {"g": {(A16,): 100, (bad_fmt,): 50}}, (A16, bad_fmt)
             with pytest.raises(ValueError, match="A16 activations"):
-                group_options(
-                    {"g": (a16_leaf,)},
-                    {a16_leaf: {bad_fmt: 0.1}},
-                    {"g": {(A16,): 100, (bad_fmt,): 50}},
-                    (A16, bad_fmt),
-                )
+                group_options(groups, costs, prices, formats)
+            with pytest.raises(ValueError, match="A16 activations"):
+                allocate(groups, costs, prices, formats, max_prefill_ns=50)
+            with pytest.raises(ValueError, match="A16 activations"):
+                allocate_joint(groups, {"g": {"k2": (0., 1)}}, {"k2": costs}, {"k2": prices}, formats,
+                               max_memory_bytes=1, max_prefill_ns=50)
         # A16 on the restricted leaf with low-bit on dense shared_expert succeeds cleanly.
         assert declare(storage, ["urtq1"], {dense: "int8", a16_leaf: A16}) == ["per_leaf_activation_precision_v2", "urtq1"]
         assert storage[dense]["activation_format"] == "int8" and "activation_format" not in storage[a16_leaf]
         opts = group_options({"g": (a16_leaf,)}, {a16_leaf: {}}, {"g": {(A16,): 100}}, (A16,))
         assert opts == {"g": {(A16,): (0.0, 100)}}
+
+
+@pytest.mark.parametrize("leaf", ["wo_a", "wo_a.g01", "wo_a.gate_proj"])
+def test_similar_dense_names_can_use_int8(leaf):
+    prices = {"g": {(A16,): 100, ("int8",): 50}}
+    modes = allocate({"g": [leaf]}, {leaf: {"int8": .1}}, prices, FORMATS, max_prefill_ns=50)
+    assert modes == {leaf: "int8"}
+    storage = {leaf: dict(quant_format="urtq1")}
+    declare(storage, [], modes)
+    assert storage[leaf]["activation_format"] == "int8"
+
+
+@pytest.mark.parametrize("copy", [False, True])
+def test_nested_deepseek_checkpoint_feeds_stage_four(tmp_path, monkeypatch, copy):
+    base, pact, out = tmp_path / "base", tmp_path / "pact", tmp_path / "out"
+    groups = [f"layers.0.attn.wo_a.g{i}" for i in range(8)]
+    expert = [f"layers.0.ffn.experts.0.w{i}" for i in (1, 2, 3)]
+    sidecar = _checkpoint(base, form="compact", suffix=".zst", extra=groups + expert)
+    _nested_assets(base)
+    modes = dict.fromkeys([*groups, *expert, "lm_head"], A16) | {"q_proj": "int8"}
+    for fmt in ("int8", "fp8_e4m3", "nvfp4", "iu4"):
+        with pytest.raises(ValueError, match="A16 activations"):
+            write_checkpoint(base, pact, modes | {groups[0]: fmt}, verify_runtime=False)
+        assert not pact.exists()
+    with monkeypatch.context() as patch:
+        if copy:
+            patch.setattr(os, "link", Mock(side_effect=OSError(errno.EXDEV, "cross-device link")))
+        write_checkpoint(base, pact, modes, verify_runtime=False)
+    for path in base.rglob("*"):
+        target = pact / path.relative_to(base)
+        assert not target.is_symlink()
+        if path.is_dir():
+            assert target.is_dir() and target.stat().st_mode & 0o777 == 0o755
+        elif path.name not in {sidecar, "config.json", "SHA256SUMS"}:
+            assert target.samefile(path) == (not copy)
+            assert target.read_bytes() == path.read_bytes()
+            if copy:
+                assert target.stat().st_mode & 0o777 == 0o644
+    tensors = load_file(base / "model.safetensors")
+    calibration = {}
+    x = torch.eye(16)
+    for leaf in (groups[0], expert[1], "q_proj", "lm_head"):
+        c = urtq_spec.urtq_decode(tensors[leaf + ".ext.trellis"], 2).float()
+        y = 1.25 * tensors[leaf + ".su"].float()[:, None] * c * tensors[leaf + ".sv"]
+        path = tmp_path / f"{leaf}.safetensors"
+        save_file(dict(inputs=x, teacher_logits=y, eval_inputs=-x, eval_teacher_logits=-y), path)
+        calibration[leaf] = dict(path=str(path))
+    spec = dict(schema=stage.SCHEMA, src_dir=str(pact), calibration=calibration,
+                config=dict(preserve_existing_modes=True, steps=3, warmup_steps=1))
+    receipt = stage.run_svhqad_v2_stage(spec, out)
+    assert receipt["activation_format_counts"] == {"a16": 12, "int8": 1}
+    assert receipt["resident_delta_bytes"] == receipt["symlink_count"] == 0
+    assert receipt["fresh_reload"] == dict.fromkeys(calibration, dict(max_abs_diff=0., mse=0., kl=0.))
+    for root in (base, pact, out / "checkpoint"):
+        _check_hashes(root)
+        assert not any(path.is_symlink() for path in root.rglob("*"))
+        if root != base:
+            side = pqx_spec.read_pqx_sidecar(root)
+            storage = pqx_spec.expand_leaf_storage(side["leaf_defaults"], side["leaf_overrides"], [*modes, "input_norm"])
+            assert {name: storage[name].get("activation_format", A16) for name in modes} == modes
+
+
+@pytest.mark.parametrize("fault", ["file link", "dir link", "fifo", "existing", "dangling", "copy error"])
+def test_checkpoint_failures_leave_no_partial_output(tmp_path, monkeypatch, fault):
+    base, out = tmp_path / "base", tmp_path / "out"
+    _checkpoint(base)
+    _nested_assets(base)
+    path = base / "encoding/bad"
+    error = ValueError
+    if fault == "fifo":
+        os.mkfifo(path)
+    elif fault.endswith("link"):
+        path.symlink_to(base / ("engram" if fault == "dir link" else "config.json"))
+    elif fault == "existing":
+        out.mkdir()
+        error = FileExistsError
+    elif fault == "dangling":
+        out.symlink_to(tmp_path / "missing")
+        error = FileExistsError
+    else:
+        monkeypatch.setattr(os, "link", Mock(side_effect=OSError(errno.EXDEV, "cross-device link")))
+        monkeypatch.setattr("shutil.copyfile", Mock(side_effect=OSError(errno.ENOSPC, "no space")))
+        error = OSError
+    before = set(tmp_path.rglob("*"))
+    with pytest.raises(error):
+        write_checkpoint(base, out, {"q_proj": A16, "lm_head": A16})
+    assert set(tmp_path.rglob("*")) == before
 
 
 def measured_rows(costs, noise, runs=3, each=60, seed=5):
