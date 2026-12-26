@@ -1012,7 +1012,7 @@ def _gold_inventory(rows, scope, labels, plan, assignment, unified_memory=None, 
 
 
 def served_arm(spec, base, output, plan, modules, assignment, runtime, call, forward, labels, manifest_ref, scope, scales,
-               *, contract_raw):
+               *, contract_raw, publish=True):
     """Score one teacher or one served arm on the gate of one Stage 2 receipt.
 
     The receipt fixes the gate and the trace pair. ``stage4_scope`` requires ``spec["gate_ids"]`` to be the
@@ -1154,6 +1154,8 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
         token, = generated.token_ids
         require(value["token"] == token and isclose(generated.logprobs[0][token].logprob,value["logp"],abs_tol=2e-4),
                 "served sampler differs from full-vocabulary head")
+        if teacher and not publish:  # Only rank zero wrote the logits in its private directory.
+            continue
         rows.append(dict(value=_score_row(value), **(dict(window=_record_window(path, tokens, value)) if teacher else dict(
             native=native, fallback=fallback, head=ranks if head else None, teacher_window=gold["windows"][slot]))))
         if "shard" in spec:
@@ -1164,7 +1166,7 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
                 _publish_shard(output, f"window-{i}.json", spec, teacher_state(), owner, [(i, rows[-1])])
     bound = _teacher_binding(spec, scope, source_sha)
     if teacher:
-        if "shard" not in spec:
+        if publish and "shard" not in spec:
             _finish_teacher(spec, output, gate_ids, mask, teacher_state(), rows, graph_replay_ms)
         return
     binaries = protocol["native_extensions"]
@@ -1176,6 +1178,8 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
                                     expected_bank_sha256=protocol.get("built_extensions_sha256"))
     resident, backings = _gold_inventory(call("inventory",labels=labels), scope, labels, plan, assignment,
                                          priced.get("unified_memory"), modules)
+    if not publish:
+        return
     containers = {n:v["container_bytes"] for n,v in modules.items()}
     checkpoint = Path(spec["checkpoint"])
     manifest = read_pin(output, manifest_ref)

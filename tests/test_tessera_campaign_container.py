@@ -134,14 +134,17 @@ def test_network_is_off_without_multi_host_serving_admission(ep_launch):
         ep_launch(network="host")
 
 
-def test_ep_network_rejects_foreign_or_malformed_requests(ep_launch, monkeypatch):
-    for change in (dict(ep_size=1), dict(ep_size=True), dict(nodes=1), dict(world_size=3), dict(rank=True),
+def test_serving_network_rejects_foreign_or_malformed_requests(ep_launch, monkeypatch):
+    for change in (dict(ep_size=0), dict(ep_size=3), dict(ep_size=True), dict(nodes=1), dict(world_size=3), dict(rank=True),
+                   dict(nodes=3, world_size=3), dict(ep_size=1, nodes=1, world_size=1, rank=0), dict(rank=2),
                    dict(rank=0), dict(local_rank=-1), dict(hosts=["worker0", "other"]), dict(hosts=["worker1"] * 2),
                    dict(master_addr="bad host"), dict(master_addr="a\0b"), dict(env={"LD_PRELOAD": "bad"}),
                    dict(env={"NCCL_IB_HCA": "a\nB=x"}), dict(env={"RANK": "0"}), dict(extra=True),
                    *(dict(master_port=p) for p in (True, 0, 1023, 65536, 70000, "1024"))):
         with pytest.raises(RuntimeError, match="distributed"):
             ep_launch(distributed=EP | change)
+    with pytest.raises(RuntimeError, match="dimensions"):
+        ep_launch(distributed=dict(EP, ep_size=1, local_rank=1), environment=dict(FLUX_TASK_LOCAL_ID="1"))
     for change in (dict(FLUX_JOB_NNODES="1"), dict(FLUX_TASK_RANK="0"), dict(FLUX_TASK_LOCAL_ID="1")):
         with pytest.raises(RuntimeError, match="Flux"):
             ep_launch(distributed=EP, environment=change)
@@ -153,15 +156,16 @@ def test_ep_network_rejects_foreign_or_malformed_requests(ep_launch, monkeypatch
         ep_launch(distributed=EP)
 
 
+@pytest.mark.parametrize("ep", [1, 2])
 @pytest.mark.parametrize("stage,mode,device", [("stage2", "host", "/dev/infiniband"), ("stage4", "host", "/dev/infiniband/uverbs0"),
                                                 ("stage4", "none", "/dev/infiniband"), ("stage2", "host", "/dev/kfd")])
-def test_ep_network_is_explicit_and_recorded_before_create(ep_launch, monkeypatch, tmp_path, stage, mode, device):
+def test_network_is_explicit_and_recorded_before_create(ep_launch, monkeypatch, tmp_path, stage, mode, device, ep):
     from types import SimpleNamespace
 
     ib, cid = "/dev/infiniband", "a" * 64
     tuning = dict(NCCL_IB_DISABLE="0", NCCL_SOCKET_IFNAME="=eth0", NCCL_IB_HCA="mlx5_0",
                   GLOO_SOCKET_IFNAME="eth0", UCX_NET_DEVICES="mlx5_0:1")
-    config = dict(EP, env=tuning, rdma_devices=[ib])
+    config = dict(EP, ep_size=ep, env=tuning, rdma_devices=[ib])
     is_dir = Path.is_dir
     monkeypatch.setattr(Path, "is_dir", lambda p: str(p) == ib or is_dir(p))
     directory = tmp_path / "worker1"
@@ -192,7 +196,7 @@ def test_ep_network_is_explicit_and_recorded_before_create(ep_launch, monkeypatc
     assert code == (0 if allowed else _runner().EXIT_CREATE_FAILED)
     saved = json.loads(record.read_bytes())
     assert saved["removed"] and saved["cidfile"] == str(directory / "container.cid")
-    assert {k: saved[k] for k in EP} == EP and saved["network"] == "host"
+    assert {k: saved[k] for k in EP} == dict(EP, ep_size=ep) and saved["network"] == "host"
 
 
 def test_native_admission_refuses_before_namespace_directories_are_created(monkeypatch):

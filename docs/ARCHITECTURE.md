@@ -26469,22 +26469,24 @@ the capture request and passes their pin to the wire, Stage 1 and export jobs wh
 Use `plan.tensor_parallel` and optional `plan.expert_parallel` (default 1).
 The controller accepts `ep_size` as an alias and refuses conflicting declarations.
 The serving world size is their product. Each export fit must cover every world rank.
-For routed TP=1 and EP=2, the graph reserves both Sparks for each Stage 2 and Stage 4 arm, including the teacher.
-Each host supplies one GPU. A single-host pin or a request above the pool size fails before submission.
+For TP=2 and EP=1, both dense and routed models use one Spark per rank. Routed TP=1 and EP=2 uses the same pair.
+This applies to each Stage 2 measurement, Stage 4 student and resident teacher. A streamed teacher uses one GPU without vLLM.
+EP above one requires a routed stack. Without one, the canary reports a rank shortfall and exits with code 3.
+A single-host pin or a world larger than the eligible Spark pool fails before submission with code 2.
 Each Flux task checks its rank and writes to a separate directory. Only rank zero publishes completion.
-For EP above one, each serving worker reads the active Flux allocation in rank order.
+For multi-host serving, each worker reads the active Flux allocation in rank order.
 It checks the host and rank and sets `PACT_CONTAINER_RECORD_DIR` to the host directory under the native attempt.
 The container checks the distributed launch against that allocation before it enables host networking.
 The default rendezvous uses the first host and port 29500. Set `execution.distributed` to override
 `master_addr`, `master_port`, permitted fabric variables in `env` or `rdma_devices` under `/dev/infiniband`.
-Single-host launches keep `--network=none`. A serving row must cover every rank.
+Multi-host vLLM uses `external_launcher`. Only EP above one requires expert maps.
+Standalone single-host TP jobs keep `mp` and `--network=none`. A serving row must cover every rank.
 CPU joins use one node. The Stage 2 receipt counts storage owners in `tensor_parallel`.
 The controller checks every world rank and the runtime TP and EP dimensions against the plan.
 Gold and selection take the physical `tensor_parallel` and `expert_parallel` from the plan (`serving_ranks`). Their
 product must equal the scope's `tensor_parallel` and its rank ownership, because a scope alone cannot tell TP2/EP1
 from TP1/EP2. A served runtime names `tp` and `ep`, and `matches_serving_scope` refuses another split of the same world.
-See `prismaquant/pact_campaign_reconcile.py:535`, `prismaquant/pact_campaign_reconcile.py:1003`
-and `prismaquant/pact_campaign_reconcile.py:1013`.
+See `_serving_request`, `_check_runtime` and `_bind_rank_census` in `prismaquant/pact_campaign_reconcile.py`.
 For file-backed tables, prepare the body source and shared proof before export.
 `prepare_table_shards` writes the table view. It hard-links only a sealed source (no write bits) on the file system of
 the view. It copies every other file in the kernel: `copy_file_range` shares blocks where the file system can, and
@@ -26504,8 +26506,8 @@ with the accepted plan, topology, Stage 1 catalog, prices, solve, report and sel
 The catalog index records its SHA-256. Verification checks that file and the same sealed revision tree.
 Revision verification still counts only TP ranks in the resident census (`prismaquant/pact_checkpoint_catalog.py:903`).
 It cannot admit a TP=1, EP=2 resident vector until it checks the full world size.
-See `prismaquant/pact_campaign_reconcile.py:138`, `prismaquant/pact_campaign_reconcile.py:1120`
-and `prismaquant/pact_campaign_package.py:579`.
+See `_recipe` and `_bound_package` in `prismaquant/pact_campaign_reconcile.py`
+and `package_campaign` in `prismaquant/pact_campaign_package.py`.
 
 `dag_identity.py` and `dag_protocol.py` define node keys and job states.
 `dag_reconciler.py` locks one local SQLite ledger for all campaigns in the records directory.

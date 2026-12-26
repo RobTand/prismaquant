@@ -874,15 +874,15 @@ def _serving_network(spec, stage, admission, environ):
     required = {"ep_size", "nodes", "hosts", *_RENDEZVOUS}
     if (stage not in _spec_contract["PACT_SERVING_STAGES"] or type(admission["gpus"]) is not int or admission["gpus"] < 1
             or not isinstance(config, dict) or not required <= config.keys() <= required | {"env", "rdma_devices"}):
-        raise RuntimeError("distributed networking requires an admitted EP serving stage")
+        raise RuntimeError("distributed networking requires an admitted serving stage")
 
     def clean(value):
         return isinstance(value, str) and value.isprintable() and re.fullmatch(r"\S+", value)
 
     nodes, hosts, rank = config["nodes"], config["hosts"], config["rank"]
     if (any(type(config[k]) is not int for k in ("ep_size", "nodes", "master_port", "rank", "world_size", "local_rank"))
-            or not 1 < config["ep_size"] <= nodes == config["world_size"] or nodes % config["ep_size"]
-            or not 0 <= rank < nodes or config["local_rank"] < 0 or not 1024 <= config["master_port"] <= 65535
+            or nodes <= 1 or not 1 <= config["ep_size"] <= nodes == config["world_size"] or nodes % config["ep_size"]
+            or not 0 <= rank < nodes or config["local_rank"] != 0 or not 1024 <= config["master_port"] <= 65535
             or not clean(config["master_addr"])):
         raise RuntimeError("invalid distributed serving dimensions or rendezvous")
     if (not isinstance(hosts, (list, tuple)) or len(hosts) != nodes or not all(map(clean, hosts))
