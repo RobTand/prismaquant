@@ -430,9 +430,12 @@ def test_extreme_measurements_do_not_persist(tmp_path, monkeypatch, relays):
         (server, _), = relays
         url = f"http://127.0.0.1:{server.server_port}"
         client = daemon.RelayClient(url, HOST, KEY)
-        for field in ("power_envelope_w", "storage_tier_gbps", "vram_gib"):
+        for field, value in (("power_envelope_w", 1e-310), ("storage_tier_gbps", 1e-310), ("vram_gib", 1e-310),
+                             ("vram_gib", 1e19), ("vram_gib", float(2**63))):
             with pytest.raises(daemon.RelayHttpError, match="HTTP 400"):
-                client.post("enroll", profile=asdict(profile("fed-new")) | {field: 1e-310}, invite_token=invite)
+                client.post("enroll", profile=asdict(profile("fed-new")) | {field: value}, invite_token=invite)
+        with pytest.raises(daemon.RelayHttpError, match="HTTP 400"):
+            client.post("heartbeat", profile=asdict(profile(HOST)) | {"driver_version": "2", "vram_gib": 1e19})
         lease = client.post("lease")["lease_id"]
         for changes in (dict(energy_joules=1e-310), dict(energy_joules=1.7e308), dict(compute_s=1.7e308),
                         dict(energy_joules=1e308, compute_s=1e-5), dict(fetch_s=1e-310), dict(upload_s=1e308),
@@ -450,6 +453,7 @@ def test_extreme_measurements_do_not_persist(tmp_path, monkeypatch, relays):
         result = campaign(monkeypatch, tmp_path, execution, lambda *_: graph, backend=Local())
         assert (result["exit_code"], result["reason"]) == (0, "VERIFIED")
     with closing(fed.FederatedPullBackend(state)) as b:
+        assert {HOST, PEER} <= set(b.host_capacity())
         assert b.output(result["attempts"]["stage1"]["id"], "0") == LEAF
         assert b.summary()["fleet"]["energy_joules"] == 20
 

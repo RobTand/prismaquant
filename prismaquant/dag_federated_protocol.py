@@ -274,6 +274,7 @@ class WorkerProfile(Record):
             check.sha256(digest, where="cache")
         check.require(min(self.storage_tier_gbps, self.vram_gib, self.power_envelope_w) > 0, "empty capacity")
         finite_rates(self.power_envelope_w, self.storage_tier_gbps, self.vram_gib)
+        check.integer(max(1, math.floor(self.vram_gib)), where="vram_gib", minimum=1)  # host_capacity uses this value.
 
 
 @dataclass(frozen=True)
