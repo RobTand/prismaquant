@@ -11,10 +11,13 @@ import re
 import sys
 import time
 from collections import OrderedDict
+from contextlib import ExitStack, closing
+from functools import partial
+from itertools import islice
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from .digests import DIRECT_ASCII_INDENT2_LAX, IncrementalSha256, blake2b_16_hex
+from .digests import DIRECT_ASCII_INDENT2_LAX, DIRECT_ASCII_STRICT, IncrementalSha256, blake2b_16_hex, bytes_sha256hex
 
 from .layer_config import is_layer_config_meta_key
 from .artifact_registry import (
@@ -32,20 +35,20 @@ DEFAULT_CACHE_DIR = Path("/home/rob/dq-runs/prismaquant-validation-cache")
 MMLU_LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 _VALIDATION_GRAPH_CONTEXT_ATTR = "_prismaquant_validation_graph_context"
 _VALIDATION_GRAPH_CONTEXT_MISSING = object()
-_VALIDATION_CUDA_GRAPH_REGISTRY = None
+_VALIDATION_CUDA_GRAPH_REGISTRY = {}  # device -> registry, so a replica never evicts the graphs of another device
 
 
-def _validation_cuda_graph_registry():
-    global _VALIDATION_CUDA_GRAPH_REGISTRY
-    if _VALIDATION_CUDA_GRAPH_REGISTRY is None:
-        from .kl_measurement import CUDAGraphRegistry
+def _validation_cuda_graph_registry(device=None):
+    from .kl_measurement import _CUDA_GRAPH_LOCK, CUDAGraphRegistry
 
-        _VALIDATION_CUDA_GRAPH_REGISTRY = CUDAGraphRegistry(
-            label="validation",
-            max_entries=4,
-            max_entries_env="PRISMAQUANT_VALIDATION_CUDA_GRAPH_CACHE_SIZE",
-        )
-    return _VALIDATION_CUDA_GRAPH_REGISTRY
+    with _CUDA_GRAPH_LOCK:
+        if (registry := _VALIDATION_CUDA_GRAPH_REGISTRY.get(str(device))) is None:
+            registry = _VALIDATION_CUDA_GRAPH_REGISTRY[str(device)] = CUDAGraphRegistry(
+                label="validation",
+                max_entries=4,
+                max_entries_env="PRISMAQUANT_VALIDATION_CUDA_GRAPH_CACHE_SIZE",
+            )
+    return registry
 
 
 def _validation_cuda_graph_enabled() -> bool:
@@ -64,7 +67,7 @@ def _validation_cuda_graph_run(label: str, model, fn, *args, **kwargs):
         device = next(model.parameters()).device
     except Exception:
         pass
-    return _validation_cuda_graph_registry().run(
+    return _validation_cuda_graph_registry(device).run(
         label,
         (id(model), _validation_graph_context(model)),
         fn,
@@ -91,8 +94,15 @@ def validate_artifact(
     calib_seed: int = 42,
     progress: bool = True,
     _metric_backend: Callable[..., Mapping[str, Any]] | None = None,
+    shard: tuple[int, int] | None = None,
+    shards: list | None = None,
 ) -> dict:
-    """Return PPL, MMLU accuracy, End-KL, config hashes, and runtime."""
+    """Return PPL, MMLU accuracy, End-KL, config hashes, and runtime.
+
+    ``shard = (index, count)`` scores one part of the fixed windows, questions and samples and returns a shard
+    record. ``shards`` gives the records of all parts. Then no model runs, and the metrics come from the
+    complete populations.
+    """
     started = time.monotonic()
     cache_dir = Path(cache_dir)
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -111,16 +121,37 @@ def validate_artifact(
         "calib_seed": int(calib_seed),
         "wikitext_max_window_tokens": _wikitext_window_limit(),
     }
-    backend = _metric_backend or _env_metric_backend() or _compute_metrics
-    raw_metrics = dict(
-        backend(
-            model_path=model_path,
-            layer_config=config_payload,
-            cache_dir=cache_dir,
-            **metric_options,
-            progress=bool(progress),
+    request = None
+    if shard is not None and shards is not None:
+        raise ValueError("a run measures one shard or joins all shards, not both")
+    if shard is not None or shards is not None:
+        model_sha, model_identity_scope = _sha256_model_reference(model_path)
+        active = bool(_active_assignment(_layer_config_to_assignment(config_payload)))
+        request = {"layer_config_sha": config_sha, "model_sha": model_sha, "skip_end_kl": _skip_end_kl(),
+                   "metrics": ["ppl_wikitext"] + ["ppl_mmlu_acc"] * (int(n_mmlu_questions) > 0)
+                   + ["end_kl"] * (active and not _skip_end_kl()),
+                   **{key: value for key, value in metric_options.items() if key != "device"}}
+    if shards is not None:
+        raw_metrics = _join_metrics(request, shards)
+    else:
+        backend = _metric_backend or _env_metric_backend() or _compute_metrics
+        part = None if shard is None else _MetricShard(shard)
+        raw_metrics = dict(
+            backend(
+                model_path=model_path,
+                layer_config=config_payload,
+                cache_dir=cache_dir,
+                **metric_options,
+                progress=bool(progress),
+                **({} if part is None else {"run": part}),
+            )
         )
-    )
+        if part is not None:
+            from .quality_stage import replica, runtime_identity, shard_record
+            return shard_record(
+                {"request": request, "metrics": part.metrics, "execution": part.execution, "runtime": runtime_identity(device),
+                 "parts": part.shard[1]},
+                replica(device=device), [*part.units, (f"eval_seconds:{part.shard[0]}", time.monotonic() - started)])
 
     metrics = {
         "ppl_wikitext": _finite_metric(raw_metrics, "ppl_wikitext"),
@@ -129,10 +160,7 @@ def validate_artifact(
     if raw_end_kl is None:
         raise KeyError("validation backend did not return 'end_kl'")
     end_kl_value = float(raw_end_kl)
-    skip_end_kl = os.environ.get(
-        "PRISMAQUANT_VALIDATION_SKIP_END_KL", "0"
-    ) not in ("", "0", "false", "False")
-    if math.isnan(end_kl_value) and skip_end_kl:
+    if math.isnan(end_kl_value) and _skip_end_kl():
         metrics["end_kl"] = end_kl_value
     else:
         metrics["end_kl"] = _finite_metric(raw_metrics, "end_kl")
@@ -147,7 +175,8 @@ def validate_artifact(
         metrics["ppl_mmlu_acc"] = mmlu_value  # explicit-skip sentinel
     else:
         metrics["ppl_mmlu_acc"] = _finite_metric(raw_metrics, "ppl_mmlu_acc")
-    model_sha, model_identity_scope = _sha256_model_reference(model_path)
+    if request is None:
+        model_sha, model_identity_scope = _sha256_model_reference(model_path)
     metrics["layer_config_sha"] = config_sha
     metrics["eval_seconds"] = float(time.monotonic() - started)
     # eval_split retains the fixed test marker; calib_split records end-KL.
@@ -159,10 +188,113 @@ def validate_artifact(
         "metric_era": "2026-06-12-test-split",
         "wikitext_split": "test",
     }
+    if shards is not None:  # This process measured nothing. Report the facts of the replicas.
+        binding = shards[0]["binding"]
+        eval_meta.update(device=binding["runtime"]["device"], shard_runtime=binding["runtime"], shard_execution=binding["execution"])
+        metrics["eval_seconds"] = raw_metrics["eval_seconds"]
     for key in ("model_sha", "eval_split", "metric_era"):
         metrics[key] = eval_meta[key]
     metrics["eval_meta"] = eval_meta
     return metrics
+
+
+def _skip_end_kl() -> bool:
+    return os.environ.get("PRISMAQUANT_VALIDATION_SKIP_END_KL", "0") not in ("", "0", "false", "False")
+
+
+# Each metric has fixed units (windows, questions or samples), one JSON row for each unit, and one reducer.
+# ``run(name, corpus, count, score)`` decides which replica scores which units. ``score(model, ids)`` returns
+# the rows of ``ids`` in order. The reducer reads the rows of the complete population in unit order.
+def _measure_units(run, name, corpus, count, score, model) -> float:
+    rows = score(model, range(count)) if run is None else run(name, corpus, count, partial(_replica_score, score, model))
+    return float("nan") if rows is None else _REDUCERS[name](rows)
+
+
+def _replica_score(score, own_model, model, ids):
+    import torch
+
+    with torch.no_grad():  # A worker thread does not inherit the gradient mode of its caller.
+        return score(own_model if model is None else model, ids)
+
+
+def _reduce_ppl(rows) -> float:
+    nll_sum = 0.0
+    token_count = 0
+    for loss, n_targets in rows:
+        nll_sum += loss * float(n_targets)
+        token_count += n_targets
+    if token_count <= 0:
+        raise ValueError("WikiText PPL accumulated zero target tokens")
+    return float(math.exp(nll_sum / float(token_count)))
+
+
+_REDUCERS = {"ppl_wikitext": _reduce_ppl, "ppl_mmlu_acc": lambda rows: float(sum(rows)) / float(len(rows)),
+             "end_kl": lambda rows: float(sum(rows) / len(rows))}
+
+
+def replica_run(replicas, map_fn=map):
+    """Score the units of each metric on ``(record, model)`` replicas in this process."""
+    from .quality_stage import map_replicas
+
+    return lambda name, corpus, count, score: map_replicas(
+        range(count), {"metric": name, "corpus": corpus}, replicas, score, map_fn=map_fn)
+
+
+class _MetricShard:
+    """Score part ``(index, count)`` of each metric. A small population can leave this part without units.
+
+    ``execution`` holds the facts that the backend resolved: the actual dtype and the render identity.
+    """
+
+    def __init__(self, shard):
+        from .quality_stage import checked_shard
+
+        self.shard, self.metrics, self.units, self.execution = checked_shard(shard), {}, [], {}
+
+    def __call__(self, name, corpus, count, score):
+        from .quality_stage import shard_ids
+
+        ids = shard_ids(range(count), self.shard[1])[self.shard[0]]
+        self.metrics[name] = {"corpus": corpus, "count": count}
+        self.units += [(f"{name}:{i}", row) for i, row in zip(ids, score(None, ids), strict=True)]
+
+
+def _join_metrics(request, shards) -> dict:
+    """Reduce the rows of all shards. An omitted metric keeps the value that the serial run gives it."""
+    from .quality_stage import join_shards
+
+    if not shards or DIRECT_ASCII_STRICT.encoded(shards[0]["binding"].get("request")) != DIRECT_ASCII_STRICT.encoded(request):
+        raise ValueError("validation shards do not match this request")
+    binding = shards[0]["binding"]
+    counts, execution, runtime = (binding.get(key) or {} for key in ("metrics", "execution", "runtime"))
+    if counts.keys() != set(request["metrics"]):
+        raise ValueError(f"validation shards measured {sorted(counts)}, not the requested {sorted(request['metrics'])}")
+    if not isinstance(execution.get("dtype"), str) or "production_cache" not in execution or not runtime.get("device"):
+        raise ValueError("validation shards name no actual dtype, render or runtime")
+    _, seq_len, window_len = counts["ppl_wikitext"]["corpus"]
+    if not (type(seq_len) is type(window_len) is int and 2 <= seq_len <= max(request["n_wikitext_tokens"], 2)
+            and 2 <= window_len <= request["wikitext_max_window_tokens"]):
+        raise ValueError("validation shards have an invalid WikiText geometry")
+    windows = _wikitext_windows(seq_len, window_len)
+    expected = {"ppl_wikitext": len(windows), "ppl_mmlu_acc": request["n_mmlu_questions"], "end_kl": request["calib_n_samples"]}
+    for name, row in counts.items():
+        if type(row["count"]) is not int or row["count"] != expected[name]:
+            raise ValueError(f"validation shards hold {row['count']!r} units of {name}, not {expected[name]}")
+    if type(binding.get("parts")) is not int:
+        raise ValueError("validation shards name no part count")
+    sizes = {name: row["count"] for name, row in counts.items()} | {"eval_seconds": binding["parts"]}
+    rows = iter(join_shards([f"{name}:{i}" for name, size in sizes.items() for i in range(size)], binding, shards))
+    rows = {name: list(islice(rows, size)) for name, size in sizes.items()}
+    finite = lambda value: type(value) is float and math.isfinite(value)  # noqa: E731
+    if (any(len(row) != 2 or not finite(row[0]) or type(row[1]) is not int or row[1] != end - begin - 1
+            for row, (begin, end) in zip(rows["ppl_wikitext"], windows, strict=True))
+            or any(type(row) is not int or row not in (0, 1) for row in rows.get("ppl_mmlu_acc", ()))
+            or not all(map(finite, [*rows.get("end_kl", ()), *rows["eval_seconds"]]))):
+        raise ValueError("a validation shard has an invalid row")
+    # Without an active assignment the end KL is zero by definition and no unit runs.
+    metrics = {"ppl_mmlu_acc": float("nan"), "end_kl": float("nan") if request["skip_end_kl"] else 0.0,
+               "eval_seconds": math.fsum(rows.pop("eval_seconds"))}
+    return metrics | {name: _REDUCERS[name](values) for name, values in rows.items()}
 
 
 def _finite_metric(metrics: Mapping[str, Any], key: str) -> float:
@@ -201,6 +333,7 @@ def _compute_metrics(
     calib_seed: int,
     wikitext_max_window_tokens: int,
     progress: bool,
+    run=None,
 ) -> dict:
     from prismaquant.model_runtime import initialize_model_runtime
     initialize_model_runtime()
@@ -235,9 +368,17 @@ def _compute_metrics(
         expected_source_binding = build_source_model_binding(
             source_root, dtype=torch_dtype,
         )
-        production_cache = _load_validation_production_cache(
+        production_cache, cache_sha256 = _load_validation_production_cache(
             expected_source_binding=expected_source_binding,
         )
+    if isinstance(run, _MetricShard):
+        renders = {}
+        run.execution = {"dtype": str(torch_dtype), "production_cache": None if production_cache is None else {
+            "index_sha256": cache_sha256,
+            "renders_sha256": DIRECT_ASCII_STRICT.sha256(
+                production_cache.assignment_file_digests(_active_assignment(assignment), renders))}}
+        if renders:
+            production_cache.bind_render_file_reads(renders)
     tokenizer = AutoTokenizer.from_pretrained(
         loading_path,
         cache_dir=str(cache_dir / "hf"),
@@ -281,6 +422,7 @@ def _compute_metrics(
                 n_tokens=n_wikitext_tokens,
                 max_window_tokens=wikitext_max_window_tokens,
                 progress=progress,
+                run=run,
             )
             ppl_mmlu_acc = _mmlu_accuracy(
                 model=model,
@@ -290,8 +432,9 @@ def _compute_metrics(
                 device=torch_device,
                 n_questions=n_mmlu_questions,
                 progress=progress,
+                run=run,
             )
-        if os.environ.get("PRISMAQUANT_VALIDATION_SKIP_END_KL", "0") not in ("", "0", "false", "False"):
+        if _skip_end_kl():
             end_kl = float("nan")
         else:
             end_kl = _end_kl(
@@ -308,6 +451,7 @@ def _compute_metrics(
                 cal_hash=cal_hash,
                 progress=progress,
                 production_weight_cache=production_cache,
+                run=run,
             )
     return {
         "ppl_wikitext": float(ppl_wikitext),
@@ -328,13 +472,13 @@ def _torch_dtype(torch, dtype: str, device) -> Any:
 
 
 def _load_validation_production_cache(*, expected_source_binding: Mapping[str, Any]):
-    """Resolve one configured render for all metrics in a validation run."""
-    prod_cache_obj = None
+    """Resolve one configured render for all metrics in a validation run. Return it with the digest of its index."""
+    prod_cache_obj = digest = None
     prod_cache_path = os.environ.get("PRISMAQUANT_VALIDATION_PROD_CACHE")
     if prod_cache_path:
-        import pickle as _pickle
-        with open(prod_cache_path, "rb") as _fh:
-            prod_cache_obj = _pickle.load(_fh)
+        from .streamed_model_identity import read_production_cache_index
+
+        prod_cache_obj, digest = read_production_cache_index(prod_cache_path)
         prod_cache_obj.require_source_binding(
             expected_source_binding, where="validation production cache",
         )
@@ -344,7 +488,7 @@ def _load_validation_production_cache(*, expected_source_binding: Mapping[str, A
         lru_gb = float(os.environ.get("PRISMAQUANT_VALIDATION_PROD_CACHE_LRU_GB", "16"))
         if lru_gb > 0 and hasattr(prod_cache_obj, "enable_lru"):
             prod_cache_obj.enable_lru(int(lru_gb * 1024**3))
-    return prod_cache_obj
+    return prod_cache_obj, digest
 
 
 @contextlib.contextmanager
@@ -422,6 +566,7 @@ def _wikitext_ppl(
     n_tokens: int,
     progress: bool,
     max_window_tokens: int | None = None,
+    run=None,
 ) -> float:
     input_ids = _load_wikitext_ids(
         tokenizer,
@@ -442,47 +587,52 @@ def _wikitext_ppl(
     max_window = _wikitext_window_limit() if max_window_tokens is None else max_window_tokens
     window_len = min(_model_context_length(model, tokenizer), max_window, seq_len)
     window_len = max(int(window_len), 2)
-    nll_sum = 0.0
-    token_count = 0
-    starts = range(0, seq_len, window_len)
-    for begin in _progress_iter(starts, progress, "wikitext-ppl"):
-        end = min(begin + window_len, seq_len)
-        window = input_ids[:, begin:end].to(device)
-        if window.size(1) < 2:
-            break  # a 1-token remainder window has no prediction targets
-        labels = window.clone()
-        # The HF causal-LM loss is the mean NLL over the window's shifted
-        # targets — (L - 1) of them, the first token has no prediction.
-        # Weight each window by that true target count so the remainder
-        # window is not overweighted by L / (L - 1).
-        n_targets = int(window.size(1)) - 1
+    windows = _wikitext_windows(seq_len, window_len)
 
-        def _loss_forward(input_ids, target_labels):
-            return model(input_ids, labels=target_labels).loss
+    def _loss_forward(model, input_ids, target_labels):
+        return model(input_ids, labels=target_labels).loss
 
-        # When output cloning is disabled this scalar is read immediately and
-        # never held across another validation graph replay.
-        loss = _validation_cuda_graph_run(
-            "wikitext-ppl-loss",
-            model,
-            _loss_forward,
-            window,
-            labels,
-        )
-        nll_sum += float(loss.detach().float().item()) * float(n_targets)
-        token_count += int(n_targets)
-        del loss, labels, window
-        if getattr(device, "type", None) == "cuda":
-            import gc
-            import torch
+    def score(model, ids):
+        rows = []
+        for i in _progress_iter(ids, progress, "wikitext-ppl"):
+            begin, end = windows[i]
+            window = input_ids[:, begin:end].to(device if run is None else next(model.parameters()).device)
+            labels = window.clone()
+            # When output cloning is disabled this scalar is read immediately and
+            # never held across another validation graph replay.
+            loss = _validation_cuda_graph_run(
+                "wikitext-ppl-loss",
+                model,
+                partial(_loss_forward, model),
+                window,
+                labels,
+            )
+            # The HF causal-LM loss is the mean NLL over the window's shifted
+            # targets — (L - 1) of them, the first token has no prediction.
+            # Weight each window by that true target count so the remainder
+            # window is not overweighted by L / (L - 1).
+            rows.append((float(loss.detach().float().item()), end - begin - 1))
+            del loss, labels, window
+            home = device if run is None else next(model.parameters()).device
+            if getattr(home, "type", None) == "cuda":
+                import gc
+                import torch
 
-            gc.collect()
-            torch.cuda.empty_cache()
-        if end >= seq_len:
-            break
-    if token_count <= 0:
-        raise ValueError("WikiText PPL accumulated zero target tokens")
-    return float(math.exp(nll_sum / float(token_count)))
+                gc.collect()
+                with torch.cuda.device(home):
+                    torch.cuda.empty_cache()
+        return rows
+
+    return _measure_units(run, "ppl_wikitext", [_ids_sha256(input_ids), seq_len, window_len], len(windows), score, model)
+
+
+def _wikitext_windows(seq_len, window_len):
+    """The disjoint windows. A 1-token remainder window has no prediction targets."""
+    return [(begin, min(begin + window_len, seq_len)) for begin in range(0, seq_len, window_len) if seq_len - begin > 1]
+
+
+def _ids_sha256(ids) -> str:
+    return bytes_sha256hex(ids.detach().cpu().contiguous().numpy().tobytes())
 
 
 def _wikitext_window_limit() -> int:
@@ -535,6 +685,7 @@ def _mmlu_accuracy(
     device,
     n_questions: int,
     progress: bool,
+    run=None,
 ) -> float:
     if int(n_questions) <= 0:
         # Caller opted out of MMLU. Return NaN so downstream metric handling
@@ -545,16 +696,21 @@ def _mmlu_accuracy(
     if not questions:
         raise ValueError("MMLU dataset yielded no usable multiple-choice rows")
 
-    correct = 0
-    for item in _progress_iter(questions, progress, "mmlu-acc"):
-        prompt = _format_mmlu_prompt(item["question"], item["choices"])
-        scores = [
-            _choice_letter_nll(model, tokenizer, prompt, idx, device)
-            for idx in range(len(item["choices"]))
-        ]
-        predicted = min(range(len(scores)), key=scores.__getitem__)
-        correct += int(predicted == item["answer_index"])
-    return float(correct) / float(len(questions))
+    def score(model, ids):
+        rows = []
+        for i in _progress_iter(ids, progress, "mmlu-acc"):
+            item = questions[i]
+            prompt = _format_mmlu_prompt(item["question"], item["choices"])
+            scores = [
+                _choice_letter_nll(model, tokenizer, prompt, idx, device if run is None else next(model.parameters()).device)
+                for idx in range(len(item["choices"]))
+            ]
+            # The first choice wins a tie.
+            predicted = min(range(len(scores)), key=scores.__getitem__)
+            rows.append(int(predicted == item["answer_index"]))
+        return rows
+
+    return _measure_units(run, "ppl_mmlu_acc", DIRECT_ASCII_INDENT2_LAX.sha256(questions), len(questions), score, model)
 
 
 def _load_mmlu_rows(load_dataset, cache_dir: Path):
@@ -721,13 +877,14 @@ def _end_kl(
     cal_hash: str,
     progress: bool,
     production_weight_cache=None,
+    run=None,
 ) -> float:
     active = _active_assignment(assignment)
     if not active:
         return 0.0
 
     import torch
-    from .kl_measurement import measure_assignment_kl
+    from .kl_measurement import CUDAGraphRegistry, _env_cuda_graphs_enabled_for_call_count, measure_assignment_kl
 
     calib_ids = _fixed_calib_ids(
         tokenizer,
@@ -738,29 +895,35 @@ def _end_kl(
         split=str(calib_split),
         seed=int(calib_seed),
     )
-    ref_log_probs = []
-    for i in _progress_iter(range(calib_ids.size(0)), progress, "end-kl-ref"):
-        batch = calib_ids[i:i + 1].to(device)
+    # The graph mode depends on the number of samples. A part of the samples must not change it.
+    graphs = _env_cuda_graphs_enabled_for_call_count(
+        "PRISMAQUANT_KL_CUDA_GRAPHS", default="auto", call_count=int(calib_ids.size(0)), min_calls=16)
 
-        def _logits_forward(batch_ids):
-            return model(batch_ids).logits[:, -1:, :].clone()
+    def _logits_forward(model, batch_ids):
+        return model(batch_ids).logits[:, -1:, :].clone()
 
-        # The logits are immediately transformed into a detached log-softmax
-        # tensor before the next replay can overwrite the static graph output.
-        logits = _validation_cuda_graph_run(
-            "end-kl-ref-logits",
-            model,
-            _logits_forward,
-            batch,
-        )
-        ref_log_probs.append(torch.log_softmax(logits.float(), dim=-1).detach())
-    work_root = cache_dir / "end_kl"
-    work_root.mkdir(parents=True, exist_ok=True)
-    return float(
-        measure_assignment_kl(
+    def score(model, ids):
+        ids = list(ids)
+        if not ids:
+            return []
+        samples, ref_log_probs = calib_ids[ids], []
+        for i in _progress_iter(range(len(ids)), progress, "end-kl-ref"):
+            batch = samples[i:i + 1].to(device if run is None else next(model.parameters()).device)
+            # The logits are immediately transformed into a detached log-softmax
+            # tensor before the next replay can overwrite the static graph output.
+            logits = _validation_cuda_graph_run(
+                "end-kl-ref-logits",
+                model,
+                partial(_logits_forward, model),
+                batch,
+            )
+            ref_log_probs.append(torch.log_softmax(logits.float(), dim=-1).detach())
+        work_root = cache_dir / "end_kl"
+        work_root.mkdir(parents=True, exist_ok=True)
+        return [float(value) for value in measure_assignment_kl(
             model,
             active,
-            calib_ids,
+            samples,
             ref_log_probs,
             work_root=work_root,
             # The reference above is built at the last token only
@@ -771,8 +934,12 @@ def _end_kl(
             # hard-fails on any teacher/student shape mismatch now.
             kl_scope="last_token",
             production_weight_cache=production_weight_cache,
-        )
-    )
+            use_cuda_graphs=graphs,
+            return_per_sequence=True,
+            graph_registry=None if run is None else CUDAGraphRegistry(label="validation-end-kl"),
+        )[1]]
+
+    return _measure_units(run, "end_kl", _ids_sha256(calib_ids), int(calib_ids.size(0)), score, model)
 
 
 def _fixed_calib_ids(
@@ -913,25 +1080,83 @@ def _optional_int(value: Any) -> int | None:
 
 def _sha256_model_reference(model_path: str) -> tuple[str, str]:
     path = Path(model_path)
-    h = IncrementalSha256()
     if path.is_file():
-        _hash_file(h, path)
-        return h.hexdigest(), "local_content"
+        return _hash_chunks(_file_chunks(path)), "local_content"
     if path.is_dir():
-        for child in sorted(p for p in path.rglob("*") if p.is_file()):
-            rel = child.relative_to(path).as_posix()
-            h.update(rel.encode("utf-8"))
-            h.update(b"\0")
-            _hash_file(h, child)
-        return h.hexdigest(), "local_content"
-    h.update(f"hf:{model_path}".encode("utf-8"))
-    return h.hexdigest(), "remote_identifier"
+        return _hash_chunks(chunk for child in sorted(p for p in path.rglob("*") if p.is_file()) for chunk in (
+            child.relative_to(path).as_posix().encode("utf-8") + b"\0", *_file_chunks(child))), "local_content"
+    return bytes_sha256hex(f"hf:{model_path}".encode("utf-8")), "remote_identifier"
 
 
-def _hash_file(h: IncrementalSha256, path: Path) -> None:
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(16 * 1024 * 1024), b""):
-            h.update(chunk)
+_HASH_CHUNK_BYTES, _HASH_READS_AHEAD = 16 * 1024 * 1024, 8
+
+
+class _HashedFile:
+    """One descriptor for every read of a file, so that no digest mixes two files.
+
+    A hub snapshot names its files by symlinks. The link resolves once here, and the open follows no link.
+    """
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.stream = open(os.open(os.path.realpath(path, strict=True), os.O_RDONLY | os.O_NOFOLLOW), "rb", buffering=0)
+        self.identity = self._signature(os.fstat(self.stream.fileno()))
+        self.size = self.identity[2]
+
+    @staticmethod
+    def _signature(stat):
+        return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+    def require_unchanged(self):
+        if not self.identity == self._signature(os.fstat(self.stream.fileno())) == self._signature(os.stat(self.path)):
+            raise ValueError(f"model file changed while hashing: {self.path}")
+
+
+def _file_chunks(path: Path):
+    """The ``(file, offset, size)`` reads of one open file, in order. The file itself ends them: check it, then close it."""
+    file = _HashedFile(path)
+    return [*((file, start, min(_HASH_CHUNK_BYTES, file.size - start)) for start in range(0, file.size, _HASH_CHUNK_BYTES)), file]
+
+
+def _read_chunk(file, start: int, size: int) -> bytes:
+    raw = os.pread(file.stream.fileno(), size, start)
+    while len(raw) < size and (more := os.pread(file.stream.fileno(), size - len(raw), start + len(raw))):
+        raw += more
+    if len(raw) != size:
+        raise ValueError(f"model file changed while hashing: {file.path}")
+    return raw
+
+
+def _hash_chunks(chunks) -> str:
+    """Read at most ``_HASH_READS_AHEAD`` chunks ahead on the IO engine. One digest consumes them in order."""
+    from .campaign_tier_store import AsyncDoubleBufferedPrefetcher
+    from .quality_stage import io_pool
+
+    h, chunks, files = IncrementalSha256(), enumerate(chunks), set()
+    with ExitStack() as scope:
+        scope.callback(lambda: [file.stream.close() for file in files])  # This runs after every read has ended.
+        submit = scope.enter_context(io_pool(_HASH_READS_AHEAD))
+        reads = scope.enter_context(closing(AsyncDoubleBufferedPrefetcher(submit, slots=_HASH_READS_AHEAD)))
+        waiting = {}  # position -> literal bytes, the end of a file, or None for a read
+        def fill():
+            for position, chunk in islice(chunks, _HASH_READS_AHEAD - len(waiting)):
+                waiting[position] = None if isinstance(chunk, tuple) else chunk
+                if not isinstance(chunk, bytes):
+                    files.add(chunk[0] if isinstance(chunk, tuple) else chunk)
+                if waiting[position] is None:
+                    reads.ahead(position, _read_chunk, *chunk)
+        fill()
+        while waiting:
+            position = next(iter(waiting))
+            chunk = waiting.pop(position)
+            if isinstance(chunk, _HashedFile):
+                chunk.require_unchanged()
+                chunk.stream.close()
+                files.remove(chunk)
+            else:
+                h.update(reads.take(position) if chunk is None else chunk)
+            fill()
+    return h.hexdigest()
 
 
 def _format_histogram_from_layer_config(layer_config: Mapping[str, Any]) -> dict:
@@ -979,7 +1204,14 @@ def _main_validate(argv: list[str]) -> int:
     ap.add_argument("--target-bpp", type=float, default=None)
     ap.add_argument("--achieved-bpp", type=float, default=None)
     ap.add_argument("--notes", default="")
+    parts = ap.add_mutually_exclusive_group()
+    parts.add_argument("--shard", help="Score part INDEX/COUNT of all windows, questions and samples. Needs --shard-out.")
+    parts.add_argument("--join", nargs="+", metavar="PATH[@SHA256]", help="Compute the metrics from all shard files. No model runs.")
+    ap.add_argument("--shard-out", type=Path)
     args = ap.parse_args(argv)
+    if (args.shard is None) != (args.shard_out is None):
+        ap.error("--shard and --shard-out go together")
+    from .quality_stage import load_shard, parse_shard, write_shard
 
     metrics = validate_artifact(
         args.model,
@@ -994,7 +1226,12 @@ def _main_validate(argv: list[str]) -> int:
         calib_split=args.calib_split,
         calib_seed=args.calib_seed,
         progress=args.progress,
+        shard=None if args.shard is None else parse_shard(args.shard),
+        shards=None if args.join is None else [load_shard(path) for path in args.join],
     )
+    if args.shard is not None:
+        print(write_shard(args.shard_out, metrics))
+        return 0
     output = dict(metrics)
     if args.register:
         layer_config, layer_config_path = _load_layer_config_input(args.layer_config)

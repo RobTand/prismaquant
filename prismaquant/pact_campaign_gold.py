@@ -118,14 +118,15 @@ def _window_layout(shape, dtype):
 
 
 def _open_window(path, mode):
-    """Open a teacher window to write, or read it through ``open_regular`` after folding each ``..``.
+    """Open a new teacher window to write, or read it through ``open_regular`` after folding each ``..``.
 
+    A window is evidence for its students, so a write never replaces one and never follows a symlink.
     The kernel resolves ``x/..`` through ``x``, so a ``..`` folds only a real directory ``x``, never a symlink.
     """
     from .staged_manifest import open_regular
 
     if mode != "rb":
-        return open(path, mode)
+        return open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o666), mode)
     parts = []
     for part in Path(path).absolute().parts:
         if part != "..":
@@ -185,6 +186,8 @@ def score_window(probe, tokens, destination, teacher, *, completion_mask=None):
     ``kl`` are means over the completion targets (None without one) and the result also carries the exact completion
     and prompt sums and counts. Without it the result is the all-target score."""
     import torch
+    from .campaign_tier_store import AsyncDoubleBufferedPrefetcher
+    from .io_engine import ordered_io_windows
     from .kl_fisher import forward_kl_per_token
 
     if completion_mask is not None:
@@ -195,6 +198,11 @@ def score_window(probe, tokens, destination, teacher, *, completion_mask=None):
         is_completion = [bool(x) for x in completion_mask[1:]]  # one per target, as losses
     hidden, probe.hidden = probe.hidden, None
     require(hidden.ndim == 2 and len(hidden) == len(tokens) > 1, "invalid served hidden states")
+
+    def put(raw):
+        stream.write(raw)
+        digest.update(raw)
+
     losses, divergence, dispatch, finite = [], [], [], []
     flips = {key: [] for key in _FLIPS} if teacher is not None else {}
     sizes = kl_chunk_rows(len(tokens))
@@ -206,6 +214,11 @@ def score_window(probe, tokens, destination, teacher, *, completion_mask=None):
                                          else _open_window(teacher["path"], "rb"))
             if teacher is not None:
                 chunks = scope.enter_context(closing(_reference_chunks(stream, teacher, sizes, digest)))
+            else:
+                # One write runs behind the head. The join before the next write keeps the byte order. The pool lives
+                # for this window only: an engine can fork its ranks, and a fork does not copy the shared pool's threads.
+                owner = scope.enter_context(closing(ordered_io_windows([None], lambda pool, _: lambda: pool, workers=1)))
+                writes = scope.enter_context(closing(AsyncDoubleBufferedPrefetcher(next(owner)[1].submit, slots=1)))
         first = 0
         for size in sizes:
             start, first = first, first + size
@@ -228,8 +241,7 @@ def score_window(probe, tokens, destination, teacher, *, completion_mask=None):
                 if teacher is None:
                     dtype = str(logits.dtype).removeprefix("torch.")
                     header, byte_count = _window_layout(shape, dtype)
-                    stream.write(header)
-                    digest.update(header)
+                    writes.ahead("window", put, header)
                 else:
                     dtype = teacher.get("dtype", "float64")
                     require(ref.shape[1] == vocab_size, "teacher and served vocabulary differ")
@@ -240,9 +252,10 @@ def score_window(probe, tokens, destination, teacher, *, completion_mask=None):
             if teacher is None:
                 require(logits.dtype == storage, "teacher window dtype changed")
                 # Only legacy FP64 windows contain log probabilities.
-                raw = (logp if dtype == "float64" else logits).contiguous().cpu().view(torch.uint8).numpy().data
-                stream.write(raw)
-                digest.update(raw)
+                # The copy also covers a CPU engine that uses its output buffer again before the write ends.
+                raw = (logp if dtype == "float64" else logits).contiguous().to("cpu", copy=True).view(torch.uint8).numpy().data
+                writes.take("window")
+                writes.ahead("window", put, raw)
                 del raw
             else:
                 if "shape" not in teacher:
@@ -260,6 +273,8 @@ def score_window(probe, tokens, destination, teacher, *, completion_mask=None):
             targets = torch.tensor(tokens[start+1:first+1], device=logp.device)[:, None]
             losses.extend((-logp.gather(-1, targets)).flatten().tolist())
             del logp
+        if not probe.rank and teacher is None:
+            writes.take("window")
         if not probe.rank and teacher is not None:
             require(not stream.read(1) and digest.hexdigest() == teacher["sha256"], "teacher window digest differs")
     evidence = dict(rank=probe.rank, dispatch=dispatch)
@@ -368,8 +383,10 @@ def plan_bound_teacher(doc, scope_key):
     return plan_bound
 
 
-def teacher_index(gold, scope, gate, ids, *, plan=None, spec=None, teacher_reference_mode=None):
+def teacher_index(gold, scope, gate, ids, *, plan=None, spec=None, teacher_reference_mode=None, window_ids=None):
     """Refuse a ``teacher_logits.json`` index of another gate or with malformed window metadata.
+
+    ``window_ids`` names the gate windows of ``ids`` when a gate shard reads its teacher records only.
 
     A coupled teacher names the Stage 2 scope digest. A plan-bound teacher ran before Stage 2. It names
     the plan, the source, the traces and its serving runtime, and this check binds each one to ``scope``.
@@ -409,7 +426,8 @@ def teacher_index(gold, scope, gate, ids, *, plan=None, spec=None, teacher_refer
     require(all(type(d) is int for d in gold["shape"]) and all(
                 w["path"] == f"window-{i}.npy" and is_sha256hex(w["sha256"])
                 and all(type(d) is int for d in w["shape"]) and type(w["byte_count"]) is int and w["byte_count"] == size
-                for i, w in enumerate(gold["windows"])), "invalid streamed teacher window metadata")
+                for i, w in zip(window_ids or range(len(ids)), gold["windows"], strict=True)),
+            "invalid streamed teacher window metadata")
 
 
 def verify_teacher(arm, gold, scope, gate, ids, *, plan, spec, protocol=None):
@@ -537,14 +555,11 @@ def _stage4_gate(spec, base, plan, scope=None):
     return (gate_ids, mask), binding, stage2, protocol, receipt_dir, scope, scope.checkpoint_sha256
 
 
-def _record_window(windows, path, tokens, value):
+def _record_window(path, tokens, value):
     window = value["window"]
-    shape = [len(tokens) - 1, value["vocab_size"]]
     with _open_window(path, "rb") as stream:
-        _check_window(stream, window, shape)
-    require(not windows or (windows[0]["shape"], windows[0]["dtype"]) == (shape, window["dtype"]),
-            "invalid teacher window shape or dtype")
-    windows.append(dict(window, path=path.name))
+        _check_window(stream, window, [len(tokens) - 1, value["vocab_size"]])
+    return dict(window, path=path.name)
 
 
 def _teacher_binding(spec, scope, model):
@@ -554,13 +569,147 @@ def _teacher_binding(spec, scope, model):
     return dict(scope_digest=scope.digest(), model_sha256=scope.checkpoint_sha256)
 
 
-def _write_teacher(output, bound, gate_ids, gate, windows, identity):
-    positions, vocab = windows[0]["shape"]
-    dtype = windows[0]["dtype"]
-    require(int(gate_ids.max()) < vocab, "teacher gate_ids token outside vocabulary")
-    return write(output, "teacher_logits.json", codec.encoded(dict(
-        windows=windows, gate_ids_sha256=gate, **bound, shape=[len(windows), positions, vocab], vocab_size=vocab,
-        stored_dtype=dtype, **({"schema": LOGIT_SCHEMA} if dtype in LOGIT_DTYPES else {}), **identity)))
+def _teacher_document(state, gate, windows):
+    """The ``teacher_logits.json`` index of ``windows``. A gate shard uses it for its own windows."""
+    (positions, vocab), dtype = windows[0]["shape"], windows[0]["dtype"]
+    require(all((w["shape"], w["dtype"]) == ([positions, vocab], dtype) for w in windows),
+            "invalid teacher window shape or dtype")
+    return dict(windows=windows, gate_ids_sha256=gate, **state["bound"], shape=[len(windows), positions, vocab],
+                vocab_size=vocab, stored_dtype=dtype, **({"schema": LOGIT_SCHEMA} if dtype in LOGIT_DTYPES else {}),
+                **state["identity"])
+
+
+def _finish_teacher(spec, output, gate_ids, mask, state, rows, graph_replay_ms=None):
+    """Publish the index and the arm from the rows of all gate windows."""
+    index = _teacher_document(state, spec["gate_ids"]["sha256"], [row["window"] for row in rows])
+    require(int(gate_ids.max()) < index["vocab_size"], "teacher gate_ids token outside vocabulary")
+    ref = write(output, "teacher_logits.json", codec.encoded(index))
+    values = [row["value"] for row in rows]
+    arm = _gold_arm(spec, state["bound"], state["runtime"], state["binding"], ref, [v["nll"] for v in values],
+                    state["mode"], None if mask is None else completion_metrics(values, student=False))
+    if graph_replay_ms is not None:
+        arm["graph_replay_ms"] = graph_replay_ms
+    if "greedy" in rows[0]:
+        arm["metrics"]["greedy"] = [row["greedy"] for row in rows]
+    write(output, "arm.json", codec.encoded(arm))
+
+
+# A gate shard. ``shard`` = {index, count, replica} selects whole sequence batches of the gate for one complete
+# replica. The shards of one arm share the rest of the request. The join compares what these keys leave out.
+SHARD_KEYS = {"shard", "teacher_windows", "teacher_logits", "checkpoint"}
+
+
+def _shard_windows(spec, count, group=1):
+    """The gate windows that this replica scores: all of them without a ``shard``."""
+    if "shard" not in spec:
+        return list(range(count))
+    from .quality_stage import take_shard
+
+    shard = spec["shard"]
+    require(isinstance(shard, dict) and shard.keys() == {"index", "count", "replica"}
+            and all(type(shard[k]) is int for k in ("index", "count")) and 0 <= shard["index"] < shard["count"],
+            "invalid gate shard")
+    return take_shard(range(count), (shard["index"], shard["count"]), group=group)
+
+
+def _shard_binding(spec, state):
+    return dict(request_sha256=codec.sha256({k: v for k, v in spec.items() if k not in SHARD_KEYS}), state=state)
+
+
+def _publish_shard(output, name, spec, state, owner, units):
+    from .quality_stage import shard_record, write_shard
+
+    return write_shard(output / name, shard_record(_shard_binding(spec, state), owner, units))
+
+
+def _teacher_records(spec, base, ids):
+    """Join the checked per-window teacher records of one gate shard. Return its index and its window files."""
+    from .pact_campaign_io import pinned_bytes
+    from .quality_stage import join_shards, read_shard
+
+    pins = spec["teacher_windows"]
+    require(isinstance(pins, list) and pins, "a gate shard needs its teacher window records")
+    records = [read_shard(pinned_bytes(base, ref)) for ref in pins]
+    rows = join_shards(ids, records[0]["binding"], records)
+    require(records[0]["binding"]["state"].get("gate_ids_sha256") == spec["gate_ids"]["sha256"],
+            "the teacher window records belong to another gate")
+    paths = {row[0]: pin(base, ref).path.parent for ref, record in zip(pins, records, strict=True) for row in record["units"]}
+    gold = _teacher_document(records[0]["binding"]["state"], spec["gate_ids"]["sha256"], [row["window"] for row in rows])
+    return gold, [paths[i] for i in ids]
+
+
+def join_arm(spec, base, output, shards):
+    """Publish one arm from the gate shards of independent replicas. This is the whole-population gate.
+
+    ``shards`` pins the shard files: one for each window of a teacher, one for each replica of a student. Each
+    window must occur exactly once. Each shard must come from a complete TP/EP replica, and all of them must
+    record the same request, runtime, weights, dispatch and resident census. No shard publishes a verdict.
+    """
+    from tempfile import TemporaryDirectory
+    from .io_engine import ordered_io_windows
+    from .pact_campaign_io import pinned_bytes
+    from .quality_stage import join_shards, ordered_shards, read_shard
+    from .staged_manifest import open_directory
+
+    require("shard" not in spec and shards, "the join needs the request of the complete gate and its shards")
+    plan = read_pin(base, spec["plan_inputs"])
+    mode, teacher = _reference_mode(plan, spec), spec["kind"] == "teacher"
+    scope = None if plan_bound_spec(spec) else stage4_scope(spec, base)
+    (gate_ids, mask), binding, _, protocol, _, scope, source = _stage4_gate(spec, base, plan, scope)
+    records = [read_shard(pinned_bytes(base, ref)) for ref in shards]
+    state = records[0]["binding"]["state"]
+    rows = join_shards(range(len(gate_ids)), _shard_binding(spec, state), records)
+    tp, ep = serving_ranks(scope, plan)
+    world = 1 if teacher and mode == TEACHER_REFERENCE_STREAMED else tp * ep
+    require(all(r["replica"]["world_size"] == world for r in records), "a gate shard needs one complete TP/EP replica")
+    require(state["mode"] == mode and state["binding"] == binding and state["bound"] == _teacher_binding(spec, scope, source),
+            "gate shards belong to another campaign")
+    owners = [r["replica"] for r in ordered_shards(range(len(gate_ids)), records)]
+    graph_mode = state["runtime"].get("graph_mode", "none") if scope is None else scope.graph_mode
+    full_replay = graph_mode == "full_replay" and not (teacher and mode == TEACHER_REFERENCE_STREAMED)
+    replays = [o.get("graph_replay_ms") for o in owners]
+    require(all(type(ms) in (int, float) and isfinite(ms) and ms > 0 if full_replay else ms is None for ms in replays),
+            "each replica of a full_replay arm needs its own CUDA graph replay, and no other replica has one")
+    replay = max(replays) if full_replay else None
+    if not teacher:
+        gold = read_pin(base, spec["teacher_logits"])
+        teacher_index(gold, scope, spec["gate_ids"]["sha256"], gate_ids.tolist(), plan=plan, spec=spec)
+        require("runtime" not in gold or gold["runtime"].get("built_extensions_sha256")
+                == protocol.get("built_extensions_sha256"), "teacher built extension bank differs from Stage 2")
+        require([row["teacher_window"] for row in rows] == gold["windows"], "a gate shard used another teacher window")
+        backings = owners[0].get("backings")
+        require(isinstance(backings, list) and backings and all(
+            codec.encoded(o.get("backings")) == codec.encoded(backings) for o in owners[1:]),
+                "the replicas have empty or different resident backings")
+        ref = state["artifact"]["manifest"]
+        require(Path(ref["path"]).name == ref["path"], "the serving manifest must be beside its gate shard")
+        manifest, = {pinned_bytes(pin(base, shard).path.parent, ref) for shard in shards}
+        return _finish_student(spec, base, output, scope, mask, state, rows, backings, replay, manifest=manifest)
+    require(state.get("gate_ids_sha256") == spec["gate_ids"]["sha256"], "the teacher windows belong to another gate")
+    sources = {u[0]: pin(base, ref).path.parent for ref, r in zip(shards, records, strict=True) for u in r["units"]}
+
+    def adopt(stage, i):
+        """Copy a window to a new private file and hash the copied bytes. A later write to the shard cannot reach it."""
+        name, digest = f"window-{i}.npy", IncrementalSha256()
+        require(rows[i]["window"]["path"] == name, "invalid teacher window path")
+        with _open_window(sources[i] / name, "rb") as src, _open_window(stage / name, "wb") as dst:
+            while chunk := src.read(1 << 24):
+                dst.write(chunk)
+                digest.update(chunk)
+            dst.flush()
+            os.fsync(dst.fileno())
+        require(digest.hexdigest() == rows[i]["window"]["sha256"], f"teacher window digest differs for window {i}")
+        _record_window(stage / name, gate_ids[i].tolist(), dict(rows[i]["value"], window=rows[i]["window"]))
+
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=f".{output.name}-", dir=output.parent) as stage:
+        for _ in ordered_io_windows(range(len(rows)), lambda pool, i: pool.submit(adopt, Path(stage), i).result, workers=4):
+            pass
+        # Every window is verified. Publish each one once, below a directory path without symlinks.
+        os.close(open_directory(os.path.abspath(output), create=True))
+        for i in range(len(rows)):
+            os.link(Path(stage, f"window-{i}.npy"), output / f"window-{i}.npy", follow_symlinks=False)
+    return _finish_teacher(spec, output, gate_ids, mask, state, rows, replay)
 
 
 def _gold_arm(spec, bound, runtime, binding, teacher_ref, losses, mode, masked=None):
@@ -597,29 +746,38 @@ def streamed_teacher_arm(spec, base, output, *, device="cuda"):
         require((root / name).resolve(strict=True).is_relative_to(root), "reference file outside model")
         readonly_files([root / name])
         pinned_bytes(root, dict(path=name, sha256=digest))
-    windows, losses, samples, values = [], [], [], []
-    mask_rows = None if mask is None else mask.tolist()
-    with closing(streamed_gate(plan, spec, base, output, gate_ids, device=device)) as draws:
-        for i, (tokens, (hidden, project, last)) in enumerate(zip(gate_ids.tolist(), draws, strict=True)):
-            path = output / f"window-{i}.npy"
+    bound = _teacher_binding(spec, scope, model)
+    from .quality_stage import runtime_identity
+
+    state = dict(bound=bound, identity=identity | binding, binding=binding, mode=mode,
+                 runtime=dict(device=str(device), **identity), gate_ids_sha256=spec["gate_ids"]["sha256"],
+                 **({"producer": runtime_identity(device)} if "shard" in spec else {}))
+    # The decoder runs whole sequence batches, and each batch size rounds differently. A shard keeps the batches.
+    ids, rows = _shard_windows(spec, len(gate_ids), identity["sequence_batch"]), []
+    if "shard" in spec:
+        from .quality_stage import replica
+        owner = replica(spec["shard"]["replica"])
+    with closing(streamed_gate(plan, spec, base, output, gate_ids[ids], device=device)) as draws:
+        for i, (hidden, project, last) in zip(ids, draws, strict=True):
+            tokens, path = gate_ids[i].tolist(), output / f"window-{i}.npy"
             probe = SimpleNamespace(rank=0, hidden=hidden, score_logits=lambda x: (project(x), {}))
             value = score_window(probe, tokens, path, None,
-                                 **({} if mask_rows is None else {"completion_mask": mask_rows[i]}))
+                                 **({} if mask is None else {"completion_mask": mask[i].tolist()}))
             sample = last.float().log_softmax(-1)
             token = int(last.argmax())
             require(value["window"]["dtype"] in LOGIT_DTYPES and value["vocab_size"] == vocab
                     and value["token"] == token and isclose(float(sample[token]), value["logp"], abs_tol=2e-4),
                     "native sampler differs from full-vocabulary head")
-            _record_window(windows, path, tokens, value)
-            losses.append(value["nll"])
-            values.append(value)
-            samples.append(dict(token=token, logp=float(sample[token])))
-    bound = _teacher_binding(spec, scope, model)
-    ref = _write_teacher(output, bound, gate_ids, spec["gate_ids"]["sha256"], windows, identity | binding)
-    arm = _gold_arm(spec, bound, dict(device=str(device), **identity), binding, ref, losses, mode,
-                    None if mask is None else completion_metrics(values, student=False))
-    arm["metrics"]["greedy"] = samples
-    write(output, "arm.json", codec.encoded(arm))
+            rows.append(dict(window=_record_window(path, tokens, value), value=_score_row(value),
+                             greedy=dict(token=token, logp=float(sample[token]))))
+            if "shard" in spec:  # A student can score this window now.
+                _publish_shard(output, f"window-{i}.json", spec, state, owner, [(i, rows[-1])])
+    if "shard" not in spec:
+        _finish_teacher(spec, output, gate_ids, mask, state, rows)
+
+
+def _score_row(value):
+    return {k: v for k, v in value.items() if k not in ("window", "dispatch")}
 
 
 def workload_phases(frontier, scope):
@@ -847,9 +1005,6 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
     arm gets the same assignment under the two receipts. A uniform arm does not use a frontier. Selection reads
     one receipt, so it continues to join arms on one ``gate_ids_sha256``.
     """
-    from .kl_measurement import summarize_per_sequence_kl
-    from .layer_config import PACT_V2_SERVED_VALIDATION_SCHEMA
-
     # A plan-bound teacher has no scope here. Each student checks its runtime against the student's scope.
     require((scope is None) == plan_bound_spec(spec), "only a plan-bound teacher runs without a Stage 2 scope")
     require(scope is None or scope.tessera_serve_mode == "resident", "Gold requires a resident Stage 2 scope")
@@ -861,7 +1016,7 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
     require(not teacher or mode == TEACHER_REFERENCE_RESIDENT, "use streamed_teacher_arm for a streamed teacher")
     (gate_ids, mask), binding, stage2, protocol, receipt_dir, scope, source_sha = _stage4_gate(spec, base, plan, scope)
     ids, gate = gate_ids.tolist(), spec["gate_ids"]["sha256"]
-    mask_rows = None if mask is None else mask.tolist()
+    chosen = _shard_windows(spec, len(ids))
     require(protocol is None or runtime.get("built_extensions_sha256") == protocol.get("built_extensions_sha256"),
             "served built extension bank differs from Stage 2")
     if teacher:
@@ -876,13 +1031,18 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
 
         priced = read_pin(base,spec["prices"])
         require(priced["scope_digest"] == scope.digest(), "different price scope")
-        gold = read_pin(base,spec["teacher_logits"])
-        gold_dir = pin(base,spec["teacher_logits"]).path.parent
-        teacher_index(gold, scope, gate, ids, plan=plan, spec=spec)
+        require("teacher_windows" not in spec or "shard" in spec, "only a gate shard reads teacher window records")
+        if "teacher_windows" in spec:
+            gold, gold_dirs = _teacher_records(spec, base, chosen)
+            teacher_index(gold, scope, gate, [ids[i] for i in chosen], plan=plan, spec=spec, window_ids=chosen)
+        else:
+            gold = read_pin(base,spec["teacher_logits"])
+            teacher_index(gold, scope, gate, ids, plan=plan, spec=spec)
+            gold = gold | dict(windows=[gold["windows"][i] for i in chosen])
+            gold_dirs = [pin(base,spec["teacher_logits"]).path.parent] * len(chosen)
         require("runtime" not in gold or gold["runtime"].get("built_extensions_sha256")
                 == protocol.get("built_extensions_sha256"), "teacher built extension bank differs from Stage 2")
-    windows, losses, kl, values = [], [], [], []
-    native = fallback = 0
+    rows = []
     if not teacher:
         phases = tuple(scope.phases)
         if spec["kind"] == "pact":
@@ -908,8 +1068,15 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
             require_sidecar_frames(priced, sidecars, audit_wires(Path(spec["checkpoint"]), sidecars, complete=False))
         coverage, platforms = run_workload(phases, protocol["gate_phases"], ids, dispatch_scope,
                                            dispatched, labels, launches, forward, plan=plan, head=head_name)
-        native = sum(len(ops) for phase in coverage.values() for ops in phase["ranks"])
-        head_dispatches = []
+        workload_dispatches = sum(len(ops) for phase in coverage.values() for ops in phase["ranks"])
+
+    def teacher_state():
+        identity = dict(model=model, model_dtype=model_dtype)
+        if scope is None:  # The students check these against their Stage 2 scope.
+            identity.update(binding, runtime=runtime)
+        return dict(bound=_teacher_binding(spec, scope, source_sha), identity=identity, binding=binding, mode=mode,
+                    runtime=runtime, gate_ids_sha256=gate)
+
     graph_replay_ms = None
     if (runtime.get("graph_mode", "none") if scope is None else scope.graph_mode) == "full_replay":
         graph_rows, _ = forward([ids[0][:1]], mode="graph_whole", routes={})
@@ -919,34 +1086,32 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
                         for row in graph_rows),
                 "Stage 4 full_replay arm did not replay a FULL CUDA graph")
         graph_replay_ms = max(row["whole"] for row in graph_rows)
-    for i,tokens in enumerate(ids):
-        rows,generations = forward([tokens], mode="logits", routes={})
+    for slot, i in enumerate(chosen):
+        tokens, native, fallback, ranks = ids[i], 0, 0, None
+        live,generations = forward([tokens], mode="logits", routes={})
         if not teacher:
-            _check_ranks(rows, scope, "KL dispatch", plan)
+            _check_ranks(live, scope, "KL dispatch", plan)
             matches = [p for p,c in scope.phases.items() if (c.batch_size,c.context_length) == (1,len(tokens))]
             require(matches, "no Stage 2 phase for KL window")
-            for row, owners in zip(rows, labels, strict=True):
+            for row, owners in zip(live, labels, strict=True):
                 require(row["records"].keys() == owners.keys(), "incomplete KL dispatch")
                 for name, rec in row["records"].items():
                     key = owners[name]
                     require((name != head_name or rec.get("kind") == "dense")
                             and all(launches[key, p] == launch_identity(rec) for p in matches),
                             "KL dispatch differs from qualified phase")
-            native += sum(len(row["records"]) for row in rows)
+            native += sum(len(row["records"]) for row in live)
         path = output / f"window-{i}.npy"
-        ref = None if teacher else dict(gold["windows"][i],path=str(pin(gold_dir,gold["windows"][i]).path))
+        ref = None if teacher else dict(gold["windows"][slot],path=str(pin(gold_dirs[slot],gold["windows"][slot]).path))
         if mode == TEACHER_REFERENCE_STREAMED:
             ref["reference_mode"] = mode
         scores = call("logits",tokens=tokens,destination=str(path),teacher=ref,
-                      **({} if mask_rows is None else {"completion_mask": mask_rows[i]}))
+                      **({} if mask is None else {"completion_mask": mask[i].tolist()}))
         if not teacher:
             ranks = [{k: v[k] for k in ("rank", "dispatch", "tp_rank", "ep_rank") if k in v} for v in scores]
-            observed, substituted = kl_dispatch_counts(ranks, head, len(tokens), dispatch_scope, launches, plan=plan,
-                                                       image=image, table=table)
+            observed, fallback = kl_dispatch_counts(ranks, head, len(tokens), dispatch_scope, launches, plan=plan,
+                                                    image=image, table=table)
             native += observed
-            fallback += substituted
-            if head:
-                head_dispatches.append(ranks)
         value = scores[0]
         if mode == TEACHER_REFERENCE_STREAMED:
             require(value.get("teacher_window_sha256") == ref["sha256"] and value.get("vocab_size") == gold["vocab_size"],
@@ -955,31 +1120,19 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
         token, = generated.token_ids
         require(value["token"] == token and isclose(generated.logprobs[0][token].logprob,value["logp"],abs_tol=2e-4),
                 "served sampler differs from full-vocabulary head")
-        losses.append(value["nll"])
-        values.append(value)
-        if teacher:
-            _record_window(windows, path, tokens, value)
-        else:
-            kl.append(value["kl"])
+        rows.append(dict(value=_score_row(value), **(dict(window=_record_window(path, tokens, value)) if teacher else dict(
+            native=native, fallback=fallback, head=ranks if head else None, teacher_window=gold["windows"][slot]))))
+        if "shard" in spec:
+            from .quality_stage import replica
+            owner = replica(spec["shard"]["replica"], world_size=tp * ep, ranks=[v["rank"] for v in scores],
+                            graph_replay_ms=graph_replay_ms)
+            if teacher:  # A student can score this window now.
+                _publish_shard(output, f"window-{i}.json", spec, teacher_state(), owner, [(i, rows[-1])])
     bound = _teacher_binding(spec, scope, source_sha)
     if teacher:
-        identity = dict(model=model, model_dtype=model_dtype)
-        if scope is None:  # The students check these against their Stage 2 scope.
-            identity.update(binding, runtime=runtime)
-        teacher_ref = _write_teacher(output, bound, gate_ids, gate, windows, identity)
-    else:
-        teacher_ref = spec["teacher_logits"]
-    masked = None if mask is None else completion_metrics(values, student=not teacher)
-    arm = _gold_arm(spec, bound, runtime, binding, teacher_ref, losses, mode, masked)
-    metrics = arm["metrics"]
-    if graph_replay_ms is not None:
-        arm["graph_replay_ms"] = graph_replay_ms
-    if teacher:
-        write(output,"arm.json",codec.encoded(arm))
+        if "shard" not in spec:
+            _finish_teacher(spec, output, gate_ids, mask, teacher_state(), rows, graph_replay_ms)
         return
-    if masked is None:
-        metrics.update(_flip_metrics(values), kl_per_sample=kl,kl_tail_domain="sequence",kl_mean=mean(kl),kl_stderr=stdev(kl)/sqrt(len(kl)),
-                       **{k:v for k,v in summarize_per_sequence_kl(kl).items() if k in ("kl_p95","kl_p99","kl_max")})
     binaries = protocol["native_extensions"]
     require(codec.sha256(dict(packages=runtime["packages"], native_extensions=binaries)) == scope.kernel_build_sha256,
             "serving toolchain differs from Stage 2")
@@ -987,9 +1140,8 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
     require(len(extensions) == tp * ep, "incomplete extension ranks")
     verify_served_native_extensions(extensions, binaries, runtime, scope, contract=contract,
                                     expected_bank_sha256=protocol.get("built_extensions_sha256"))
-    rows = call("inventory",labels=labels)
-    resident, backings = _gold_inventory(rows, scope, labels, plan, assignment,
-                                         None if teacher else priced.get("unified_memory"), modules)
+    resident, backings = _gold_inventory(call("inventory",labels=labels), scope, labels, plan, assignment,
+                                         priced.get("unified_memory"), modules)
     containers = {n:v["container_bytes"] for n,v in modules.items()}
     checkpoint = Path(spec["checkpoint"])
     manifest = read_pin(output, manifest_ref)
@@ -1007,44 +1159,84 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
         payload_bpp=bpp,
         wire_digests=digests, exported_wire_sha256=codec.sha256(digests), assignment_sha256=codec.sha256(assignment),
         manifest=manifest_ref, **shared)
-    dispatch = dict(gate_ids_sha256=gate, manifest_sha256=manifest_ref["sha256"],
-                    frames_sha256=codec.sha256(frames), phases=coverage)
-    if head_dispatches:
-        dispatch["kl_head"] = head_dispatches
-    artifact["workload_dispatch"] = dispatch
-    if arm["kind"] == "pact":
+    export = None
+    if spec["kind"] == "pact":
         point, = [p for p in frontier["points"] if p["point_id"] == spec["point_id"]]
         require(frontier["schedule_sha256"] == priced["schedule"]["sha256"] and point["assignment"] == assignment
                 and point["resident_by_rank"] == resident and point["wire_bytes"] == wire, "PACT point differs from live arm")
+        proposal = read_pin(base,spec["proposal"])
+        require(proposal["__prismaquant__"]["prefill_frontier_replay"]["point_id"] == point["point_id"], "different replay")
+        platform, = platforms
+        export = campaign_export_metadata(scope, plan=plan, image=spec["image"], platform=platform,
+            modules=modules, assignment=assignment, manifest=manifest)
+    else:
+        endpoint = priced["uniform_endpoints"][spec["uniform_endpoint"]]
+        require(spec["kind"] == "uniform" and endpoint["resident_by_rank"] == resident and endpoint["wire_bytes"] == wire
+                and all(modules.get(n, {}).get("format", assignment.get(n)) == f for n,f in endpoint["format_by_block"].items()), "uniform census differs")
+    require(all(resident), "empty live measurement")
+    state = dict(bound=bound, binding=binding, mode=mode, runtime=runtime, assignment=assignment, artifact=artifact,
+                 resident=resident, export=export, workload_dispatches=workload_dispatches,
+                 dispatch=dict(gate_ids_sha256=gate, manifest_sha256=manifest_ref["sha256"],
+                               frames_sha256=codec.sha256(frames), phases=coverage))
+    if "shard" in spec:
+        _publish_shard(output, "shard.json", spec, state, dict(owner, backings=backings), zip(chosen, rows))
+        return
+    _finish_student(spec, base, output, scope, mask, state, rows, backings, graph_replay_ms)
+
+
+def _finish_student(spec, base, output, scope, mask, state, rows, backings, graph_replay_ms=None, *, manifest=None):
+    """Publish the arm and its promotion receipt from the live state and the rows of all gate windows.
+
+    ``manifest`` has the serving manifest bytes of a joined arm. The selection reads them beside the arm.
+    """
+    from .kl_measurement import summarize_per_sequence_kl
+    from .layer_config import PACT_V2_SERVED_VALIDATION_SCHEMA
+
+    values, resident, artifact, dispatch = [r["value"] for r in rows], state["resident"], state["artifact"], state["dispatch"]
+    kl, teacher_ref = [v["kl"] for v in values], spec["teacher_logits"]
+    arm = _gold_arm(spec, state["bound"], state["runtime"], state["binding"], teacher_ref, [v["nll"] for v in values],
+                    state["mode"], None if mask is None else completion_metrics(values, student=True))
+    metrics = arm["metrics"]
+    if graph_replay_ms is not None:
+        arm["graph_replay_ms"] = graph_replay_ms
+    if mask is None:
+        metrics.update(_flip_metrics(values), kl_per_sample=kl,kl_tail_domain="sequence",kl_mean=mean(kl),kl_stderr=stdev(kl)/sqrt(len(kl)),
+                       **{k:v for k,v in summarize_per_sequence_kl(kl).items() if k in ("kl_p95","kl_p99","kl_max")})
+    require(all(type(r[k]) is int and r[k] >= 0 for r in rows for k in ("native", "fallback")), "invalid dispatch count")
+    native = state["workload_dispatches"] + sum(r["native"] for r in rows)
+    fallback = sum(r["fallback"] for r in rows)
+    require(native > 0, "empty live measurement")
+    require(fallback == 0, "a passed arm cannot have fallback dispatches")
+    if manifest is not None:
+        write(output, artifact["manifest"]["path"], manifest)
+    if rows[0]["head"]:
+        dispatch["kl_head"] = [r["head"] for r in rows]
+    artifact["workload_dispatch"] = dispatch
+    if arm["kind"] == "pact":
+        frontier = read_pin(base,spec["frontier"])
+        point, = [p for p in frontier["points"] if p["point_id"] == spec["point_id"]]
         receipt = dict(schema=PACT_V2_SERVED_VALIDATION_SCHEMA,frontier_sha256=spec["frontier"]["sha256"],
-            point_id=point["point_id"],assignment_sha256=codec.sha256(assignment),scope_digest=scope.digest(),
+            point_id=point["point_id"],assignment_sha256=artifact["assignment_sha256"],scope_digest=scope.digest(),
             proposal_config_sha256=spec["proposal"]["sha256"],exported_wire_sha256=artifact["exported_wire_sha256"],
-            runtime_contract_sha256=scope.contract_sha256,serve_mode=scope.tessera_serve_mode,tessera_e4m3_decode_once=runtime["decode_once"],
-            teacher_logits_sha256=teacher_ref["sha256"],eval_window_count=len(ids),payload_bpp=artifact["payload_bpp"],
+            runtime_contract_sha256=scope.contract_sha256,serve_mode=scope.tessera_serve_mode,
+            tessera_e4m3_decode_once=state["runtime"]["decode_once"],
+            teacher_logits_sha256=teacher_ref["sha256"],eval_window_count=len(rows),payload_bpp=artifact["payload_bpp"],
             quantizable_params=artifact["quantizable_params"],
             full_vocab_kl_mean=metrics["kl_mean"],full_vocab_kl_stderr=metrics["kl_stderr"],ppl=metrics["ppl"],
             kl_tail={k:metrics[k] for k in ("kl_p95","kl_p99","kl_max")},live_resident_bytes=resident,
             solver_resident_by_rank=point["resident_by_rank"],resident_cap_bytes=frontier["caps"]["resident"],
             workload_dispatch_sha256=codec.sha256(dispatch),native_dispatches=native,fallback_dispatches=fallback,verdict="pass")
-        if mode == TEACHER_REFERENCE_STREAMED:
-            receipt["teacher_reference_mode"] = mode
-        proposal = read_pin(base,spec["proposal"])
-        require(proposal["__prismaquant__"]["prefill_frontier_replay"]["point_id"] == point["point_id"], "different replay")
-        platform, = platforms
-        export_metadata = campaign_export_metadata(scope, plan=plan, image=spec["image"], platform=platform,
-            modules=modules, assignment=assignment, manifest=manifest)
-        arm["tessera_serving_scope"] = export_metadata["tessera_serving_scope"]
-        if hessian := export_metadata.get("tessera_hessian"):
+        if state["mode"] == TEACHER_REFERENCE_STREAMED:
+            receipt["teacher_reference_mode"] = state["mode"]
+        arm["tessera_serving_scope"] = state["export"]["tessera_serving_scope"]
+        if hessian := state["export"].get("tessera_hessian"):
             arm["hessian"] = hessian
-        receipt["export_metadata_sha256"] = codec.sha256(export_metadata)
+        receipt["export_metadata_sha256"] = codec.sha256(state["export"])
         arm.update(replay=dict(case=spec["case"],point_id=point["point_id"]),
                    promotion_receipt=write(output,"served_validation.json",codec.encoded(receipt)))
     else:
         arm["workload_dispatch_sha256"] = codec.sha256(dispatch)
-        endpoint = priced["uniform_endpoints"][spec["uniform_endpoint"]]
-        require(arm["kind"] == "uniform" and endpoint["resident_by_rank"] == resident and endpoint["wire_bytes"] == wire
-                and all(modules.get(n, {}).get("format", assignment.get(n)) == f for n,f in endpoint["format_by_block"].items()), "uniform census differs")
-    require(native > 0 and all(resident), "empty live measurement")
+    assignment = state["assignment"]
     arm.update(artifact=artifact,assignment=write(output,"assignment.json",codec.encoded(assignment)),native_dispatches=native,
         fallback_dispatches=fallback,unmatched_or_missing_native_dispatches=0,resident_bytes=sum(resident),resident_delta_bytes=0,
         resident=write(output,"resident.json",codec.encoded(dict(backings=backings,resident_bytes=sum(resident),resident_delta_bytes=0))))

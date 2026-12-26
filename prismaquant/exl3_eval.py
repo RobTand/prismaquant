@@ -215,7 +215,8 @@ def _load_and_reconcile(model, runtime, before, disk, predicted, *, max_output_s
                 ok=bool(totals["weight"] and not missing and live <= owners.keys() and disk == predicted))
 
 
-def _score(model, base, spec, scope, plan):
+def _score(model, base, spec, scope, plan, shard=None):
+    """Return the scored gate windows as ``(window, row)`` pairs, the window count and the teacher dtype."""
     import torch
     from prismaquant import pact_campaign_gold as gold
     from prismaquant.on_policy_verify import completion_scope
@@ -230,21 +231,29 @@ def _score(model, base, spec, scope, plan):
     require(index.get("schema") == gold.LOGIT_SCHEMA, "expected teacher logits v2")
     gold.teacher_index(index, scope, spec["gate_ids"]["sha256"], ids.tolist(), plan=plan, spec=spec)
     require(0 <= int(ids.min()) and int(ids.max()) < index["vocab_size"], "gate ID outside vocabulary")
+    from prismaquant.quality_stage import take_shard
+
     windows = []
     with torch.inference_mode():
-        for tokens, flags, teacher in zip(ids, mask, index["windows"], strict=True):
+        for i in take_shard(range(len(ids)), shard):
+            tokens, flags, teacher = ids[i], mask[i], index["windows"][i]
             logits = model.forward(tokens[None].long(), {"attn_mode": "flash_attn_nc"})
             require(logits.shape == (1, len(tokens), index["vocab_size"]), "invalid served logits")
             probe = SimpleNamespace(rank=0, hidden=logits[0], score_logits=lambda rows: (rows, None))
-            windows.append(gold.score_window(probe, tokens.tolist(), None, dict(teacher, path=root / teacher["path"]),
-                                             completion_mask=flags))
+            value = gold.score_window(probe, tokens.tolist(), None, dict(teacher, path=root / teacher["path"]),
+                                      completion_mask=flags)
+            windows.append((i, {k: v for k, v in value.items() if k != "dispatch"}))
             del probe, logits
-    return gold.completion_metrics(windows, student=True), index["stored_dtype"]
+    return windows, len(ids), index["stored_dtype"]
 
 
 def exl3_eval(directory, *, base, spec, scope, plan, git_commit, pool=None, backend=None,
-              max_output_size=2048, max_output_factor=5):
-    """Use an open checkpoint snapshot for a release or a pinned allocation for a pool screen."""
+              max_output_size=2048, max_output_factor=5, shard=None):
+    """Use an open checkpoint snapshot for a release or a pinned allocation for a pool screen.
+
+    ``shard = (index, count)`` scores one part of the gate windows in this process and on its one visible device.
+    It returns a shard record. ``join_exl3`` builds the evidence from the records of all parts.
+    """
     from prismaquant.digests import DIRECT_ASCII_STRICT as codec
     from prismaquant.pqx_pool import require_exl3_version, check_pqx_header
     from prismaquant.pact_campaign_io import require
@@ -288,7 +297,7 @@ def exl3_eval(directory, *, base, spec, scope, plan, git_commit, pool=None, back
         stack.callback(model.unload)
         rec = _load(model, rt, before, sum(sizes.values()), plan["bytes"]["whole_model_tensor_bytes"],
                     max_output_size=max_output_size, max_output_factor=max_output_factor)
-        metrics, dtype = _score(model, Path(base), spec, scope, plan)
+        windows, count, dtype = _score(model, Path(base), spec, scope, plan, shard)
         identity = dict(exllamav3_version=rt.version, extension_sha256=rt.extension_sha256,
                         load_arena=int(main.arena_enable), expandable_segments=rt.expandable_segments,
                         allocator_conf=rt.allocator_conf, int8_prefill=rt.prefill,
@@ -297,10 +306,46 @@ def exl3_eval(directory, *, base, spec, scope, plan, git_commit, pool=None, back
                         teacher_dtype=dtype, head_bits=rates["lm_head"], spec_decode_detected=False)
         body = sum(n for k, n in sizes.items() if k.rpartition(".")[0] in plan["assignment"])
         require(pool is not None or not snapshot["check_unchanged"](), "checkpoint changed during evaluation")
-        return dict(schema=SCHEMA, **identity, serve_fingerprint=codec.sha256(identity), metrics=metrics,
-                    model=str(Path(directory).resolve()),
-                    assignment=dict(plan["assignment"]), body_shapes=shapes, body_bytes=body, resident_reconciliation=rec,
-                    model_sha=snapshot.get("model_sha"), weight_content_sha256=snapshot.get("weight_content_sha256"))
+        evidence = dict(schema=SCHEMA, **identity, serve_fingerprint=codec.sha256(identity),
+                        model=str(Path(directory).resolve()),
+                        assignment=dict(plan["assignment"]), body_shapes=shapes, body_bytes=body,
+                        model_sha=snapshot.get("model_sha"), weight_content_sha256=snapshot.get("weight_content_sha256"))
+        if shard is not None:
+            from prismaquant.quality_stage import replica, runtime_identity, shard_record
+            import torch
+            runtime = runtime_identity("cuda" if torch.cuda.is_available() else "cpu")
+            return shard_record(dict(evidence=evidence, windows=count, runtime=runtime), replica(resident_reconciliation=rec), windows)
+        return _evidence(evidence, [row for _, row in windows], rec)
+
+
+def _evidence(evidence, windows, reconciliation):
+    from prismaquant.pact_campaign_gold import completion_metrics
+
+    return dict(evidence, metrics=completion_metrics(windows, student=True), resident_reconciliation=reconciliation)
+
+
+def join_exl3(shards):
+    """Build the evidence from the shards of all gate windows.
+
+    ``replica_reconciliations`` keeps the device-local census of each replica with its ID, in window order.
+    ``resident_reconciliation`` is the census of the replica that scored window 0.
+    """
+    from prismaquant.pact_campaign_io import require
+    from prismaquant.quality_stage import join_shards, ordered_shards
+
+    require(shards, "no EXL3 shards")
+    binding = shards[0]["binding"]
+    windows = join_shards(range(binding["windows"]), binding, shards)
+    require(isinstance(binding.get("runtime"), dict), "the EXL3 shards name no runtime")
+    owners = [shard["replica"] for shard in ordered_shards(range(binding["windows"]), shards)]
+    censuses = [owner["resident_reconciliation"] for owner in owners]
+    require(all(census["ok"] is True for census in censuses), "a replica has an unreconciled resident census")
+    e = _evidence(binding["evidence"], windows, censuses[0])
+    if not e["variant"]:
+        for census in censuses:
+            _validate(dict(e, resident_reconciliation=census))
+    return dict(e, shard_runtime=binding["runtime"], replica_reconciliations=[
+        dict(replica=owner["id"], **owner["resident_reconciliation"]) for owner in owners])
 
 
 def stock_u(model, body, bpw, *, strategy=None):
