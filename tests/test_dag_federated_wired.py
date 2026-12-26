@@ -1,5 +1,6 @@
 """One campaign with local and pull jobs. Four CPU cores and 8 GiB total, loopback only, no GPU."""
 
+import base64
 from contextlib import ExitStack, closing
 from dataclasses import asdict, replace
 import http.client
@@ -10,13 +11,15 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
 from prismaquant import dag_federated_backend as fed, dag_federated_protocol as wire, dag_federated_relay as http_relay
 from prismaquant import dag_telemetry as tel, pact_campaign_reconcile as controller, pq_worker_daemon as daemon
-from prismaquant.dag_federated_verify import canary_case, encode_reference_leaf, reference_encode
+from prismaquant.dag_federated_verify import canary_case, decode_reference_leaf, encode_reference_leaf, reference_encode
 from prismaquant.dag_graph import CampaignGraph, Node
 from prismaquant.dag_protocol import FailureClass, JobSpec, JobState, ResourceReq
 from prismaquant.dag_reconciler import ControllerLedger, Reconciler
@@ -172,6 +175,10 @@ printf '%s\n' '<smi><gpu><fb_memory_usage><free>12288 MiB</free></fb_memory_usag
     assert summary["schema"] == "prismaquant.dag_efficiency.v1" and "utilization" not in json.dumps(summary)
     assert summary["hardware"]["dl380g10"]["units_per_joule"] == 1 / 65
     assert summary["hardware"][HOST]["mean_power_w"] == pytest.approx(40)
+    tiers = summary["storage_tiers"]
+    assert tiers["http/write"]["bytes"] == len(LEAF)
+    assert not {"rdma/write", "rdma/read"} & tiers.keys()
+    assert [e["tier"] for e in events if e["event"] == "io_read_end" and e["host"] == HOST] == ["http"]
     assert summary["federated"]["energy_joules"] == summary["hardware"][HOST]["joules"] == fleet["energy_joules"]
     for directory in (out, tmp_path / "records"):
         assert all(token.encode() not in path.read_bytes() for path in directory.rglob("*") if path.is_file())
@@ -378,7 +385,8 @@ def test_no_state_directory_keeps_the_local_backend(tmp_path, monkeypatch, execu
     assert not list(tmp_path.rglob("federated.db"))
 
 
-def test_early_failure_stops_relay_and_closes_database(tmp_path, monkeypatch):
+@pytest.fixture
+def relays(monkeypatch):
     opened = []
     make_server = http_relay.make_server
 
@@ -387,17 +395,136 @@ def test_early_failure_stops_relay_and_closes_database(tmp_path, monkeypatch):
         opened.append((server, backend))
         return server
 
+    monkeypatch.setattr(http_relay, "make_server", listen)
+    return opened
+
+
+def test_early_failure_stops_relay_and_closes_database(tmp_path, monkeypatch, relays):
     def fail(*_):
         raise RuntimeError("graph refused")
 
-    monkeypatch.setattr(http_relay, "make_server", listen)
     with pytest.raises(RuntimeError, match="graph refused"):
         campaign(monkeypatch, tmp_path, dict(federated=dict(state_dir=str(tmp_path / "state"), relay=ADDRESS)),
                  fail, backend=Local())
-    (server, backend), = opened
+    (server, backend), = relays
     assert server.fileno() == -1
     with pytest.raises(sqlite3.ProgrammingError, match="closed"):
         backend.db.execute("SELECT 1")
+
+
+def test_extreme_measurements_do_not_persist(tmp_path, monkeypatch, relays):
+    state = tmp_path / "state"
+    with closing(fed.FederatedPullBackend(state)) as b:
+        for host in (HOST, PEER):
+            b.register(profile(host), KEY)
+        invite = b.issue_invite("fed-new")
+
+    def complete(client, lease, **changes):
+        receipt = wire.CompletionReceipt(lease, client.worker_id, "0", bytes_sha256hex(LEAF), len(LEAF), .0625, 8,
+                                         decode_reference_leaf(LEAF)[0], 1, 4, 2, 20, 5, "nvme", False, client.clock())
+        payload = receipt.payload() | changes
+        return client.post("complete", receipt=payload | dict(signature=wire.sign_payload(payload, KEY)),
+                           output_b64=base64.b64encode(LEAF).decode())
+
+    def workers(*_):
+        (server, _), = relays
+        url = f"http://127.0.0.1:{server.server_port}"
+        client = daemon.RelayClient(url, HOST, KEY)
+        for field in ("power_envelope_w", "storage_tier_gbps", "vram_gib"):
+            with pytest.raises(daemon.RelayHttpError, match="HTTP 400"):
+                client.post("enroll", profile=asdict(profile("fed-new")) | {field: 1e-310}, invite_token=invite)
+        lease = client.post("lease")["lease_id"]
+        for changes in (dict(energy_joules=1e-310), dict(energy_joules=1.7e308), dict(compute_s=1.7e308),
+                        dict(energy_joules=1e308, compute_s=1e-5), dict(fetch_s=1e-310), dict(upload_s=1e308),
+                        dict(power_watts_avg=1e308)):
+            with pytest.raises(daemon.RelayHttpError, match="HTTP 400"):
+                complete(client, lease, **changes)
+        client.post("yield", **asdict(wire.LeaseYield(lease, HOST, "wake", True)))
+        peer = daemon.RelayClient(url, PEER, KEY)
+        assert complete(peer, peer.post("lease")["lease_id"])["accepted"]
+
+    monkeypatch.setattr(controller, "_await_change", workers)
+    graph = CampaignGraph({"stage1": fed.batch_node([unit()])})
+    execution = dict(federated=dict(state_dir=str(state), relay=ADDRESS))
+    for _ in range(2):
+        result = campaign(monkeypatch, tmp_path, execution, lambda *_: graph, backend=Local())
+        assert (result["exit_code"], result["reason"]) == (0, "VERIFIED")
+    with closing(fed.FederatedPullBackend(state)) as b:
+        assert b.output(result["attempts"]["stage1"]["id"], "0") == LEAF
+        assert b.summary()["fleet"]["energy_joules"] == 20
+
+
+def test_relay_shutdown_interrupts_partial_reads(tmp_path, monkeypatch, relays):
+    reading, eof = threading.Event(), set()
+    readinto = http_relay._RequestReader.readinto
+
+    def observe(reader, buffer):
+        reading.set()
+        size = readinto(reader, buffer)
+        if not size:
+            eof.add(reader)
+        return size
+
+    monkeypatch.setattr(http_relay._RequestReader, "readinto", observe)
+    with ExitStack() as clients, ExitStack() as stack:
+        b = stack.enter_context(closing(fed.FederatedPullBackend(tmp_path)))
+        controller._start_relay(stack, b, ("127.0.0.1", 0), blob_root=tmp_path)
+        (server, _), = relays
+        sampler, = (t for t in threading.enumerate() if t.name == "federated-relay")
+        for prefix in (b"", b"POST /v1/enroll HTTP/1.1\r\nContent-Length: 60000\r\n\r\n", b"GET / HTTP/1.1\r\nX-A: "):
+            reading.clear()
+            client = clients.enter_context(socket.create_connection(server.server_address, timeout=10))
+            assert reading.wait(10)
+            if prefix:
+                for chunk in (prefix, b"x", b"x"):
+                    reading.clear()
+                    client.sendall(chunk)
+                    assert reading.wait(10)
+        stack.close()
+        # Each handler received EOF while the client was still open.
+        assert len(eof) == 3 and not sampler.is_alive() and server.fileno() == -1
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            b.db.execute("SELECT 1")
+
+
+def test_enrollment_read_deadline(relay, monkeypatch):
+    clock = Clock()
+    monkeypatch.setattr(http_relay, "time", SimpleNamespace(monotonic=clock))
+    readinto = http_relay._RequestReader.readinto
+
+    def advance(reader, buffer):
+        count = readinto(reader, buffer)
+        if count and buffer[count - 1] == ord("x"):
+            clock.now += 16
+        return count
+
+    monkeypatch.setattr(http_relay._RequestReader, "readinto", advance)
+    with socket.create_connection((relay.origin.hostname, relay.origin.port), timeout=10) as client:
+        client.sendall(b"POST /v1/enroll HTTP/1.1\r\nContent-Length: 100\r\n\r\nx")
+        with http.client.HTTPResponse(client) as response:
+            response.begin()
+            assert response.status == 408
+
+
+def test_unknown_local_job_ignores_pull_pool(tmp_path, monkeypatch):
+    class Lost(Local):
+        def check_worker(self, host, argv):
+            return f"{host} {sys.executable}"
+
+        def submit(self, spec, *, after):
+            raise ConnectionError("submission not confirmed")
+
+    def wait(backend, watched, seen, retry_after_s):
+        assert seen is None and not watched
+        return True
+
+    monkeypatch.setattr(controller, "_await_change", wait)
+    req = ResourceReq(cores=4, placement="x86_64")
+    graph = CampaignGraph({name: Node((name,), resource_req=req) for name in ("local", "stage1")})
+    result = campaign(monkeypatch, tmp_path, {}, lambda *_: graph, backend=Lost(), federated_state_dir=tmp_path / "state")
+    assert (result["exit_code"], result["reason"]) == (4, "UNRESOLVED")
+    assert result["attempts"]["local"]["state"] == JobState.UNKNOWN
+    assert result["waiting"] == {"stage1": "host capacity busy"}
 
 
 @pytest.mark.parametrize("paths", ["/python", {"x86_64": "/python"}, {"federated-pull": "/python"}, {"fed-a": "/python"}])

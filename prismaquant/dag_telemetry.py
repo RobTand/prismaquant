@@ -34,7 +34,7 @@ from .staged_manifest import read_document
 
 SCHEMA, SUMMARY_SCHEMA = "prismaquant.dag_telemetry.v1", "prismaquant.dag_efficiency.v1"
 EVENTS_FILE, SUMMARY_FILE, WORKER_FILE = "dag_telemetry.jsonl", "dag_efficiency_summary.json", "dag_worker_telemetry.jsonl"
-TIERS = ("rdma", "nvme", "shared_fs", "ram")
+TIERS = ("rdma", "nvme", "shared_fs", "ram", "http")
 PHASES = ("io_read", "io_write", "compute", "verify")
 #: The events that a worker may report. The controller makes all others.
 WORKER_EVENTS = {"container_ready", "hardware", *(f"{p}_{edge}" for p in PHASES for edge in ("start", "end"))}

@@ -1,9 +1,11 @@
 """Authenticated HTTP relay. Use TLS or a private tunnel off loopback."""
 
 import base64
+from contextlib import suppress
 from dataclasses import asdict
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
 import os
 from pathlib import Path
 import re
@@ -27,10 +29,30 @@ def _token(value, expected):
         raise WorkerRefused("token refused")
 
 
+class _RequestReader(io.RawIOBase):
+    """Apply one deadline to all socket reads, including partial header lines."""
+
+    def __init__(self, sock, timeout):
+        self.sock = sock
+        self.deadline = time.monotonic() + timeout
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        if self.deadline is not None:
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError
+            self.sock.settimeout(remaining)
+        return self.sock.recv_into(buffer)
+
+
 class FederatedRelayServer(ThreadingHTTPServer):
     def __init__(self, address, handler, context, handshake_timeout_s, max_connections):
         self.context, self.handshake_timeout = context, handshake_timeout_s
         self.slots = BoundedSemaphore(check.integer(max_connections, where="connection cap", minimum=1))
+        self._lock, self._clients, self._stopping = Lock(), set(), False
         if ":" in address[0]:
             self.address_family = socket.AF_INET6
         super().__init__(address, handler)
@@ -46,15 +68,36 @@ class FederatedRelayServer(ThreadingHTTPServer):
 
     def process_request_thread(self, request, address):
         try:
+            with self._lock:
+                if self._stopping:
+                    return
+                self._clients.add(request)
+                if self.context:
+                    wrapped = self.context.wrap_socket(request, server_side=True, do_handshake_on_connect=False)
+                    self._clients.remove(request)
+                    request = wrapped
+                    self._clients.add(request)
             if self.context:
                 request.settimeout(self.handshake_timeout)
-                request = self.context.wrap_socket(request, server_side=True)
+                request.do_handshake()
             self.finish_request(request, address)
         except OSError:
             pass
         finally:
+            with self._lock:
+                self._clients.discard(request)
             self.slots.release()
             self.shutdown_request(request)
+
+    def shutdown(self):
+        super().shutdown()
+        with self._lock:
+            self._stopping = True
+            clients = tuple(self._clients)
+        for sock in clients:
+            with suppress(OSError):
+                # Interrupt I/O without clearing the handler's TLS state during a handshake.
+                socket.socket.shutdown(sock, socket.SHUT_RDWR)
 
 
 def make_server(address, backend, *, operator_token=None, blob_root, ssl_context=None, certfile=None, keyfile=None,
@@ -73,6 +116,11 @@ def make_server(address, backend, *, operator_token=None, blob_root, ssl_context
 
     class Handler(BaseHTTPRequestHandler):
         timeout = 15
+
+        def setup(self):
+            super().setup()
+            self.rfile.close()
+            self.rfile = io.BufferedReader(_RequestReader(self.connection, self.timeout))
 
         def log_message(self, *args):
             pass
@@ -146,6 +194,7 @@ def make_server(address, backend, *, operator_token=None, blob_root, ssl_context
                     remaining -= len(chunk)
 
         def dispatch(self):
+            self.connection.settimeout(self.timeout)
             if self.requestline.split()[1] != self.path or ".." in self.path or "%" in self.path:
                 return self.respond(400)
             if self.command == "GET":
@@ -165,9 +214,16 @@ def make_server(address, backend, *, operator_token=None, blob_root, ssl_context
                     or int(sizes[0]) > cap):
                 return self.respond(413)
             credentials = None if self.path == "/v1/enroll" else self.credentials()
+            if self.path == "/v1/complete":
+                self.rfile.raw.deadline = None
             started = time.monotonic()
-            raw = self.rfile.read(int(sizes[0]))
-            upload_s = time.monotonic() - started
+            try:
+                raw = self.rfile.read(int(sizes[0]))
+                upload_s = time.monotonic() - started
+            except TimeoutError:
+                return self.respond(408)
+            finally:
+                self.connection.settimeout(self.timeout)
             check.require(len(raw) == int(sizes[0]), "short request")
             if self.path == "/v1/enroll":
                 doc = check.mapping(loads(raw), where="enrollment")

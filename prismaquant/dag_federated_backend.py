@@ -134,9 +134,8 @@ def _worker_events(winners):
     for row in winners:
         host = row["host"]
         workers[host].append(row)
-        tier = "rdma" if row["locality"] == "lan" else "shared_fs"
-        read = dict(tier="ram" if row["cache_hit"] else tier, cache_hit=row["cache_hit"], locality=row["locality"])
-        write = dict(tier=tier, bytes=row["output_bytes"])
+        read = dict(tier="ram" if row["cache_hit"] else "http", cache_hit=row["cache_hit"], locality=row["locality"])
+        write = dict(tier="http", bytes=row["output_bytes"])
         at = row["utc"] - row["upload_s"] - row["compute_s"] - row["fetch_s"]
         for phase, seconds, facts in (("io_read", row["fetch_s"], read), ("compute", row["compute_s"], {}),
                                       ("io_write", row["upload_s"], write)):

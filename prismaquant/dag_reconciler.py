@@ -607,11 +607,12 @@ class Reconciler:
         external_active = any(job.state in (JobState.PENDING, JobState.RUNNING)
                               for key, (_, _, job, _) in saved.items() if key not in own_keys)
         unknown_owners = {key for key, (_, _, job, _) in saved.items() if job.state == JobState.UNKNOWN}
-        external_wait = external_active or any(owner not in unknown_owners for owner in owners.values())
+        leased = {host for host, owner in owners.items() if owner not in unknown_owners}
         fleet = _Fleet(capacities, owners, saved)
         limit = self.max_concurrent or (None if capacities else 8)
         slots = limit - fleet.active.total() if limit else len(result.bound)
         for name, eligible in self._ready(result, capacities):
+            external_wait = external_active or not leased.isdisjoint(eligible if capacities else owners)
             bound = result.bound[name]
             key, req = bound.spec.node_key, bound.spec.resource_req
             self.telemetry.ready(name, bound, self.graph.parents[name], req, eligible)

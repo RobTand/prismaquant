@@ -55,6 +55,11 @@ def number(x, *, positive=False):
     return x
 
 
+def finite_rates(*values):
+    """Refuse a measurement whose sums, rates or power fractions could overflow."""
+    check.require(all(x == 0 or 1e-60 <= x <= 1e60 for x in values), "invalid measurement")
+
+
 # RFC 8032 section 5.1. Use extended Edwards coordinates (X, Y, Z, XY/Z).
 _P = 2**255 - 19
 _L = 2**252 + 27742317777372353535851937790883648493
@@ -268,6 +273,7 @@ class WorkerProfile(Record):
         for digest in self.cached_sidecar_digests:
             check.sha256(digest, where="cache")
         check.require(min(self.storage_tier_gbps, self.vram_gib, self.power_envelope_w) > 0, "empty capacity")
+        finite_rates(self.power_envelope_w, self.storage_tier_gbps, self.vram_gib)
 
 
 @dataclass(frozen=True)
@@ -458,6 +464,10 @@ class CompletionReceipt(Signed):
     completed_at: float
     signature_alg: str = HMAC
     signature: str = ""
+
+    def __post_init__(self):
+        super().__post_init__()
+        finite_rates(self.fetch_s, self.compute_s, self.upload_s, self.energy_joules, self.power_watts_avg)
 
 
 @dataclass(frozen=True)
