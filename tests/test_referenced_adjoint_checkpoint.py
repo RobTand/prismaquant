@@ -11,11 +11,14 @@ of the same tensors loads.
 from __future__ import annotations
 
 import copy
+import os
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 import torch
 
+from prismaquant import joint_adjoint_checkpoints as checkpoints
 from prismaquant.streamed_boundary_artifacts import StreamedBoundaryArtifacts
 from prismaquant.joint_adjoint_checkpoints import (
     ADJOINT_CHECKPOINT_PACKED_SCHEMA,
@@ -53,18 +56,80 @@ def _shared():
             {0: {"tag": "a"}})
 
 
-def _referenced(tmp_path, *, published=False):
+def _plane(tmp_path, *, published=False):
     space = adjoint_space(tmp_path / "out")
     owner = _owner(space, published=published)
     references = {key: owner.write(tensor, batch_index=key[1], boundary_index=BOUNDARY,
                                    probe_index=key[0])
                   for key, tensor in _tensors().items()}
+    return space, owner, references
+
+
+def _seal(space, owner, references):
     shared_adjoint, shared_pass = _shared()
-    record = write_adjoint_checkpoint(
+    return write_adjoint_checkpoint(
         space, boundary=BOUNDARY, session=_session(owner), cotangents=references,
         shared_adjoint=shared_adjoint, shared_pass=shared_pass, owner=owner,
         referenced=True)
-    return space, owner, references, record
+
+
+def _referenced(tmp_path, *, published=False):
+    space, owner, references = _plane(tmp_path, published=published)
+    return space, owner, references, _seal(space, owner, references)
+
+
+@pytest.mark.parametrize("fail", [False, True])
+@pytest.mark.parametrize("late_bind", [False, True], ids=["working", "late_bind"])
+def test_sync_working_entries_once_before_manifest(tmp_path, monkeypatch, fail, late_bind):
+    space, owner, references = _plane(tmp_path)
+    if late_bind:
+        geometry = dict(group_size=1, max_entry_tensor_bytes=64)
+        publication = Mock(write_only=False, declaration=dict(**geometry, window_groups=2, spool=None))
+        owner.bind_produced_output(publication, n_batches=1, **geometry)
+    entries = (owner.directory / "entries").stat()
+    manifest = checkpoints.checkpoint_directory(space, BOUNDARY) / "checkpoint.json"
+    events = []
+    fsync, write = os.fsync, checkpoints.atomic_write_bytes
+
+    def sync(fd):
+        if os.path.samestat(os.fstat(fd), entries):
+            assert not manifest.exists()
+            events.append("sync")
+            if fail:
+                raise OSError("entry directory sync failed")
+        fsync(fd)
+
+    def publish(path, *args, **kwargs):
+        if path == manifest:
+            events.append("manifest")
+        return write(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "fsync", sync)
+    monkeypatch.setattr(checkpoints, "atomic_write_bytes", publish)
+    if fail:
+        with pytest.raises(OSError, match="entry directory sync failed"):
+            _seal(space, owner, references)
+        assert events == ["sync"]
+        assert not manifest.exists()
+    else:
+        _seal(space, owner, references)
+        assert events == ["sync", "manifest"]
+        assert manifest.is_file()
+    assert "checkpoint_reference_wait_s" not in owner.telemetry
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_checkpoint_requires_original_entry_directory(tmp_path, missing):
+    space, owner, references = _plane(tmp_path)
+    entries = owner.directory / "entries"
+    if missing:
+        owner._entry_directory_identity = None
+    else:
+        entries.rename(owner.directory / "original")
+        entries.mkdir()
+    with pytest.raises(RuntimeError if missing else ValueError, match="directory identity"):
+        _seal(space, owner, references)
+    assert not (checkpoints.checkpoint_directory(space, BOUNDARY) / "checkpoint.json").exists()
 
 
 def test_referenced_checkpoint_copies_no_activation(tmp_path):

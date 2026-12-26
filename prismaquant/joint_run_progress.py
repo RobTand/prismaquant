@@ -53,7 +53,7 @@ def _residency_counters(resolver):
 
 
 class JointRunProgress:
-    """Log cumulative durable work and read counters on one injected clock."""
+    """Log cumulative published work and read counters on one injected clock."""
 
     def __init__(self, *, layers, partitions, base_units=0, log=print,
                  interval_s=None, clock=time.monotonic, phases=None,
