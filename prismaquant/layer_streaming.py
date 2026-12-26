@@ -1347,19 +1347,17 @@ _LAYER_READ_MIN_TENSORS = 16
 
 
 def layer_read_threads() -> int:
-    """Worker count for the intra-layer gather.
-
-    ``PRISMAQUANT_LAYER_READ_THREADS`` overrides; 1 restores the
-    byte-identical serial read.
-    """
+    """Set ``PRISMAQUANT_LAYER_READ_THREADS`` to override the reader count. Use 1 for byte-identical serial reads."""
     raw = str(os.environ.get("PRISMAQUANT_LAYER_READ_THREADS", "")).strip()
     if raw:
         try:
             return max(1, int(raw))
         except ValueError:
             pass
-    # macOS has no CPU affinity call: there the host core count stands in.
-    cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
+    try:
+        cpus = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        cpus = os.cpu_count() or 1
     return max(1, min(8, cpus // 2))
 
 
