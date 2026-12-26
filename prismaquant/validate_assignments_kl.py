@@ -20,6 +20,7 @@ import math
 import os
 import pickle
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -28,6 +29,7 @@ import time
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from contextlib import ExitStack, closing, contextmanager
+from io import BytesIO
 from pathlib import Path
 
 import torch
@@ -88,15 +90,16 @@ from prismaquant.select_validated_frontier import (
     TAIL_VETO_COLUMNS as _TAIL_REPEAT_COLUMNS,
     _load_json,
 )
-from prismaquant.schemas import validate_cost_payload
+from prismaquant.schemas import strict_json_loads, validate_cost_payload
 from prismaquant.source_prefetch import (
     _available_memory_bytes,
     prefetch_safetensors_checkpoint,
 )
 from .campaign_tier_store import AsyncDoubleBufferedPrefetcher
-from .digests import DIRECT_UTF8_STRICT, bytes_sha256hex, file_digest_sha256hex, file_sha256hex
-from .io_engine import ENGINE
-from .quality_stage import join_shards, parse_shard, read_shard, replica, shard_record, take_shard, write_shard
+from .digests import DIRECT_UTF8_STRICT, bytes_sha256hex, file_digest_sha256hex, file_sha256hex, is_sha256hex
+from .quality_stage import (
+    io_pool, join_shards, load_shard, parse_shard, publish_new, replica, runtime_identity, shard_record, take_shard, write_shard,
+)
 
 
 def _load_probe_stats(path: str | Path, *, calib_hashes_out: set | None = None) -> dict:
@@ -495,19 +498,49 @@ def _temporary_env(name: str, value: str):
             os.environ[name] = previous
 
 
-_EXTERNAL_WEIGHTS = threading.Lock()
+_EXTERNAL_WEIGHTS, _external_weights_thread = threading.Lock(), None
 
 
 @contextmanager
-def _external_weight_management():
-    """Set the process-global switch of the in-place path. A second in-place replica needs its own process."""
+def _external_weight_management(*, inside_run=False):
+    """Own the one-way weight install of this process. A second in-place replica needs its own process.
+
+    A run holds this from before its first install to the end of its last repeat. ``inside_run`` lets the
+    measurement of one repeat run on the thread that already holds it.
+    """
+    global _external_weights_thread
+    if inside_run and _external_weights_thread == threading.get_ident():
+        yield
+        return
     if not _EXTERNAL_WEIGHTS.acquire(blocking=False):
         raise RuntimeError("in-place KL replicas must run in separate processes")
+    _external_weights_thread = threading.get_ident()
     try:
-        with _temporary_env("PRISMAQUANT_EXTERNAL_WEIGHT_MANAGEMENT", "1"):
-            yield
+        yield
     finally:
+        _external_weights_thread = None
         _EXTERNAL_WEIGHTS.release()
+
+
+class _InstalledWeightHooks(PerturbedActivationCache):
+    """Activation hooks over weights that the in-place path already installed.
+
+    The instance skips the weight operation. A process-wide switch would also skip it in a concurrent hooks job.
+    """
+
+    def _apply_weight_quant(self, plan) -> None:
+        plan.active_originals.clear()
+
+    def _restore_plan(self, plan) -> None:
+        pass
+
+
+def _read_teacher_record(path: Path) -> bytes:
+    """Read one regular file. Follow no symlink at its name."""
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError(f"teacher record is not a regular file: {path}")
+        return stream.read()
 
 
 def _git_provenance() -> dict[str, object]:
@@ -951,8 +984,8 @@ class _SpilledRefLogProbs:
     Disk is the only place that is genuinely elsewhere.
 
     The IO engine saves and hashes at most two sequences behind the forward, and
-    reads one sequence ahead of the consumer. A read that differs from the digest
-    of its save is refused. The constructor joins every save, so the references are
+    reads one sequence ahead of the consumer. A read decodes the same bytes that it
+    hashed, and is refused if they differ from the digest of the save. The constructor joins every save, so the references are
     complete before the in-place install. The consumer already does ``.to(device)``
     on what it gets back, so a CPU tensor from disk drops straight in.
     """
@@ -966,8 +999,8 @@ class _SpilledRefLogProbs:
             return path, file_sha256hex(path)
 
         out_dir.mkdir(parents=True, exist_ok=True)
-        files, count, size = [], calib_ids.size(0), 0
-        with closing(AsyncDoubleBufferedPrefetcher(ENGINE.submit, slots=2)) as writes:
+        files, count, size, shape = [], calib_ids.size(0), 0, None
+        with io_pool(2) as submit, closing(AsyncDoubleBufferedPrefetcher(submit, slots=2)) as writes:
             for i in range(count):
                 batch = calib_ids[i:i + 1].to(device)
                 logits = model(batch).logits
@@ -977,32 +1010,41 @@ class _SpilledRefLogProbs:
                 # teacher is the reference the whole metric is defined against.
                 lp = F.log_softmax(logits.float(), dim=-1).to("cpu")
                 size += lp.numel() * lp.element_size()
+                if shape not in (None, list(lp.shape)):
+                    raise ValueError("the teacher changed its logit shape")
+                shape = list(lp.shape)
                 if i >= writes.slots:
                     files.append(writes.take(i - writes.slots))
                 writes.ahead(i, save, lp, out_dir / f"ref_{i:04d}.pt")
                 del logits, lp
             files.extend(writes.take(i) for i in range(len(files), count))
-        self._hold(files, size)
+        self._hold(files, size, shape)
 
-    def _hold(self, files, size, record_sha256=None):
-        self._files, self._bytes, self.record_sha256 = files, size, record_sha256
-        self._reads = AsyncDoubleBufferedPrefetcher(ENGINE.submit, slots=1)
+    def _hold(self, files, size, shape, record_sha256=None):
+        self._files, self._bytes, self._shape, self.record_sha256 = files, size, shape, record_sha256
+        self._pool = io_pool(1)
+        self._reads = AsyncDoubleBufferedPrefetcher(self._pool.__enter__(), slots=1)
 
     @classmethod
-    def shared(cls, root: Path, binding: Mapping, model, calib_ids, device, *, kl_scope: str):
+    def shared(cls, root: Path, binding: Mapping, model, calib_ids, device, *, kl_scope: str,
+               expected_sha256: str | None = None, verify: bool = False):
         """Open the one record set of this draw, or produce and publish it.
 
         A directory rename publishes the complete set. A replica that finishes second drops its own set
-        and reads the published one, so all jobs of a draw use the same teacher bytes.
+        and reads the published one, so all jobs of a draw use the same teacher bytes. ``binding`` names the
+        code, runtime, dtype and source that made the set, so another one never reads it. ``expected_sha256``
+        pins ``refs.json``. ``verify`` reads every record now, before an install that cannot be undone.
         """
         root.mkdir(parents=True, exist_ok=True)
         target = root / DIRECT_UTF8_STRICT.sha256(binding)
+        if expected_sha256 is not None and not target.exists():
+            raise ValueError(f"the pinned teacher record set does not exist: {target}")
         if not target.exists():
             stage = Path(tempfile.mkdtemp(prefix=".refs-", dir=root))
             try:
                 made = cls(model, calib_ids, device, kl_scope=kl_scope, out_dir=stage)
                 (stage / "refs.json").write_bytes(DIRECT_UTF8_STRICT.encoded({
-                    "binding": binding, "bytes": made.nbytes,
+                    "binding": binding, "bytes": made.nbytes, "shape": made._shape,
                     "files": [[path.name, digest] for path, digest in made._files]}))
                 try:
                     os.rename(stage, target)
@@ -1011,24 +1053,48 @@ class _SpilledRefLogProbs:
                         raise
             finally:
                 shutil.rmtree(stage, ignore_errors=True)
-        raw = (target / "refs.json").read_bytes()
-        record = json.loads(raw)
-        if record["binding"] != binding or len(record["files"]) != calib_ids.size(0):
+        if target.is_symlink():
+            raise ValueError(f"teacher record set is a symlink: {target}")
+        raw = _read_teacher_record(target / "refs.json")
+        if expected_sha256 not in (None, bytes_sha256hex(raw)):
+            raise ValueError(f"teacher record set differs from its external pin: {target}")
+        record = strict_json_loads(raw, duplicate=lambda key: ValueError(f"duplicate teacher record key: {key}"),
+                                   constant=lambda value: ValueError(f"nonfinite teacher record value: {value}"))
+        count = calib_ids.size(0)
+        if (record.keys() != {"binding", "bytes", "shape", "files"} or len(record["files"]) != count
+                or DIRECT_UTF8_STRICT.encoded(record["binding"]) != DIRECT_UTF8_STRICT.encoded(binding)):
             raise ValueError(f"teacher records belong to a different draw: {target}")
+        shape, positions = record["shape"], calib_ids.size(1) if kl_scope == "full_sequence" else 1
+        if (any(type(n) is not int for n in (*shape, record["bytes"])) or len(shape) != 3 or shape[:2] != [1, positions]
+                or shape[2] < 1 or record["bytes"] != 4 * count * positions * shape[2]
+                or [name for name, _ in record["files"]] != [f"ref_{i:04d}.pt" for i in range(count)]
+                or not all(is_sha256hex(digest) for _, digest in record["files"])):
+            raise ValueError(f"teacher record set needs one canonical file for each sequence: {target}")
         refs = cls.__new__(cls)
-        refs._hold([(target / name, digest) for name, digest in record["files"]], record["bytes"], bytes_sha256hex(raw))
+        refs._hold([(target / name, digest) for name, digest in record["files"]], record["bytes"], shape, bytes_sha256hex(raw))
+        if verify:
+            try:
+                for i in range(count):
+                    refs[i]
+            except BaseException:
+                refs.close()
+                raise
         return refs
 
     def _load(self, i: int) -> torch.Tensor:
         path, digest = self._files[i]
-        with path.open("rb") as stream:
-            if file_digest_sha256hex(stream) != digest:
-                raise ValueError(f"spilled teacher record differs from its digest: {path}")
-            stream.seek(0)
-            return torch.load(stream, map_location="cpu", weights_only=True)
+        raw = _read_teacher_record(path)
+        if bytes_sha256hex(raw) != digest:
+            raise ValueError(f"spilled teacher record differs from its digest: {path}")
+        value = torch.load(BytesIO(raw), map_location="cpu", weights_only=True)
+        if not isinstance(value, torch.Tensor) or value.dtype != torch.float32 or list(value.shape) != self._shape:
+            raise ValueError(f"teacher record has another shape or dtype: {path}")
+        return value
 
     def close(self) -> None:
+        """Join the reads that run ahead. No read is possible after this."""
         self._reads.close()
+        self._pool.__exit__(None, None, None)
 
     def __len__(self) -> int:
         return len(self._files)
@@ -1047,6 +1113,7 @@ class _SpilledRefLogProbs:
 
 
 @torch.no_grad()
+@_external_weight_management(inside_run=True)
 def _measure_inplace_assignment_kl(
     model,
     assignment: Mapping[str, str],
@@ -1090,10 +1157,8 @@ def _measure_inplace_assignment_kl(
             profile=profile,
             progress=True,
         )
-        # The install is one-way and the hooks below run under
-        # PRISMAQUANT_EXTERNAL_WEIGHT_MANAGEMENT=1, where _apply_weight_quant
-        # returns immediately without touching the cache
-        # (perturbed_x_cache.py:808). So every resident tensor in the cache is
+        # The install is one-way and _InstalledWeightHooks below never reads a
+        # weight from the cache. So every resident tensor in the cache is
         # now unreadable for the rest of this measurement -- up to the whole
         # LRU cap of dead bytes in a pool the model already half fills. Keys
         # stay resolvable; a later get() reloads from disk.
@@ -1121,7 +1186,7 @@ def _measure_inplace_assignment_kl(
                       "assignment is constant across repeats",
         }
     hook_assignment = _activation_quant_assignment(assignment)
-    hooks = PerturbedActivationCache(
+    hooks = _InstalledWeightHooks(
         model,
         hook_assignment,
         Path(tempfile.mkdtemp(prefix="prismaquant_inplace_kl_", dir=str(work_root))),
@@ -1165,41 +1230,40 @@ def _measure_inplace_assignment_kl(
 
         registry = _KL_CUDA_GRAPH_REGISTRY
 
-    with _external_weight_management():
-        hooks.install()
-        try:
-            for i in range(calib_ids.size(0)):
-                batch = calib_ids[i:i + 1]
+    hooks.install()
+    try:
+        for i in range(calib_ids.size(0)):
+            batch = calib_ids[i:i + 1]
 
-                def _forward(batch_ids):
-                    logits = model(batch_ids).logits
-                    if not full_sequence:
-                        logits = logits[:, -1:, :]
-                    return logits.clone()
-
-                if registry is not None:
-                    logits = registry.run(
-                        "assignment-kl-inplace-forward",
-                        graph_key,
-                        _forward,
-                        batch,
-                        enabled=True,
-                        device=device,
-                        keepalive=(hooks,),
-                    )
-                else:
-                    logits = _forward(batch)
-                teacher = ref_log_probs[i]
+            def _forward(batch_ids):
+                logits = model(batch_ids).logits
                 if not full_sequence:
-                    teacher = teacher[:, -1:, :]
-                teacher = teacher.to(device, non_blocking=True)
-                values.append(float(kl_divergence(logits, teacher).item()))
-                if full_sequence:
-                    nll = sequence_token_nll(logits, batch)
-                    if nll is not None:
-                        nll_values.append(nll)
-        finally:
-            hooks.remove()
+                    logits = logits[:, -1:, :]
+                return logits.clone()
+
+            if registry is not None:
+                logits = registry.run(
+                    "assignment-kl-inplace-forward",
+                    graph_key,
+                    _forward,
+                    batch,
+                    enabled=True,
+                    device=device,
+                    keepalive=(hooks,),
+                )
+            else:
+                logits = _forward(batch)
+            teacher = ref_log_probs[i]
+            if not full_sequence:
+                teacher = teacher[:, -1:, :]
+            teacher = teacher.to(device, non_blocking=True)
+            values.append(float(kl_divergence(logits, teacher).item()))
+            if full_sequence:
+                nll = sequence_token_nll(logits, batch)
+                if nll is not None:
+                    nll_values.append(nll)
+    finally:
+        hooks.remove()
     stats = {
         "materialized": materialize_stats,
         "activation_hooks": {
@@ -1242,18 +1306,28 @@ def join_kl_shards(records) -> dict:
     if not records:
         raise ValueError("no KL shards")
     binding = records[0]["binding"]
+    if not isinstance(binding.get("measurement"), Mapping):
+        raise ValueError("the KL shards name no source, dtype or runtime")
     out, parts = dict(binding["document"]), binding["parts"]
     sequences = binding["sequences"]
     repeats = len(sequences)
     runs = join_shards(range(len(parts) * repeats), binding, records)
+    # A full sequence of two or more tokens always has a next-token label. The last token never has one.
+    labelled = out["calibration"]["kl_scope"] == "full_sequence" and out["calibration"].get("calib_seqlen") != 1
+    out["measurement"], out["teacher_record_sha256"] = binding["measurement"], []
     for repeat in range(repeats):
-        if len({run["teacher_record_sha256"] for run in runs[repeat::repeats]}) != 1:
-            raise ValueError(f"the jobs of repeat {repeat} read different teacher records")
+        teachers = {run["teacher_record_sha256"] for run in runs[repeat::repeats]}
+        if len(teachers) != 1 or not all(map(is_sha256hex, teachers)):
+            raise ValueError(f"the jobs of repeat {repeat} read different teacher records, or name none")
+        out["teacher_record_sha256"] += teachers
         for run in runs[repeat::repeats]:
-            if len(run["kl_per_sample"]) != sequences[repeat] or len(run["nll_per_sample"]) not in (0, sequences[repeat]):
+            kl = run["kl_per_sample"]
+            if (len(kl) != sequences[repeat] or len(run["nll_per_sample"]) != sequences[repeat] * labelled
+                    or any(type(v) is not float or not math.isfinite(v) for v in (*kl, *run["nll_per_sample"]))):
                 raise ValueError(f"a KL shard has an incomplete sequence population for repeat {repeat}")
-    out["source_prefetch"] = [record["replica"]["source_prefetch"] for record in records if any(
-        key == 0 for key, _ in record["units"])][0]
+            if run["kl"] != sum(kl) / len(kl):
+                raise ValueError(f"a KL shard mean differs from its sequence rows for repeat {repeat}")
+    out["source_prefetch"], = (record["replica"]["source_prefetch"] for record in records if any(key == 0 for key, _ in record["units"]))
     out["results"] = [_assignment_result(
         part, runs[a * repeats:(a + 1) * repeats], kl_scope=out["calibration"]["kl_scope"],
         mode=out["assignment_materialization"], purpose=out["calibration"]["measurement_purpose"],
@@ -1264,11 +1338,9 @@ def join_kl_shards(records) -> dict:
 def _join_main(argv) -> int:
     parser = argparse.ArgumentParser(prog="python -m prismaquant.validate_assignments_kl join")
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("shards", type=Path, nargs="+")
+    parser.add_argument("shards", nargs="+", metavar="PATH[@SHA256]")
     args = parser.parse_args(argv)
-    out = join_kl_shards([read_shard(path.read_bytes()) for path in args.shards])
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(out, indent=2) + "\n")
+    publish_new(args.output, (json.dumps(join_kl_shards([load_shard(path) for path in args.shards]), indent=2) + "\n").encode())
     print(f"[validate-kl] joined {len(args.shards)} shards into {args.output}", flush=True)
     return 0
 
@@ -1387,6 +1459,9 @@ def _run_kl_validation(argv, resources) -> int:
         "--teacher-records", type=Path,
         help="Durable directory for the pinned teacher log-probs of each draw. The replicas share it.")
     parser.add_argument(
+        "--teacher-record-pin", action="append", default=[], metavar="REPEAT=SHA256",
+        help="Require the refs.json of one repeat to have this digest. The run then never makes that record set. Repeatable.")
+    parser.add_argument(
         "--source-prefetch",
         choices=("off", "auto", "require"),
         default="require",
@@ -1461,6 +1536,11 @@ def _run_kl_validation(argv, resources) -> int:
     args = parser.parse_args(argv)
     if args.shard and args.teacher_records is None:
         parser.error("--shard needs --teacher-records: all replicas must read the same teacher bytes")
+    teacher_pins = {repeat: digest for repeat, _, digest in (item.partition("=") for item in args.teacher_record_pin)}
+    if any(not repeat.isdecimal() or not is_sha256hex(digest) for repeat, digest in teacher_pins.items()):
+        parser.error("--teacher-record-pin needs REPEAT=SHA256")
+    if teacher_pins and args.teacher_records is None:
+        parser.error("--teacher-record-pin needs --teacher-records")
 
     if args.disable_frozen_weight_cache:
         # NB: module-level `os` (do NOT `import os` here — a local import would
@@ -1602,6 +1682,7 @@ def _run_kl_validation(argv, resources) -> int:
         )
     work_root.mkdir(parents=True, exist_ok=True)
     remove_work_root = args.work_dir is None
+    open_refs = ExitStack()
     try:
         from transformers import AutoTokenizer
         from .streaming_skeleton import load_streaming_auto_config
@@ -1728,6 +1809,8 @@ def _run_kl_validation(argv, resources) -> int:
                     "in-place production-cache validation requires a bounded "
                     "--production-cache-lru-gb budget"
                 )
+            # Hold it before the teacher forward, and through the hook removal of the last repeat.
+            resources.enter_context(_external_weight_management())
 
         # Every repeat's references must exist before the first measurement --
         # the in-place install is one-way and destroys the model that produces
@@ -1735,11 +1818,20 @@ def _run_kl_validation(argv, resources) -> int:
         # (see _SpilledRefLogProbs), so spill to disk as soon as there is more
         # than one. repeats==1 keeps the historical in-memory path byte for
         # byte, so no existing single-repeat artifact changes.
+        measurement = {
+            "source_binding": expected_source_binding, "dtype": str(dtype),
+            "parameter_dtypes": sorted({str(param.dtype) for param in model.parameters()}),
+            "use_frozen_weight_cache": not args.disable_frozen_weight_cache,
+            "runtime": runtime_identity(model_device, commit=_git_provenance()["commit"]),
+        } if args.teacher_records is not None else None
         if args.teacher_records is not None:
+            if extra_pins := teacher_pins.keys() - {str(idx) for idx in range(repeat_count)}:
+                raise ValueError(f"--teacher-record-pin names unknown repeats {sorted(extra_pins)}")
             ref_log_prob_repeats = [None if idx not in {job % repeat_count for job in jobs} else _SpilledRefLogProbs.shared(
                 args.teacher_records, {"calib_hash": calib_provenance["calib_repeat_hashes"][idx], "kl_scope": args.kl_scope,
-                                       "source_binding": expected_source_binding},
-                model, calib_ids, model_device, kl_scope=args.kl_scope) for idx, calib_ids in enumerate(calib_repeats)]
+                                       **measurement},
+                model, calib_ids, model_device, kl_scope=args.kl_scope, expected_sha256=teacher_pins.get(str(idx)),
+                verify=materialization_mode == "inplace") for idx, calib_ids in enumerate(calib_repeats)]
         elif len(calib_repeats) > 1:
             _ref_dir = Path(tempfile.mkdtemp(
                 prefix="prismaquant_refs_", dir=str(work_root)))
@@ -1782,7 +1874,7 @@ def _run_kl_validation(argv, resources) -> int:
 
         for refs in ref_log_prob_repeats:
             if isinstance(refs, _SpilledRefLogProbs):
-                resources.callback(refs.close)
+                open_refs.callback(refs.close)
 
         # M4: lazily render each frontier point's packed experts into the
         # shared cache BEFORE the strict gate. The format-menu build renders
@@ -2115,7 +2207,7 @@ def _run_kl_validation(argv, resources) -> int:
             owner = replica(source_prefetch=out.pop("source_prefetch"))
             del out["results"]
             binding = {"document": out, "parts": parts, "kl_ucb_z": float(args.kl_ucb_z),
-                       "sequences": [int(ids.size(0)) for ids in calib_repeats]}
+                       "sequences": [int(ids.size(0)) for ids in calib_repeats], "measurement": measurement}
             for job in jobs:
                 measured[job]["teacher_record_sha256"] = ref_log_prob_repeats[job % repeat_count].record_sha256
             print(write_shard(args.output, shard_record(binding, owner, [(job, measured[job]) for job in jobs])), flush=True)
@@ -2125,6 +2217,7 @@ def _run_kl_validation(argv, resources) -> int:
         output.write_text(json.dumps(out, indent=2) + "\n")
         print(f"[validate-kl] wrote {output}", flush=True)
     finally:
+        open_refs.close()  # Join the reads that run ahead before their files go.
         if cleanup:
             shutil.rmtree(cleanup, ignore_errors=True)
         if remove_work_root:
