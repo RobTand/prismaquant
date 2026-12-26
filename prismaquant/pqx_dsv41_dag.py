@@ -53,7 +53,7 @@ CONTRACT = "fp32_render_and_delta"
 PLANES = ("ext.trellis", "urtq1", "su", "sv")
 #: How a kind of host encodes. The batch and the tile limit are those of the qualified runs of that kind.
 KINDS = {"spark": dict(cores=10, batch=8, max_tiles=2048, unified=True, bank_cache=False),
-         "celestia": dict(cores=6, batch=8, max_tiles=1024, unified=False, bank_cache=True),
+         "celestia": dict(cores=6, batch=4, max_tiles=1024, unified=False, bank_cache=True),
          "trixie": dict(cores=4, batch=4, max_tiles=1024, unified=False, bank_cache=True, lab=True)}
 #: Measured seconds of one unit on a Spark: 16 experts at 23.6 s, a dense unit and the head, each with 30 s to start.
 ESTIMATE_S = dict(experts=410, dense=175, head=230, parity=200, b2=500)

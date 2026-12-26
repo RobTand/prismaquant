@@ -1540,3 +1540,15 @@ def test_recipe_checks_live_gates_before_gpu_work_and_recovers(world, broker, mo
     summary = D.read(world.tmp / "out" / tel.SUMMARY_FILE)
     assert summary["thresholds"]["host_yield_count"] == 1
     assert any(a["metric"] == "host_yield_count" and a["host"] == "trixie" for a in summary["alerts"])
+
+
+def test_celestia_encode_uses_batch_4_within_12gib_vram_budget(world):
+    """Live Opus R-4 receipt fAcAe7G1GBq hit 13.473 GiB GPU (> 12.0 GiB vram_limit_bytes) on celestia at batch=8,
+    while trixie at batch=4 (fAcAf1XowV1) completed 288/288 cells at 7.297 GiB GPU in 428.66 s."""
+    assert D.KINDS["celestia"] == dict(cores=6, batch=4, max_tiles=1024, unified=False, bank_cache=True)
+    _, docs = D.recipe(world.recipe(), "dsv41_depth_gate")
+    bound = D._bind(docs, {})({"name": "dsv41_encode[L00-e000-016]", "spec": {"op": "encode"}}, ("celestia",))
+    host = bound["spec"]["host"]
+    assert (host["name"], host["kind"], host["batch"], host["cores"], host["max_tiles"], host["unified"], host["bank_cache"]) == (
+        "celestia", "celestia", 4, 6, 1024, False, True
+    )
