@@ -34,8 +34,8 @@ from .pact_scale_projection import TRUST_REGION
 from .pqx_a8_fake_quant import ACT_MODES, A8UrtqLinear, is_a16_only_leaf
 from .pqx_checkpoint import (
     checkpoint_entries, fsync_dir, fsync_file, read_checkpoint_headers, read_checkpoint_sums, refresh_checkpoint_sums,
-    staged_checkpoint,
 )
+from .pqx_checkpoint_stage import staged_checkpoint
 from .trace_disjointness import require_disjoint_rows
 
 SCHEMA = "prismaquant.pqx_svhqad_v2.v1"

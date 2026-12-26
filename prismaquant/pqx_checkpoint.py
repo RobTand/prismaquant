@@ -1,13 +1,8 @@
-"""Read and publish PQX checkpoint trees without loading the encoder or allocator."""
-from contextlib import contextmanager
-import errno
+"""Read and verify PQX checkpoint trees without loading the encoder, allocator, or staging I/O."""
 import os
-from pathlib import Path
 import stat
-from tempfile import TemporaryDirectory
 
 from .digests import bytes_sha256hex, is_sha256hex
-from .io_buffers import rename_new_at
 from .pqx_spec import MUL1_MARKER_BYTES, is_ring_sidecar
 from .safetensors_header import read_descriptor_header, safetensors_header_spans
 
@@ -119,26 +114,3 @@ def refresh_checkpoint_sums(src, dst, changed, *, expected=None):
     dst.write_text("".join(f"{digest}  {name}\n" for name, digest in entries.items()), encoding="utf-8")
     dst.chmod(0o644)
     fsync_file(dst)
-
-
-@contextmanager
-def staged_checkpoint(dst):
-    """Publish a complete sibling directory in one rename. Check the destination first if rename flags fail."""
-    with TemporaryDirectory(dir=dst.parent, prefix=f".{dst.name}.") as tmp:
-        stage = Path(tmp)
-        yield stage
-        stage.chmod(0o755)
-        fsync_dir(stage)
-        parent = os.open(dst.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            try:
-                rename_new_at(parent, stage.name, dst.name)
-            except OSError as error:
-                if error.errno not in (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP):
-                    raise
-                if os.path.lexists(dst):
-                    raise FileExistsError(dst) from error
-                os.rename(stage, dst)
-            os.fsync(parent)
-        finally:
-            os.close(parent)

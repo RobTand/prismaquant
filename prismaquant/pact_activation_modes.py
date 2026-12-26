@@ -33,8 +33,8 @@ from .digests import DIRECT_ASCII_LAX, bytes_sha256hex
 from .exact_mckp import exact_integer_costs, solve_exact_mckp
 from .pqx_checkpoint import (
     checkpoint_entries, fsync_dir, fsync_file, read_checkpoint_headers, read_checkpoint_sums, refresh_checkpoint_sums,
-    staged_checkpoint,
 )
+from .pqx_checkpoint_stage import staged_checkpoint
 from .pqx_spec import (
     compact_leaf_storage,
     compress_pqx_sidecar,
