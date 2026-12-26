@@ -130,3 +130,40 @@ def test_every_hf_loader_boundary_explicitly_initializes_the_model_runtime():
             continue
         missing.extend(f'{path.relative_to(root)}:{gap}' for gap in _hf_loader_runtime_gaps(source))
     assert not missing, missing
+
+
+def test_all_highs_calls_request_one_thread():
+    """One CPU. Parse one module at a time. Include aliases and qualified calls."""
+    import ast
+
+    root = Path(__file__).resolve().parents[1]
+    targets = {"milp", "linprog", "LinearConstraint"}
+    seen = set()
+    for sources in ((root / "prismaquant").rglob("*.py"), (root / "tools").rglob("*.py")):
+        for path in sources:
+            source = path.read_text()
+            if not any(name in source for name in targets):
+                continue
+            tree = ast.parse(source, filename=str(path))
+            aliases = {a.asname: a.name for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)
+                       for a in node.names if a.asname and a.name in targets}
+            for call in (node for node in ast.walk(tree) if isinstance(node, ast.Call)):
+                f = call.func
+                name = f.attr if isinstance(f, ast.Attribute) else aliases.get(f.id, f.id) if isinstance(f, ast.Name) else None
+                if name not in targets:
+                    continue
+                seen.add(name)
+                where = f"{path}:{call.lineno}"
+                args = {k.arg: k.value for k in call.keywords}
+                if name == "LinearConstraint":
+                    matrix = call.args[0] if call.args else args["A"]
+                    assert isinstance(matrix, (ast.Name, ast.Attribute)) or (
+                        isinstance(matrix, ast.Call) and ast.unparse(matrix.func).split(".")[-1] in
+                        {"vstack", "csr_matrix", "csc_matrix", "coo_matrix", "tocsr", "tocsc"}), where
+                    continue
+                assert name != "milp" or "constraints" in args, where  # SciPy creates a dense default.
+                options = args.get("options")
+                assert isinstance(options, ast.Dict) and all(isinstance(k, ast.Constant) for k in options.keys), where
+                threads = dict(zip((k.value for k in options.keys), options.values)).get("threads")
+                assert isinstance(threads, ast.Constant) and type(threads.value) is int and threads.value == 1, where
+    assert seen == targets

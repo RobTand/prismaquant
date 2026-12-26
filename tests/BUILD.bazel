@@ -34201,6 +34201,7 @@ pq_py_library(
         "//:tools/__init__",
         "//:tools/pact_masked_replay",
         "@pq_pip//pytest",
+        "@pq_pip//scipy",
     ],
 )
 

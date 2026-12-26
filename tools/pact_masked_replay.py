@@ -7,8 +7,6 @@ from math import fsum, inf, isfinite, lcm, nextafter
 from pathlib import Path
 import re
 
-from scipy.optimize import milp
-
 from prismaquant.activation_operators import weight_format
 from prismaquant.contract_checks import strict_json_loads
 from prismaquant.digests import DIRECT_ASCII_STRICT, bytes_sha256hex, is_sha256hex
@@ -73,10 +71,6 @@ def _wires(cells):
 
 def acquire(legal, read, caps, fixed, *, batch_size, max_rounds):
     """The planner sees the roster and resident sizes. Only reveal() reads B2."""
-    # HiGHS fixes its process thread count on first use. Match ReleaseMaster before water_fill runs.
-    init = milp([1.], options={"threads": 1})
-    if not init.success:
-        raise ValueError(f"cannot start single-thread HiGHS: {init.message}")
     lanes = defaultdict(set)
     for block in legal.values():
         for choice in block["choices"]:

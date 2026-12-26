@@ -421,8 +421,7 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
     and one teacher sweep per scoring shard. Explicit unit costs override the timing table.
     A missing encode, score or load time retains the unit cost. ``ordered_map`` runs the incumbent
     solve of each budget and returns them in budget order. One serial pass then prunes and selects.
-    Every budget is checked before the first solve. ``water_fill`` can use one HiGHS thread for each
-    CPU, so a parallel map must own that CPU budget.
+    Check every budget before the first solve. Reserve one CPU per concurrent ``water_fill`` call.
     """
     if (not legal_blocks or not budgets or type(fixed_bytes) is not int or fixed_bytes < 0 or
             not all(isfinite(v) and v >= 0 for v in (tol, abs_tol))
