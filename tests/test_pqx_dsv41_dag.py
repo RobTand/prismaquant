@@ -64,12 +64,14 @@ SHARED = "model.layers.2.ffn.shared_experts.w1"
 ATTENTION = "model.layers.2.self_attn.wq_b"
 
 
-def paired_rows(menus):
+def paired_rows(menus, grams=A):
     for leaf, key in ((SHARED, "shared"), (ATTENTION, "attn")):
         for a, b in ((20, 28), (28, 36)):
             for rate in menus[key]:
-                arm = dict(rows=[a, b], grams_sha256=A, probe_seeds=[20270101, 20270102], admitted=True, token_loss=2.)
-                yield dict(leaf=leaf, rate=rate, fisher=deepcopy(arm), unit=arm)
+                arm = dict(rows=[a, b], tensors_sha256="b" * 64, grams_sha256=grams, probe_seeds=[20270101, 20270102], admitted=True, token_loss=2.)
+                file = 1 if leaf == SHARED else 0
+                sha = hashlib.sha256(json.dumps(["L02-dense", file]).encode()).hexdigest()
+                yield dict(leaf=leaf, rate=rate, fisher=dict(deepcopy(arm), tensors_sha256=sha), unit=arm)
 
 
 @pytest.fixture
@@ -108,7 +110,9 @@ def world(tmp_path):
     runtime = dict(numerics="/n", numerics_sha256=NUMERICS, src="/s", model="/m", staged_model="/sm", harness="/h", sizing="/z", source_tensors=sources["path"], io_rs_root="/r", io_rs={}, draws=str(data / "draws"), engram="/e/b2", images=image, wheels={k: v["path"] for k, v in wheel.items()})
     encode = dict(menus=MENUS, experts=32, experts_per_unit=16, o_groups=2, depth_layers=[0, 2])
     encode["paired_l2"] = put(data / "paired.json", dict(schema="dsv41.paired_l2.v1", draw_role="encode", capture_manifest_sha256=sha,
-        plan_sha256=hashlib.sha256(D.text(D.make_plan(plan, encode))).hexdigest(), pairs=list(paired_rows(MENUS))))
+        guard=GUARD, code_sha256=D.digest([D.file_sha(K.__file__), NUMERICS, pins["harness"]]),
+        plan_sha256=hashlib.sha256(D.text(D.make_plan(plan, encode))).hexdigest(),
+        pairs=list(paired_rows(MENUS, D.digest({"rows_000_002": A, "rows_002_004": A})))))
     memory = {shape: {h: bounds(host, gpu) for h in SPARKS} for shape, host, gpu in (
         ("encode", 16, 20), ("head", 20, 15), ("parity", 12, 16), ("b2_forward", 75, 17), ("b2_reverse", 30, 20))}
     memory["encode"].update(celestia=bounds(24, 12), trixie=bounds(10, 9))
@@ -588,9 +592,9 @@ def test_l2_default_and_explicit_depths_select_dense_experts_and_head(world):
 @pytest.fixture
 def comparison():
     menus = dict(shared=[3, 4], attn=[3, 5])
-    cells = [(leaf, r, True) for leaf, rates in (("layers.2.ffn.shared_experts.w1", [3, 4]), ("layers.2.attn.wq_b", [3, 5])) for r in rates]
     pairs = list(paired_rows(menus))
-    return pairs, lambda: D.check_paired_l2(pairs, menus, cells)
+    cells = {(D.L2_LEAVES[p["leaf"]], p["rate"]): (True, p["fisher"]["tensors_sha256"]) for p in pairs}
+    return pairs, lambda: D.check_paired_l2(pairs, menus, cells, A)
 
 
 @pytest.mark.parametrize("leaf", [SHARED, ATTENTION])
@@ -605,9 +609,13 @@ def test_paired_l2_holds_only_if_summed_loss_is_higher_in_both_groups(comparison
     fourth["fisher"]["token_loss"] = math.nextafter(1., 2.)
     with pytest.raises(ValueError, match="higher Fisher token loss"):
         verify()
+    third["unit"]["admitted"] = False
+    with pytest.raises(ValueError, match="conflicting unit cell"):
+        verify()
+    third["unit"]["admitted"] = True
     second["fisher"]["token_loss"] = 0.
     verify()  # Only the second group is worse.
-    second["unit"]["admitted"] = False
+    second["unit"]["admitted"] = fourth["unit"]["admitted"] = False
     with pytest.raises(ValueError, match="higher Fisher token loss"):
         verify()  # A Fisher-only rate cannot offset the loss on common rates.
 
@@ -683,9 +691,15 @@ def test_depth_gate_binds_l2_to_the_pinned_plan_capture_and_encode_draw(world):
         with pytest.raises(ValueError, match="paired L2|SHA-256"):
             D.check_depth(dict(spec, paired_l2=ref))
     good = D.read(spec["paired_l2"]["path"])
-    for change in (dict(plan_sha256=A), dict(capture_manifest_sha256=A), dict(draw_role="b2_fit"), dict(pairs=[])):
+    for change in (dict(code_sha256=A), dict(guard=dict(GUARD, version="different")), dict(plan_sha256=A), dict(capture_manifest_sha256=A), dict(draw_role="b2_fit"), dict(pairs=[])):
         with pytest.raises(ValueError, match="paired L2|missing L2"):
             D.check_depth(dict(spec, paired_l2=put(data / "bad.json", good | change)))
+    for field, arms in (("grams_sha256", ["fisher", "unit"]), ("tensors_sha256", ["fisher"]), ("tensors_sha256", ["unit"])):
+        changed = deepcopy(good)
+        for arm in arms:
+            changed["pairs"][0][arm][field] = "f" * 64
+        with pytest.raises(ValueError, match="L2|Fisher cell"):
+            D.check_depth(dict(spec, paired_l2=put(data / "bad.json", changed)))
     ref = spec["parity"]["2"]["spark"]["parity"]
     bad = D.read(ref["path"])
     empty = deepcopy(bad)

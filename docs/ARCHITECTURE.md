@@ -26678,7 +26678,8 @@ A change to the limits applies to new attempts. It does not invalidate accepted 
 **Paired L2 check (Astra condition 4).** When the plan includes L2, set `encode.paired_l2` to a file pin
 with `path` and `sha256`. The path starts at the recipe directory. The depth gate checks any supplied pin.
 The document has schema `dsv41.paired_l2.v1`, `draw_role` equal to `encode`, `plan_sha256`,
-`capture_manifest_sha256` and a `pairs` list. Include one pair per planned rate and row group for each leaf.
+`capture_manifest_sha256`, the pilot `code_sha256`, its exact `guard` policy and a `pairs` list.
+An external producer supplies this pinned file. Include one pair per planned rate and row group for each leaf.
 
 | Evidence leaf | Pilot leaf | Rate menu |
 |---|---|---|
@@ -26687,7 +26688,11 @@ The document has schema `dsv41.paired_l2.v1`, `draw_role` equal to `encode`, `pl
 
 Each pair has `leaf`, `rate`, `fisher` and `unit`. Both arms must have the same `grams_sha256`, `rows`
 and nonempty list of distinct `probe_seeds`. Score the half-open spans `[20, 28]` and `[28, 36]` separately.
-Each arm needs a Boolean `admitted` and a finite, nonnegative `token_loss`. Fisher admission must match the pilot.
+The Gram digest is the canonical SHA-256 of the map from every capture block name to its
+`layer_02/dense.safetensors` tensor digest. The controller reads these digests through the pinned manifest.
+Each arm needs a Boolean `admitted`, a `tensors_sha256` and a finite, nonnegative `token_loss`.
+Both groups must use the same tensor digest and verdict per arm, leaf and rate. The Fisher digest
+and admission must match that cell in the accepted dense pilot.
 Hold the sweep if Fisher loses any rate that unit pricing admits. Sum losses only over rates that both arms admit.
 Hold if either leaf has a higher Fisher sum on both row groups. The depth receipt binds the evidence pin.
 The B2 pilot and the separate campaign and Fleet approvals still apply.
