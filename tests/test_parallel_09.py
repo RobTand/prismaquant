@@ -415,6 +415,14 @@ def test_gram_fold_order_repeats_and_foreign_units():
         serial.accumulate(x, 3)
     total, _ = stage._fold_fit([part(x) for x in xs], 3, "cpu")
     assert all(torch.equal(a, torch.as_tensor(b)) for a, b in zip(map(torch.as_tensor, total["u",].host_tensors()), serial.host_tensors()))
+    capped, held = stage._FitGram(7), []  # Six rows need all of the first batch and two rows of the second.
+    for x in xs:
+        capped.accumulate(x, 6)
+        gram = stage._FitGram(7)
+        gram.accumulate(x, 6)
+        held.append(({("u",): gram}, []))
+    prefix = stage._fold_fit(held, 6, "cpu")[0]["u",].host_tensors()[1]
+    assert len(prefix) == 6 and torch.equal(prefix, capped.host_tensors()[1]) and torch.equal(prefix, xs.reshape(-1, 7)[:6])
     halves = [stage._fold_fit([part(x) for x in xs[r::2]], 3, "cpu")[0]["u",].hessian for r in range(2)]
     assert not torch.equal(halves[0] + halves[1], serial.hessian)  # Control: the FP32 order is observable.
     with pytest.raises(ValueError, match="one visit per forward"):

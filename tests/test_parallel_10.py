@@ -253,6 +253,17 @@ def test_b2_join_refuses_repeated_missing_foreign_and_corrupted_shards():
         measure_b2(fit[:2], {}, renders, [W, A8, A4], {}, PROBES, windows=windows[:1], shard=range(2))
 
 
+def test_b2_join_is_a_left_fold_and_not_a_compensated_sum():
+    """1e16 + 1 rounds to 1e16, two times. An exact sum gives 1e16 + 2, and another shard order gives it too."""
+    key = "p", W
+
+    def part(rows, *values):
+        return B2Part(rows, 1, frozenset([key]), dict(total={key: list(zip(rows, values))}, a16={}, a8={}), {"p": 1}, {}, None)
+    parts = [part(range(2, 3), 1.0), part(range(0, 2), 1e16, 1.0)]
+    totals, *_ = probe._join_b2(parts, 3, 1, frozenset([key]))
+    assert totals == {key: 1e16} and 1.0 + 1.0 + 1e16 == 1e16 + 2
+
+
 def test_whole_draw_rules_wait_for_the_join():
     """A shard that never visits an expert is normal. The whole draw decides on a missing or zero cotangent."""
     fit, _, renders, windows = b2_case(idle=tuple(range(8)))  # Only the last shard visits q.
