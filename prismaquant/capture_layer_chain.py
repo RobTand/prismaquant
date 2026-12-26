@@ -33,7 +33,10 @@ another, each retryable on its own:
   fragment: the boundary ``b`` entries, its selected initialization witness,
   each unit's record with the stat fingerprint taken when it was written,
   and the source digests it recorded. A quantum never deletes its input
-  boundary.
+  boundary. Each read window of boundary ``b`` is sealed as it is written
+  (``capture-AAA-BBB.boundary-samples-S-E.json``). A successor that starts while
+  its predecessor still runs reads those windows in order, and records its own
+  fragment only when the completed predecessor's boundary is the one it read.
 * **One join.** It requires the prep's ranges to tile the source layers and
   every owner to be complete, merges the selected witnesses into the full
   traversal's initialization contract and holds it to the census contract,
@@ -56,6 +59,7 @@ from contextlib import contextmanager
 import json
 from pathlib import Path
 import re
+import time
 
 from .cost_stage_checkpoint import (
     atomic_write_bytes,
@@ -72,9 +76,13 @@ from .qnames import DOTTED_LAYER_QNAME
 PREP_SCHEMA = "prismaquant.capture_layer_chain.prep.v2"
 FRAGMENT_SCHEMA = "prismaquant.capture_layer_chain.fragment.v1"
 JOIN_SCHEMA = "prismaquant.capture_layer_chain.join.v1"
+BOUNDARY_RANGE_SCHEMA = "prismaquant.capture_layer_chain.boundary_range.v1"
 BIND_SCHEMA = "prismaquant.capture_layer_chain.bind.v1"
 PREP_OWNER_LABEL = "capture-prep"
 ROLES = ("prep", "quantum", "join")
+#: A running predecessor writes its whole boundary after its last layer, so two
+#: sealed windows are one window's write apart. Past this the writer is dead.
+RANGE_STALL_S, RANGE_POLL_S = 1800.0, 2.0
 
 
 class CaptureChainRefused(RuntimeError):
@@ -104,6 +112,11 @@ def capture_fragment_path(capture_root, start: int, stop: int) -> Path:
 
 
 fragment_path = capture_fragment_path
+
+
+def boundary_range_path(capture_root, layers, samples) -> Path:
+    from .stage_a_chain_split import range_name
+    return chain_root(capture_root) / f"{range_label(*layers)}.boundary-{range_name(*samples)}.json"
 
 
 def capture_generation_directory(prep) -> Path:
@@ -340,6 +353,82 @@ def read_fragment(capture_root, prep, start, stop) -> dict:
     return document
 
 
+def boundary_ranges(prep) -> list[list[int]]:
+    """The batch ranges a boundary is sealed in: the generation's read windows."""
+    from .stage_a_chain_split import even_ranges
+    size = prep["boundary_storage"]["prefetch_batches"]
+    return even_ranges(prep["n_batches"], size, -(-prep["n_batches"] // size))
+
+
+def sealed_range(capture_root, prep, layers, samples):
+    """One sealed window of the boundary ``layers`` writes, or ``None`` before its seal."""
+    path = boundary_range_path(capture_root, layers, samples)
+    if not path.exists():
+        return None
+    document = _read_sealed(path, schema=BOUNDARY_RANGE_SCHEMA, field="range_sha256",
+                            what="capture chain boundary range")
+    if ([document.get(key) for key in ("prep_sha256", "session", "layers", "samples")]
+            != [prep["prep_sha256"], prep["session"], list(layers), list(samples)]):
+        raise CaptureChainRefused(f"{path} is not a range of this chain's boundary {layers[1]}")
+    _boundary_references(prep, document["boundary"], layer=layers[1], samples=samples)
+    return document
+
+
+def remove_boundary_ranges(capture_root, prep, layers) -> None:
+    """Drop a range owner's window seals: before it writes again, or after the join."""
+    for samples in boundary_ranges(prep):
+        boundary_range_path(capture_root, layers, samples).unlink(missing_ok=True)
+
+
+def _boundary_references(prep, records, *, layer, samples) -> list:
+    """The references of boundary ``layer`` for batches ``samples``: each batch once, in order."""
+    from .joint_adjoint_checkpoints import reference_from_record
+    start, stop = samples
+    if not isinstance(records, list) or len(records) != stop - start:
+        raise CaptureChainRefused(f"boundary {layer} does not hold batches {start}:{stop}")
+    references = [reference_from_record(record) for record in records]
+    for batch, reference in enumerate(references, start):
+        identity = json.loads(reference.metadata_json)["identity"]
+        if (identity.get("session") != prep["session"]
+                or identity.get("slot") != f"boundary-{batch}-{layer}"):
+            raise CaptureChainRefused(f"boundary {layer} entry {batch} is not this chain's")
+    return references
+
+
+class _SealedRangeFrontier:
+    """The boundary of a predecessor that still runs, window by window as each is sealed."""
+
+    def __init__(self, quantum):
+        self.quantum = quantum
+        self.layer = quantum.start
+
+    def _window(self, samples):
+        """The window's records from its seal, or from the completed predecessor's fragment."""
+        quantum = self.quantum
+        found = sealed_range(quantum.root, quantum.prep, quantum.upstream, samples)
+        if found is None and quantum.upstream_status(quantum.upstream) == "complete":
+            fragment = read_fragment(quantum.root, quantum.prep, *quantum.upstream)
+            found = {"boundary": fragment["boundary"][samples[0]:samples[1]]}
+            _boundary_references(quantum.prep, found["boundary"], layer=self.layer, samples=samples)
+        return found and found["boundary"]
+
+    def hidden_batches(self):
+        from .joint_adjoint_checkpoints import read_exact_entry_tensors
+        quantum = self.quantum
+        quantum.consumed = []
+        for samples in boundary_ranges(quantum.prep):
+            records = quantum.await_upstream(lambda samples=samples: self._window(samples))
+            held = sum(record["tensor_bytes"] for record in records)
+            quantum.storage.reserve_resident(held)
+            try:
+                tensors = read_exact_entry_tensors(records, expected_session=quantum.prep["session"])
+                quantum.consumed.extend(records)
+                for record in records:
+                    yield tensors.pop(record["name"])
+            finally:
+                quantum.storage.reserve_resident(-held)
+
+
 class _BoundaryFrontier:
     """The hidden states at boundary ``layer``, read in the generation's windows.
 
@@ -418,8 +507,9 @@ class ChainQuantum:
     Construction checks everything a quantum can check before its forward:
     the sealed prep, its own range in the prep's tiling of this source, its
     own owner not already complete, its predecessor's owner complete with a
-    fragment, the source files' stat fences, and that its runner reads
-    through a recording descriptor owner bound to this prep.
+    fragment (or running, with its boundary's first window sealed), the source
+    files' stat fences, and that its runner reads through a recording
+    descriptor owner bound to this prep.
     """
 
     def __init__(self, capture_root, layers, *, num_layers, source_authentication, recompute=False):
@@ -442,27 +532,41 @@ class ChainQuantum:
         if status is not None and status.get("status") == "complete" and not recompute:
             raise CaptureChainRefused(
                 f"capture layers {self.start}:{self.stop} are already complete; a quantum runs once")
-        self.inputs = None
+        self.inputs = self.upstream = self.consumed = None
         index = ranges.index((self.start, self.stop))
         if index:
             before = ranges[index - 1]
-            require_owner_complete(self.prep, *before)
-            records = read_fragment(self.root, self.prep, *before)["boundary"]
-            if not isinstance(records, list) or len(records) != self.prep["n_batches"]:
-                raise CaptureChainRefused(
-                    f"capture layers {before[0]}:{before[1]} left no boundary {self.start}")
-            from .joint_adjoint_checkpoints import reference_from_record
-            self.inputs = [reference_from_record(record) for record in records]
-            for batch, reference in enumerate(self.inputs):
-                identity = json.loads(reference.metadata_json)["identity"]
-                if (identity.get("session") != self.prep["session"]
-                        or identity.get("slot") != f"boundary-{batch}-{self.start}"):
-                    raise CaptureChainRefused(
-                        f"boundary {self.start} entry {batch} is not this chain's")
+            if (self.upstream_status(before) == "running" and sealed_range(
+                    self.root, self.prep, before, boundary_ranges(self.prep)[0]) is not None):
+                self.upstream = before
+            else:
+                require_owner_complete(self.prep, *before)
+                records = read_fragment(self.root, self.prep, *before)["boundary"]
+                self.inputs = _boundary_references(self.prep, records, layer=self.start,
+                                                   samples=(0, self.prep["n_batches"]))
         require_source_fingerprints(self.prep["source_fingerprints"], self.prep["source_root"],
                                     where=f"capture layers {self.start}:{self.stop}")
         self.storage = None
         self.outputs = []
+
+    def upstream_status(self, layers):
+        status = _owner_status(self.prep, *layers)
+        return (status or {}).get("status") if (status or {}).get("session") == self.prep["session"] else None
+
+    def await_upstream(self, ready):
+        """``ready()`` once it is not ``None``; refuses a predecessor that failed, or that stopped sealing."""
+        deadline = time.monotonic() + RANGE_STALL_S
+        while True:
+            # The status first: a writer that completes after this read has sealed everything before the next.
+            status = self.upstream_status(self.upstream)
+            value = ready()
+            if value is not None:
+                return value
+            if status != "running" or time.monotonic() >= deadline:
+                raise CaptureChainRefused(
+                    f"capture layers {self.start}:{self.stop} read a boundary that layers "
+                    f"{self.upstream[0]}:{self.upstream[1]} never finished (owner status {status!r})")
+            time.sleep(RANGE_POLL_S)
 
     @property
     def last(self) -> bool:
@@ -476,6 +580,7 @@ class ChainQuantum:
         """A failed attempt's boundary ``stop`` entries: this owner's, never its input."""
         if self.last:
             return
+        remove_boundary_ranges(self.root, self.prep, (self.start, self.stop))
         from .perturbed_x_cache import activation_cache_filename
         entries = generation_directory(self.prep) / "entries"
         for batch in range(self.prep["n_batches"]):
@@ -502,20 +607,39 @@ class ChainQuantum:
 
     def frontier(self):
         """The traversal's start, or ``None`` for the range that starts at layer 0."""
+        if self.upstream is not None:
+            return _SealedRangeFrontier(self)
         if self.inputs is None:
             return None
         return _BoundaryFrontier(self.storage, self.inputs, layer=self.start)
 
     def boundary_consumer(self):
-        """Write boundary ``stop`` for the successor, in batch order; none for the last range."""
+        """Write boundary ``stop`` for the successor, in batch order; none for the last range.
+
+        Each read window is sealed once its last entry is durable, so one owner
+        publishes each range of the boundary, and publishes it once.
+        """
         if self.last:
             return None
+        from .joint_adjoint_checkpoints import exact_entry_record
+        ends = {stop: (start, stop) for start, stop in boundary_ranges(self.prep)}
 
         def consume(index, hidden):
             if index != len(self.outputs):
                 raise CaptureChainRefused("capture chain boundary batches arrived out of order")
             self.outputs.append(self.storage.write(hidden, batch_index=index,
                                                    boundary_index=self.stop))
+            if index + 1 not in ends:
+                return
+            start, stop = ends[index + 1]
+            layers = (self.start, self.stop)
+            document = _seal({"schema": BOUNDARY_RANGE_SCHEMA, "prep_sha256": self.prep["prep_sha256"],
+                              "session": self.prep["session"], "layers": list(layers), "samples": [start, stop],
+                              "boundary": [exact_entry_record(reference) for reference in self.outputs[start:stop]]},
+                             where="capture chain boundary range", field="range_sha256")
+            path = boundary_range_path(self.root, layers, (start, stop))
+            if not publish_new_bytes(path, canonical_json_bytes(document, where="boundary range") + b"\n"):
+                raise CaptureChainRefused(f"{path} exists: one owner seals a boundary range, once")
         return consume
 
     def complete(self, *, witness, verified, capture_binding=None, terminal_names=()) -> Path:
@@ -539,6 +663,13 @@ class ChainQuantum:
                               [exact_entry_record(reference) for reference in self.outputs],
                           "witness": witness, "units": verified,
                    "source_authentication": self.source_authentication.receipt()}
+        if self.upstream is not None:
+            self.await_upstream(lambda: self.upstream_status(self.upstream) == "complete" or None)
+            if self.consumed != read_fragment(self.root, self.prep, *self.upstream)["boundary"]:
+                raise CaptureChainRefused(
+                    f"capture layers {self.start}:{self.stop} read another boundary {self.start} than the "
+                    "one its completed predecessor recorded")
+            payload["input_boundary_sha256"] = _boundary_sha256(self.consumed)
         if capture_binding is not None:
             payload["capture_binding"] = capture_binding
         document = _seal(payload, where="capture chain fragment", field="fragment_sha256")
@@ -548,6 +679,22 @@ class ChainQuantum:
 
 
 # -- the join ------------------------------------------------------------------
+
+def _boundary_sha256(records) -> str:
+    return canonical_json_sha256(records, where="capture chain boundary")
+
+
+def require_boundary_chain(prep, fragments) -> None:
+    """Every interior boundary holds each batch once, and its reader read these entries."""
+    for before, after in zip(fragments, fragments[1:]):
+        _boundary_references(prep, before["boundary"], layer=before["layers"][1],
+                             samples=(0, prep["n_batches"]))
+        recorded = _boundary_sha256(before["boundary"])
+        if after.get("input_boundary_sha256", recorded) != recorded:
+            raise CaptureChainRefused(
+                f"capture layers {range_label(*after['layers'])} read another boundary than "
+                f"{range_label(*before['layers'])} recorded")
+
 
 def recorded_source_digests(prep, fragments) -> dict:
     """The union of the source digests the quanta recorded, ``{file name: sha256}``.
@@ -600,6 +747,7 @@ def join(capture_root, *, census_path) -> dict:
     if len(counts) != 1:
         raise CaptureChainRefused("the quanta ran over sources of different depth")
     require_layer_tiling(ranges, num_layers=counts.pop())
+    require_boundary_chain(prep, fragments)
     require_source_fingerprints(prep["source_fingerprints"], prep["source_root"],
                                 where="capture chain join")
     merged = merge_selected_initialization_witnesses(
@@ -631,6 +779,8 @@ def join(capture_root, *, census_path) -> dict:
     receipt = writer.finish(model_load_contract=merged, verified=verified,
                             source_files=source_files)
     retired = retire_interior_boundaries(prep, fragments[:-1])
+    for layers in ranges[:-1]:
+        remove_boundary_ranges(root, prep, layers)
     document = {"schema": JOIN_SCHEMA, "prep_sha256": prep["prep_sha256"],
                 "manifest": receipt, "source_authentication": source_receipt,
                 "retired_boundary_entries": retired}

@@ -6,6 +6,10 @@ must have native success and independently verified scientific outputs.
 Resume validates the same saved launch; only an explicit terminal failure
 permits a requested retry, with the earlier attempt retained. Unsupported
 production requirements refuse before the prep launches.
+
+A round sealed with ``--pipeline`` starts a layer quantum when its running
+predecessor has sealed the first window of their shared boundary. Each quantum
+still owns its layers and its boundary, and the join still waits for all of them.
 """
 from __future__ import annotations
 
@@ -13,6 +17,7 @@ import argparse
 import json
 from pathlib import Path
 import sys
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -28,6 +33,7 @@ from dispatch_stage_a_split import (  # noqa: E402
     native_result,
     saved_submission,
     submit_row,
+    require_retirable,
     retire_attempt,
     submission_path,
 )
@@ -41,6 +47,8 @@ ROUND_NAME = "round.json"
 PRIORITY = 0
 #: The phase a capture chain quantum reports its journalled layers in.
 QUANTUM_PROGRESS_PHASE = "capture"
+#: How often ``submit --wait`` looks for a pipelined predecessor's first window.
+POLL_S = 15.0
 
 
 class ChainDispatchRefused(SplitDispatchRefused):
@@ -52,7 +60,7 @@ def round_directory(workspace) -> Path:
 
 
 def seal(spec_path, workspace, *, ranges, boundary_storage, timeout_s, bookend_timeout_s,
-         bookend_mem_gb=16, progress_phases=(), priority=PRIORITY) -> dict:
+         bookend_mem_gb=16, progress_phases=(), priority=PRIORITY, pipeline=False) -> dict:
     """Write the chain's rows once; nothing is submitted."""
     from prismaquant.capture_layer_chain import (parse_layer_ranges, range_label,
                                                  require_layer_tiling)
@@ -105,7 +113,8 @@ def seal(spec_path, workspace, *, ranges, boundary_storage, timeout_s, bookend_t
         phases=(), gpu=False)
     document = {"schema": ROUND_SCHEMA, "capture_root": str(capture_root),
                 "census": {"path": str(census_path), "sha256": sha256(census_path)},
-                "ranges": [list(pair) for pair in pairs], "rows": rows}
+                "ranges": [list(pair) for pair in pairs], "rows": rows,
+                **({"pipeline": True} if pipeline else {})}
     _write_json(round_dir / ROUND_NAME, document)
     return document
 
@@ -180,6 +189,37 @@ def require_capture_ready(round_dir, document, index) -> None:
 require_ready = require_capture_ready
 
 
+def _boundary_opened(round_dir, document, before) -> bool:
+    """Whether the quantum ``before`` finished, or runs with its boundary's first window sealed."""
+    from prismaquant import capture_layer_chain as chain
+    if native_result(round_dir, before["name"])["status"] != "running":
+        _native_ending(round_dir, before["name"])
+        require_outputs(document, before)
+        return True
+    try:
+        prep = chain.read_prep(document["capture_root"])
+        return chain.sealed_range(document["capture_root"], prep, before["layers"],
+                                  chain.boundary_ranges(prep)[0]) is not None
+    except chain.CaptureChainRefused as exc:
+        raise ChainDispatchRefused(str(exc)) from exc
+
+
+def _retire_rows(round_dir, document, names) -> None:
+    """Retire the first of ``names`` for a retry, and the pipelined readers of its boundary behind it."""
+    from prismaquant import capture_layer_chain as chain
+    if len(names) > 1 and not document.get("pipeline"):
+        raise ChainDispatchRefused("cannot retry a producer with submitted downstream rows")
+    for name in names:
+        require_retirable(round_dir, name)
+    for entry in document["rows"]:
+        if entry["name"] in names and entry["kind"] == "quantum":
+            # The rows have ended, so no writer races this: a window sealed before the failure opens no reader.
+            chain.remove_boundary_ranges(
+                document["capture_root"], chain.read_prep(document["capture_root"]), entry["layers"])
+    for name in reversed(names):
+        retire_attempt(round_dir, name)
+
+
 def submit_capture_chain(round_dir, *, wait=False, retry=None) -> list[dict]:
     """Submit/resume in order, binding native IDs and independent output barriers."""
     from prismaquant.tessera_campaign_rows import validate_row
@@ -193,21 +233,45 @@ def submit_capture_chain(round_dir, *, wait=False, retry=None) -> list[dict]:
         if retry is not None:
             if retry not in names:
                 raise ChainDispatchRefused(f"the chain has no row {retry}")
-            if any(submission_path(round_dir, name).exists() for name in names[names.index(retry) + 1:]):
-                raise ChainDispatchRefused("cannot retry a producer with submitted downstream rows")
-            retire_attempt(round_dir, retry)
-        results = []
+            _retire_rows(round_dir, document, [retry, *(
+                name for name in names[names.index(retry) + 1:] if submission_path(round_dir, name).exists())])
+        results, overlapping = [], []
+
+        def settled(entry) -> bool:
+            """Whether ``entry`` ended with its outputs on disk; ``False`` while it runs."""
+            if native_result(round_dir, entry["name"], wait=wait)["status"] == "running" and not wait:
+                return False
+            _native_ending(round_dir, entry["name"])
+            require_outputs(document, entry)
+            return True
+
         for index, entry in enumerate(document["rows"]):
-            existed = submission_path(round_dir, entry["name"]).exists()
-            if not existed:
-                require_ready(round_dir, document, index)
-            producers = [] if index == 0 else [saved_submission(round_dir, names[index - 1])]
-            saved = submit_row(round_dir, entry, afterok=producers)
-            result = native_result(round_dir, entry["name"], wait=wait)
-            if not existed or result["status"] == "running":
-                results.append(saved)
-            if not wait and result["status"] == "running":
+            overlaps = document.get("pipeline", False) and entry["kind"] == "quantum"
+            pipelined = overlaps and document["rows"][index - 1]["kind"] == "quantum"
+            if not overlaps and not all([settled(earlier) for earlier in overlapping]):
                 break
+            existed = submission_path(round_dir, entry["name"]).exists()
+            if not existed and pipelined:
+                while not _boundary_opened(round_dir, document, document["rows"][index - 1]):
+                    if not wait:
+                        return results
+                    time.sleep(POLL_S)
+            elif not existed:
+                require_ready(round_dir, document, index)
+            # A pipelined row starts beside its producer, so no native dependency names it.
+            producers = [] if index == 0 or pipelined else [saved_submission(round_dir, names[index - 1])]
+            saved = submit_row(round_dir, entry, afterok=producers)
+            if overlaps:
+                overlapping.append(entry)
+                if not existed or native_result(round_dir, entry["name"])["status"] == "running":
+                    results.append(saved)
+                    continue
+            else:
+                result = native_result(round_dir, entry["name"], wait=wait)
+                if not existed or result["status"] == "running":
+                    results.append(saved)
+                if not wait and result["status"] == "running":
+                    break
             _native_ending(round_dir, entry["name"])
             require_outputs(document, entry)
         return results
@@ -235,6 +299,8 @@ def main(argv=None) -> int:
                          help="opt-in: declare each quantum's progress phase capture=SECONDS")
     sealing.add_argument("--priority", type=int, default=PRIORITY,
                          help="native default 0; other queue priorities are unqualified")
+    sealing.add_argument("--pipeline", action="store_true",
+                         help="start each quantum when its running predecessor seals their boundary's first window")
     planning = sub.add_parser("plan", help="print the sealed rows")
     planning.add_argument("--workspace", required=True)
     submitting = sub.add_parser("submit", help="submit the next row once its predecessor finished")
@@ -253,7 +319,7 @@ def main(argv=None) -> int:
                             boundary_storage=args.boundary_storage, timeout_s=args.timeout_s,
                             bookend_timeout_s=args.bookend_timeout_s,
                             bookend_mem_gb=args.bookend_mem_gb, progress_phases=phases,
-                            priority=args.priority)
+                            priority=args.priority, pipeline=args.pipeline)
             print(f"[capture-chain] sealed {len(document['rows'])} rows in "
                   f"{round_directory(args.workspace) / ROUND_NAME}")
         elif args.command == "plan":

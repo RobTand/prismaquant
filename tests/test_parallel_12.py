@@ -259,3 +259,345 @@ def test_a_forward_split_joins_to_one_chain_state_at_any_width_and_order(tmp_pat
     with pytest.raises(owner.ForwardSplitRefused, match="range 4:5 wrote no entry records"):
         owner.join_forward_split(space)
     assert not state.exists() and not target.exists()
+
+
+# -- the pipelined capture chain ------------------------------------------------------
+
+class _Predecessor:
+    """Layers 0:1 of a ``_Chain``, advanced one step at a time by the successor's poll."""
+
+    def __init__(self, fixture, monkeypatch, *, fail_after=None, stop_after=None):
+        self.fixture, self.fail_after, self.stop_after = fixture, fail_after, stop_after
+        self.now, self.steps = 0.0, self._run()
+        monkeypatch.setattr(chain, "time", SimpleNamespace(monotonic=lambda: self.now, sleep=self.sleep))
+
+    def sleep(self, seconds):
+        self.now += seconds
+        next(self.steps, None)
+
+    def _run(self):
+        fixture = self.fixture
+        with chain.authenticate_quantum_source(
+                fixture.root, census_path=fixture.census, model=fixture.source) as source:
+            quantum = chain.ChainQuantum(fixture.root, (0, 1), num_layers=2, source_authentication=source)
+            identity = quantum.require_identity(fixture.identity(source), n_batches=fixture.n_batches)
+            writer = fixture.cache.CaptureWriter(fixture.root, census_path=fixture.census, identity=identity)
+            with quantum.owner():
+                consume = quantum.boundary_consumer()
+                for index, hidden in enumerate(fixture.hidden):
+                    if index == self.stop_after:
+                        while True:
+                            yield
+                    if index == self.fail_after:
+                        raise RuntimeError("the predecessor failed")
+                    consume(index, hidden)
+                    yield
+                writer.write(acts={"a": fixture.acts["a"]}, hessians={"a": fixture.hessians["a"]},
+                             counts={"a": fixture.counts["a"]}, maxima={"a": fixture.maxima["a"]})
+                yield
+                quantum.complete(witness=fixture.witnesses[0, 1], verified=writer.verify_entries(["a"]))
+
+
+def _manifest(record):
+    return json.loads(Path(record["manifest"]["path"]).read_text())
+
+
+@pytest.mark.parametrize("n_batches", [1, 3, 5])
+def test_a_pipelined_quantum_reads_each_window_as_it_is_sealed(tmp_path, monkeypatch, n_batches):
+    fixture = _Chain(tmp_path, n_batches=n_batches)
+    before = _Predecessor(fixture, monkeypatch)
+    # Before the first window is sealed the successor refuses, as it did without the pipeline.
+    with pytest.raises(CaptureChainRefused, match="owner status None"):
+        fixture.quantum((1, 2))
+    next(before.steps)
+    assert json.loads(chain.owner_status_path(fixture.prep, 0, 1).read_text())["status"] == "running"
+    fixture.quantum((1, 2))
+    received = fixture.received[1, 2]
+    assert len(received) == n_batches and all(
+        torch.equal(read.view(torch.uint8), written.view(torch.uint8))
+        for read, written in zip(received, fixture.hidden))
+    fragment = chain.read_fragment(fixture.root, fixture.prep, 1, 2)
+    assert fragment["input_boundary_sha256"] == chain._boundary_sha256(
+        chain.read_fragment(fixture.root, fixture.prep, 0, 1)["boundary"])
+    seals = sorted(path.name for path in chain.chain_root(fixture.root).glob("*.boundary-*"))
+    assert seals == [f"capture-000-001.boundary-samples-{i:06d}-{i + 1:06d}.json" for i in range(n_batches)]
+    boundary = fixture.boundary_files()
+    joined = chain.join(fixture.root, census_path=fixture.census)
+    assert _manifest(joined) == json.loads(Path(fixture.monolith()["path"]).read_text())
+    assert joined["retired_boundary_entries"] == n_batches and not any(path.exists() for path in boundary)
+    assert not list(chain.chain_root(fixture.root).glob("*.boundary-*"))
+
+
+def test_a_serial_chain_keeps_its_fragment_and_its_manifest(tmp_path):
+    fixture = _Chain(tmp_path, n_batches=3)
+    fixture.quantum((0, 1))
+    fixture.quantum((1, 2))
+    assert "input_boundary_sha256" not in chain.read_fragment(fixture.root, fixture.prep, 1, 2)
+    assert _manifest(chain.join(fixture.root, census_path=fixture.census)) == json.loads(
+        Path(fixture.monolith()["path"]).read_text())
+
+
+@pytest.mark.parametrize("fault, message", [
+    (dict(fail_after=2), "the predecessor failed"),
+    (dict(stop_after=2), "never finished .owner status 'running'"),
+])
+def test_a_pipelined_quantum_refuses_a_failed_and_a_dead_predecessor(tmp_path, monkeypatch, fault, message):
+    fixture = _Chain(tmp_path, n_batches=3)
+    before = _Predecessor(fixture, monkeypatch, **fault)
+    next(before.steps)
+    with pytest.raises(RuntimeError, match=message):
+        fixture.quantum((1, 2))
+    if "stop_after" in fault:
+        assert chain.RANGE_STALL_S <= before.now <= chain.RANGE_STALL_S + chain.RANGE_POLL_S
+    assert not chain.fragment_path(fixture.root, 1, 2).exists()
+    with pytest.raises(CaptureChainRefused):
+        chain.join(fixture.root, census_path=fixture.census)
+    before.steps.close()
+
+
+def test_a_failed_predecessor_status_refuses_at_once(tmp_path, monkeypatch):
+    fixture = _Chain(tmp_path, n_batches=3)
+    before = _Predecessor(fixture, monkeypatch, fail_after=1)
+
+    def sleep(seconds):
+        before.now += seconds
+        with pytest.raises(RuntimeError, match="predecessor failed"):
+            next(before.steps)
+
+    chain.time.sleep = sleep
+    next(before.steps)
+    with pytest.raises(CaptureChainRefused, match="owner status 'failed'"):
+        fixture.quantum((1, 2))
+    assert before.now == chain.RANGE_POLL_S
+    # The retry drops the failed attempt's seals before it writes its own.
+    fixture.quantum((0, 1))
+    fixture.quantum((1, 2))
+    assert _manifest(chain.join(fixture.root, census_path=fixture.census))["status"] == "complete"
+
+
+def test_a_pipelined_quantum_refuses_a_boundary_its_predecessor_then_replaced(tmp_path, monkeypatch):
+    """A late retry that wrote other bytes: the reader compares what it read with the completed record."""
+    fixture = _Chain(tmp_path, n_batches=2)
+    before = _Predecessor(fixture, monkeypatch, fail_after=1)
+
+    def retry(seconds):
+        before.now += seconds
+        with pytest.raises(RuntimeError, match="predecessor failed"):
+            next(before.steps)
+        fixture.hidden = [hidden + 1 for hidden in fixture.hidden]
+        fixture.quantum((0, 1))
+
+    chain.time.sleep = retry
+    next(before.steps)
+    with pytest.raises(CaptureChainRefused, match="read another boundary 1"):
+        fixture.quantum((1, 2))
+    assert not chain.fragment_path(fixture.root, 1, 2).exists()
+
+
+def test_boundary_range_seals_refuse_damage_and_a_second_writer(tmp_path, monkeypatch):
+    fixture = _Chain(tmp_path, n_batches=2)
+    before = _Predecessor(fixture, monkeypatch)
+    next(before.steps)
+    path = chain.boundary_range_path(fixture.root, (0, 1), (0, 1))
+    sealed = path.read_bytes()
+
+    def refuses(message, change):
+        path.write_bytes(sealed)
+        change()
+        with pytest.raises(CaptureChainRefused, match=message):
+            fixture.quantum((1, 2))
+        path.write_bytes(sealed)
+
+    refuses("does not seal its own content", lambda: path.write_bytes(sealed.replace(b'"samples":[0,1]', b'"samples":[0,2]')))
+    refuses("is not a range of this chain", lambda: fixture.reseal(
+        path, "range_sha256", lambda document: document.update(prep_sha256="0" * 64)))
+    refuses("does not hold batches 0:1", lambda: fixture.reseal(
+        path, "range_sha256", lambda document: document.update(boundary=[])))
+    # The entry's own bytes are verified before a tensor reaches the forward.
+    entry = Path(json.loads(sealed)["boundary"][0]["path"])
+    raw = bytearray(entry.read_bytes())
+    raw[len(raw) // 2] ^= 1
+    entry.write_bytes(raw)
+    with pytest.raises(Exception, match="(?i)digest|sha256|differs|changed"):
+        fixture.quantum((1, 2))
+    raw[len(raw) // 2] ^= 1
+    entry.write_bytes(raw)
+    # A second owner's seal of the same range is refused, not replaced.
+    other = chain.boundary_range_path(fixture.root, (0, 1), (1, 2))
+    other.write_bytes(b"another writer")
+    with pytest.raises(CaptureChainRefused, match="one owner seals a boundary range, once"):
+        next(before.steps)
+    assert other.read_bytes() == b"another writer"
+
+
+@pytest.mark.parametrize("change, message", [
+    (lambda fragment: fragment.update(input_boundary_sha256="0" * 64), "read another boundary"),
+    (lambda fragment: fragment["boundary"].pop(), "does not hold batches 0:3"),
+    (lambda fragment: fragment["boundary"].reverse(), "is not this chain's"),
+])
+def test_the_join_validates_every_boundary_before_it_retires_one(tmp_path, monkeypatch, change, message):
+    fixture = _Chain(tmp_path, n_batches=3)
+    before = _Predecessor(fixture, monkeypatch)
+    next(before.steps)
+    fixture.quantum((1, 2))
+    boundary = fixture.boundary_files()
+    layers = (1, 2) if "input" in message or "another" in message else (0, 1)
+    fixture.reseal(chain.fragment_path(fixture.root, *layers), "fragment_sha256", change)
+    with pytest.raises(CaptureChainRefused, match=message):
+        chain.join(fixture.root, census_path=fixture.census)
+    assert all(path.is_file() for path in boundary)
+    assert not (fixture.root / "capture_manifest.json").exists()
+
+
+@pytest.mark.parametrize("n_batches, window", [(1, 1), (5, 2), (8, 4), (9, 4), (3, 8)])
+def test_boundary_ranges_tile_the_draw_in_whole_windows(n_batches, window):
+    from prismaquant.stage_a_chain_split import check_ranges, require_whole_plane
+    ranges = chain.boundary_ranges({"n_batches": n_batches, "boundary_storage": {"prefetch_batches": window}})
+    check_ranges(ranges, n_batches=n_batches, group_size=window, where="the boundary's")
+    require_whole_plane(ranges, n_batches=n_batches)
+    assert all(stop - start == window for start, stop in ranges[:-1])
+
+
+@pytest.fixture
+def pipelined(tmp_path, monkeypatch):
+    fixture = _Chain(tmp_path, root=tmp_path / "calibration-cache", prepare=False)
+    spec = tmp_path / "spec.json"
+    spec.write_text(json.dumps({"model": str(fixture.source), "campaign_argv": ["--streaming"],
+                                "cwd": str(tmp_path), "python": "python3", "env": {}}))
+    monkeypatch.setattr(chain_dispatch, "row_memory_gb", lambda spec, members, census: 7)
+    document = chain_dispatch.seal(
+        spec, tmp_path, ranges="0:1,1:2", boundary_storage=_boundary_policy(fixture.boundaries),
+        timeout_s=3600, bookend_timeout_s=900, pipeline=True)
+    assert document["pipeline"] is True
+    return fixture, chain_dispatch.round_directory(tmp_path), FakeNative(monkeypatch)
+
+
+def _submitted(round_dir, **options):
+    return [result["name"] for result in chain_dispatch.submit(round_dir, **options)]
+
+
+def test_a_pipelined_round_starts_a_quantum_beside_its_running_predecessor(pipelined, monkeypatch):
+    fixture, round_dir, fleet = pipelined
+    assert _submitted(round_dir) == ["prep"]
+    fixture.prepare()
+    fleet.end(round_dir, "prep")
+    assert _submitted(round_dir) == ["capture-000-001"]
+    assert _submitted(round_dir) == ["capture-000-001"]  # no window is sealed yet
+    before = _Predecessor(fixture, monkeypatch)
+    next(before.steps)
+    assert _submitted(round_dir) == ["capture-000-001", "capture-001-002"]
+    # Its launch names no native producer: that one still runs.
+    saved = json.loads((round_dir / "submissions" / "capture-001-002.json").read_text())
+    assert len(fleet.submitted) == 3 and saved["row"]["demand"]["gpu"] == 1
+    fixture.quantum((1, 2))
+    fleet.end(round_dir, "capture-001-002")
+    assert _submitted(round_dir) == ["capture-000-001"]  # the join waits for both quanta
+    fleet.end(round_dir, "capture-000-001")
+    assert _submitted(round_dir) == ["join"]
+    chain.join(fixture.root, census_path=fixture.census)
+    fleet.end(round_dir, "join")
+    assert _submitted(round_dir) == [] and len(fleet.submitted) == 4
+
+
+def test_a_pipelined_retry_retires_the_failed_reader_and_the_old_seals(pipelined, monkeypatch):
+    fixture, round_dir, fleet = pipelined
+    _submitted(round_dir)
+    fixture.prepare()
+    fleet.end(round_dir, "prep")
+    _submitted(round_dir)
+    before = _Predecessor(fixture, monkeypatch, fail_after=1)
+    next(before.steps)
+    _submitted(round_dir)
+    fleet.end(round_dir, "capture-000-001", returncode=1)
+    with pytest.raises(chain_dispatch.ChainDispatchRefused, match="capture-000-001 is failed"):
+        _submitted(round_dir)
+    # The reader still runs: nothing is retired.
+    with pytest.raises(chain_dispatch.ChainDispatchRefused, match="capture-001-002 is running; cannot retry"):
+        _submitted(round_dir, retry="capture-000-001")
+    seal = chain.boundary_range_path(fixture.root, (0, 1), (0, 1))
+    assert seal.exists() and not list((round_dir / "submissions").glob("*.attempt-*"))
+    with pytest.raises(RuntimeError, match="predecessor failed"):
+        next(before.steps)
+    fleet.end(round_dir, "capture-001-002", returncode=1)
+    assert _submitted(round_dir, retry="capture-000-001") == ["capture-000-001"]
+    assert not seal.exists()
+    assert sorted(path.name for path in (round_dir / "submissions").glob("*.attempt-1.json")) == [
+        "capture-000-001.attempt-1.json", "capture-001-002.attempt-1.json"]
+
+
+def test_wait_polls_for_the_first_window_and_walks_the_pipelined_round(pipelined, monkeypatch):
+    from prismaquant import tessera_campaign_rows
+    fixture, round_dir, fleet = pipelined
+    collect, before, naps = fleet.collect, [], []
+
+    def waiting(state_dir, *, wait=False):
+        name = Path(state_dir).parent.name
+        if wait and fleet.results[str(state_dir)]["status"] == "running":
+            if name == "prep":
+                fixture.prepare()
+            elif name == "join":
+                chain.join(fixture.root, census_path=fixture.census)
+            elif name == "capture-001-002":
+                fixture.quantum((1, 2))
+            fleet.finish(fleet.states[str(state_dir)].job_id)
+        return collect(state_dir, wait=wait)
+
+    def nap(seconds):
+        naps.append(seconds)
+        before.append(_Predecessor(fixture, monkeypatch))
+        next(before[0].steps)
+
+    monkeypatch.setattr(tessera_campaign_rows, "collect_rows", waiting)
+    monkeypatch.setattr(chain_dispatch, "time", SimpleNamespace(sleep=nap))
+    settle = chain_dispatch._native_ending
+
+    def ending(directory, name):
+        if name == "capture-000-001" and not chain.fragment_path(fixture.root, 0, 1).exists():
+            fixture.quantum((1, 2))  # the reader's poll runs its predecessor to its end
+        return settle(directory, name)
+
+    monkeypatch.setattr(chain_dispatch, "_native_ending", ending)
+    monkeypatch.setattr(fixture, "quantum", _once(fixture.quantum))
+    assert _submitted(round_dir, wait=True) == ["prep", "capture-000-001", "capture-001-002", "join"]
+    assert naps == [chain_dispatch.POLL_S]
+    chain_dispatch.require_outputs(chain_dispatch.load_round(round_dir),
+                                   chain_dispatch.load_round(round_dir)["rows"][-1])
+
+
+def _once(function):
+    results = {}
+
+    def call(*args):
+        if args not in results:
+            results[args] = function(*args)
+        return results[args]
+    return call
+
+
+def test_ready_rows_names_every_row_of_a_level_once(tmp_path, monkeypatch):
+    rows = [{"name": name, "kind": kind, **({"boundary": mark} if mark else {})} for name, kind, mark in (
+        ("prep", "prep", None), ("q0", "quantum", None), ("q1", "quantum", None),
+        ("join-004", "join", 4), ("band-004", "band", 4), ("join-002", "join", 2), ("band-002", "band", 2),
+        ("band-set", "band-set", None))]
+    document, states = {"rows": rows, "labels": ["q0", "q1"]}, {}
+    monkeypatch.setattr(split_dispatch, "native_result", lambda _round, name: {"status": states[name]})
+    (tmp_path / "submissions").mkdir()
+
+    def end(name, status):
+        states[name] = status
+        split_dispatch.submission_path(tmp_path, name).write_text("{}")
+
+    def ready():
+        return split_dispatch.ready_rows(tmp_path, document)
+
+    assert ready() == ["prep"]
+    end("prep", "succeeded")
+    assert ready() == ["q0", "q1"]
+    end("q0", "succeeded")
+    end("q1", "running")
+    assert ready() == []
+    states["q1"] = "succeeded"
+    assert ready() == ["join-004", "join-002"]
+    end("join-004", "succeeded")
+    end("join-002", "failed")
+    assert ready() == ["band-004"]
