@@ -861,7 +861,7 @@ def test_pact_producer_refuses_stale_installed_contract(tmp_path, monkeypatch, p
         run({"plan_inputs": put("plan", {})}, tmp_path, tmp_path/"out")
 
 
-def cached_head_input(root, monkeypatch, *, arch, image, model_type, formats, legacy=False):
+def cached_head_input(root, monkeypatch, *, arch, image, model_type, formats, legacy=False, offload=False):
     from safetensors.torch import save
     from tessera.export import ActivationSource
     from prismaquant import pact_campaign_offload, pact_campaign_wire
@@ -883,6 +883,20 @@ def cached_head_input(root, monkeypatch, *, arch, image, model_type, formats, le
                 fixed_source_bytes={}, rank_shapes={}, config_sha256=config["sha256"], index_sha256=None,
                 topology_sha256=topology["sha256"], format_entries={fmt: format_entry(fmt) for fmt in formats},
                 producer_modules={unit: unit}, runtime_modules={unit: unit if image == LFM_IMAGE else "language_model.lm_head"})
+    files = {shard["path"]: shard["sha256"]}
+    if offload:
+        FIXED = "model.embed_tokens.weight"
+        PLE = "model.layers.0.ple.ngram_embedding.shard_0.weight"
+        lookup = write(source, "lookup.safetensors", save({FIXED: weights.flip(0)}))
+        rows = write(source, "rows.safetensors", save({PLE: torch.tensor([7, 8], dtype=torch.bfloat16)}))
+        files.update({r["path"]: r["sha256"] for r in (lookup, rows)})
+        mapping = {head: shard["path"], FIXED: lookup["path"], PLE: rows["path"]}
+        index = put("model/model.safetensors.index.json", dict(weight_map=mapping))
+        shared = dict(weight_map={PLE: rows["path"]}, payload_bytes=4,
+                      files={rows["path"]: dict(source=str(source / rows["path"]), sha256=rows["sha256"])})
+        plan.update(shared_files=shared, index_sha256=index["sha256"], passthrough={FIXED: "BF16"},
+                    fixed_source_bytes={FIXED: weights.nbytes, PLE: 4}, quantizable_params=weights.numel(),
+                    total_unique_params=2 * weights.numel() + 2, engine_options=dict(language_model_only=True))
     if not legacy:
         plan["output_head_tensor"] = head
     fit = root / "fit.pt"
@@ -890,7 +904,7 @@ def cached_head_input(root, monkeypatch, *, arch, image, model_type, formats, le
                     provenance=dict(text_sha256="a"*64, fit_tokens=256, fit_ids_sha256="b"*64)), fit)
     scales = write(root, "scales.safetensors", save({unit + ".input_global_scale": torch.tensor(2.5)}))
     spec = dict(image=image, plan_inputs=put("plan_inputs.json", plan), topology=topology,
-                source_files=put("source_files.json", {shard["path"]: shard["sha256"]}),
+                source_files=put("source_files.json", files),
                 hessian_reference=file_pin(fit, base=root), source_digest_cache=str(root / "digests"),
                 input_scales=scales if STATIC_NVFP4 in formats else None)
     monkeypatch.setattr("prismaquant.pact_campaign_io.CONTAINER_MARKERS", ())
@@ -1424,9 +1438,13 @@ def test_offload_split_source_and_arm_view(tmp_path, campaign_checkout):
     assert Path(campaign_json((view / "mounts.json").read_bytes())[shard.name]["source"]).samefile(shard)
     rows = shard.read_bytes()
     shard.write_bytes(rows[:-1] + bytes([rows[-1] ^ 1]))
-    with pytest.raises(ValueError, match="shared shard digest differs"):
-        arm_view(view_spec, tmp_path, tmp_path/"tampered")
+    arm_view(view_spec, tmp_path, tmp_path/"same-size")
+    shard.write_bytes(rows[:-1])
+    with pytest.raises(ValueError, match="size"):
+        arm_view(view_spec, tmp_path, tmp_path/"truncated")
     shard.write_bytes(rows)
+    assert read_pin(tmp_path, view_spec["shared_proof"])["files"] == {
+        "mixed.safetensors": file_sha256hex(body / "mixed.safetensors")}
     block = dict(module="weight", members=["weight"], candidate_formats=[[BF + "_R1024", BF + "_R1024"]])
     topo = write(tmp_path, "inputs/topology.json", codec.encoded({"blocks": [block]}))
     job_plan = write(tmp_path, "inputs/job-plan.json", codec.encoded(plan | dict(
@@ -1479,12 +1497,11 @@ def test_offload_split_source_and_arm_view(tmp_path, campaign_checkout):
     serving["plan_inputs"] = write(tmp_path, "serving-plan.json", codec.encoded(serving_plan))
     with pytest.raises(ValueError, match="serving image differs from the construction census"):
         jobs(serving, tmp_path, work, work)
-    # The serving head has the same shape and byte count after substitution.
-    save_file(dict(weight=x.flip(0)), body/"mixed.safetensors")
-    with pytest.raises(ValueError, match="body|passthrough"):
+    save_file(dict(weight=x.view(torch.float16)), body/"mixed.safetensors")
+    with pytest.raises(ValueError, match="layout"):
         arm_view(view_spec, tmp_path, tmp_path/"changed")
-    save_file(dict(ngram=ngram+1, weight=x), src / "mixed.safetensors")
-    with pytest.raises(ValueError, match="original body source identity differs"):
+    save_file(dict(ngram=ngram.T.contiguous(), weight=x), src / "mixed.safetensors")
+    with pytest.raises(ValueError, match="shared table layout"):
         body_source(spec, tmp_path, body)
 
 
@@ -3410,8 +3427,7 @@ def test_export_binding_checks_every_shard(tmp_path, case, put):
 
 
 @pytest.mark.parametrize("tampered", range(4))
-def test_parallel_export_binding_refuses_a_flipped_byte_in_any_shard(tmp_path, monkeypatch, put, tampered):
-    monkeypatch.setenv("PRISMAQUANT_SOURCE_HASH_THREADS", "4")
+def test_export_binding_checks_the_layout_of_each_shard(tmp_path, put, tampered):
     shards = [tmp_path/f"model-{i}.safetensors" for i in range(4)]
     for i, shard in enumerate(shards):
         save_file({f"w{i}": torch.full((64,), float(i))}, shard)
@@ -3420,11 +3436,15 @@ def test_parallel_export_binding_refuses_a_flipped_byte_in_any_shard(tmp_path, m
                    config_sha256=put("config.json", {})["sha256"],
                    index_sha256=put("model.safetensors.index.json", {"weight_map": tensors})["sha256"])
     plan = dict(tensor_parallel=1, shared_files={})
-    bind_export(tmp_path, plan, binding)
+    bind_export(tmp_path, plan, binding)  # Legacy digest-only binding.
+    binding.update(file_sizes={s.name: s.stat().st_size for s in shards},
+                   tensor_layout_sha256=codec.sha256(dict.fromkeys(tensors, ["F32", [64], 256])))
     data = bytearray(shards[tampered].read_bytes())
     data[-1] ^= 1
     shards[tampered].write_bytes(data)
-    with pytest.raises(ValueError, match="served body"):
+    bind_export(tmp_path, plan, binding)
+    shards[tampered].write_bytes(data.replace(b'"F32"', b'"I32"'))
+    with pytest.raises(ValueError, match="layout"):
         bind_export(tmp_path, plan, binding)
 
 
@@ -7795,7 +7815,17 @@ def embedding_arm(root, spec, monkeypatch):
     return inputs | dict(mtp_wires=dict(pin, path=str(mtp / pin["path"])))
 
 
-def test_embedding_wire_refusals(tmp_path, monkeypatch, put, embedding_inputs, embedding_wire):
+def _assert_exporter_rejects_changed_wire(spec, base, output, capfd):
+    from prismaquant.pact_campaign_offload import export_arm
+
+    capfd.readouterr()
+    with pytest.raises(subprocess.CalledProcessError):
+        export_arm(spec, base, output)
+    assert "cached unit blob size/sha256 mismatch" in capfd.readouterr().err
+    assert not (output / "export_binding.json").exists()
+
+
+def test_embedding_wire_refusals(tmp_path, monkeypatch, put, embedding_inputs, embedding_wire, capfd):
     from prismaquant.pact_campaign_offload import export_arm
 
     spec = embedding_arm(tmp_path, embedding_inputs, monkeypatch) | dict(embedding_wire=embedding_wire)
@@ -7832,7 +7862,7 @@ def test_embedding_wire_refusals(tmp_path, monkeypatch, put, embedding_inputs, e
             patch.setitem(row, field, value)
             refuse(field + codec.sha256(value), reason)
     blob.write_bytes(bytes(blob.stat().st_size))
-    refuse("changed", "size or digest")
+    _assert_exporter_rejects_changed_wire(spec, tmp_path, output, capfd)
 
 
 @pytest.mark.parametrize("historical", [False, True])
@@ -12007,25 +12037,12 @@ def test_rco_caps_must_use_the_plan_tick_scale(tmp_path, put, monkeypatch, capsy
     assert campaign_json((out / "rco_receipt.json").read_bytes())["repriced_totals"]["workload_ticks"] == 70_000
 
 
-def test_internal_export_checks_fixed_and_raw_layouts_without_hashing_payloads(tmp_path, policy_inputs, monkeypatch, put):
-    """One process, four threads and 128 MiB of fixture data at most."""
+@contextmanager
+def _watch_payloads(monkeypatch, paths):
     import hashlib
-    from prismaquant import pact_campaign_io as io, pact_campaign_offload as offload
-    from prismaquant.pact_campaign_package import MANIFEST
 
-    plan, spec = policy_inputs
-    shard = Path(plan["model"]) / "model.safetensors"
-    raw = EMB + ".weight"
-    fixed = MTP + ".weight"
-    plan.update(embedding=dict(owner=EMB, tensor=raw, shape=[64, 256], formats=["BF16"]),
-                fixed_source_bytes={fixed: 2048 * 128 * 2})
-    spec["source_files"] = put("sizes", {shard.name: shard.stat().st_size})
-    arm = _arm_inputs(put, plan, spec) | dict(assignment=put("raw", {EMB: "BF16"}))
-    out = tmp_path / "out"
-    out.mkdir()
-    original = load_file(shard)
-    payloads = [original[k].view(torch.uint8).numpy().tobytes()[:64] for k in (raw, fixed)]
-    hashes, sha256 = [], hashlib.sha256
+    markers = {p.name: p.read_bytes()[-64:] for p in paths}
+    hashes, sha256, file_digest = [], hashlib.sha256, hashlib.file_digest
 
     class ObservedHash:
         def __init__(self, data=b"", **kwargs):
@@ -12033,42 +12050,264 @@ def test_internal_export_checks_fixed_and_raw_layouts_without_hashing_payloads(t
             self.update(data)
 
         def update(self, data):
-            if any(payload in bytes(data) for payload in payloads):
-                hashes.append(len(data))
+            raw = bytes(data)
+            hashes.extend(name for name, marker in markers.items() if marker in raw)
             self.inner.update(data)
 
         def __getattr__(self, name):
             return getattr(self.inner, name)
 
-    def export(cmd, **kw):
-        dest = Path(cmd[cmd.index("--plan-json") - 1])
-        config = campaign_json((shard.parent / "config.json").read_bytes())
-        write(dest, "config.json", codec.encoded(config | dict(quantization_config=dict(config_groups={}, ignore=[EMB]))))
-        write(dest, MANIFEST, codec.encoded(dict(modules={})))
-        save_file({raw: original[raw], fixed: original[fixed]}, dest / shard.name)
+    with monkeypatch.context() as patch:
+        patch.setattr(hashlib, "sha256", ObservedHash)
+        patch.setattr(hashlib, "file_digest", lambda f, name, **kw:
+                      file_digest(f, ObservedHash if name == "sha256" else name, **kw))
+        yield hashes
 
-    monkeypatch.setattr(subprocess, "run", export)
-    monkeypatch.setattr(hashlib, "sha256", ObservedHash)
-    for name in ("file_range_sha256hex", "file_digest_sha256hex", "sha256_files", "IncrementalSha256"):
-        monkeypatch.setattr(offload, name, lambda *args: pytest.fail("hashed a tensor payload"))
-    offload.export_arm(arm, tmp_path, out)
-    binding = campaign_json((out / "export_binding.json").read_bytes())
-    checkpoint = out / "checkpoint"
-    assert binding["files"] == {shard.name: (checkpoint / shard.name).stat().st_size}
-    assert binding["tensors"] == {raw: shard.name, fixed: shard.name}
-    bind_export(checkpoint, plan, binding)
-    pin = dict(path=shard.name, size=binding["files"][shard.name])
-    actual = io.read_tensors(checkpoint, pin, allow_size_only=True)
-    assert all(torch.equal(actual[key], original[key]) for key in (raw, fixed))
-    assert not hashes
-    with pytest.raises(ValueError, match="names no SHA-256"):
-        io.pinned_bytes(checkpoint, pin)
-    save_file({raw: original[raw].view(torch.float16), fixed: original[fixed]}, checkpoint / shard.name)
-    with pytest.raises(ValueError, match="layout|size"):
-        bind_export(checkpoint, plan, binding)
-    for bad in ({shard.name: True}, {shard.name: 1, "second": "a" * 64}):
-        with pytest.raises(ValueError, match="source identity"):
-            io.shard_digests(bad)
+
+def _head_reports(root, put, spec, plan, checkpoint, wires, unit, fmt):
+    from dataclasses import asdict
+    from prismaquant import pact_campaign
+    from prismaquant.pact_campaign_package import MANIFEST
+    from prismaquant.pact_campaign_report import report_campaign
+    from prismaquant.pact_checkpoint_files import alphabet_inventory, authenticated_tables
+    from prismaquant.pact_v2_binder import BlockOption, OperatorUse
+    from tests.pact_v2_fixtures import D, P, census_row, one_block, price
+
+    manifest = campaign_json((checkpoint / MANIFEST).read_bytes())
+    info = manifest["modules"][plan["runtime_modules"][unit]]
+    tables = authenticated_tables(checkpoint, manifest)
+    stock, fixed, key = "stock/fixed", "model.embed_tokens.weight", f"{fmt}/{unit}"
+    floor, resident = 17_000_000_000, 1_700_000_000
+    receipt = receipt_fixture(root)
+    scope = receipt["scope"]
+    scope.update(profile_sha256=spec["plan_inputs"]["sha256"], tessera_e4m3_decode_once="0",
+                 operators={stock: op_row("stock", fixed, [fixed], [1024]), key: op_row(BF, unit, [unit], [1024])})
+    digest = ComminglingScope.parse(scope).digest()
+    records = [census_row(0, "fixed", floor, [(stock, fixed, "weight")]),
+               census_row(0, key, resident, [(key, unit, "weight")])]
+    receipt.update(inventory_basis="resident_tensors",
+                   resident_inventory=[dict(row, evidence="resident_tensors") for row in records],
+                   checkpoint_rows=[dict(phase=p, active_set=[BF], price=price(0)) for p in scope["phases"]])
+    receipt["evidence"]["resident_tensors"] = put("census.json", dict(
+        scope_sha256=digest, modules={k: row["modules"] for k, row in scope["operators"].items()},
+        backings=[{k: v for k, v in row.items() if k != "evidence"} for row in records]))
+    option = BlockOption({unit: fmt}, 0, info["container_bytes"], {D: 1, P: 1}, (OperatorUse(key, unit, (unit,)),),
+                         (resident,), (0,), (0,))
+    schedule = put("schedule.json", asdict(one_block(root, receipt, option, fixed_resident=(floor,)).schedule))
+    b2 = {unit: {fmt: dict(b2=0, wire_sha256=wires[fmt][unit]["blob_sha256"])}}
+    inputs = dict(scope=put("scope.json", scope), receipt=put("receipt.json", receipt),
+                  sensitivity=[put("b2.json", dict(per_unit=b2))], plan_inputs=spec["plan_inputs"],
+                  topology=spec["topology"], image=spec["image"], catalog=spec["catalog"])
+    frames = {key: dict(container_bytes=info["container_bytes"], roles_sha256=codec.sha256(info["roles"]), operative_scales=None)}
+    prices = put("prices.json", dict(inputs=inputs, input_directory=str(root), scope_digest=digest, schedule=schedule,
+                 members={unit: [unit]}, quantizable_params=plan["quantizable_params"], fixed_frames={}, frames=frames,
+                 stock=[(stock, fixed)], shared_bf16_bytes=4, uniform_endpoints={}, cell_launch_agreement={},
+                 decode_once="0", **alphabet_inventory(tables, {key: list(tables)})))
+    case = dict(workload=dict(unit="step", denominator=1, phases=[[1, 1]], decode_only=True),
+                caps=dict(wire=None, resident=None, placement=None, latency_ms=None), objective="workload_ms")
+    pact_campaign.solve_campaign(dict(scope=inputs["scope"], receipt=inputs["receipt"], schedule=schedule,
+                                      cases={"full": case}, goal="frontier", limits={}), root, root, schedule_base=root)
+    name = "stage3_frontier_summary.json"
+    report_campaign(dict(prices=prices, solved=file_pin(root / name, base=root), track="blackwell",
+                         summary_schema="fixture"), root, root / "report")
+    # All three editions have the same one-choice BF16 menu.
+    refs = dict(prices=prices, summary=file_pin(root / "report" / name, base=root), case="full")
+    return dict.fromkeys(("blackwell", "a16", "fp8"), refs)
+
+
+def test_offloaded_stage1_wire_exports_packages_and_verifies(tmp_path, monkeypatch, put, capfd):
+    """Four CPU threads and 2 GiB. Run the installed exporter with a real Stage 1 wire."""
+    from prismaquant import pact_campaign_offload as offload
+    from prismaquant.pact_campaign_package import verify_revision_trees
+
+    monkeypatch.setattr("prismaquant.pact_campaign.require_spark_host", lambda: None)
+    fmt, unit = BF + "_R1024", "lm_head"
+    spec = cached_head_input(tmp_path, monkeypatch, arch="Lfm2MoeForCausalLM", model_type="lfm2_moe",
+                             image=LFM_IMAGE, formats=(fmt,), offload=True)
+    spec["assignment"] = put("pick", {unit: fmt})
+    plan, wires = read_pin(tmp_path, spec["plan_inputs"]), read_pin(tmp_path, spec["catalog"])["catalog"]
+    wire = Path(wires[fmt][unit]["rel_path"])
+    sources = [*Path(plan["model"]).glob("*.safetensors"), wire]
+    prepared, body, out, view, served = (tmp_path / n for n in ("prepared", "body", "out", "view", "served"))
+    body.mkdir()
+    served.mkdir()
+    export_plan(spec, tmp_path, out)
+    with _watch_payloads(monkeypatch, sources) as hashes:
+        body_source(spec, tmp_path, prepared)
+        spec.update(shared_proof=file_pin(prepared / "shared_proof.json"), checkpoint_mounts=file_pin(prepared / "mounts.json"),
+                    body_source=str(body))
+        body_view(spec, tmp_path, body)
+        run = subprocess.run
+
+        def export(cmd, **kw):
+            assert not hashes
+            cache = campaign_json(Path(cmd[cmd.index("--cached-units") + 1]).read_bytes())["source"]
+            assert "file_digest" not in cache and cache["files"] == read_pin(tmp_path, spec["shared_proof"])["files"]
+            return run(cmd, **kw)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(subprocess, "run", export)
+            offload.export_arm(spec, tmp_path, out)
+        for path in sources:
+            file_sha256hex(path)
+            assert path.name in hashes
+
+    checkpoint, pin = out / "checkpoint", file_pin(out / "export_binding.json")
+    binding = read_pin(tmp_path, pin)
+    shards = [checkpoint / name for name in binding["files"]]
+    assert binding["files"] == {p.name: file_sha256hex(p) for p in shards}
+    assert binding["file_sizes"] == {p.name: p.stat().st_size for p in shards}
+    with _watch_payloads(monkeypatch, [*sources, *shards]) as hashes:
+        arm_view(spec | dict(body=str(checkpoint), export_binding=pin), tmp_path, view)
+        for name, entry in campaign_json((view / "mounts.json").read_bytes()).items():
+            assert entry["read_only"]
+            os.link(view / entry["source"], served / name)
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "statvfs", lambda _: SimpleNamespace(f_flag=os.ST_RDONLY))
+            bind_export(served, plan, binding)
+            table = served / "rows.safetensors"
+            table.rename(view / table.name)
+            table.write_bytes((view / table.name).read_bytes())
+            with pytest.raises(ValueError, match="mount"):
+                bind_export(served, plan, binding)
+        assert not hashes
+
+    for name in ("config.json", offload.INDEX, "tessera_serving_manifest.json"):
+        path = checkpoint / name
+        original = path.read_bytes()
+        path.write_bytes(original + b" ")
+        with pytest.raises(ValueError, match="configuration|SHA-256"):
+            bind_export(checkpoint, plan, binding, composed=False)
+        path.write_bytes(original)
+
+    variants = _head_reports(tmp_path, put, spec, plan, checkpoint, wires, unit, fmt)
+    tokenizer = dict(version="1.0", added_tokens=[], model=dict(
+        type="WordLevel", vocab={"[UNK]": 0, "test": 1}, unk_token="[UNK]"))
+    assets = {"tokenizer.json": put("tokenizer.json", tokenizer),
+              "chat_template.jinja": write(tmp_path, "chat_template.jinja", b"{{ messages[0].content }}"),
+              "tokenizer_config.json": put("tokenizer_config.json", dict(tokenizer_class="TokenizersBackend"))}
+    package = dict(variants=variants, exports=[dict(checkpoint=str(checkpoint), binding=pin)],
+                   assets=assets, flagship="blackwell-min", optional_resident_bytes=dict(vision=None, mtp=None))
+
+    def package_arm(name):
+        campaign_main(["package", str(tmp_path / put(name + ".json", package)["path"]), str(tmp_path / name)])
+        return tmp_path / name
+
+    root = package_arm("hf")
+    verify_revision_trees(root, spec=tmp_path / "hf.json")
+    for i, path in enumerate(shards):
+        with _flipped_byte(path), pytest.raises(SystemExit) as refused:
+            package_arm(f"damaged-{i}")
+        assert "file identity differs" in str(refused.value.__context__) and not (tmp_path / f"damaged-{i}").exists()
+    published = list((root / "main").glob("*.safetensors"))
+    assert len(published) >= 3
+    for path in published:
+        with _flipped_byte(path), pytest.raises(ValueError, match="file identity differs"):
+            verify_revision_trees(root)
+    verify_revision_trees(root)
+
+    broken = tmp_path / "broken"
+    export_plan(spec, tmp_path, broken)
+    alias = tmp_path / "alias"
+    alias.symlink_to(broken, target_is_directory=True)
+    with pytest.raises(ValueError, match="symlink"):
+        offload.export_arm(spec, tmp_path, alias)
+    with _flipped_byte(wire):
+        _assert_exporter_rejects_changed_wire(spec, tmp_path, broken, capfd)
+
+
+@contextmanager
+def _flipped_byte(path):
+    mode, raw = path.stat().st_mode, path.read_bytes()
+    path.chmod(0o644)
+    try:
+        path.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
+        yield
+    finally:
+        path.write_bytes(raw)
+        path.chmod(mode)
+
+
+def test_native_teacher_binds_offloaded_rows_without_a_second_hash(tmp_path, monkeypatch, put):
+    """One CPU and 2 GiB. The loader still verifies content on its own descriptors."""
+    from prismaquant import pact_campaign_offload as offload, pact_campaign_probe as probe, streaming_model
+
+    raw, replica = tmp_path / "raw", tmp_path / "prepared"
+    config = put("raw/config.json", dict(
+        model_type="qwen4_exp_text", architectures=["Qwen4ExpForCausalLM"], vocab_size=32, hidden_size=16,
+        num_hidden_layers=2, hc_count=2, hc_lowrank=4, moe_intermediate_size=16, shared_expert_intermediate_size=16,
+        num_attention_heads=2, num_key_value_heads=1, head_dim=8, linear_conv_kernel_dim=4, linear_key_head_dim=8,
+        linear_value_head_dim=8, linear_num_key_heads=2, linear_num_value_heads=2, num_experts=2, num_experts_per_tok=1,
+        layer_types=["linear_attention", "full_attention"], indexer_n_heads=2, indexer_kv_heads=1,
+        indexer_head_dim=8, indexer_budget=4, indexer_compress_ratio=2, ple_layer_ids=[1], ngram_size=2,
+        heads_per_ngram=2, ngram_vocab_size_base=11, make_ngram_vocab_size_divisible_by=2, eos_token_id=2,
+        rope_parameters=dict(rope_type="default", rope_theta=10000.0, mrope_section=[1, 1, 2])))
+    cfg = streaming_model.load_streaming_auto_config(str(raw), str(raw), local_files_only=True, trust_remote_code=False)
+    meta = streaming_model.build_streaming_skeleton(cfg, multimodal=False, attn_implementation="eager")
+    weights = {k: torch.ones(v.shape, dtype=torch.bfloat16) for k, v in meta.state_dict().items()}
+    key, = (k for k in weights if k.endswith("ngram_embedding.weight"))
+    weights[key] = torch.arange(weights[key].numel()).reshape_as(weights[key]).bfloat16()
+    save_file(weights, raw / "model.safetensors")
+    put("raw/" + offload.INDEX, dict(weight_map=dict.fromkeys(weights, "model.safetensors")))
+    patterns = ["ngram_embedding"]
+    refs = offload.prepare_table_shards(raw, replica, file_backed_tables=patterns)["disk_offload"]
+    mapping, files = shared_files(refs, replica, {key: dict(shape=list(weights[key].shape))})
+    rows = replica / mapping[key]
+    shared = dict(files=files, weight_map=mapping, payload_bytes=weights[key].nbytes,
+                  row_binding=read_pin(replica, refs["row_binding"]))
+    plan = dict(model=str(replica), tensor_parallel=1, shared_files=shared, file_backed_tables=patterns,
+                config_sha256=config["sha256"], index_sha256=file_sha256hex(replica / offload.INDEX))
+    spec = dict(source_digest_cache=str(tmp_path / "cache"),
+                source_files=put("pins", {p.name: file_sha256hex(p) for p in replica.glob("*.safetensors")}))
+    monkeypatch.setattr(os, "statvfs", lambda _: SimpleNamespace(f_flag=os.ST_RDONLY))
+    bind, checked = offload.bind_shared_view, []
+
+    def observe(shared, checkpoint, active, **kwargs):
+        with _watch_payloads(monkeypatch, [rows]) as hashes:
+            bind(shared, checkpoint, active, **kwargs)
+            assert not hashes
+        checked.append(checkpoint)
+
+    with _watch_payloads(monkeypatch, [rows]) as hashes:
+        assert file_sha256hex(rows) == files[rows.name]["sha256"] and hashes == [rows.name]
+    monkeypatch.setattr(offload, "bind_shared_view", observe)
+
+    def check(label, *, reserve_bytes=0):
+        assert reserve_bytes <= 2 << 30, label
+
+    def load():
+        return probe.native_teacher(plan, spec, tmp_path, tmp_path, device="cpu", reload=True, resource_check=check)
+
+    model, _, _ = load()
+    table = model.get_submodule(key.removesuffix(".weight"))
+    try:
+        assert checked == [replica] and set(table.tensor_names) == {key}
+        assert torch.equal(table(torch.tensor([0, 1])), weights[key][:2])
+    finally:
+        table.close()
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "statvfs", lambda p: SimpleNamespace(f_flag=0 if p == rows else os.ST_RDONLY))
+        with pytest.raises(ValueError, match="read-only"):
+            load()
+    with monkeypatch.context() as patch:
+        patch.setitem(files[rows.name], "sha256", "a" * 64)
+        with pytest.raises(ValueError, match="replica shard pins"):
+            load()
+    with _flipped_byte(replica / "row-binding.json"), pytest.raises(ValueError):
+        load()
+    data = rows.read_bytes()
+    rows.chmod(0o644)
+    for bad in (data[:-1], bytes(8) + data[8:]):
+        rows.write_bytes(bad)
+        with pytest.raises(ValueError, match="size|header|span"):
+            bind(shared, replica, mapping, replica_binding=shared["row_binding"])
+        with pytest.raises((ValueError, OSError)):
+            load()
+    rows.write_bytes(data)
+    rows.rename(tmp_path / "moved")
+    rows.symlink_to(tmp_path / "moved")
+    with pytest.raises((OSError, ValueError)):
+        load()
 
 
 def test_internal_offload_rejects_a_changed_table_layout(tmp_path, monkeypatch):
@@ -12082,15 +12321,22 @@ def test_internal_offload_rejects_a_changed_table_layout(tmp_path, monkeypatch):
     save_file({"weight": torch.arange(4)}, weight)
     config = write(root, "config.json", b"{}")
     index = write(root, offload.INDEX, codec.encoded(dict(weight_map=dict(weight=weight.name, table=table.name))))
-    files = {p.name: p.stat().st_size for p in (table, weight)}
+    files = {p.name: file_sha256hex(p) for p in (table, weight)}
     shared = dict(files={table.name: dict(source=str(table), sha256=file_sha256hex(table))},
                   weight_map=dict(table=table.name), payload_bytes=16)
     plan = dict(model=str(root), config_sha256=config["sha256"], index_sha256=index["sha256"],
                 fixed_source_bytes=dict(weight=32, table=16), shared_files=shared, tensor_parallel=1)
     spec = dict(plan_inputs=write(tmp_path, "plan", codec.encoded(plan)),
-                source_files=write(tmp_path, "sizes", codec.encoded(files)))
-    for name in ("file_range_sha256hex", "file_digest_sha256hex", "file_sha256hex", "sha256_files"):
-        monkeypatch.setattr(offload, name, lambda *args: pytest.fail("hashed an internal shard"))
+                source_files=write(tmp_path, "files", codec.encoded(files)))
+    from prismaquant import pact_campaign_io as io
+    sizes = {p.name: p.stat().st_size for p in (table, weight)}
+    for i, bad in enumerate((sizes, files | {table.name: True}, files | {table.name: sizes[table.name]})):
+        with pytest.raises(ValueError, match="SHA-256 shard digests"):
+            body_source(spec | dict(source_files=write(tmp_path, f"bad-{i}", codec.encoded(bad))), tmp_path, body)
+    pin = dict(path=weight.name, size=sizes[weight.name])
+    assert torch.equal(io.read_tensors(root, pin, allow_size_only=True)["weight"], torch.arange(4))
+    with pytest.raises(ValueError, match="names no SHA-256"):
+        io.pinned_bytes(root, pin)
     body_source(spec, tmp_path, body)
     spec.update(checkpoint_mounts=file_pin(body / "mounts.json"), shared_proof=file_pin(body / "shared_proof.json"))
     view.mkdir()
@@ -12173,6 +12419,11 @@ def test_internal_pin_and_wire_publication_fence_size_and_generation(tmp_path, m
         patch.setattr(io, "bytes_sha256hex", no_digest)
         patch.setattr(io_engine.DigestVerifyPool, "verify", no_digest)
         if copy:
+            link, transfer = os.link, offload._kernel_copy
+            def copy_and_link(*args):
+                transfer(*args)
+                link(source, tmp_path / "concurrent-link")
+            patch.setattr(offload, "_kernel_copy", copy_and_link)
             patch.setattr(os, "link", Mock(side_effect=OSError(errno.EXDEV, "cross-device")))
         assert io.pinned_bytes(tmp_path, pin, allow_size_only=True) == raw
         units, paths = offload._stage_cached_units(target, [(None, {"fmt": {"x": row}}, {"x": "fmt"})],
@@ -12233,6 +12484,9 @@ def test_release_fixed_and_mtp_sources_refuse_one_changed_byte(tmp_path):
         data = bytearray((root / path.name).read_bytes())
         data[-1] ^= 1
         (root / path.name).write_bytes(data)
+    from prismaquant.pact_checkpoint_files import require_fixed_source_identity
+    with pytest.raises(ValueError, match="content differs"):
+        require_fixed_source_identity(identities, offload.passthrough_identity(model, {key: path.name}, [key]))
     with pytest.raises(ValueError, match="file identity differs"):
         offload.mtp_source_identities(plan, tmp_path, override, files, identities)
     with pytest.raises(ValueError, match="source identity differs"):

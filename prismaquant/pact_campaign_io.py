@@ -1169,30 +1169,34 @@ def export_environment(plan, spec, *, upgrade=False):
     return container
 
 
-def shard_digests(files):
-    """A source inventory names either SHA-256 digests or exact file sizes. Reject mixed evidence."""
-    require(isinstance(files, dict) and files, "source identity has no checkpoint shard inventory")
-    if all(is_sha256hex(value) for value in files.values()):
-        return True
-    require(all(type(value) is int and value > 0 for value in files.values()), "source identity has invalid shard sizes")
-    return False
+def require_shard_digests(files):
+    require(isinstance(files, dict) and files and all(map(is_sha256hex, files.values())),
+            "source identity requires SHA-256 shard digests")
 
 
-def bind_body(spec, base, plan, source_id, *, proof=None):
+def carry_shard_digests(identity, files, sizes=None):
+    """Keep the producer's digests for Tessera. Never put unchecked values into its digest cache."""
+    require_shard_digests(files)
+    actual = identity["files"]
+    require(actual.keys() == files.keys() and (sizes is None or actual == sizes),
+            "checkpoint shard inventory or size differs")
+    del identity["file_digest"]
+    identity["files"] = files
+    return actual
+
+
+def bind_body(spec, plan, source_id, proof):
     """Check the mounted checkpoint against the pinned body proof."""
-    if proof is None:
-        proof = read_pin(base, spec["shared_proof"])
     require(proof["plan_inputs_sha256"] == spec["plan_inputs"]["sha256"]
             and proof["source_files"] == spec["source_files"]["sha256"]
             and source_id["config_sha256"] == plan["config_sha256"]
             and source_id["auxiliary_sha256"][INDEX] == proof["body_index_sha256"]
             and (source_id["tensors"], source_id["files"]) == (proof["tensors"], proof["files"]),
             "export body differs from authenticated source")
-    return proof
 
 
-def export_source(plan, spec, base, *, body, container):
-    """Keep the authenticated checkpoint under one snapshot until the last weight read."""
+def export_source(plan, spec, base, *, body, container, verify_digests=True):
+    """Stage 1 verifies the source. The export carries its pins under a snapshot until Tessera verifies them."""
     from tessera.checkpoint_identity import SourceSnapshot, source_identity
     from tessera.source_digest_cache import SourceDigestCache
 
@@ -1210,11 +1214,13 @@ def export_source(plan, spec, base, *, body, container):
     loader_inventory(source, snapshot=snapshot, readonly=container)
     proof = read_pin(base, spec["shared_proof"]) if view else None
     expected = proof["files"] if view else read_pin(base, spec["source_files"])
-    identity = source_identity(source, digest_cache=cache, snapshot=snapshot, verify_digests=shard_digests(expected))
+    identity = source_identity(source, digest_cache=cache, snapshot=snapshot, verify_digests=verify_digests)
+    if not verify_digests:
+        carry_shard_digests(identity, expected, proof["file_sizes"] if view else None)
     if view and not container:
         require_body_view(spec, base)  # Check the inodes that the snapshot now watches.
     if view:
-        bind_body(spec, base, plan, identity, proof=proof)
+        bind_body(spec, plan, identity, proof)
     else:
         bind_source(plan, identity, expected)
     return source, config, identity, snapshot, cache, proof
