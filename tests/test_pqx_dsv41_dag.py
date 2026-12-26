@@ -1552,3 +1552,125 @@ def test_celestia_encode_uses_batch_4_within_12gib_vram_budget(world):
     assert (host["name"], host["kind"], host["batch"], host["cores"], host["max_tiles"], host["unified"], host["bank_cache"]) == (
         "celestia", "celestia", 4, 6, 1024, False, True
     )
+
+
+def test_chunked_parity_helpers_match_unchunked_bit_exact():
+    """Chunked N-tile decode, row-collapse guard, and streamed live linear/source_rel match unchunked
+    implementations across non-multiple tile remainders, multiple rates, and dead-row/zero-norm edge cases."""
+    import torch
+    from torch.nn import functional as F
+    from prismaquant import pqx_dsv41_workers as W, urtq_encode_fast as Q, urtq_spec as U
+
+    gen = torch.Generator().manual_seed(20261226)
+    common = SimpleNamespace(Q=Q)
+    # 7 N-tiles with tile_chunk=3 exercises full chunks + non-multiple remainder (3 + 3 + 1 = 7, N = 112).
+    k_tiles, n_tiles = 4, 7
+    k, n = k_tiles * U.TILE, n_tiles * U.TILE
+    for rate in (3, 3.5, 5, 6):
+        words = U.urtq_rate(rate).words
+        trellis = torch.randint(-32768, 32768, (k_tiles, n_tiles, words), dtype=torch.int16, generator=gen)
+        su = (torch.rand(k, generator=gen) * 0.5 + 0.25).to(torch.float16)
+        sv = (torch.rand(n, generator=gen) * 0.5 + 0.25).to(torch.float16)
+
+        ref_render = U.render_urtq1(trellis, su, sv, rate)
+        chunked_render = W._render_urtq1_chunked(trellis, su, sv, rate, "cpu", tile_chunk=3)
+        assert chunked_render.dtype == ref_render.dtype == torch.float32
+        assert chunked_render.shape == ref_render.shape == (n, k)
+        assert torch.equal(chunked_render, ref_render)
+        # Also verify single-chunk fast path (tile_chunk >= n_tiles) and chunk_size=1.
+        assert torch.equal(W._render_urtq1_chunked(trellis, su, sv, rate, "cpu", tile_chunk=n_tiles), ref_render)
+        assert torch.equal(W._render_urtq1_chunked(trellis, su, sv, rate, "cpu", tile_chunk=1), ref_render)
+
+        source = ref_render + 0.05 * torch.randn((n, k), generator=gen, dtype=torch.float32)
+        g_ref = Q.guard_render(source, ref_render, rate)
+        g_chunk = W._guard_render_chunked(common, source, trellis, su, sv, rate, "cpu", tile_chunk=3)
+        assert g_chunk == g_ref and g_chunk.record() == g_ref.record()
+
+        # Dead-row leak edge case in the remainder chunk (row index n-1).
+        source_dead = source.clone()
+        source_dead[-1].zero_()
+        assert W._guard_render_chunked(common, source_dead, trellis, su, sv, rate, "cpu", tile_chunk=3) == Q.guard_render(source_dead, ref_render, rate)
+
+        # Streamed live linear (rel_m1, rel_m32, source_rel) matches unchunked F.linear + _rel.
+        xs_ys = []
+        for m in (1, 32):
+            x = torch.randn(m, k, generator=gen).bfloat16()
+            y = F.linear(x.float(), ref_render).bfloat16()
+            xs_ys.append((m, x, y))
+        live_ref = W._live_linear_chunked(trellis, su, sv, rate, source, xs_ys, "cpu", tile_chunk=n_tiles)
+        live_chunk = W._live_linear_chunked(trellis, su, sv, rate, source, xs_ys, "cpu", tile_chunk=3)
+        for m in (1, 32):
+            expected_rel = W._rel(xs_ys[0 if m == 1 else 1][2], F.linear(xs_ys[0 if m == 1 else 1][1].float(), ref_render))
+            assert abs(live_ref[f"rel_m{m}"] - expected_rel) <= 1e-15
+            assert abs(live_chunk[f"rel_m{m}"] - expected_rel) <= 1e-6 * max(1.0, expected_rel)
+        expected_src = W._rel(ref_render, source)
+        assert abs(live_ref["source_rel"] - expected_src) <= 1e-15 * max(1.0, expected_src)
+        assert abs(live_chunk["source_rel"] - expected_src) <= 1e-15 * max(1.0, expected_src)
+
+    # Zero-reference clamp_min edge case and fail-closed shape validation.
+    z = torch.zeros((n, k), dtype=torch.float32)
+    zero_row = W._live_linear_chunked(trellis, su, sv, 6, z, xs_ys, "cpu", tile_chunk=3)
+    assert abs(zero_row["source_rel"] - W._rel(ref_render, z)) <= 1e-15 * max(1.0, W._rel(ref_render, z))
+    with pytest.raises(ValueError, match="scale tensors"):
+        W._render_urtq1_chunked(trellis, su[:-1], sv, 6, "cpu", tile_chunk=3)
+    with pytest.raises(ValueError, match="live_linear_chunked shape mismatch"):
+        W._live_linear_chunked(trellis, su, sv, 6, z[:-1], xs_ys, "cpu", tile_chunk=3)
+
+
+def test_live_frees_plan_before_source_and_streams_linear_without_changing_outputs(monkeypatch):
+    """live() runs Urtq1LinearPlan and drops plan ownership BEFORE calling source(leaf), then invokes
+    _live_linear_chunked with exact numerical results."""
+    import gc
+    import weakref
+    import torch
+    from torch.nn import functional as F
+    from prismaquant import pqx_dsv41_workers as W, urtq_spec as U
+
+    gen = torch.Generator().manual_seed(99)
+    k_tiles, n_tiles, rate = 2, 5, 5
+    k, n, words = k_tiles * U.TILE, n_tiles * U.TILE, U.urtq_rate(rate).words
+    trellis = torch.randint(-32768, 32768, (k_tiles, n_tiles, words), dtype=torch.int16, generator=gen)
+    su = (torch.rand(k, generator=gen) * 0.5 + 0.25).to(torch.float16)
+    sv = (torch.rand(n, generator=gen) * 0.5 + 0.25).to(torch.float16)
+    w_exact = U.render_urtq1(trellis, su, sv, rate)
+    src = w_exact + 0.02 * torch.randn((n, k), generator=gen, dtype=torch.float32)
+
+    events, plan_ref = [], [None]
+    orig_live_linear = W._live_linear_chunked
+
+    def spy_live_linear(*args, **kwargs):
+        events.append("live_linear_chunked")
+        return orig_live_linear(*args, tile_chunk=2, **kwargs)
+
+    monkeypatch.setattr(W, "_live_linear_chunked", spy_live_linear)
+
+    class FakeLinearPlan:
+        def __init__(self, ts, sus, svs, k2s):
+            self._tensors = [*ts, *sus, *svs]
+            plan_ref[0] = weakref.ref(self)
+
+        def resident_tensors(self):
+            return self._tensors
+
+        def workspace_bytes(self, m, split):
+            return 256
+
+        def run_into(self, x, y, ws):
+            events.append(f"run_into:{x.shape[0]}")
+            y.copy_(F.linear(x.float(), w_exact).bfloat16())
+
+    def spy_source(leaf):
+        gc.collect()
+        assert plan_ref[0]() is None, "Urtq1LinearPlan must be released before loading source(leaf)"
+        events.append(f"source:{leaf}")
+        return src
+
+    fake_ext = SimpleNamespace(Urtq1LinearPlan=FakeLinearPlan)
+    picks = {"head": (rate, {"ext.trellis": trellis, "su": su, "sv": sv}, "fp16")}
+    res = W.live(None, picks, spy_source, "cpu", 7.0, 1, ext=fake_ext)
+    assert events == ["run_into:1", "run_into:32", "source:head", "live_linear_chunked"]
+    row = res["linear"]["head"]
+    assert row["rate"] == rate and row["resident_delta"] == 0
+    assert abs(row["source_rel"] - W._rel(w_exact, src)) <= 1e-15
+    assert row["rel_m1"] < 1e-2 and row["rel_m32"] < 1e-2
+

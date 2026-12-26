@@ -751,6 +751,99 @@ def _unique_bytes(tensors):
     return sum({t.untyped_storage().data_ptr(): t.untyped_storage().nbytes() for t in tensors}.values())
 
 
+PARITY_N_TILE_CHUNK = 256  # 256 N-tiles = 4,096 output rows (~0.47 GiB decode / ~0.64 GiB FP64 chunk peak on lm_head).
+
+
+def _render_urtq1_chunked(trellis, su, sv, rate, dev, tile_chunk=PARITY_N_TILE_CHUNK):
+    """Bit-identical to ``U.render_urtq1`` on ``dev``, decoded in N-tile chunks to bound peak VRAM."""
+    import torch
+    from . import urtq_spec as U
+
+    need(tile_chunk > 0, "tile_chunk must be positive")
+    k_tiles, n_tiles, _ = trellis.shape
+    k, n = k_tiles * U.TILE, n_tiles * U.TILE
+    need(su.shape == (k,) and sv.shape == (n,), "scale tensors")
+    with torch.no_grad():
+        if n_tiles <= tile_chunk:
+            return U.render_urtq1(trellis.to(dev), su.to(dev), sv.to(dev), rate)
+        su_dev = su.to(dev)
+        out = torch.empty((n, k), dtype=torch.float32, device=dev)
+        for c0 in range(0, n_tiles, tile_chunk):
+            c1 = min(c0 + tile_chunk, n_tiles)
+            r0, r1 = c0 * U.TILE, c1 * U.TILE
+            chunk = U.render_urtq1(trellis[:, c0:c1, :].to(dev), su_dev, sv[r0:r1].to(dev), rate)
+            out[r0:r1].copy_(chunk)
+            del chunk
+        return out
+
+
+def _guard_render_chunked(common, ref, trellis, su, sv, rate, dev, tile_chunk=PARITY_N_TILE_CHUNK):
+    """Bit-identical to ``common.Q.guard_render(ref, U.render_urtq1(...), rate)``, streamed in N-tile chunks."""
+    import torch
+    from . import urtq_spec as U
+
+    need(tile_chunk > 0, "tile_chunk must be positive")
+    k_tiles, n_tiles, _ = trellis.shape
+    k, n = k_tiles * U.TILE, n_tiles * U.TILE
+    need(su.shape == (k,) and sv.shape == (n,) and tuple(ref.shape) == (n, k), "guard_render_chunked shape mismatch")
+    with torch.no_grad():
+        if n_tiles <= tile_chunk:
+            w_hat = U.render_urtq1(trellis.to(dev), su.to(dev), sv.to(dev), rate)
+            return common.Q.guard_render(ref.to(dev), w_hat, rate)
+        su_dev = su.to(dev)
+        row_ref_sq = torch.empty(n, dtype=torch.float64, device=dev)
+        row_err_sq = torch.empty(n, dtype=torch.float64, device=dev)
+        for c0 in range(0, n_tiles, tile_chunk):
+            c1 = min(c0 + tile_chunk, n_tiles)
+            r0, r1 = c0 * U.TILE, c1 * U.TILE
+            w_chunk = U.render_urtq1(trellis[:, c0:c1, :].to(dev), su_dev, sv[r0:r1].to(dev), rate)
+            r_chunk = ref[r0:r1].to(dev, dtype=torch.float64)
+            row_ref_sq[r0:r1] = r_chunk.square().sum(1)
+            row_err_sq[r0:r1] = (w_chunk.double() - r_chunk).square().sum(1)
+            del w_chunk, r_chunk
+        return common.Q.row_collapse_guard(row_ref_sq, row_err_sq, rate)
+
+
+def _live_linear_chunked(trellis, su, sv, rate, ref, xs_ys, dev, tile_chunk=PARITY_N_TILE_CHUNK):
+    """Compute ``rel_m{m}`` and ``source_rel`` for a dense leaf without materializing full ``[N, K]`` ``w`` or ``ref`` on GPU."""
+    import torch
+    from torch.nn import functional as F
+    from . import urtq_spec as U
+
+    need(tile_chunk > 0, "tile_chunk must be positive")
+    k_tiles, n_tiles, _ = trellis.shape
+    k, n = k_tiles * U.TILE, n_tiles * U.TILE
+    need(su.shape == (k,) and sv.shape == (n,) and tuple(ref.shape) == (n, k), "live_linear_chunked shape mismatch")
+    with torch.no_grad():
+        row = {}
+        if n_tiles <= tile_chunk:
+            w = U.render_urtq1(trellis.to(dev), su.to(dev), sv.to(dev), rate)
+            for m, x, y in xs_ys:
+                row[f"rel_m{m}"] = _rel(y, F.linear(x.float(), w))
+            row["source_rel"] = _rel(w, ref.to(dev))
+            del w
+            return row
+        su_dev = su.to(dev)
+        y_refs = {m: torch.empty(m, n, dtype=torch.float32, device=dev) for m, _, _ in xs_ys}
+        err_sq = torch.zeros((), dtype=torch.float64, device=dev)
+        ref_sq = torch.zeros((), dtype=torch.float64, device=dev)
+        for c0 in range(0, n_tiles, tile_chunk):
+            c1 = min(c0 + tile_chunk, n_tiles)
+            r0, r1 = c0 * U.TILE, c1 * U.TILE
+            w_chunk = U.render_urtq1(trellis[:, c0:c1, :].to(dev), su_dev, sv[r0:r1].to(dev), rate)
+            for m, x, _ in xs_ys:
+                y_refs[m][:, r0:r1] = F.linear(x.float(), w_chunk)
+            r_chunk = ref[r0:r1].to(dev, dtype=torch.float64)
+            err_sq += (w_chunk.double() - r_chunk).square().sum()
+            ref_sq += r_chunk.square().sum()
+            del w_chunk, r_chunk
+        for m, _, y in xs_ys:
+            row[f"rel_m{m}"] = _rel(y, y_refs[m])
+        row["source_rel"] = float(err_sq.sqrt() / ref_sq.sqrt().clamp_min(1e-300))
+        del y_refs, su_dev
+        return row
+
+
 def live(sweep, picks, source, dev, limit, topk, ext=None):
     """Each dense leaf through ``Urtq1LinearPlan`` and the experts through ``Urtq1MoePlan``: the error against the FP32 render, and the
     resident delta. ``pqx_dsv41_dag.check_live`` judges the result."""
@@ -760,57 +853,67 @@ def live(sweep, picks, source, dev, limit, topk, ext=None):
     if ext is None:
         import pqx_ext as ext
 
-    gen, out = torch.Generator(dev).manual_seed(20261225), dict(linear={}, moe=None)
-    render = lambda leaf: U.render_urtq1(*(picks[leaf][1][k].to(dev) for k in ("ext.trellis", "su", "sv")), picks[leaf][0])
-    workspace = lambda size: torch.empty(max(256, size), dtype=torch.uint8, device=dev)
-    experts = sorted({int(x.split(".")[4]) for x in picks if ".experts." in x})
-    for leaf in [x for x in picks if ".experts." not in x]:
-        rate, v, _ = picks[leaf]
-        planes = [v[k].to(dev).contiguous() for k in ("ext.trellis", "su", "sv")]
-        plan, k, n, w = ext.Urtq1LinearPlan(*([p] for p in planes), [U.k2_of(rate)]), len(planes[1]), len(planes[2]), render(leaf)
-        row = dict(rate=rate, resident_delta=_unique_bytes(plan.resident_tensors()) - U.urtq_linear_bytes(k, n, rate).resident_bytes, source_rel=_rel(w, source(leaf)))
-        for m in (1, 32):
-            x, y = torch.randn(m, k, device=dev, generator=gen).bfloat16(), torch.empty(m, n, dtype=torch.bfloat16, device=dev)
-            plan.run_into(x, y, workspace(plan.workspace_bytes(m, -1)))
-            row[f"rel_m{m}"] = _rel(y, F.linear(x.float(), w))
-        out["linear"][leaf] = row
-    if experts:
-        p = next(x for x in picks if ".experts." in x).split(".experts.")[0] + ".experts."
-        names = [f"{p}{e}.{r}" for e in experts for r in ("w1", "w3", "w2")]
-        planes = [[picks[n][1][k].to(dev).contiguous() for n in names] for k in ("ext.trellis", "su", "sv")]
-        k2, H, I, E = [U.k2_of(picks[n][0]) for n in names], len(planes[1][0]), len(planes[2][0]), len(experts)
-        plan = ext.Urtq1MoePlan(*planes, [1] * len(names), k2, [0] * len(names), torch.arange(E, device=dev), H, I, topk, "silu", limit)
-        leaf_bytes = sum(U.urtq_linear_bytes(len(s), len(v), picks[n][0]).resident_bytes for n, s, v in zip(names, *planes[1:]))
-        w = {n: render(n) for n in names}
-        out["moe"] = dict(experts=E, rates=sorted({picks[n][0] for n in names}), limit=limit, resident_delta=_unique_bytes(plan.resident_tensors()) - leaf_bytes - U.moe_plan_table_bytes(E, 3, E))
-        for m in (6, 64):  # Both sides of the staged-decode and matrix-unit boundary of a 16-expert plan.
-            x = (torch.randn(m, H, device=dev, generator=gen) * 3).bfloat16()
-            ids = torch.rand(m, E, device=dev, generator=gen).topk(topk).indices
-            wr = torch.rand(m, topk, device=dev, generator=gen)
-            wr = 1.5 * wr / wr.sum(1, keepdim=True)
-            y = torch.empty(m, H, dtype=torch.bfloat16, device=dev)
-            plan.run_into(x, ids.int().contiguous(), wr.contiguous(), y, workspace(plan.workspace_bytes(m)))
-            post, pre, hit = torch.zeros(m, H, device=dev), torch.zeros(m, H, device=dev), 0
-            for e in range(E):
-                tok, sl = (ids == e).nonzero(as_tuple=True)
-                g, u = (F.linear(x[tok].float(), w[f"{p}{experts[e]}.{r}"]) for r in ("w1", "w3"))
-                s, a = sweep.swiglu(g, u, limit)[2], wr[tok, sl, None]
-                hit += int((g > limit).sum() + (u.abs() > limit).sum())
-                post.index_add_(0, tok, a * F.linear(s, w[f"{p}{experts[e]}.w2"]))
-                pre.index_add_(0, tok, F.linear((a * s).bfloat16().float(), w[f"{p}{experts[e]}.w2"]))  # The teacher weights come before the w2 cast.
-            out["moe"][f"m{m}"] = dict(rel_post_down=_rel(y, post), rel_teacher_pre_down=_rel(y, pre), pre_vs_post=_rel(pre, post), clamped=hit)
+    with torch.no_grad():
+        gen, out = torch.Generator(dev).manual_seed(20261225), dict(linear={}, moe=None)
+        render = lambda leaf: _render_urtq1_chunked(*(picks[leaf][1][k] for k in ("ext.trellis", "su", "sv")), picks[leaf][0], dev)
+        workspace = lambda size: torch.empty(max(256, size), dtype=torch.uint8, device=dev)
+        experts = sorted({int(x.split(".")[4]) for x in picks if ".experts." in x})
+        for leaf in [x for x in picks if ".experts." not in x]:
+            rate, v, _ = picks[leaf]
+            planes = [v[k].to(dev).contiguous() for k in ("ext.trellis", "su", "sv")]
+            plan, k, n = ext.Urtq1LinearPlan(*([p] for p in planes), [U.k2_of(rate)]), len(planes[1]), len(planes[2])
+            row = dict(rate=rate, resident_delta=_unique_bytes(plan.resident_tensors()) - U.urtq_linear_bytes(k, n, rate).resident_bytes)
+            xs_ys = []
+            for m in (1, 32):
+                x, y = torch.randn(m, k, device=dev, generator=gen).bfloat16(), torch.empty(m, n, dtype=torch.bfloat16, device=dev)
+                plan.run_into(x, y, workspace(plan.workspace_bytes(m, -1)))
+                xs_ys.append((m, x, y))
+            del plan, planes
+            if str(dev).startswith("cuda") and torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            ref = source(leaf)
+            row.update(_live_linear_chunked(*(v[k] for k in ("ext.trellis", "su", "sv")), rate, ref, xs_ys, dev))
+            del ref, xs_ys
+            out["linear"][leaf] = row
+        if experts:
+            p = next(x for x in picks if ".experts." in x).split(".experts.")[0] + ".experts."
+            names = [f"{p}{e}.{r}" for e in experts for r in ("w1", "w3", "w2")]
+            planes = [[picks[n][1][k].to(dev).contiguous() for n in names] for k in ("ext.trellis", "su", "sv")]
+            k2, H, I, E = [U.k2_of(picks[n][0]) for n in names], len(planes[1][0]), len(planes[2][0]), len(experts)
+            plan = ext.Urtq1MoePlan(*planes, [1] * len(names), k2, [0] * len(names), torch.arange(E, device=dev), H, I, topk, "silu", limit)
+            leaf_bytes = sum(U.urtq_linear_bytes(len(s), len(v), picks[n][0]).resident_bytes for n, s, v in zip(names, *planes[1:]))
+            w = {n: render(n) for n in names}
+            out["moe"] = dict(experts=E, rates=sorted({picks[n][0] for n in names}), limit=limit, resident_delta=_unique_bytes(plan.resident_tensors()) - leaf_bytes - U.moe_plan_table_bytes(E, 3, E))
+            for m in (6, 64):  # Both sides of the staged-decode and matrix-unit boundary of a 16-expert plan.
+                x = (torch.randn(m, H, device=dev, generator=gen) * 3).bfloat16()
+                ids = torch.rand(m, E, device=dev, generator=gen).topk(topk).indices
+                wr = torch.rand(m, topk, device=dev, generator=gen)
+                wr = 1.5 * wr / wr.sum(1, keepdim=True)
+                y = torch.empty(m, H, dtype=torch.bfloat16, device=dev)
+                plan.run_into(x, ids.int().contiguous(), wr.contiguous(), y, workspace(plan.workspace_bytes(m)))
+                post, pre, hit = torch.zeros(m, H, device=dev), torch.zeros(m, H, device=dev), 0
+                for e in range(E):
+                    tok, sl = (ids == e).nonzero(as_tuple=True)
+                    g, u = (F.linear(x[tok].float(), w[f"{p}{experts[e]}.{r}"]) for r in ("w1", "w3"))
+                    s, a = sweep.swiglu(g, u, limit)[2], wr[tok, sl, None]
+                    hit += int((g > limit).sum() + (u.abs() > limit).sum())
+                    post.index_add_(0, tok, a * F.linear(s, w[f"{p}{experts[e]}.w2"]))
+                    pre.index_add_(0, tok, F.linear((a * s).bfloat16().float(), w[f"{p}{experts[e]}.w2"]))  # The teacher weights come before the w2 cast.
+                out["moe"][f"m{m}"] = dict(rel_post_down=_rel(y, post), rel_teacher_pre_down=_rel(y, pre), pre_vs_post=_rel(pre, post), clamped=hit)
     return out
 
 
 def parity(spec, output, telemetry, device="cuda:0", ext=None):
     """Judge the stored bytes of the units of one layer: guard each admitted cell again, bundle one rate for each leaf, and run the live plans."""
-    from . import urtq_spec as U
+    import torch
 
     start = time.perf_counter()
     common, sweep = _attach(spec)
     t, reader, *_ = _open_source(spec, common, spec["layer"])
     leaves = {"head": ("head", 0, (t["vocab_size"], t["hidden_size"]), "head")} if spec["layer"] < 0 else common.leaves(t, spec["layer"])
-    source = lambda leaf: reader.fp32(leaves[leaf], device)
+    # Keep the 2.47 GiB FP32 lm_head source on CPU and transfer N-tile chunks on demand so 12 GiB discrete GPUs stay well below cap.
+    source_device = "cpu" if spec["layer"] < 0 else device
+    source = lambda leaf: reader.fp32(leaves[leaf], source_device)
     units = D._units(spec["units"])
     listed = sorted(c for u in units.values() for c in u["cells"])
     (rates, lost), picks, judged = D.picked(listed), {}, 0
@@ -822,15 +925,23 @@ def parity(spec, output, telemetry, device="cuda:0", ext=None):
             for marker, sha in unit["markers"].items():
                 (m, _), file = D.load_dsv41_json(here / marker, sha), marker.removesuffix(".json") + ".safetensors"
                 tensors = common.read_tensors(here / file, unit["files"][file]["tensors_sha256"])
+                refs = {}
                 for r in m["rows"]:
                     if r["admitted"]:  # Every admitted cell, not only the one of the bundle.
                         planes = {k: tensors[f"{r['leaf']}|{r['format']}.{k}"] for k in D.PLANES}
-                        g = common.Q.guard_render(source(r["leaf"]), U.render_urtq1(*(planes[k].to(device) for k in ("ext.trellis", "su", "sv")), r["rate"]), r["rate"]).record()
+                        if r["leaf"] not in refs:
+                            refs.clear()
+                            refs[r["leaf"]] = source(r["leaf"])
+                        g = _guard_render_chunked(common, refs[r["leaf"]], planes["ext.trellis"], planes["su"], planes["sv"], r["rate"], device).record()
                         why, where = D.rejections(r["proxy_error"], g, spec["guard"]["max_row_rel_frob"]), f"stored render {r['leaf']} {r['rate']}"
                         need(not why and all(abs(g[k] - r["guard"][k]) <= 1e-3 * max(1.0, r["guard"][k]) for k in ("rel_frob", "max_row_rel_frob")), f"{where}: {why} {g} against the record {r['guard']}")
                         judged += 1
                         if r["rate"] == rates[r["leaf"]]:
                             picks[r["leaf"]] = r["rate"], {k: v.clone() for k, v in planes.items()}, r["scale_dtype"]
+                refs.clear()
+                del tensors
+        if str(device).startswith("cuda") and torch.cuda.is_available():
+            torch.cuda.empty_cache()
         experts = {x.split(".")[4] for x in picks if ".experts." in x}
         result = live(sweep, picks, source, device, t["swiglu_limit"], min(t["num_experts_per_tok"], len(experts) or 1), ext)
     doc = dict(schema="dsv41.parity.v6", layer=spec["layer"], guard=spec["guard"], units={n: D.digest(u) for n, u in units.items()}, cell_list=listed, stored_guard_checked=judged, native_fallback=[], rates={k: v[0] for k, v in picks.items()},
