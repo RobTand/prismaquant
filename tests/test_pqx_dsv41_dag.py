@@ -1099,16 +1099,36 @@ def test_forward_owner_binds_state_handoff_and_runtime(world):
     doc = D.read(here / "part.json")
     assert doc["state"]["dir"] == f"/nvme/b2-{A}-1"
     for field in ("WSC_IMAGE_ID", "WSC_WHEEL_SHA"):
+        put(here / "part.json", dict(doc, env=env | {field: "other"}))
         with pytest.raises(ValueError, match="image or wheel"):
-            D.check_part(spec, here, dict(doc, env=env | {field: "other"}))
+            D.check_part(spec, here)
     for change in (dict(dir=f"/nvme/b2-{A}-2"), dict(sha256=A)):
+        put(here / "part.json", dict(doc, state=doc["state"] | change))
         with pytest.raises(ValueError, match="state or handoff"):
-            D.check_part(spec, here, dict(doc, state=doc["state"] | change))
+            D.check_part(spec, here)
+    put(here / "part.json", doc)
+    for change in (dict(probe_distribution="gaussian"), dict(temperature=True), dict(temperature=2)):
+        with pytest.raises(ValueError, match="B2 method"):
+            D.check_part(dict(spec, b2=spec["b2"] | change), here)
+    reverse = world.tmp / ("b" * 64) / "1/result"
+    below = dict(spec, forward=str(here), state=doc["state"], part=dict(name="cut", layers=[2, 3], rows=[0, 2]))
+    menu = {f"layers.2.ffn.experts.{e}.{w}": ["f"] for e in range(2) for w in ("w1", "w2", "w3")}
+    below["expected"] = put(world.tmp / "cut", {"-1": dict(menu={}, renders={}), "2": dict(menu=menu, renders={})})
+    fake_b2(below, reverse, env)
+    cut = D.check_part(below, reverse)
+    assert cut["state"]["dir"] == doc["state"]["dir"]
+    put(reverse / "part.json", dict(cut, state=dict(cut["state"], dir=D.state_dir(reverse))))
+    with pytest.raises(ValueError, match="state or handoff"):
+        D.check_part(below, reverse)
+    put(reverse / "part.json", cut)
+    with pytest.raises(ValueError, match="input state"):
+        D.check_part(dict(below, state=dict(doc["state"], sha256=A)), reverse)
     sweep = D.read(here / doc["sweep"])
     del sweep["handoff"]
     doc["files"][doc["sweep"]] = put(here / doc["sweep"], sweep)["sha256"]
+    put(here / "part.json", doc)
     with pytest.raises(ValueError, match="state or handoff"):
-        D.check_part(spec, here, doc)
+        D.check_part(spec, here)
 
 
 def test_the_state_of_a_failed_forward_job_is_removed(job):

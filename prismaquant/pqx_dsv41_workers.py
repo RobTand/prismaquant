@@ -1017,7 +1017,7 @@ class RenderB2:
 def b2(spec, output, telemetry, device="cuda:0", request=Path("/scratch/request.json"), extra=()):
     """One part of a B2 shard: the pinned sweep, forward or one reverse cut, with the scores of this file."""
     start = time.perf_counter()
-    D.check_method(spec["pins"]["method"] | {k: spec["b2"][k] for k in ("draw_role", "probe_distribution", "temperature")})
+    D.sweep_method(spec["pins"], spec["b2"])
     common, sweep = _attach(spec)
     part, runtime, method, model = spec["part"], spec["runtime"], spec["pins"]["method"], _model(spec)
     # The facts of the release decision, from the bytes that this job opens, before any forward work.

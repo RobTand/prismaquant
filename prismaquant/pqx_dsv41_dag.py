@@ -759,6 +759,12 @@ def mask_facts(path):
     return bytes_sha256hex(raw), x["shape"], [sum(raw[r * width + 1:(r + 1) * width]) for r in range(rows)]
 
 
+def sweep_method(pins, b2):
+    method = {k: pins["method"][k] for k in ("seed", "probes", "seq_len")} | {k: b2[k] for k in ("draw_role", "probe_distribution", "temperature")}
+    check_method(method)
+    return method
+
+
 def b2_facts(spec, plan, pool, capture_identity_sha256, roster):
     """The evidence of this run, from the bytes that are here now."""
     b2, pins, runtime = spec["b2"], spec["pins"], spec["runtime"]
@@ -772,8 +778,7 @@ def b2_facts(spec, plan, pool, capture_identity_sha256, roster):
         need(type(count) is int and count == sum(active[a:b]) > 0, f"rows {span}: the mask has {sum(active[a:b])} active targets, not {count!r}")
     need(sum(b2["active"].values()) == sum(active) == pinned["active_targets"], "the B2 shards do not cover the draw")
     need(file_sha(runtime["source_tensors"]) == pins["source_tensors_sha256"], "the source tensor record is not the pinned one")
-    method = {k: pins["method"][k] for k in ("seed", "probes", "seq_len")} | {k: b2[k] for k in ("draw_role", "probe_distribution", "temperature")}
-    check_method(method)
+    method = sweep_method(pins, b2)
     return dict({k: pins["source"][k] for k in ("config_sha256", "index_sha256")}, source_tensors_sha256=pins["source_tensors_sha256"], roster_sha256=roster, pool_manifest_sha256=pool.sha256, identity_sha256=capture_identity_sha256,
                 bound=pool.bound, guard=pool.guard, b2=dict(method, contract=CONTRACT, writer_sha256=writer_sha256(), draw_sha256=pinned["sha256"], mask_sha256=mask))
 
@@ -841,8 +846,10 @@ def part_memory(doc, here):
     return sweep, dict(memory, host=host, peak_bytes=peaks["conservative_uma"], wall_s=sweep["wall_s"])
 
 
-def check_part(spec, here, doc):
+def check_part(spec, here):
     """The output of one B2 job: its receipt, each file by digest, and each number."""
+    doc = read(here / "part.json")
+    need(doc["budget"] == spec["budget"], "another attempt budget")
     part, name = spec["part"], spec["part"]["name"]
     need(doc["schema"] == "dsv41.b2_part.v2" and doc["part"] == part and doc["env"]["WSC_HOST"] == spec["host"]["name"] in spec["b2"]["hosts"], f"{name}: another part or host")
     runtime = spec["host"]["pins"]
@@ -854,7 +861,8 @@ def check_part(spec, here, doc):
     sweep, _ = part_memory(doc, here)
     pins, method, d = spec["pins"], spec["evidence_doc"]["b2"], sweep["identity"]["draw"]
     check_method(method)
-    check_method(pins["method"] | {k: spec["b2"][k] for k in ("draw_role", "probe_distribution", "temperature")})
+    actual = sweep_method(pins, spec["b2"])
+    need(codec.encoded(actual) == codec.encoded({k: method[k] for k in actual}), f"{name}: method differs from decision")
     need((sweep["identity"]["generation_id"], sweep["identity"]["identity_sha256"], sweep["rows"]) == (spec["generation_id"], spec["evidence_doc"]["identity_sha256"], part["rows"]), f"{name}: the sweep is of another generation or shard")
     need([d["sha256"], d["rows"], d["role"], sweep["seed"], sweep["probes"], sweep["seq_len"]] == [method["draw_sha256"], part["rows"], method["draw_role"], method["seed"], method["probes"], method["seq_len"]], f"{name}: another draw or method")
     active = spec["b2"]["active"]["{}:{}".format(*part["rows"])]
@@ -968,9 +976,8 @@ def accept(stage, spec, output):
     """Check the output of a stage again in the controller. Return its named, pinned files."""
     ref = lambda name: dict(path=str(output / name), sha256=file_sha(output / name))
     op = spec["op"]
-    if op in ("encode", "parity", "b2"):
-        path = output / dict(encode="unit.json", parity="parity.json", b2="part.json")[op]
-        doc = read(path)
+    if op in ("encode", "parity"):
+        doc = read(output / ("unit.json" if op == "encode" else "parity.json"))
         need(doc["budget"] == spec["budget"], "another attempt budget")
     if op == "capture":
         doc = read(output / "capture.json")
@@ -1002,7 +1009,7 @@ def accept(stage, spec, output):
         need(read(output / "evidence.json") == read_decision(spec["decision"]["path"], spec["decision"]["sha256"])["evidence"], "another decision")
         return dict(evidence=ref("evidence.json"), expected=ref("expected.json"))
     if op == "b2":
-        check_part(spec, output, doc)
+        check_part(spec, output)
         return dict(part=ref("part.json"))
     if op == "pilot":
         need(read(output / "pilot.json") == check_pilot(spec), "another B2 pilot")
@@ -1056,7 +1063,7 @@ def recipe(path, until):
         ref = check.mapping(b2["decision"], where="decision")
         need(ref.keys() == {"path", "sha256"} and is_digest(ref["sha256"]), "decision must be a file pin with a SHA-256")
         ref = b2["decision"] = dict(ref, path=str((Path(path).parent / check.string(ref["path"], where="decision path")).resolve()))
-        check_method(pins["method"] | {k: b2[k] for k in ("draw_role", "probe_distribution", "temperature")}, "the pinned method")
+        sweep_method(pins, b2)
         read_decision(ref["path"], ref["sha256"])  # Its form, before anything runs. The decision node proves its content.
         need(set(b2["hosts"]) <= {h for h, v in pins["fleet"].items() if v["kind"] == "spark"}, "only the Sparks score")
     return raw, docs
