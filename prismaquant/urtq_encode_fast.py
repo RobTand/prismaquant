@@ -23,8 +23,10 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import cache
+from threading import Condition, Lock, local
 
 import torch
 
@@ -56,6 +58,31 @@ COLLAPSE_REL_FROB, COLLAPSE_ROW_REL_FROB, COLLAPSE_ROW_MIN_REL_FROB = 0.50, 2.0,
 def _check_encode(ok, where):
     if not ok:
         raise ValueError(f"invalid URTQ1 encode: {where}")
+
+
+_IEEE_LOCK, _ieee_users, _ieee_held = Lock(), 0, None
+
+
+@contextmanager
+def _ieee_scope():
+    """``ieee_matmul_ctx`` for threads that overlap. The precision is process state: the first scope saves the prior value
+    and the last one restores it. A scope refuses if code outside this module changed the precision before its end."""
+    global _ieee_users, _ieee_held
+    with _IEEE_LOCK:
+        if not _ieee_users:
+            held = ieee_matmul_ctx()
+            held.__enter__()
+            _ieee_held = held
+        _ieee_users += 1
+    try:
+        yield
+        if any(b.matmul.fp32_precision != "ieee" for b in (torch.backends.cuda, torch.backends.mkldnn)):
+            raise RuntimeError("the FP32 matmul precision changed during a URTQ1 encode")
+    finally:
+        with _IEEE_LOCK:
+            _ieee_users -= 1
+            if not _ieee_users:
+                _ieee_held.__exit__(None, None, None)
 
 
 # ------------------------------------------------------------------------------------------------------ guard
@@ -242,7 +269,7 @@ def factor_gram(hess, n_samples, *, is_moe_expert=False, prior=None, max_beta=1.
         _check_encode(is_moe_expert, "a near-miss prior belongs to a routed expert")
         hess, sigma = shrink_cold_expert_gram(hess, prior, n_samples), SIGMA_REG
     beta, hess = min(beta, float(max_beta)), hess.detach().float()
-    with ieee_matmul_ctx():
+    with _ieee_scope():
         d = hess.diagonal()
         if bool((d > 0).any()):
             h = damped_gram(hess, sigma)
@@ -320,7 +347,7 @@ def unpack_tiles(x):
 
 
 class DeviceEncoderContext:
-    """The encoder backend of one device: a verified codebook and one search workspace for each stream."""
+    """The encoder backend of one device: a verified codebook and one search workspace for each thread and stream."""
 
     def __init__(self, device, backend=None, max_tiles=2048):
         self.device = torch.empty(0, device=device).device  # "cuda" gets its index here.
@@ -329,7 +356,7 @@ class DeviceEncoderContext:
         missing = [name for name in ENCODER_ABI if not callable(getattr(backend, name, None))]
         _check_encode(not missing, f"backend lacks {missing}")
         _check_encode(type(max_tiles) is int and max_tiles > 0, "max_tiles")
-        self.backend, self.max_tiles, self._work = backend, max_tiles, {}
+        self.backend, self.max_tiles, self._work = backend, max_tiles, local()
         table = backend.urtq_codeword_table(self.device.index or 0).cpu()  # Refuses an unsupported device.
         if bytes_sha256hex(table.numpy().tobytes()) != urtq_spec.BOOK_SHA256:
             raise RuntimeError("the codeword table of the encoder backend differs from the frozen SHA-256 pin")
@@ -338,9 +365,10 @@ class DeviceEncoderContext:
     def _workspace(self, tiles, k2):
         need = int(self.backend.urtq_trellis_search_workspace_bytes(tiles, k2))
         stream = torch.cuda.current_stream(self.device).cuda_stream if self.device.type == "cuda" else 0
-        if stream not in self._work or self._work[stream].numel() < need:
-            self._work[stream] = torch.empty(need, dtype=torch.uint8, device=self.device)
-        return self._work[stream][:need]
+        streams = self._work.__dict__  # Threads can share a stream (all CPU threads do), but never a workspace.
+        if stream not in streams or streams[stream].numel() < need:
+            streams[stream] = torch.empty(need, dtype=torch.uint8, device=self.device)
+        return streams[stream][:need]
 
     def new_status(self):
         """The device word into which the kernels of one encode call OR their violations. ``check`` reads it once."""
@@ -535,7 +563,7 @@ def encode_urtq_batch(ctx, weights: Sequence[torch.Tensor], factors: Sequence[Gr
             kept[c0] = w
         return w
 
-    with ieee_matmul_ctx():
+    with _ieee_scope():
         prices, floored = zip(*(output_price(p, n, dev, p_floor_ratio) for p in p_outs))
         p = torch.stack(prices)
         ref, live_in = torch.empty((e, n), dtype=torch.float64, device=dev), torch.zeros((e, m, 1), dtype=torch.bool, device=dev)
@@ -645,29 +673,109 @@ def encode_urtq_gated_ffn(ctx, gate, up, down, hess_in, hess_down, n_samples, ra
     return perm, *pair, encode_urtq_linear(ctx, down, inner, rate, p_out=p_down)
 
 
+def _pool_batches(ctx, weights, rates, batch_bytes):
+    """Units of one shape in pool order, in batches within ``batch_bytes`` by an estimate of the live peak of one batch.
+
+    A unit alone over the limit gets its own batch: a Linear does not split. So does a unit without a 2-D shape, which
+    ``encode_urtq_batch`` then refuses."""
+    shapes, words = {}, [k2_of(rate) for rate in rates]
+    for unit, w in weights.items():
+        shape = tuple(w.shape) if isinstance(w, torch.Tensor) and w.ndim == 2 and w.numel() else (unit,)
+        shapes.setdefault(shape, []).append(unit)
+    work = max((int(ctx.backend.urtq_trellis_search_workspace_bytes(ctx.max_tiles, k2)) for k2 in words), default=0)
+    for shape, units in shapes.items():
+        size = 1
+        if len(shape) == 2:
+            n, k = shape
+            gram, chunk, tiles = k * k, k * min(n, COL_CHUNK), min(GAIN_TILES, n * k // 256)
+            # Each unit: its factor, one source chunk, the planes of all rates, and the largest of three phases: the axis
+            # scales, the gain trials, the feedback loop.
+            unit = 8 * gram + 4 * chunk + n * k * sum(words) // 16 + max(
+                16 * chunk, 256 * 24 * len(GAINS) * tiles + n * k // 16, 4 * gram + 12 * chunk + 640 * min(n, COL_CHUNK))
+            # Once for each batch: the search workspace, and the factorization or the decode and refit of one unit.
+            size = max(1, (batch_bytes - work - max(32 * gram, 16 * gram + 48 * chunk)) // unit)
+        yield from (units[i:i + size] for i in range(0, len(units), size))
+
+
 def encode_pool(ctx, weights, grams, rates, *, sample_counts, encode_rows, fit_rows, source_id, encoder_version,
-                fishers=None, moe_units=()):
+                fishers=None, moe_units=(), batch_bytes=1 << 30, ordered_map=map):
     """Encode one pool: ``{(unit, format): (CacheKey, UrtqEncoded)}``. One Gram factorization serves all rates of a unit.
 
     The encoder rows must share no sequence with the B2 fit draw (H2), else ``TraceDisjointnessError``. ``cal_id`` is the
     token digest of the encoder rows only. The key also names the schedule and the price that the unit resolved to, and the
-    digest of its Gram, sample count and output Fisher: another token scope of the same rows changes these statistics."""
+    digest of its Gram, sample count and output Fisher: another token scope of the same rows changes these statistics.
+
+    Units of one shape encode in lockstep. ``ordered_map`` runs the batches, also on threads. Neither changes a result or a
+    refusal: the first invalid unit of the pool refuses, with the error that it gives alone. ``batch_bytes`` limits each
+    batch by an estimate, so ``W`` threads need ``W`` times that memory."""
     from .tensor_digests import tensor_hash_update, token_ids_int32_sha256
 
+    _check_encode(type(batch_bytes) is int and batch_bytes > 0, "batch_bytes must be a positive int")
     require_disjoint_rows(encode_rows, fit_rows)
     _check_encode(all(weights.keys() <= x.keys() for x in (grams, sample_counts, fishers) if x is not None)
                   and set(moe_units) <= weights.keys(), "grams, sample_counts, fishers or moe_units roster")
-    cal_id, pool = token_ids_int32_sha256([encode_rows]), {}
-    for unit, weight in weights.items():
-        factor = factor_gram(grams[unit], sample_counts[unit], is_moe_expert=unit in moe_units)
-        p_out, statistics = None if fishers is None else fishers[unit], IncrementalSha256()
-        for t in (grams[unit], torch.tensor([sample_counts[unit]]), *(() if p_out is None else (p_out,))):
-            tensor_hash_update(statistics, t)
-        price = "p1" if p_out is None else f"fisher_floor{FISHER_FLOOR_RATIO!r}"
+    cal_id, rates = token_ids_int32_sha256([encode_rows]), tuple(rates)
+    order = {unit: i for i, unit in enumerate(weights)}
+    failures, running, closed, turn = {}, 0, False, Condition()
+
+    def encode(units):
+        factors = [factor_gram(grams[u], sample_counts[u], is_moe_expert=u in moe_units) for u in units]
+        p_outs, recipes = [None if fishers is None else fishers[u] for u in units], []
+        for unit, factor, p_out in zip(units, factors, p_outs):
+            statistics = IncrementalSha256()
+            for t in (grams[unit], torch.tensor([sample_counts[unit]]), *(() if p_out is None else (p_out,))):
+                tensor_hash_update(statistics, t)
+            price = "p1" if p_out is None else f"fisher_floor{FISHER_FLOOR_RATIO!r}"
+            recipes.append((factor.sigma_reg, f"als{REFIT_PASSES}_b{factor.beta!r}_{price}_{statistics.hexdigest()}"))
+        rows = {}
         for rate in rates:
-            encoded = encode_urtq_linear(ctx, weight, factor, rate, p_out=p_out)
-            key = CacheKey(unit, rate, urtq_spec.CODEBOOK, source_id, cal_id, encoder_version, factor.sigma_reg, 0,
-                           f"als{REFIT_PASSES}_b{factor.beta!r}_{price}_{statistics.hexdigest()}", "ieee_fp32",
-                           quant_format=urtq_spec.QUANT_FORMAT, scale_dtype=encoded.scale_dtype)
-            pool[unit, urtq_spec.format_urtq_name(rate)] = key, encoded
-    return pool
+            batch = encode_urtq_batch(ctx, [weights[u] for u in units], factors, rate, p_outs=p_outs)
+            for unit, (sigma, recipe), encoded in zip(units, recipes, batch, strict=True):
+                key = CacheKey(unit, rate, urtq_spec.CODEBOOK, source_id, cal_id, encoder_version, sigma, 0, recipe,
+                               "ieee_fp32", quant_format=urtq_spec.QUANT_FORMAT, scale_dtype=encoded.scale_dtype)
+                rows[unit, urtq_spec.format_urtq_name(rate)] = key, encoded
+        return rows
+
+    def first_failure(units, error):
+        """The first unit that refuses alone. An error that needs the whole batch belongs to its first unit."""
+        for unit in units if len(units) > 1 else ():
+            try:
+                encode([unit])
+            except Exception as own:
+                return unit, own
+        return units[0], error
+
+    def work(units):
+        nonlocal running
+        with turn:
+            if closed or failures and min(failures) < order[units[0]]:
+                return {}  # The pool ended, or an earlier unit refuses it.
+            running += 1
+        try:
+            with _ieee_scope():
+                try:
+                    return encode(units)
+                except Exception as error:
+                    unit, failure = first_failure(units, error)
+            with turn:
+                failures[order[unit]] = failure
+            return {}
+        finally:
+            with turn:
+                running -= 1
+                turn.notify_all()
+
+    pool = {}
+    with _ieee_scope():
+        try:
+            for rows in ordered_map(work, _pool_batches(ctx, weights, rates, batch_bytes)):
+                pool |= rows
+        finally:  # No worker outlives the pool, also if the map itself fails.
+            with turn:
+                closed = True
+                turn.wait_for(lambda: not running)
+    if failures:
+        raise failures[min(failures)]
+    cells = [(unit, urtq_spec.format_urtq_name(rate)) for unit in weights for rate in rates]
+    _check_encode(pool.keys() == set(cells), "the map lost a batch")
+    return {cell: pool[cell] for cell in cells}

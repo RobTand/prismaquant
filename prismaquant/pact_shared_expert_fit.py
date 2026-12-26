@@ -167,8 +167,7 @@ class SharedExpertNormalEquations:
         require(isinstance(config, SharedExpertFitConfig), "invalid shared expert fit config")
         gram = 0.5 * (self.gram + self.gram.T)
         eigenvalues = torch.linalg.eigvalsh(gram)
-        low, high = eigenvalues[0].item(), eigenvalues[-1].item()
-        mean = gram.diagonal().mean().item()
+        low, high, mean = torch.stack((eigenvalues[0], eigenvalues[-1], gram.diagonal().mean())).tolist()
         ridge = config.ridge + config.relative_ridge * mean
         require(all(map(isfinite, (low, high, ridge))), "non-finite Gram spectrum or ridge")
         gram.diagonal().add_(ridge)
@@ -236,6 +235,22 @@ def fit_shared_expert(d_old, x=None, residual=None, *, teacher_out=None, student
                               quantized_eval=None if quant is None else data._evaluate(
                                   quant.to(device=d_old.device, dtype=torch.float64) - d_old.double()))
     return replace(result, d_quant=quant, diagnostics=diagnostics)
+
+
+def _fit_one(task):
+    index, expert, inputs = task
+    return index, expert, fit_shared_expert(**inputs)
+
+
+def fit_shared_experts(fits, *, ordered_map=map) -> dict[str, SharedExpertFitResult]:
+    """One ``fit_shared_expert`` for each expert, from ``{expert: keyword inputs}``, in the order of ``fits``.
+
+    Each expert keeps its own closed-form solve, ridge and diagnostics. ``ordered_map`` runs the fits. Each fit names its
+    expert, so a map that loses, repeats or moves one refuses."""
+    tasks = [(i, expert, inputs) for i, (expert, inputs) in enumerate(fits.items())]
+    results = list(ordered_map(_fit_one, tasks))
+    require([r[:2] for r in results] == [t[:2] for t in tasks], "the map lost, repeated or moved an expert fit")
+    return {expert: result for _, expert, result in results}
 
 
 @contextmanager

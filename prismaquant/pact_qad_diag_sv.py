@@ -3,7 +3,9 @@ from collections import defaultdict
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from functools import wraps
+from itertools import chain
 from math import prod
+from operator import itemgetter
 from pathlib import Path
 
 import torch
@@ -12,6 +14,7 @@ from torch.nn.utils import parametrize
 
 from .contract_checks import Contract
 from .digests import bytes_sha256hex, file_sha256hex
+from .io_engine import ordered_io_windows
 from .pact_checkpoint_files import tensor_parts
 
 CHECK = Contract(prefix="QAD refused: ")
@@ -200,52 +203,86 @@ def write_tensor_span(span, data, key):
         require(handle.write(data) == end - start, f"short write for {key}")
 
 
-def rewrite_diag_sv_wires(root, manifest_doc, mapping, digests, tables, slots, new_svs, *,
-                          codec_fns=None, retained_updates=()):
-    """Replace changed members in staged shards and refresh only existing pins."""
+FILE_WORKERS = 4  # Each worker owns one file and holds one frame of it.
+
+
+def _rewrite_file(wires, failures, changes, modules, digests, tables, codec_fns):
+    """Rewrite the changed wires of one file in key order. Return ``[(key, digest, pins)]``.
+
+    ``failures`` holds the errors of all files by key. A worker stops at its own error and before each wire that follows an
+    error in key order, so the least failing key is always found and no later wire starts. The caller applies the pins to the
+    roles in ``modules``: a worker writes nothing but its file."""
     from tessera.fused_frame import pack_fused, parse_fused
     from tessera.shared_alphabet import hydrate_shared_alphabet
     from tessera.unit_codec import window_table_bytes
 
-    read, rewrite = codec_fns or load_diag_sv_codec()
+    read, rewrite = codec_fns
+    done = []
+    for key, span in wires:
+        if any(failed < key for failed in tuple(failures)):
+            break
+        try:
+            path, start, end = span
+            with open(path, "rb") as handle:
+                handle.seek(start)
+                raw = handle.read(end - start)
+            require(bytes_sha256hex(raw) == digests[key], f"wire changed before rewrite at {key}")
+            members, pins = [(m.name, m.rows, m.blob) for m in parse_fused(raw)], []
+            for slot, sv in changes[key]:
+                name, rows, blob = members[slot.member_index]
+                require((name, rows) == (slot.member_name, slot.member_rows), f"wrong DIAG_SV member at {key}")
+                updated = rewrite(blob, sv)
+                require(len(updated) == len(blob) and torch.equal(read(updated), sv), f"invalid DIAG_SV rewrite at {key}")
+                members[slot.member_index] = name, rows, updated
+                role = modules[slot.owner]["roles"][slot.role_index]
+                pins.append((role, bytes_sha256hex(hydrate_shared_alphabet(updated, tables, window_table_bytes))
+                             if "cached_blob_sha256" in role else None))
+            frame = pack_fused(members)
+            require(len(frame) == len(raw), f"wire length changed at {key}")
+            write_tensor_span(span, frame, key)
+        except Exception as error:
+            failures[key] = error
+            break
+        done.append((key, bytes_sha256hex(frame), pins))
+    return done
+
+
+def rewrite_diag_sv_wires(root, manifest_doc, mapping, digests, tables, slots, new_svs, *,
+                          codec_fns=None, retained_updates=()):
+    """Replace changed members in staged shards and refresh only existing pins.
+
+    One worker owns each file, by its inode. Several failures raise the one of the least key, as a serial walk does. A refusal
+    leaves the manifest as it was, but wires can be rewritten already: discard the staged files."""
+    codec_fns = codec_fns or load_diag_sv_codec()
     changes = defaultdict(list)
     for slot, sv in zip(slots, new_svs, strict=True):
         if not torch.equal(slot.old_sv, sv):
             changes[slot.wire_key].append((slot, sv))
     require(not changes or "vocab_swap" not in manifest_doc, "cannot change a vocab_swap checkpoint")
-    updates, changed, dirty = {}, 0, False
+    files, failures, updates, changed, dirty = defaultdict(list), {}, {}, 0, False
     for key, (_, span) in tensor_parts(root, mapping, changes, {}).items():
-        path, start, end = span
-        with open(path, "rb") as handle:
-            handle.seek(start)
-            raw = handle.read(end - start)
-        require(bytes_sha256hex(raw) == digests[key], f"wire changed before rewrite at {key}")
-        members = [(m.name, m.rows, m.blob) for m in parse_fused(raw)]
-        for slot, sv in changes[key]:
-            name, rows, blob = members[slot.member_index]
-            require((name, rows) == (slot.member_name, slot.member_rows), f"wrong DIAG_SV member at {key}")
-            updated = rewrite(blob, sv)
-            require(len(updated) == len(blob) and torch.equal(read(updated), sv), f"invalid DIAG_SV rewrite at {key}")
-            members[slot.member_index] = name, rows, updated
-            role = manifest_doc["modules"][slot.owner]["roles"][slot.role_index]
-            if "cached_blob_sha256" in role:
-                role["cached_blob_sha256"] = bytes_sha256hex(hydrate_shared_alphabet(updated, tables, window_table_bytes))
-                dirty = True
+        stat = Path(span[0]).stat()
+        files[stat.st_dev, stat.st_ino].append((key, span))
+    results = [result for _, result in ordered_io_windows(files.values(), lambda pool, wires: pool.submit(
+        _rewrite_file, wires, failures, changes, manifest_doc["modules"], digests, tables, codec_fns).result, FILE_WORKERS)]
+    if failures:
+        raise failures[min(failures)]
+    for key, digest, pins in sorted(chain.from_iterable(results), key=itemgetter(0)):
+        updates[key] = digest
+        for role, pin in pins:
+            if pin is not None:
+                role["cached_blob_sha256"], dirty = pin, True
             changed += 1
-        frame = pack_fused(members)
-        require(len(frame) == len(raw), f"wire length changed at {key}")
-        write_tensor_span(span, frame, key)
-        updates[key] = bytes_sha256hex(frame)
 
     if updates:
-        files = {mapping[key] for key in updates.keys() | set(retained_updates)}
-        hashes = {}
-        for section in ("release", "export_partition"):
-            pins = manifest_doc.get(section, {}).get("output_sha256")
-            if isinstance(pins, dict):
-                for name in files & pins.keys():
-                    if name not in hashes:
-                        hashes[name] = file_sha256hex(root / name)
-                    pins[name] = hashes[name]
-                    dirty = True
+        names = {mapping[key] for key in updates.keys() | set(retained_updates)}
+        sections = [pins for section in ("release", "export_partition")
+                    if isinstance(pins := manifest_doc.get(section, {}).get("output_sha256"), dict)]
+        pinned = sorted(names & set().union(*sections))
+        hashes = dict(ordered_io_windows(pinned, lambda pool, name: pool.submit(file_sha256hex, root / name).result,
+                                         FILE_WORKERS))
+        for pins in sections:
+            fresh = {name: hashes[name] for name in pins.keys() & hashes.keys()}
+            pins.update(fresh)
+            dirty = dirty or bool(fresh)
     return updates, changed, dirty

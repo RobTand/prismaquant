@@ -1,16 +1,41 @@
 """Close the selected checkpoint's optional byte-matched uniform control."""
+from contextlib import contextmanager
 from fractions import Fraction
+from functools import partial
 
 from .digests import DIRECT_ASCII_STRICT as codec
 from .pact_campaign_io import read_pin, require, write, require_spark_host
 
 
-def served_weight_digest(checkpoint):
+def served_weight_digest(checkpoint, threads=None):
+    """The digest of the served weights. ``threads`` limits the hash engine, which takes its whole budget by default."""
     require_spark_host()
+    from . import shipcard, shipcard_rs
     from .digests import canonical_json_sha256
-    from .shipcard import build_weight_content_manifest
 
-    return canonical_json_sha256(build_weight_content_manifest(checkpoint), where="served weight content")
+    manifest = shipcard.build_weight_content_manifest(checkpoint) if threads is None else shipcard_rs.run_shipcard(
+        shipcard_rs.shipcard_engine(), "weight_manifest", root=checkpoint, threads=threads,
+        exact=dict(schema=shipcard.WEIGHT_CONTENT_MANIFEST_SCHEMA, algorithm="sha256"))
+    return canonical_json_sha256(manifest, where="served weight content")
+
+
+@contextmanager
+def _weight_digests(paths):
+    """One function for each checkpoint that gives its digest. The hashes share the thread budget of one engine and overlap
+    if it has a thread for each. A refusal cancels a hash that waits and does not wait for one that runs."""
+    from .io_engine import ENGINE
+    from .shipcard_rs import _sc_threads
+
+    share, extra = divmod(_sc_threads(), len(paths))
+    if not share:
+        yield [partial(served_weight_digest, path) for path in paths]
+        return
+    hashes = [ENGINE.submit(served_weight_digest, path, share + (i < extra)) for i, path in enumerate(paths)]
+    try:
+        yield [h.result for h in hashes]
+    finally:
+        for h in hashes:
+            h.cancel()
 
 
 def fill_control(spec, base, output, selected, arms):
@@ -28,22 +53,23 @@ def fill_control(spec, base, output, selected, arms):
     rule = planned["control"]
     # The verify CLI compares actual exported roles. Its report has no search bracket.
     # Retain the producer plan's rung, dominance and slack contract for the shipcard.
-    for arm, path in zip((candidate, control), paths, strict=True):
-        require(arm["artifact"]["weight_content_sha256"] == served_weight_digest(path),
-                "shipcard checkpoint differs from the served weight content")
-        ref = arm["artifact"]["manifest"]
-        manifest = read_pin(path, dict(ref, path="tessera_serving_manifest.json"))
-        if arm is control:
-            from tessera.serving_plan import family_for
-            from tessera.alphabet import grid_for_name
+    with _weight_digests(paths) as digests:
+        for arm, path, digest in zip((candidate, control), paths, digests, strict=True):
+            require(arm["artifact"]["weight_content_sha256"] == digest(),
+                    "shipcard checkpoint differs from the served weight content")
+            ref = arm["artifact"]["manifest"]
+            manifest = read_pin(path, dict(ref, path="tessera_serving_manifest.json"))
+            if arm is control:
+                from tessera.serving_plan import family_for
+                from tessera.alphabet import grid_for_name
 
-            expected = family_for(grid_for_name(rule["grid"])), rule["q256"]
-            lut = rule["grid"] == "E2M1x2"
-            require(all((m["family"], r["q256"]) == expected
-                        and ((lut and "scale_group_k" not in rule) or
-                             r.get("scale_group_k", m.get("scale_group_k", 16 if lut else None)) == rule.get("scale_group_k"))
-                        for m in manifest["modules"].values()
-                        for r in m["roles"]), "served control differs from the producer's uniform rung")
+                expected = family_for(grid_for_name(rule["grid"])), rule["q256"]
+                lut = rule["grid"] == "E2M1x2"
+                require(all((m["family"], r["q256"]) == expected
+                            and ((lut and "scale_group_k" not in rule) or
+                                 r.get("scale_group_k", m.get("scale_group_k", 16 if lut else None)) == rule.get("scale_group_k"))
+                            for m in manifest["modules"].values()
+                            for r in m["roles"]), "served control differs from the producer's uniform rung")
     count = candidate["artifact"]["quantizable_params"]
     require(count > 0 and count == control["artifact"]["quantizable_params"], "different quantizable populations")
     measured_path = output / "control-measured.json"

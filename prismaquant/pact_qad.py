@@ -243,11 +243,14 @@ def _objective(model, sample, teacher, config, device, modes, observe=None):
 @torch.no_grad()
 def _measure_qad(model, split, config, device, modes, observe=None):
     model.eval()
-    total = tokens = 0
+    tokens, sums = 0, []
     for sample, teacher in _ordered_samples(split):
         summed, n = _objective(model, sample, teacher, config, device, modes, observe)
-        total += float(summed)
+        sums.append(summed)
         tokens += n
+    total = 0  # Add the FP64 values in sample order: sum() compensates and gives other bits.
+    for value in torch.stack(sums).tolist() if sums else ():
+        total += value
     require(tokens and isfinite(total), "empty or non-finite KL")
     return total / tokens
 
