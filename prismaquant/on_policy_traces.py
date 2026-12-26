@@ -280,7 +280,10 @@ def dual_kl_report(text, on_policy, *, pair, text_gate_ids_sha256):
 
     _, held_out_manifest = verify_published_traces(Path(pair))
     policy_sha = held_out_manifest["ids_file_sha256"]
-    held_out = load((Path(pair) / "held_out_eval" / "ids.safetensors").read_bytes())
+    raw = (Path(pair) / "held_out_eval" / "ids.safetensors").read_bytes()
+    if bytes_sha256hex(raw) != policy_sha:
+        raise ValueError("dual eval: held_out_eval/ids.safetensors SHA-256 mismatch")
+    held_out = load(raw)
     scopes = dict(text=None, on_policy=completion_scope(held_out["input_ids"], held_out.get("completion_mask")))
     if text_gate_ids_sha256 == policy_sha:
         raise ValueError("dual eval needs two different gates")
