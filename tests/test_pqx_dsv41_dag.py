@@ -868,6 +868,20 @@ def test_the_container_command_mounts_inputs_read_only(job, monkeypatch):
         job.launch(dict(job.spec, host=dict(job.spec["host"], pins=dict(job.spec["host"]["pins"], wheel_sha256=A))))
 
 
+@pytest.mark.parametrize("engram", [False, True])
+def test_b2_container_mounts_engram_only_when_configured(job, engram):
+    host = dict(job.spec["host"], **D.KINDS["spark"], name="sparky", kind="spark", lab=False)
+    ref = dict(path="/p/x", sha256=A)
+    spec = dict(job.spec, op="b2", host=host, pool=ref, plan=ref, decision=ref, expected=ref, evidence=ref)
+    if not engram:
+        del spec["runtime"]["engram"]
+    run = K._container(spec, job.tmp / "result", job.tmp / "scratch", "b2", "image", "state")
+    mounts = {run[i + 1] for i, arg in enumerate(run) if arg == "-v"}
+    draws = spec["runtime"]["draws"]
+    assert {f"{draws}:{draws}:ro", "/p:/p:ro", "/p/x:/p/x:ro"} <= mounts
+    assert ("/e:/e:ro" in mounts) is engram
+
+
 def test_the_state_of_a_failed_forward_job_is_removed(job):
     host = dict(job.spec["host"], **D.KINDS["spark"], name="sparky", kind="spark", lab=False)
     ref = dict(path="/p/x", sha256=A)

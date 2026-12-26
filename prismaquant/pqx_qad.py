@@ -768,7 +768,7 @@ def fit_selected_and_uniform_arms(arms: Mapping[str, tuple], *, ordered_map=map)
     tasks = tuple((name, staged, arm, pending) for (name, arm), staged in zip(arms.items(), files, strict=True))
     with ExitStack() as stack:
         directories = []
-        for parent in {dst.parent for dst in files.values()}:
+        for parent in sorted({dst.parent for dst in files.values()}):
             fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             stack.callback(os.close, fd)
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)

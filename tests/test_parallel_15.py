@@ -169,6 +169,24 @@ def test_both_arms_overlap_and_match_the_serial_files(tmp_path, monkeypatch):
         assert arm[1].read_bytes() == (tmp_path / f"serial-{name}").read_bytes()
 
 
+def test_arm_directories_lock_in_path_order(tmp_path, monkeypatch):
+    arms, locked = _arms(tmp_path), []
+    for name, (src, dst, ratios, shapes) in arms.items():
+        directory = tmp_path / name
+        directory.mkdir()
+        arms[name] = src, directory / dst.name, ratios, shapes
+    flock = pqx_qad.fcntl.flock
+
+    def observe(fd, flags):
+        flock(fd, flags)
+        if flags == pqx_qad.fcntl.LOCK_EX | pqx_qad.fcntl.LOCK_NB:
+            locked.extend(name for name in arms if os.path.samestat(os.fstat(fd), (tmp_path / name).stat()))
+
+    monkeypatch.setattr(pqx_qad.fcntl, "flock", observe)
+    pqx_qad.fit_selected_and_uniform_arms(arms)
+    assert locked == ["control", "selected"]
+
+
 def test_arms_that_share_a_written_file_refuse_before_any_write(tmp_path):
     arms = _arms(tmp_path)
     (tmp_path / "link").symlink_to(tmp_path)

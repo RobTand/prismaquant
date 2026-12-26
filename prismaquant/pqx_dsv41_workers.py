@@ -129,7 +129,9 @@ def _container(spec, output, scratch, name, image, state):
     if spec["op"] == "parity":
         read_only |= {Path(ref["path"]).parent for ref in spec["units"].values()}
     if spec["op"] == "b2":
-        read_only |= {Path(runtime["draws"]), Path(runtime["engram"]).parent, Path(spec["pool"]["path"]).parent, *(Path(spec[k]["path"]) for k in ("plan", "decision", "expected", "evidence"))}
+        read_only |= {Path(runtime["draws"]), Path(spec["pool"]["path"]).parent, *(Path(spec[k]["path"]) for k in ("plan", "decision", "expected", "evidence"))}
+        if "engram" in runtime:
+            read_only.add(Path(runtime["engram"]).parent)
     mounts = [f"{p}:{p}:ro" for p in sorted(read_only)] + [f"{output}:{output}", f"{native}:{native}", f"{scratch}:/scratch"]
     if state is not None:
         mounts.append(f"{D.STATE}:/nvme")
