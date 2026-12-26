@@ -688,8 +688,8 @@ def test_moe_cap_reaches_every_encoder_and_receipt(tmp_path, campaign_checkout, 
                        (list(units)[6:], menu, 8, capture["hout_diags"])]
 
 
-@pytest.mark.parametrize("tp,ep,world", [(1, 2, 2), (2, 1, 2), (2, 2, 4)])
-def test_run_refuses_the_serving_world_before_submission(tmp_path, monkeypatch, capsys, tp, ep, world):
+@pytest.mark.parametrize("tp,ep,world", [(1, 2, 2), (1, 3, 3), (2, 2, 4)])
+def test_run_refuses_ep_without_a_routed_stack_before_submission(tmp_path, monkeypatch, capsys, tp, ep, world):
     """One CPU, 1 MiB. Exercise the CLI with pinned inputs, without opening Flux."""
     from prismaquant import pact_campaign, pact_campaign_plan, flux_jobs
 
@@ -711,7 +711,11 @@ def test_run_refuses_the_serving_world_before_submission(tmp_path, monkeypatch, 
     capsys.readouterr()
     assert run("serving", "canary") == 3
     result = json.loads(capsys.readouterr().out)
+    assert result["reason"] == "RESOURCE_REFUSAL"
     assert (result["requested_ranks"], result["available_ranks"], result["first_unmet"]) == (world, 1, "measure[base]")
+    sections["execution"]["stages"] = dict(measure=dict(nodes=world, exclusive="gb10"))
+    assert run("override", "canary") == 2
+    del sections["execution"]["stages"]
     sections["plan"]["expert_parallel"] = ep + 1
     assert run("different", "canary") == 2
     sections["plan"]["ep_size"] = True
@@ -740,12 +744,17 @@ def test_plan_binds_expert_degree_and_both_file_backed_planes(tmp_path):
             controller.accept("plan", request, tmp_path)
 
 
-@pytest.mark.parametrize("ep", [1, 2])
-def test_stage2_binds_each_rank_to_the_producer_and_measured_plan(tmp_path, ep):
-    """One CPU, under 1 MiB. A single TP rank can require two serving workers."""
+@pytest.mark.parametrize("tp,ep,world", [(1, 1, 1), (1, 2, 2), (2, 1, 2)])
+def test_stage2_binds_each_rank_to_the_producer_and_measured_plan(tmp_path, tp, ep, world):
+    """One CPU, under 1 MiB. TP workers need no expert inventory."""
     from prismaquant import pact_campaign_reconcile as controller
 
-    plan = absolute_pin(tmp_path, "plan", dict(tensor_parallel=1, expert_parallel=ep))
+    dimensions = dict(tensor_parallel=tp, expert_parallel=ep)
+    if ep > 1:
+        with pytest.raises(ValueError, match="routed stack"):
+            controller._check_runtime(dimensions, dict(tp=tp, ep=ep, world_size=world))
+        dimensions["stacks"] = {"router": {"experts": 2}}
+    plan = absolute_pin(tmp_path, "plan", dimensions)
     stored = dict(stored_blob_bytes=12, stored_blob_sha256="b" * 64, shared_alphabet_sha256="c" * 64)
     export = absolute_pin(tmp_path, "binding", dict(stored_blobs={"a" * 64: stored}))
     arm = dict(placement=dict(layout="uniform"), export_binding=export, manifest_sha256="e" * 64)
@@ -754,24 +763,33 @@ def test_stage2_binds_each_rank_to_the_producer_and_measured_plan(tmp_path, ep):
     root.mkdir(parents=True)
     measurement = dict(plan_inputs_sha256=plan["sha256"])
     def rank(r, **change):
-        census = dict(rank=r, runtime=dict(tp=1, ep_size=ep), arm="base", measurement=measurement,
+        census = dict(rank=r, runtime=dict(tp=tp), arm="base", measurement=measurement,
                       placement=arm["placement"], checkpoint_manifest_sha256="e" * 64, export_binding_sha256=export["sha256"])
+        if ep > 1:
+            census.update(runtime=dict(tp=tp, ep=ep, world_size=world), world_rank=r, tp_rank=0, ep_rank=r)
         raw = census | change
         (root / f"census-rank-{r}.json").write_bytes(codec.encoded(raw))
         (root / f"trials-rank-{r}.json").write_bytes(codec.encoded(
             dict(rows=[{"order": ["proj"]}], measurement=measurement, census_sha256=codec.sha256(raw))))
     rank(0)
-    if ep == 2:
+    if world == 2:
         with pytest.raises(ValueError, match="rank roster"):
             controller.accept("measure", request, tmp_path)
         rank(1)
     absolute_pin(root, "execution_order.json", {})
     measured = controller.accept("measure", request, tmp_path)
-    assert controller._doc(measured[f"census/{ep-1}"])["rank"] == ep - 1
+    for r in range(world):
+        assert controller._doc(measured[f"census/{r}"])["rank"] == r
+        assert controller._doc(measured[f"trials/{r}"])["census_sha256"] == measured[f"census/{r}"]["sha256"]
+    if tp == 2:
+        for coordinate in ("world_rank", "tp_rank", "ep_rank"):
+            rank(0, **{coordinate: 1})
+            with pytest.raises(ValueError, match=coordinate):
+                controller.accept("measure", request, tmp_path)
     rank(0, export_binding_sha256="d" * 64)
     with pytest.raises(ValueError, match="export binding"):
         controller.accept("measure", request, tmp_path)
-    rank(0, runtime=dict(tp=1, ep_size=3))
+    rank(0, runtime=dict(tp=tp, ep_size=3))
     with pytest.raises(ValueError, match="ep_size"):
         controller.accept("measure", request, tmp_path)
 
@@ -1018,18 +1036,30 @@ def test_private_worker_refuses_a_second_expert_rank_before_launch(tmp_path, sta
     assert not (tmp_path / "worker/work").exists()
 
 
-def test_stage4_acceptance_checks_parallelism(tmp_path):
+@pytest.mark.parametrize("stage,tp,ep", [("measure", 1, 2), ("stage4", 3, 1), ("capture", 2, 1)])
+def test_worker_rejects_a_foreign_two_host_allocation(tmp_path, monkeypatch, stage, tp, ep):
     from prismaquant import pact_campaign_reconcile as controller
 
-    plan = absolute_pin(tmp_path, "plan", dict(tensor_parallel=1, expert_parallel=1))
+    plan = absolute_pin(tmp_path, "plan", dict(tensor_parallel=tp, expert_parallel=ep, stacks={}))
+    monkeypatch.setenv("FLUX_JOB_NNODES", "2")
+    with pytest.raises(ValueError, match="multi-device plan"):
+        controller._measure(None, stage, dict(plan_inputs=plan, measurement={}, arms=dict(base={})), tmp_path)
+    assert not (tmp_path / "jobs").exists()
+
+
+@pytest.mark.parametrize("tp", [1, 2])
+def test_stage4_acceptance_checks_parallelism(tmp_path, tp):
+    from prismaquant import pact_campaign_reconcile as controller
+
+    plan = absolute_pin(tmp_path, "plan", dict(tensor_parallel=tp, expert_parallel=1))
     request = dict(plan_inputs=plan, arms=dict(teacher=dict(kind="teacher")))
     root = tmp_path / "work/stage4-teacher"
     binding = dict(plan_inputs_sha256=plan["sha256"], model_sha256="m" * 64)  # The DAG teacher binds its plan.
     logits = write(root, "logits", codec.encoded(binding))
     arm = dict(arm_name="teacher", kind="teacher", verdict="pass", teacher_logits=logits, **binding)
-    write(root, "arm.json", codec.encoded(arm | dict(runtime=dict(tp=1, ep=1))))
+    write(root, "arm.json", codec.encoded(arm | dict(runtime=dict(tp=tp))))
     assert controller.accept("stage4", request, tmp_path)["teacher_logits"] == dict(logits, path=str(root / "logits"))
-    (root / "arm.json").write_bytes(codec.encoded(arm | dict(runtime=dict(tp=1, ep=2))))
+    (root / "arm.json").write_bytes(codec.encoded(arm | dict(runtime=dict(tp=tp, ep=2))))
     with pytest.raises(ValueError, match="ep_size differs from plan"):
         controller.accept("stage4", request, tmp_path)
 
@@ -1515,7 +1545,8 @@ def test_preview_authenticates_late_bound_completion(tmp_path):
 
 
 @pytest.mark.parametrize("stage,rank", [("measure", 0), ("stage4", 1)])
-def test_ep_launch_uses_flux_order_and_per_host_records(tmp_path, campaign_checkout, monkeypatch, stage, rank):
+@pytest.mark.parametrize("tp,ep,stacks", [(1, 2, {"q": {}}), (2, 1, {}), (2, 1, {"q": {}})])
+def test_launch_uses_flux_order_and_per_host_records(tmp_path, campaign_checkout, monkeypatch, stage, rank, tp, ep, stacks):
     """One CPU, 8 MiB. Build the actual job file. Intercept only the final launcher process."""
     from prismaquant import pact_campaign_reconcile as controller
     from tests.pact_v2_fixtures import BF
@@ -1525,7 +1556,7 @@ def test_ep_launch_uses_flux_order_and_per_host_records(tmp_path, campaign_check
     fmt = BF + "_R1024"
     topo = absolute_pin(tmp_path, "topo", dict(blocks=[dict(module="q", members=["q"], candidate_formats=[[fmt, fmt]])]))
     plan = absolute_pin(tmp_path, "plan", dict(model=str(model), architectures=[QWEN4_ARCH], shared_files={},
-                        topology_sha256=topo["sha256"], tensor_parallel=1, expert_parallel=2, stacks={"q": {}}))
+                        topology_sha256=topo["sha256"], tensor_parallel=tp, expert_parallel=ep, stacks=stacks))
     arm = dict(checkpoint=str(model), kind="teacher") if stage == "stage4" else dict(checkpoint=str(model),
         placement=dict(layout="uniform"), assignment=absolute_pin(tmp_path, "assignment", {"q": fmt}))
     config = dict(master_port=31337, env={"NCCL_IB_DISABLE": "1"}) if rank else {}
@@ -1548,13 +1579,49 @@ def test_ep_launch_uses_flux_order_and_per_host_records(tmp_path, campaign_check
     (argv, env), = launched
     assert record.is_dir() and env["PACT_CONTAINER_RECORD_DIR"] == str(record)
     launch = json.loads(argv[4])
-    assert launch["distributed"] == dict(ep_size=2, nodes=2, hosts=hosts, master_addr=hosts[0], master_port=29500,
+    assert launch["distributed"] == dict(ep_size=ep, nodes=2, hosts=hosts, master_addr=hosts[0], master_port=29500,
                                          rank=rank, world_size=2, local_rank=0) | config
     row, = json.loads((tmp_path / "ok/jobs/jobs.json").read_bytes())
-    assert row["hosts"] == 2 and row["tensor_parallel"] == 1 and row["expert_parallel"] == 2
+    assert (row["hosts"], row["tensor_parallel"], row["expert_parallel"]) == (2, tp, ep)
     monkeypatch.setenv("FLUX_TASK_RANK", str(1-rank))
     with pytest.raises(ValueError, match="Flux serving allocation"):
         controller._measure(None, stage, spec, tmp_path / "wrong")
+    assert len(launched) == 1
+
+
+@pytest.mark.parametrize("ep,degree", [(1, 1), (2, 0), (2, 3), (3, 2), (0, 2), (True, 2), (1, 2.0)])
+def test_distributed_recipe_requires_whole_expert_groups(ep, degree):
+    from prismaquant.pact_campaign_jobs import distributed_options
+    with pytest.raises(ValueError, match="distributed"):
+        distributed_options({}, ep, degree=degree)
+
+
+def test_streamed_teacher_uses_one_private_job_in_a_tp2_campaign(tmp_path, campaign_checkout, monkeypatch):
+    """One CPU, 8 MiB. Check the request and job without starting the container."""
+    from prismaquant import pact_campaign_reconcile as controller
+
+    model = tmp_path / "model"
+    absolute_pin(model, "config.json", {})
+    topo = absolute_pin(tmp_path, "topo", dict(blocks=[]))
+    plan = dict(model=str(model), topology_sha256=topo["sha256"], tensor_parallel=2, stacks={},
+                shared_files={}, architectures=[QWEN4_ARCH])
+    parents = dict(plan=dict(plan_inputs=absolute_pin(tmp_path, "plan", plan), topology=topo))
+    options = dict(image=QWEN4_IMAGE, arms=dict(gold=dict(kind="teacher", checkpoint=str(model))),
+                   measurement=dict(teacher_reference_mode="streamed_native"))
+    docs = dict(draw={}, plan=plan, selection=dict(stage4=options), execution=dict(distributed=dict(master_port=31337)))
+    request = controller._prepare(docs, "stage4[gold]", parents)
+    assert "distributed" not in request
+    launched = []
+    monkeypatch.setattr(controller, "subprocess", SimpleNamespace(run=lambda argv, check: launched.append(json.loads(argv[4]))))
+    monkeypatch.setenv("FLUX_JOB_NNODES", "1")
+    controller._measure(None, "stage4", request, tmp_path / "ok")
+    row, = json.loads((tmp_path / "ok/jobs/jobs.json").read_bytes())
+    assert (row["hosts"], row["tensor_parallel"]) == (1, 1) and "distributed" not in launched[0]
+    with pytest.raises(ValueError, match="distributed launch"):
+        controller._measure(None, "stage4", dict(request, distributed={}), tmp_path / "bad")
+    monkeypatch.setenv("FLUX_JOB_NNODES", "2")
+    with pytest.raises(ValueError, match="multi-device plan"):
+        controller._measure(None, "stage4", request, tmp_path / "bad")
     assert len(launched) == 1
 
 
