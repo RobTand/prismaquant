@@ -89,8 +89,19 @@ def checkpoint_entries(root):
 
 
 def read_checkpoint_sums(src):
+    try:
+        fd = os.open(src, OPEN_FLAGS)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError(f"invalid SHA256SUMS at {src}")
+            with os.fdopen(fd, encoding="utf-8", closefd=False) as stream:
+                lines = stream.read().splitlines()
+        finally:
+            os.close(fd)
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ValueError(f"invalid SHA256SUMS at {src}") from exc
     entries = {}
-    for line in src.read_text().splitlines():
+    for line in lines:
         if line.strip():
             digest, sep, name = line.partition("  ")
             if not sep or not is_sha256hex(digest.lower()) or not name or name in entries:
