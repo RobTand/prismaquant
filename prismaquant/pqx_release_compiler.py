@@ -19,6 +19,7 @@ from .pqx_spec import (ALIGN_4K, ALIGN_128, CODEBOOK, EXTENDED_FORMAT, MAX_SAFET
                        MUL1_MULTIPLIER, SIDECAR_CONFIG_NAMES, SIDECAR_NAME_BY_COMPRESSION,
                        TORCH_TO_WIRE_DTYPE, compact_leaf_storage, compress_pqx_sidecar, is_ring_sidecar,
                        owning_leaf, require_sidecar_compression, unit_allows_half_bits, validate_trellis_leaf_name)
+from .safetensors_header import read_descriptor_header
 
 SIDECAR, INDEX, SUMS = "ngram_embedding.safetensors", "model.safetensors.index.json", "SHA256SUMS"
 _RING = re.compile(r"(.+)\.shard_(\d+)\.trellis")
