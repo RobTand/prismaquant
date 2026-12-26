@@ -136,7 +136,7 @@ class GpuAdmission:
         age = check.integer(execution.get("gate_max_age_s", 60), where="gate_max_age_s", minimum=1)
         return cls(*paths, age, frozenset((*sparks, *hosts, *_SPARKS)))
 
-    def verify(self, hosts, exclusive, clock):
+    def verify(self, hosts, exclusive, clock, fleet_sparks=()):
         """Read both live files for each GPU submission. A timestamp can lead this clock by one second."""
         try:
             line = read_document(self.io_gate, 4096)[0].decode()
@@ -154,7 +154,7 @@ class GpuAdmission:
                           "ADMISSION.io_gate must be fresh and GO")
             rows = check.mapping(doc.get("per_spark"), where="ADMISSION.per_spark")
             for host in hosts:
-                if host not in self.sparks and host not in rows:
+                if host not in self.sparks and host not in fleet_sparks and host not in rows:
                     continue
                 row = check.mapping(rows.get(host), where=f"ADMISSION.per_spark.{host}")
                 external = row.get("external_gpu_count")
@@ -327,7 +327,7 @@ class FluxBackend:
             placement = settings["resources"].placement
             targets = placement[5:].split(",") if placement.startswith("host:") else placement_hosts_for(req, self._capacities)
             try:
-                self.admission.verify(targets, req.exclusive, self.clock)
+                self.admission.verify(targets, req.exclusive, self.clock, _pool_hosts(self._capacities, "gb10"))
             except ValueError:
                 if lease:
                     self._release_drains(self._owned_entries(key))

@@ -1714,7 +1714,7 @@ def _family(spec, until):
     until = until or targets[-1]
     require(until in targets, f"{until} is not a target of {schema}")
     raw, docs = (pqx_dsv41_dag.recipe if dsv41 else _recipe)(spec, until)
-    return raw, docs, partial(_graph, dsv41=dsv41), until, targets
+    return raw, docs, partial(_graph, dsv41=True) if dsv41 else _graph, until, targets
 
 
 def run_campaign(spec, out, *, until=None, dry_run=False, backend=None, ledger=LEDGER, records=RECORDS):
@@ -1732,6 +1732,9 @@ def run_campaign(spec, out, *, until=None, dry_run=False, backend=None, ledger=L
     admission = docs["gpu_admission"] if "gpu_admission" in docs else dag_flux_backend.GpuAdmission.from_execution(profile, spec.parent)
     if admission and not dry_run:
         require(isinstance(backend, dag_flux_backend.FluxBackend), "GPU preflight requires the Flux backend")
+        if not native:
+            from copy import copy
+            backend = copy(backend)  # An injected backend can serve another recipe later.
         backend.admission = admission
     capacities = getattr(backend, "host_capacity", dict)() or None
     limits = _limits(profile, capacities is not None)

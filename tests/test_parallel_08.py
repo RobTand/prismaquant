@@ -1773,9 +1773,9 @@ def test_an_appended_host_keeps_attempts_and_a_replaced_document_refuses_them(tm
         pio.host_fleet(tmp_path, [second, first])
 
 
-def test_recipes_share_one_ledger_and_one_lease_pool(native, tmp_path, monkeypatch):
-    """Neon P0-2 and Astra P2: a recipe without the added host counts its jobs and leases, and never schedules on it."""
-    drains, usage = {}, lambda _: DiskUsage(device_id="fs", total_bytes=1000, used_bytes=0)
+@pytest.fixture
+def drains(monkeypatch):
+    drains = {}
 
     def fxe(host, *args):
         if args[:2] == ("resource", "undrain"):
@@ -1785,6 +1785,12 @@ def test_recipes_share_one_ledger_and_one_lease_pool(native, tmp_path, monkeypat
         return drains.get(host, "") if args[0] == "resource" else ""
 
     monkeypatch.setattr(adapter, "_fv1e", fxe)
+    return drains
+
+
+def test_recipes_share_one_ledger_and_one_lease_pool(native, tmp_path, monkeypatch, drains):
+    """A recipe without the added host counts its jobs and leases, and never schedules on it."""
+    usage = lambda _: DiskUsage(device_id="fs", total_bytes=1000, used_bytes=0)
     ref = eligibility(tmp_path, trixie(tmp_path), spark3(tmp_path, serving=held(tmp_path, numeric_class="sm_121")))
     records = tmp_path / "records"
     extended = adapter.FluxBackend(tmp_path / "source", records, fleet=pio.host_fleet(tmp_path, ref))
@@ -2262,7 +2268,7 @@ def test_bad_gate_never_submits_a_gpu_job(gpu_gate, file, raw):
 ])
 def test_unadmitted_spark_never_reaches_the_broker(gpu_gate, field, value):
     g = gpu_gate
-    entry, *keys = g.doc, *field.split(".")
+    entry, keys = g.doc, field.split(".")
     for k in keys[:-1]:
         entry = entry[k]
     entry[keys[-1]] = value
@@ -2293,6 +2299,20 @@ def test_gate_checks_every_target_and_only_the_requested_access(gpu_gate, tmp_pa
     with pytest.raises(ValueError, match="spark3"):
         strict.verify(["spark3"], True, lambda: 1000)
     strict.verify(["sparklina"], True, lambda: 1000)
+
+
+def test_refused_exclusive_gate_releases_both_spark_leases(gpu_gate, drains):
+    g = gpu_gate
+    g.row["admit_exclusive"] = False
+    g.gate.admission.write_text(json.dumps(g.doc))
+    req = ResourceReq(gpus=1, nodes=2, placement="aarch64", exclusive="gb10")
+    with pytest.raises(ValueError, match="refused on sparky"):
+        g.backend.submit(replace(g.task, resource_req=req), after=())
+    assert not g.calls and not drains and not g.backend.lease_owners()
+    g.row["admit_exclusive"] = True
+    g.gate.admission.write_text(json.dumps(g.doc))
+    record = g.backend.submit(replace(g.task, resource_req=req), after=())
+    assert set(record.lease.leased_hosts) == set(drains) == {"sparky", "sparklina"}
 
 
 def test_gate_is_read_again_only_for_new_submissions(gpu_gate):

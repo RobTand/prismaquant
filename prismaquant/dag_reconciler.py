@@ -16,7 +16,7 @@ from .dag_protocol import (
     HOST_YIELD_PAUSE_S, RETRYABLE, DiskUsage, ExclusiveLease, FailureClass, JobBackend, JobSpec, JobState, JobStatus, LeasePool,
     ResourceReq, SubmissionRecord, check, eligible_hosts_for, host_cohorts, placement_limits,
 )
-from .dag_telemetry import DagTelemetryCollector
+from .dag_telemetry import HOST_YIELD_THRESHOLD, DagTelemetryCollector
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
 from .mount_facts import descriptor_mount_id, find_mount
 from .staged_manifest import decode_document, publish_staged_json, read_document, unlink_owned
@@ -300,7 +300,7 @@ class _Fleet:
 
 class Reconciler:
     def __init__(self, graph: CampaignGraph, backend: JobBackend, ledger: ControllerLedger, pins: Path, *,
-                 max_concurrent=None, max_concurrent_per_placement=None, max_retries=2, ceiling=0.88, usage=filesystem_usage, gate=None, out=None, host_yield_threshold=3):
+                 max_concurrent=None, max_concurrent_per_placement=None, max_retries=2, ceiling=0.88, usage=filesystem_usage, gate=None, out=None, host_yield_threshold=HOST_YIELD_THRESHOLD):
         """``out`` is the campaign directory, which gets the efficiency telemetry of every run. A graph with a root knows it."""
         self.gate = gate
         root = getattr(graph, "root", None)

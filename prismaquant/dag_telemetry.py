@@ -40,6 +40,7 @@ WORKER_EVENTS = {"container_ready", "hardware", *(f"{p}_{edge}" for p in PHASES 
 CONTROLLER_EVENTS = {"node_ready", "dispatched", "flux_queued", "worker_started", "verify_start", "verify_end", "completed",
                      "failed", "host_lab_yield", "reconcile", "telemetry_invalid"}
 #: An alert fires above the limit, except for the power fraction, which fires below it.
+HOST_YIELD_THRESHOLD = 3
 THRESHOLDS = dict(gpu_idle_gap_pct=5.0, io_wait_pct=15.0, power_envelope_fraction=0.60, straggler_imbalance_ratio=1.15,
                   reconcile_lock_wait_s=5.0)
 CAUSES = ("queue_wait", "dispatch_lock_wait", "dependency_barrier_wait", "host_lab_yield")
@@ -204,7 +205,7 @@ class DagTelemetryCollector:
     controller reads the file and repeats no event of an attempt, except the verification that it does again.
     """
 
-    def __init__(self, directory, *, graph=None, log=None, clock=time.time, mono=time.monotonic, host_yield_threshold=3):
+    def __init__(self, directory, *, graph=None, log=None, clock=time.time, mono=time.monotonic, host_yield_threshold=HOST_YIELD_THRESHOLD):
         self.directory = Path(directory)
         self.clock, self.mono = clock, mono
         self.log = log or (lambda line: print(line, file=sys.stderr, flush=True))
@@ -616,7 +617,7 @@ def _alerts(hosts, stages, energy, attempts, ticks, thresholds):
     return [dict(a, rank=i) for i, a in enumerate(found, 1)]
 
 
-def efficiency(events, parents=None, *, host_yield_threshold=3):
+def efficiency(events, parents=None, *, host_yield_threshold=HOST_YIELD_THRESHOLD):
     """The efficiency summary of a list of events. It reads nothing else, so an old event file gives the same answer again."""
     if type(host_yield_threshold) is not int or host_yield_threshold < 1:
         raise ValueError("host_yield_threshold must be a positive integer")
