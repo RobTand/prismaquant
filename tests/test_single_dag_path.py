@@ -6,12 +6,12 @@ from contextlib import closing
 import inspect
 import json
 from pathlib import Path
-from types import SimpleNamespace
+from itertools import combinations
 
 import pytest
 
 from prismaquant import dag_flux_backend, dag_reconciler as dag, dag_telemetry as tel, pact_campaign_io as pio
-from prismaquant import pact_campaign_reconcile as controller, pqx_dsv41_dag
+from prismaquant import pact_campaign_reconcile as controller, g3_dag, pqx_dsv41_dag
 from prismaquant.dag_graph import CampaignGraph, Node
 from prismaquant.dag_protocol import ResourceReq
 from tests.dag_fixtures.dag_reconciler import DONE, FakeJobBackend
@@ -26,7 +26,6 @@ LAUNCHERS = {
     # Finite jobs from before the DAG. Each one submits rows of one tool and waits for them. None schedules a campaign.
     "prismaquant/quality_prefill_flux.py": "prefill documents of one quality receipt",
     "prismaquant/tessera_campaign_rows.py": "the rows of the GLM Stage A and Stage B tools",
-    "tools/g3job/g3_submit.py": "one G3 harness job",
     "tools/prepare_stageb_after_capture.py": "one metadata job",
 }
 #: The parts of a scheduler. Only the one controller may put them together.
@@ -66,7 +65,7 @@ def test_the_replaced_controllers_have_no_copy_here():
     """The scheduler of ``ws-c-multi-gpu``: its fan-out, claims, runners and launch scripts."""
     names = {p.name for root in ("prismaquant", "tools") for p in (ROOT / root).rglob("*") if p.is_file()}
     assert not names & {"dsv41_fanout.py", "dsv41_gate.py", "dsv41_dag.py", "dsv41_b2_runner.py", "dsv41_parity_runner.py", "gpu_job.sh", "submit.sh"}
-    for module in ("pqx_dsv41_dag", "pqx_dsv41_workers"):
+    for module in ("pqx_dsv41_dag", "pqx_dsv41_workers", "g3_dag"):
         text = (ROOT / f"prismaquant/{module}.py").read_text()
         assert not any(word in text for word in ("fcntl", "submit_job", "while True", "SIGNOFF"))
 
@@ -146,13 +145,15 @@ def test_the_one_scheduler_fills_each_admitted_host(tmp_path, ledger):
     assert len(run.reconcile().records) == 6
 
 
-def test_both_recipe_families_use_the_one_controller(tmp_path):
-    choices = SimpleNamespace(pact=controller.TARGETS, dsv41=pqx_dsv41_dag.TARGETS)
-    assert not set(choices.pact) & set(choices.dsv41)
+def test_all_recipe_families_use_the_one_controller(tmp_path):
+    families = (controller, pqx_dsv41_dag, g3_dag)
     recipe = tmp_path / "r.json"
-    recipe.write_text(json.dumps(dict(schema=pqx_dsv41_dag.SCHEMA)))
-    with pytest.raises(ValueError, match="price is not a target"):
-        controller._family(recipe, "price")
+    for a, b in combinations(families, 2):
+        assert set(a.TARGETS).isdisjoint(b.TARGETS)
+        for source, other in ((a, b), (b, a)):
+            recipe.write_text(json.dumps(dict(schema=source.SCHEMA)))
+            with pytest.raises(ValueError, match="is not a target"):
+                controller._family(recipe, other.TARGETS[0])
 
 
 def test_the_rule_is_written_where_agents_read_it():

@@ -391,7 +391,7 @@ keep failing closed; their disposition belongs to the PB-zero gate. No numerical
 production qualification follows; proofs are in the migration evidence.
 
 As of: 2026-11-09, G3 and staged-reader callers on the native staged manifest, slice4d.
-Source: `tools/g3job/{g3_residency,g3_launch,g3_progress_launch,g3_submit}.py`,
+Source: `tools/g3job/{g3_residency,g3_launch,g3_progress_launch}.py`,
 `tools/tessera_campaign_container.py`, `prismaquant/campaign_container_spec.py`, based on
 `4033a2246`. The PB residency map, reader helper/queue/lease client and mover protocol are
 gone from the shipped readers. The container adapter forwards the five native staged names
@@ -403,9 +403,7 @@ an implicit fallback. G3's `StagedReader` reads through the existing resolver an
 `LeaseWindow`: an undeclared range reads its declared origin, a declared range that fails an
 integrity check raises and never reads another copy, and a phase's descriptors are held until it
 finishes. `g3_launch` takes an explicit digest-checked read plan equal to the bound manifest's
-extents. `g3_submit` submits through `flux_jobs.submit_job` with a staged-launch binding and
-resumes from the saved ID; a GPU or over-16 GiB request fails closed in the native profile's own
-limits, so the GPU/GLM G3 run remains held for unit 4E and is not claimed. Progress is the 4b
+extents. The G3 harness now runs in a fleet DAG worker. Progress goes to the
 local log. `tools/stage_fed_demonstration.py` is deleted. No numerical, GPU, serving or
 production qualification follows; proofs are in the migration evidence.
 
@@ -3193,7 +3191,7 @@ Used source and rendered candidate bytes retain their digest checks before a for
 The harness reuses the existing G3 arithmetic and EXL3 decoder without changes to those owners.
 Its hash, wire, teacher, and decode tasks use the shared IO engine.
 
-Run `tools/g3job/g3_readset.py` through PB with `--tag x86` to construct the data manifest.
+Use `tools/g3job/g3_readset.py` to construct the data manifest.
 Set `G3_PQ_ROOT` to the pinned host package for this metadata step.
 Supply the source model, requested arms, wire roots, both teachers, and the panel.
 Supply the reference binding and source execution JSON through `--setup-file`.
@@ -3202,16 +3200,8 @@ This step reads headers and metadata, not omitted BF16 tensor bodies.
 The manifest orders setup, `layer-00` through `layer-44`, and teachers.
 The profile owns each layer prefix, including the GLM language-model wrapper.
 
-Use `tools/g3job/g3_submit.py` with explicit CPU, host memory, and GPU memory demands.
-Pass the launch arguments after `--`.
-The submitter uses PB stage residency, share auto, RAM auto, and priority zero.
-PB admission and its published RAM policy remain the qualification authority.
-The container retains the admitted helper, environment, writable queue, and read-only input mounts.
-Each phase holds batched leases for its published ranges, grouped by tier and RAM epoch.
-The reader caches the map by atomic file identity, including same-generation RAM updates.
-Newly published ranges use another batch; tensor reads do not repeat cover lookups or pin cycles.
-The source, wire, and teacher readers close their descriptors before phase leases release.
-Its RAM epoch and own digest must agree before the reader returns bytes.
+Use the staged harness recipe below. Flux admits the resources of each job.
+The container mounts the shared phase read-only. The reader holds the descriptors for each phase.
 Completed layer and window events advance matching progress phases.
 The phased launcher refuses `--pilot` because that mode has no arm completion plan.
 
@@ -3245,7 +3235,7 @@ PB `37f2a621460a` passes all 94 selected harness and source-contract cases, with
 PB `9db4949220b2` compiles the harness.
 
 PB `7e53e8a836b9` compares one original TR3 window through four real GLM layers on Sparky.
-PB `9466fc282260` repeats the comparison through `g3_submit` and the producer container on Sparklina.
+PB `9466fc282260` repeats the comparison through the former launcher and the producer container on Sparklina.
 Both actions use priority zero, the pinned source loader, `SourceReads.install`, expert packing, and `unit_view`.
 The comparison retains the original 2,048 tokens, candidate artifacts, teachers, head, and FP64 KL arithmetic.
 It reads all source tensors in one pass and omits complete replacements in the other.
@@ -26601,6 +26591,44 @@ dispatch through the end of the pause count once toward lost time. The threshold
 
 Power comes from `nvidia-smi` or the amdgpu sensor on the host, never from `gpu_utilization` (`AGENTS.md` principle 13).
 A container of a PACT stage reports one compute phase, because its worker does not report smaller phases yet.
+
+**Offline G3 validation.** Use `python -m prismaquant.pact_campaign run SPEC OUT` with
+`prismaquant.g3_campaign.v1`. The same controller owns placement, recovery, and telemetry.
+Use `--until g3_preflight` to check inputs. The default target is `g3_measure`, or `g3_compare`
+when the recipe specifies comparisons.
+
+```text
+g3_preflight[arm] --> g3_preflight ---------------------------+
+        |                                                     |
+        +--> (optional parallel g3_shard[arm.i]) --> g3_measure[arm] --> g3_measure
+        |                                                               |
+        +--> g3_harness[job] (staged mode) -----------------------------+
+                                                                        |
+                                                g3_compare <-- g3_compare[label]
+```
+
+- The default mode is `g3_v2`. Each entry in `arms` names a configuration by `path` and
+  `sha256`. Optional `shards` defaults to one. A larger value requires the Pkg 11
+  `measure_g3(shard=(index, count))` and `join_g3` interfaces. The join uses the same
+  device type as the shards. The worker verifies the quality receipt and both position
+  arrays. Each join writes `G3_MANIFEST.json` with the accepted file pins. Each entry
+  in `comparisons` names a `pick` and a `baseline` on the same 25 teacher windows.
+- The ship gate maps `offline.g3` to `prismaquant.g3_v2`. This is the offline screen
+  for PACT, URTQ1 and PQX candidates with a supported G3 input binding. The DeepSeek
+  graph ends at B2. It does not start G3 or establish a binding to exported PQX bytes.
+  Offline measurements do not qualify served KL or bypass the aggregate artifact gate.
+- Mode `staged_harness` uses `harness` in place of `arms`. Each named job supplies a
+  `staged_launch` file pin, `read_plan`, `read_plan_sha256`, `launch_args` and
+  `resources`. The worker owns `--output-root` and the read plan arguments. It validates
+  the shared phase and runs `g3_progress_launch.py` through `prismaquant.staged_launch`.
+  The progress driver calls `g3_launch.py`. That driver runs the original
+  `g3_offline_decoded_kl.py` in the pinned GLM-5.3-Flash container or runs a smoke check.
+  It has its own fixed panel and teachers. It produces no G3 v2 receipt.
+- `execution` can be an object or a file pin. Use `cpu_resources` for the CPU checks and
+  manifest joins. Use `resources` for measurements, including `cores`, `memory_gib`,
+  `walltime_s`, `placement` and `eligible_hosts`. GPU jobs require probe admission.
+  An added host needs pinned `host_eligibility` and the matching `image` and `kernel`.
+  G3 workers hash the full output tree before they publish completion.
 
 **DeepSeek-V4.1.** A recipe with the schema `prismaquant.dsv41_campaign.v1` builds the graph of
 `prismaquant/pqx_dsv41_dag.py` on the same controller. Its targets are `dsv41_capture`, `dsv41_depth_gate`,
