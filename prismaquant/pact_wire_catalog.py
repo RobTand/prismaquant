@@ -1,4 +1,5 @@
 """Physical Tessera role records shared by campaign I/O and continuous pricing."""
+from copy import deepcopy
 from functools import lru_cache
 
 from .activation_operators import weight_format
@@ -30,15 +31,23 @@ def physical_identity(identity):
     return identity
 
 
-def join_wire_catalogs(parts):
-    """Join module catalogs in their given order. A unit that two parts encode in one format is refused."""
+def join_wire_catalogs(parts, *, roster=None, verify=None):
+    """Join module catalogs in their given order. A unit that two parts encode in one format is refused.
+
+    The activation aliases of one weight format must bind one physical wire. ``roster`` gives the exact planned units
+    of each format. The joined records own their storage. ``verify`` reads the committed bytes."""
     catalog = {}
     for part in parts:
         for fmt, units in part.items():
             held = catalog.setdefault(fmt, {})
             if repeated := held.keys() & units.keys():
                 raise ValueError(f"{fmt}: repeated wire units {sorted(repeated)[:3]}")
-            held.update(units)
+            held.update(deepcopy(units))
+    if roster is not None and {fmt: units.keys() for fmt, units in catalog.items()} != roster:
+        raise ValueError("joined wire catalogs differ from the planned format and unit roster")
+    for fmt, units in catalog.items():
+        for unit in units:
+            physical_wire_copies(catalog, fmt, unit, verify=verify)
     return catalog
 
 

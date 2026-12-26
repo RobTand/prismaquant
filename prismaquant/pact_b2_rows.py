@@ -62,10 +62,17 @@ class B2Rows:
             self._v.setdefault(key, {})[sequence] = v
 
     def merge(self, shards):
-        """Take the rows of shards in global order. A sequence that two shards hold is refused."""
+        """Take the rows of shards in global order. A sequence that two shards hold is refused.
+
+        A key that a shard marked zero stays marked only while no shard visits it."""
+        shards = tuple(shards)  # The rows and the gradient each read every shard.
         for shard in shards:
             require(shard.shard and (shard.sequences, shard.probes, shard.folds.keys(), shard.keep_v)
                     == (self.sequences, self.probes, self.folds.keys(), self.keep_v), "B2 row shards differ in their draw")
+            require(all(_same_vector(fold, self.folds[key]) for key, fold in shard.folds.items()),
+                    "B2 row shards differ in their fold vectors")
+            require(shard.zero_keys.isdisjoint(shard._z), "a B2 row shard marks a visited key as zero")
+            require(shard._grad.keys() <= shard._z.keys(), "a B2 row shard has a scale gradient without its rows")
             for mine, theirs in ((self._z, shard._z), (self._fold, shard._fold), (self._v, shard._v)):
                 for key, rows in theirs.items():
                     held = mine.setdefault(key, {})
@@ -77,6 +84,7 @@ class B2Rows:
             for _, grad in terms:
                 grad = grad.to(self.device)
                 self._grad[key] = self._grad[key] + grad if key in self._grad else grad
+        self.zero_keys = (self.zero_keys | {key for shard in shards for key in shard.zero_keys}) - self._z.keys()
 
     def mark_zero(self, key):
         """A verified absence: every window of ``key`` received an exact zero cotangent."""
@@ -115,6 +123,15 @@ class B2Rows:
         """Device bytes the rows of one key hold: z, the sequence vector, the gradient, and V when kept."""
         return 8 * (self.sequences * self.probes + self.sequences + outputs * (self.sequences if self.shard else 1)
                     + (self.sequences * self.probes * outputs if self.keep_v else 0))
+
+    def transfer_bytes(self, outputs):
+        """Device bytes of one key while ``host_rows`` reads ``result``: the stacked z and sums, and the flat copy."""
+        return 8 * (2 * (self.sequences * self.probes + self.sequences) + outputs)
+
+
+def _same_vector(a, b):
+    import torch
+    return a.dtype == b.dtype and a.shape == b.shape and torch.equal(a.cpu(), b.cpu())
 
 
 def host_rows(rows, fields):

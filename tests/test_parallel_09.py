@@ -2,7 +2,7 @@
 
 The oracle is the one-replica path. The draws are random FP32, so a different addition order changes the bits: each
 parity test has a control that shows it."""
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from copy import deepcopy
 from functools import partial
@@ -12,19 +12,20 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from prismaquant import memory_management, pact_campaign_fisher as fisher_stage, pact_campaign_hessian as stage
+from prismaquant import grouped_experts, io_engine, memory_management, pact_campaign_fisher as fisher_stage, pact_campaign_hessian as stage
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
 from prismaquant.pact_campaign_fisher import FisherFold, FisherShard, OutputFisher, draw_sizes
 from prismaquant.pact_campaign_probe import capture_routes
 from prismaquant.tessera_calibration_forward import (
-    capture_activation_statistics, capture_replicated_statistics, replica_devices, replica_windows,
+    ReplicaStop, ReplicaStopped, capture_activation_statistics, capture_replicated_statistics, replica_devices, replica_windows,
+    scratch_shares,
 )
 from tests.test_pact_campaign_hessian import clone_files  # noqa: F401  (the MTP fixture's clone double)
 
 WAIT = 60  # A failure bound for a worker that never signals. No assertion reads a clock.
 
 
-def reversed_windows(run, items, replicas, devices=None):
+def reversed_windows(run, items, replicas, devices=None, **options):
     """The real pool, but each item of a window can only end after the item behind it."""
     items = list(items)
     done, count = [Event() for _ in items], len(replicas)
@@ -38,7 +39,7 @@ def reversed_windows(run, items, replicas, devices=None):
             return value
         finally:
             done[j].set()
-    return replica_windows(last_first, enumerate(items), replicas, devices or ["cpu"] * count)
+    return replica_windows(last_first, enumerate(items), replicas, devices or ["cpu"] * count, **options)
 
 
 @pytest.fixture(params=["native", "reversed"])
@@ -84,19 +85,57 @@ def test_each_replica_runs_on_its_own_current_device(monkeypatch):
         (0, 0, True), (1, 1, True), (0, 2, True), (1, 3, True)]
 
 
-def test_a_dead_replica_raises_after_its_peers_end():
-    ended = []
+def test_a_dead_replica_raises_after_its_started_peers_end():
+    """Item 2 starts, then item 1 fails, and only that failure lets item 2 end. So the join is observable."""
+    started, stop, ended = Event(), ReplicaStop(), []
 
     def run(r, item):
         if item == 1:
+            assert started.wait(WAIT)
             raise RuntimeError("replica died")
+        if item == 2:
+            started.set()
+            with stop.changed:
+                assert stop.changed.wait_for(lambda: stop.error, WAIT)
         ended.append(item)
         return item
-    walk = replica_windows(run, range(9), range(3), ["cpu"] * 3)
+    walk = replica_windows(run, range(9), range(3), ["cpu"] * 3, stop=stop)
     assert next(walk) == 0
     with pytest.raises(RuntimeError, match="replica died"):
         next(walk)
     assert sorted(ended) == [0, 2]  # The window is joined, and no later window starts.
+
+
+class QueuedPool(ThreadPoolExecutor):
+    """The real pool, but it never starts the items that ``held`` names. They stay queued."""
+    held = ()
+
+    def submit(self, fn, *args):
+        if args[-1] in self.held:
+            future = Future()
+            self.queued = [*getattr(self, "queued", ()), future]
+            return future
+        return super().submit(fn, *args)
+
+
+def test_a_dead_replica_cancels_the_item_that_did_not_start(monkeypatch):
+    pools = []
+
+    class Pool(QueuedPool):
+        held = (2,)
+
+        def __init__(self, **options):
+            super().__init__(**options)
+            pools.append(self)
+    monkeypatch.setattr(io_engine, "ThreadPoolExecutor", Pool)
+
+    def run(r, item):
+        if item == 1:
+            raise RuntimeError("replica died")
+        return item
+    with pytest.raises(RuntimeError, match="replica died"):
+        list(replica_windows(run, range(3), range(3), ["cpu"] * 3))
+    assert [f.cancelled() for pool in pools for f in pool.queued] == [True]
 
 
 # --- the output Fisher draw and fold
@@ -619,13 +658,14 @@ def test_capture_mtp_hessians_with_peers_writes_the_same_artifact(tmp_path, monk
 
 def test_replica_devices_and_load_contracts():
     assert replica_devices(["cuda"]) == ["cuda"]  # One device keeps its name.
-    assert replica_devices(["cpu", "cpu"]) == [torch.device("cpu", 0)] * 2
+    assert replica_devices(["cpu", "cpu"]) == [torch.empty(1).device] * 2  # A tensor's device has no CPU index.
     with pytest.raises(ValueError, match="distinct devices of one class"):
         replica_devices(["cpu", "mps"])
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(torch.cuda, "get_device_name", lambda d: "A" if d.index < 2 else "B")
-        assert len(replica_devices(["cuda", "cuda:1"])) == 2
-        for devices in (["cuda", "cuda:0"], ["cuda:0", "cuda:2"]):  # The same device twice, and two device classes.
+        patch.setattr(torch.cuda, "current_device", lambda: 1)
+        assert replica_devices(["cuda", "cuda:0"]) == [torch.device("cuda", 1), torch.device("cuda", 0)]
+        for devices in (["cuda", "cuda:1"], ["cuda:0", "cuda:2"]):  # The same device twice, and two device classes.
             with pytest.raises(ValueError, match="distinct devices of one class"):
                 replica_devices(devices)
     model, other = (SimpleNamespace(_prismaquant_resident_source_initialization=dict(status=s)) for s in ("a", "b"))
@@ -715,3 +755,499 @@ def test_replicated_calibration_refusals():
     twice.forward = partial(lambda proj, x: proj(proj(x)), twice.proj)
     with pytest.raises(RuntimeError, match="one visit per forward"):
         capture_replicated_statistics([(twice, "cpu")], ["proj"], [torch.ones(1, 2, 4)], 1)
+
+
+# --- R2: the lifetime, the modes and the admission of replicated work
+
+class JoinedPool(ThreadPoolExecutor):
+    """The real pool. ``joining`` is set only when the walk joins it, so a test can hold a worker until the join."""
+    joining = None
+
+    def shutdown(self, *args, **options):
+        self.joining.set()
+        super().shutdown(*args, **options)
+
+
+def linear_replica(run, fit, guard=None, **modules):
+    """A replica whose forward is ``run(model, input_ids)`` over plain linear projections."""
+    model = torch.nn.Module()
+    for name, module in modules.items():
+        setattr(model, name, module)
+    model.forward = lambda input_ids, use_cache: run(model, input_ids)
+    return stage.Replica(model, fit, {0: [(dict(modules), None)]}, {}, guard or open_guard())
+
+
+def test_a_fold_error_joins_the_running_peer_and_removes_its_hooks(monkeypatch):
+    joining, peer_runs, ended = Event(), Event(), []
+    monkeypatch.setattr(io_engine, "ThreadPoolExecutor", type("Pool", (JoinedPool,), dict(joining=joining)))
+
+    def run(index, model, ids):
+        x = ids.float()
+        if index:
+            peer_runs.set()
+            assert joining.wait(WAIT)  # Only the join of a closed walk lets this forward end.
+        else:
+            assert peer_runs.wait(WAIT)
+            model.proj(x)  # The second visit is the fold's refusal, on the caller's thread.
+        model.proj(x)
+        ended.append(index)
+    fit = torch.ones(2, 2, dtype=torch.long)
+    home, peer = (linear_replica(partial(run, i), fit, proj=torch.nn.Linear(2, 2)) for i in range(2))
+    with pytest.raises(ValueError, match="one visit per forward"):
+        list(stage._fit_layers(home.model, None, fit, home.roster, {}, 1, home.guard, 1, peers=[peer]))
+    assert ended == [0, 1] and not any(r.model.proj._forward_hooks for r in (home, peer))
+
+
+def test_a_failed_replica_stops_a_peer_at_its_next_batch():
+    """The peer waits for a batch that the failed replica never gives. Its error, not the stop, reaches the caller."""
+    stop, waiting = ReplicaStop(), Event()
+    fold, ended = FisherFold(OutputFisher(), 4, window=1, stop=stop), []
+
+    def run(r, item):
+        if item == 1:
+            assert waiting.wait(WAIT)
+            raise OSError("replica lost")
+        waiting.set()
+        try:
+            fold.admit("layer", 3)
+        except ReplicaStopped as error:
+            ended.append(error.__cause__)
+            raise
+    with pytest.raises(OSError, match="replica lost") as lost:
+        list(replica_windows(run, range(2), range(2), ["cpu"] * 2, stop=stop))
+    assert ended == [lost.value]
+    with pytest.raises(ReplicaStopped):
+        fold.put("layer", 0, [])
+
+
+def test_a_closed_walk_joins_its_window():
+    begun, stop, ended = Event(), ReplicaStop(), []
+
+    def run(r, item):
+        if item == 1:
+            begun.set()
+            with stop.changed:
+                assert stop.changed.wait_for(lambda: stop.error, WAIT)
+            ended.append(item)
+        else:
+            assert begun.wait(WAIT)
+        return item
+    walk = replica_windows(run, range(4), range(2), ["cpu"] * 2, stop=stop)
+    assert next(walk) == 0
+    walk.close()
+    assert ended == [1]
+
+
+def test_no_result_of_a_window_lives_beside_the_next_window():
+    from weakref import ref
+
+    alive, beside, both = {}, {}, [Event(), Event()]
+
+    def run(r, item):
+        if item > 1:
+            both[r].set()
+            assert both[1 - r].wait(WAIT)
+            beside[item] = [j for j in (0, 1) if alive[j]() is not None]
+        value = torch.zeros(2)
+        alive[item] = ref(value)
+        return value
+    for value in replica_windows(run, range(4), range(2), ["cpu"] * 2):
+        del value
+    assert beside == {2: [], 3: []}
+
+
+@pytest.mark.parametrize("count", [1, 2, 3])
+def test_autocast_and_gradient_modes_do_not_depend_on_the_replica_count(count):
+    gen = torch.Generator().manual_seed(31)
+    data = [torch.randn(1, 5, 3, generator=gen) for _ in range(5)]
+    weight = torch.randn(2, 3, generator=gen)
+
+    def model():
+        m = torch.nn.Module()
+        m.proj, m.last = torch.nn.Linear(3, 2, bias=False), torch.nn.Linear(2, 2, bias=False)
+        m.proj.weight.data, m.last.weight.data = weight.clone(), torch.ones(2, 2)
+        m.forward = lambda x: m.last(m.proj(x))
+        return m
+
+    def capture(count):
+        return capture_replicated_statistics([(model(), "cpu") for _ in range(count)], ["proj", "last"], data, 2, want_hessian=True)
+    plain = capture(1).hessians
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        serial, got = capture_activation_statistics(model(), ["proj", "last"], data, 2, "cpu", want_hessian=True), capture(count)
+        modes = list(replica_windows(lambda r, _: (torch.is_autocast_enabled("cpu"), torch.get_autocast_dtype("cpu"),
+                                                   torch.is_grad_enabled()), range(4), range(count), ["cpu"] * count))
+    assert modes == [(True, torch.bfloat16, True)] * 4
+    for name in ("proj", "last"):
+        assert got.hessians[name].dtype == torch.float32 and torch.equal(got.hessians[name], serial.hessians[name])
+    assert torch.equal(got.hessians["proj"], plain["proj"])  # The FP32 inputs of the first layer give the FP32 product.
+    assert not torch.equal(got.hessians["last"], plain["last"])  # Control: autocast still reaches the forward itself.
+    with torch.no_grad():
+        assert list(replica_windows(lambda r, _: torch.is_grad_enabled(), range(3), range(count), ["cpu"] * count)) == [False] * 3
+
+
+def test_fit_grams_stay_fp32_under_autocast():
+    fit = torch.arange(10).reshape(5, 2)
+    table = torch.randn(10, 4, generator=torch.Generator().manual_seed(37))
+
+    def grams(count):
+        home, *peers = [linear_replica(lambda m, ids: m.proj(table[ids]), fit, proj=torch.nn.Linear(4, 2)) for _ in range(count)]
+        out, = stage._fit_layers(home.model, None, fit, home.roster, {}, 2, home.guard, 1, peers=peers)
+        return out["proj",].hessian
+    plain = grams(1)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        assert all(torch.equal(grams(count), plain) and grams(count).dtype == torch.float32 for count in (1, 2, 3))
+
+
+@pytest.mark.parametrize("count", [1, 2, 3])
+def test_a_forward_that_misses_a_dense_projection_is_refused(count):
+    fit = torch.arange(6).reshape(3, 2)
+
+    def run(model, ids):
+        model.kept(ids.float())
+        if int(ids[0, 0]) != 2:  # The middle sequence loses one projection.
+            model.lost(ids.float())
+    home, *peers = [linear_replica(run, fit, kept=torch.nn.Linear(2, 2), lost=torch.nn.Linear(2, 2)) for _ in range(count)]
+    with pytest.raises(ValueError, match="no fit rows for \\['lost'\\]: the native forward missed"):
+        list(stage._fit_layers(home.model, None, fit, home.roster, {}, 1, home.guard, 1, peers=peers))
+
+
+def limited_guard(limit):
+    """One pool. The probe and the hard check use the same limit."""
+    asked = []
+
+    def fits(label, reserve_bytes=0, reserve_device_bytes=0):
+        asked.append((label, reserve_bytes, reserve_device_bytes))
+        return reserve_bytes + reserve_device_bytes <= limit
+
+    def check(label, **charge):
+        if not fits(label, **charge):
+            raise memory_management.ResourceRefusal(label)
+    for call in (fits, check):
+        setattr(call, memory_management.SEPARATE_RESERVATIONS, True)
+    return SimpleNamespace(check=check, reservation_probe=lambda: fits, asked=asked)
+
+
+@pytest.mark.parametrize("probe", [False, True])
+def test_the_smallest_replicated_gram_pass_needs_its_joint_charge(probe):
+    """The home's fold, transfer and prefix, and the peer's part, are refused before a worker starts."""
+    fit, forwards = torch.arange(4).reshape(2, 2), []
+
+    def capture(limit):
+        def guard():
+            g = limited_guard(limit)
+            if not probe:
+                del g.reservation_probe
+            return g
+        home, peer = (linear_replica(lambda m, ids: forwards.append(1) or m.proj(torch.ones(1, 2, 5)), fit, guard(),
+                                     proj=torch.nn.Linear(5, 2)) for _ in range(2))
+        out = list(stage._fit_layers(home.model, None, fit, home.roster, {}, 2, home.guard, 1, peers=[peer]))
+        return out, home, peer
+    _, home, peer = capture(1 << 30)
+    (host, device), (peer_host, peer_device) = (max((c[1:] for c in r.guard.asked), key=sum) for r in (home, peer))
+    rows, gram = 2 * 4 * 5, 4 * 5**2
+    assert host == peer_host == 3 * rows and device - peer_device == 2 * gram  # Two parts and the fold hold prefix rows.
+    forwards.clear()
+    capture(host + device)
+    assert len(forwards) == 2
+    forwards.clear()
+    with pytest.raises(memory_management.ResourceRefusal):
+        capture(host + device - 1)
+    assert not forwards
+
+
+def serial_guard(model, fit, routes):
+    home = replica(deepcopy(model), fit, routes, limited_guard(1 << 40))
+    list(stage._fit_layers(home.model, None, fit, home.roster, home.traces, 1, home.guard, 6))
+    return home.guard
+
+
+def test_the_head_and_mtp_passes_need_their_joint_charge(monkeypatch, draw):
+    model, fit = draw
+    routes = routes_of(model, fit, 1)
+
+    def head(limit):
+        home, peer = (replica(deepcopy(model), fit, routes, limited_guard(limit))._replace(stream=None) for _ in range(2))
+        list(stage._fit_layers(home.model, None, fit, home.roster, home.traces, 1, home.guard, 6, peers=[peer]))
+        return [[c[1:] for c in r.guard.asked if c[0] == "before fit head Hessian"] for r in (home, peer)]
+    ((host, device),), ((peer_host, peer_device),) = head(1 << 40)
+    cols = model.lm_head.in_features
+    assert host == peer_host and device - peer_device == 8 * cols**2
+    (alone, _), = [c[1:] for c in serial_guard(model, fit, routes).asked if c[0] == "before fit head Hessian"]
+    assert host == 2 * alone + 4 * cols  # Two parts and the fold's own prefix row.
+
+    monkeypatch.setattr(stage, "_collect_mtp_body_hidden", lambda model, profile, fit, traces, guard, batches: (
+        model.body, [model.table[(fit[b.start:b.stop] + 1) % 32] for b in batches], None))
+    passes, run = [], stage._fit_mtp_pass
+    monkeypatch.setattr(stage, "_fit_mtp_pass", lambda *a: passes.append(1) or run(*a))
+
+    def mtp(limit):
+        home, peer = (r._replace(guard=limited_guard(limit)) for r in (mtp_replica(), mtp_replica()))
+        out = list(stage._fit_mtp_layer(*home[:-1], 2, home.guard, batch=2, fisher=OutputFisher(), peers=[peer]))
+        return out, [c for c in home.guard.asked if c[0] == "before replicated MTP pass"]
+    out, asked = mtp(1 << 40)
+    assert len(asked) == len(out) == 2 and len(passes) == 6
+    first, second = (sum(c[1:]) for c in asked)
+    assert first > second  # The first pass also holds the Fisher fold.
+    passes.clear()
+    with pytest.raises(memory_management.ResourceRefusal, match="replicated MTP pass"):
+        mtp(first - 1)
+    assert not passes
+
+
+# --- R2: the Fisher fold is charged for each head chunk, and bounded
+
+def storage(tensors):
+    """The bytes of the distinct buffers behind some tensors."""
+    return sum({t.untyped_storage().data_ptr(): t.untyped_storage().nbytes() for t in tensors}.values())
+
+
+def test_the_fold_charge_covers_every_head_chunk_of_a_waiting_batch():
+    head = torch.nn.Linear(5, 17, bias=False)
+    gen = torch.Generator().manual_seed(41)
+    hidden, mask = torch.randn(4, 769, 5, generator=gen), torch.rand(4, 769, generator=gen) < 0.5
+    mask[3] = False  # Its chunks give zero vectors, and each still waits.
+    total = OutputFisher()
+    fold = FisherFold(total, 2, window=2)
+    states = total.draw_states([draw_sizes(769, 17, m) for m in mask], 17)
+    pull(shard := FisherShard(fold, [1], [2, 3], states), head, hidden[2:], mask[2:])
+    device = storage([v for _, v in shard.parts])
+    shard.commit(None, 0)
+    waiting = storage([v for _, v in fold.waiting[None][1]])
+    roster = {0: [(dict(head=head), None)]}
+    pulls = stage._head_pulls(SimpleNamespace(lm_head=head), 2, 769)
+    assert pulls == 8 and waiting == stage._fisher_fold_bytes(roster, {}, 1, head=head, pulls=pulls) == 8 * 4 * 17
+    charge = stage._fisher_fold_charge(roster, {}, 2, head=head, pulls=pulls)
+    assert charge == dict(cpu_bytes=2 * waiting + 4 * 17, device_bytes=2 * device)
+    # DeepSeek-V4.1: 129280 tokens, 2048 positions and two sequences give 64 head vectors for each batch.
+    assert stage._head_pulls(SimpleNamespace(lm_head=SimpleNamespace(out_features=129280)), 2, 2048) == 64
+
+
+def fisher_replicas(model, fit, routes, count, guard=open_guard):
+    return [replica(deepcopy(model), fit, routes, guard()) for _ in range(count)]
+
+
+@pytest.mark.parametrize("count", [2, 3])
+def test_waiting_fisher_batches_stay_within_the_window_and_the_charge(tmp_path, monkeypatch, draw, count):
+    """Replica 0 commits last in each layer, so its peers run as far ahead as the fold lets them."""
+    import json
+
+    model, fit = draw
+    fit = torch.cat((fit, fit.flip(1)))
+    monkeypatch.setenv("PRISMAQUANT_SCRATCH_TIERS", json.dumps([dict(path=str(tmp_path))]))
+    monkeypatch.setattr(fisher_stage, "HEAD_CHUNK", 3)
+    routes = routes_of(model, fit, 1)
+    serial = stage._fit_fisher(*fisher_replicas(model, fit, routes, 1)[0][:4], 1, open_guard())
+    put, admit, depth, held, folds = FisherFold.put, FisherFold.admit, [], [], []
+
+    def last(self, owner, batch):
+        if batch % count == 0:
+            with self.lock:
+                ahead = range(batch + 1, min(batch + count, self.batches))
+                assert self.lock.wait_for(lambda: self.stop.error or all(b in self.waiting.get(owner, ()) for b in ahead), WAIT)
+        admit(self, owner, batch)
+    monkeypatch.setattr(FisherFold, "admit", last)
+
+    def watched(self, owner, batch, parts):
+        put(self, owner, batch, parts)
+        with self.lock:
+            folds.append(self)
+            depth.append(max(max(waiting, default=0) - self.done.get(at, 0) for at, waiting in self.waiting.items()))
+            held.append(storage([v for w in self.waiting.values() for rows in w.values() for _, v in rows]) + storage(self.total.sums.values()))
+    monkeypatch.setattr(FisherFold, "put", watched)
+    home, *peers = fisher_replicas(model, fit, routes, count, lambda: limited_guard(1 << 40))
+    fisher = stage._fit_fisher(*home[:4], 1, home.guard, peers=peers)
+    assert all(torch.equal(fisher.sums[n], v) for n, v in serial.sums.items()) and fisher.sums.keys() == serial.sums.keys()
+    assert folds[0].window == count and max(depth) == count - 1
+    charges = [[c for c in r.guard.asked if c[0] == "Fisher contribution fold"] for r in (home, *peers)]
+    assert all(len(c) == 1 and c == charges[0] for c in charges) and max(held) <= charges[0][0][1]
+    # Each later placement still holds the fold's charge beside its own.
+    placed = [c for r in (home, *peers) for c in r.guard.asked if c[0] == "Fisher boundary placement"]
+    assert placed and all(c[1] >= charges[0][0][1] and c[2] >= charges[0][0][2] for c in placed)
+
+
+def test_unequal_fisher_slices_are_cut_alike(tmp_path, monkeypatch, draw):
+    """One replica could place its whole share, the other one batch. Unequal cuts would make them wait for each other."""
+    import json
+
+    model, fit = draw
+    monkeypatch.setenv("PRISMAQUANT_SCRATCH_TIERS", json.dumps([dict(path=str(tmp_path))]))
+    routes, slices, lock, starts = routes_of(model, fit, 1), stage._fisher_slices, Lock(), []
+    serial = stage._fit_fisher(*fisher_replicas(model, fit, routes, 1)[0][:4], 1, open_guard())
+
+    def uneven(batches, *rest):
+        with lock:
+            starts.append(len(batches))
+            short = len(starts) == 1
+        return ((i, slice(b.start, b.stop)) for i, b in enumerate(batches)) if short else slices(batches, *rest)
+    monkeypatch.setattr(stage, "_fisher_slices", uneven)
+    sweeps = []
+    from prismaquant import layer_major
+    sweep = layer_major.reverse_fisher_sweep
+    monkeypatch.setattr(layer_major, "reverse_fisher_sweep", lambda model, rows, *a, **k: sweeps.append(len(rows)) or sweep(model, rows, *a, **k))
+    home, peer = fisher_replicas(model, fit, routes, 2)
+    fisher = stage._fit_fisher(*home[:4], 1, home.guard, peers=[peer])
+    assert sweeps == [1] * 5 and sorted(starts) == [2, 3]
+    assert all(torch.equal(fisher.sums[n], v) for n, v in serial.sums.items())
+
+
+# --- R2: one set of replica checks at each public entry
+
+def test_every_fit_entry_checks_models_devices_and_expert_taps(monkeypatch, draw):
+    model, fit = draw
+    routes = routes_of(model, fit, 1)
+    home, peer = fisher_replicas(model, fit, routes, 2)
+    calls = {
+        "gram": lambda *peers: list(stage._fit_layers(home.model, None, fit, home.roster, home.traces, 1, home.guard, 2, peers=peers)),
+        "fisher": lambda *peers: stage._fit_fisher(*home[:4], 1, home.guard, peers=peers)}
+    foreign = peer._replace(fit=SimpleNamespace(device=torch.device("meta")))
+    for call in calls.values():
+        with pytest.raises(ValueError, match="its own model"):
+            call(home)
+        with pytest.raises(ValueError, match="distinct devices of one class"):
+            call(foreign)
+    mtp = mtp_replica()
+    with pytest.raises(ValueError, match="its own model"):
+        list(stage._fit_mtp_layer(*mtp[:-1], 2, mtp.guard, peers=[mtp]))
+    eager = replica(deepcopy(model), fit, routes, open_guard(), eager=True)
+    assert all(map(grouped_experts.active, home.traces)) and not any(map(grouped_experts.active, eager.traces))
+    with pytest.raises(ValueError, match="use one Fisher replica"):  # Only the peer is eager.
+        calls["fisher"](eager)
+
+
+def test_calibration_and_routes_check_their_replicas(monkeypatch, draw):
+    from prismaquant import pact_campaign_probe as probe
+
+    model, fit = draw
+    with pytest.raises(ValueError, match="its own model"):
+        capture_replicated_statistics([], ["a"], [torch.ones(1, 2, 4)], 1)
+    twins = [torch.nn.Sequential(torch.nn.Linear(4, 2)) for _ in range(2)]
+    with pytest.raises(ValueError, match="distinct devices of one class"):
+        capture_replicated_statistics(list(zip(twins, ("cpu", "meta"))), ["0"], [torch.ones(1, 2, 4)] * 2, 1)
+    stacks = lambda m: {i: layer.ffn.experts for i, layer in enumerate(m.model.layers)}
+    other = deepcopy(model)
+    routes = lambda *peer, count=len(fit): capture_routes(model, stacks(model), {"fit": fit[:count]}, batch=2, peers=[peer])
+    for count in (1, len(fit)):  # Also when the draw is too short to give the peer a batch.
+        with pytest.raises(ValueError, match="its own model"):
+            routes(model, stacks(model), None, "cpu", count=count)
+        with pytest.raises(ValueError, match="distinct devices of one class"):
+            routes(other, stacks(other), None, "meta", count=count)
+        for held in ({}, {0: stacks(other)[0]}, stacks(model)):  # No stack, a missing layer, and another replica's modules.
+            with pytest.raises(ValueError, match="differ in their expert stacks"):
+                routes(other, held, None, "cpu", count=count)
+    run = probe._route_groups
+    monkeypatch.setattr(probe, "_route_groups", lambda *a: [{k: v for k, v in taken.items() if k} for taken in run(*a)])
+    with pytest.raises(ValueError, match="missed a routed stack"):  # A batch that returns without layer zero.
+        routes(other, stacks(other), None, "cpu")
+
+
+def test_scratch_shares_divide_every_directory(tmp_path, monkeypatch):
+    from shutil import disk_usage
+
+    declared = [dict(path=str(tmp_path), max_bytes=10), dict(path="/fast", max_bytes=7, rdma=True)]
+    assert scratch_shares(declared, 1) is declared
+    assert [d["max_bytes"] for d in scratch_shares(declared, 3)] == [3, 2]
+    with pytest.raises(ValueError, match="less than one for each of 8 replicas"):
+        scratch_shares(declared, 8)
+    usage = SimpleNamespace(total=1000, used=0, free=700)
+    monkeypatch.setattr("shutil.disk_usage", lambda path: usage)
+    share, = scratch_shares([dict(path=str(tmp_path))], 4)  # A directory without a limit keeps a tenth free.
+    assert share["max_bytes"] == 150
+    usage.free = 50
+    assert scratch_shares([dict(path=str(tmp_path))], 4)[0]["max_bytes"] == 1  # A full directory admits no plane.
+    monkeypatch.undo()
+    assert 2 * scratch_shares([dict(path=str(tmp_path))], 2)[0]["max_bytes"] <= disk_usage(tmp_path).free
+
+
+def test_fisher_replicas_share_an_unlimited_scratch_directory(tmp_path, monkeypatch, draw):
+    import json
+    from prismaquant import hardware_tiers
+
+    model, fit = draw
+    monkeypatch.setenv("PRISMAQUANT_SCRATCH_TIERS", json.dumps([dict(path=str(tmp_path))]))
+    declared, tiers = [], hardware_tiers.scratch_tiers
+    monkeypatch.setattr(hardware_tiers, "scratch_tiers", lambda cap, held, **k: declared.append(held) or tiers(cap, held, **k))
+    home, peer = fisher_replicas(model, fit, routes_of(model, fit, 1), 2)
+    stage._fit_fisher(*home[:4], 1, home.guard, peers=[peer])
+    assert len(declared) == 2 and declared[0] == declared[1] and declared[0][0]["max_bytes"] > 0
+
+
+# --- R2: a batch above one, the routed blend, and the writer's page
+
+def test_packed_rows_replay_each_batch_whole():
+    gen = torch.Generator().manual_seed(43)
+    experts = SimpleNamespace(num_experts=4, gate_up_proj=torch.randn(4, 12, 4, generator=gen),
+                              down_proj=torch.randn(4, 4, 6, generator=gen), act_fn=torch.nn.functional.silu)
+    ids, weights = torch.randint(0, 4, (3, 5, 2), generator=gen), torch.rand(3, 5, 2, generator=gen)
+    hidden = torch.randn(3, 5, 4, generator=gen)
+    groups = {"gate_up_proj": {e: (f"{e}.gu",) for e in range(4)}, "down_proj": {e: (f"{e}.down",) for e in range(4)}}
+
+    def capture(batches):
+        grams = {(f"{e}.{role}",): stage._FitGram(cols) for e in range(4) for role, cols in (("gu", 4), ("down", 6))}
+        rows = stage._PackedFitRows(experts, groups, ids, grams, 32, batches=batches)
+        out = []
+        for x, i, w in zip(hidden.split(batches), ids.split(batches), weights.split(batches)):
+            i, w = i.reshape(-1, 2), w.reshape(-1, 2)
+            out.append(rows(lambda: (i, w), x.reshape(-1, 4), i, w))
+        return torch.cat(out), grams
+    out, grams = capture([2, 1])
+    for expert in range(4):  # The native loop: slot then token order within one forward.
+        native = stage._FitGram(4)
+        for x, i in zip(hidden.split([2, 1]), ids.split([2, 1])):
+            slot, token = torch.where(i.reshape(-1, 2).T == expert)
+            native.accumulate(x.reshape(-1, 4)[token], 32)
+        assert native.count == grams[f"{expert}.gu",].count
+        assert all(map(torch.equal, native.host_tensors()[:2], grams[f"{expert}.gu",].host_tensors()[:2]))
+    single, _ = capture([1, 1, 1])
+    assert torch.allclose(out, single, atol=1e-5)
+    with pytest.raises(ValueError, match="differ from this forward's batch"):  # The default is one sequence per forward.
+        rows = stage._PackedFitRows(experts, groups, ids, capture([1, 1, 1])[1], 32)
+        rows(lambda: (ids[:2].reshape(-1, 2), None), hidden[:2].reshape(-1, 4), ids[:2].reshape(-1, 2), weights[:2].reshape(-1, 2))
+
+
+def test_eager_replay_of_a_batch_above_one_keeps_every_routed_row(tmp_path):
+    """The replay takes the dispatch of the whole forward. A table of one sequence would give half of the rows."""
+    from tests.test_layer_major_stage1 import tiny
+
+    model, _ = tiny("qwen3_moe")
+    fit = torch.randint(0, 64, (5, 9), generator=torch.Generator().manual_seed(22))
+    routes = capture_routes(model, {i: layer.mlp.experts for i, layer in enumerate(model.model.layers)}, {"fit": fit}, batch=2)
+    build = lambda: eager_replica(deepcopy(model), fit, routes)
+    home = build()
+    grams = {n: g for out in stage._fit_layers(home.model, None, fit, home.roster, home.traces, 3, home.guard, 2, batch=2) for n, g in out.items()}
+    slots = sum(g.count for n, g in grams.items() if n[0].endswith("down"))
+    assert slots == sum(ids.numel() for ids, _ in home.traces.values())
+    serial = published(build(), (), tmp_path / "serial", 2)
+    assert published(build(), [build(), build()], tmp_path / "three", 2) == serial
+
+
+@pytest.mark.parametrize("batch", [1, 2])
+def test_routed_blend_with_replicas_writes_the_serial_hessians(tmp_path, draw, order, batch):
+    """``moe_hessian_eps``: the gate/up inputs reach Tessera in batch order, and each expert gets the serial bytes."""
+    model, fit = draw
+    routes = routes_of(model, fit, batch)
+
+    def run(count):
+        home, *peers = fisher_replicas(model, fit, routes, count)
+        root = tmp_path / f"{count}"
+        root.mkdir()
+        names = {n: n for layer in home.roster.values() for dense, stack in layer
+                 for n in (*dense, *(n for experts in (stack[1] if stack else {}).values() for group in experts.values() for n in group))}
+        writes = stage._FitWrites(root, names, home.guard, 1 << 30)
+        routed = stage._RoutedFit(dict(moe_hessian_eps=0.1), writes, {m: f"layer-{i}" for i, m in enumerate(home.traces)})
+        passes = stage._fit_layers(home.model, None, fit, home.roster, home.traces, 3, home.guard, 2, batch=batch,
+                                   routed=routed, writes=writes, peers=peers)
+        entries, *records = writes.write_layers(passes, SimpleNamespace(require_unchanged=lambda: None), cuda=False)
+        return codec.encoded([entries, *records, routed.receipts]), {n: file_sha256hex(root / e["path"]) for n, e in entries.items()}
+    serial = run(1)
+    assert len(serial[1]) > 80
+    for count in (2, 3):
+        assert run(count) == serial
+
+
+def test_the_writer_charges_the_page_of_the_maximum(tmp_path):
+    writes = stage._FitWrites(tmp_path, {}, SimpleNamespace(device="cpu"), 1 << 30)
+    writes.ahead = True
+    size = 4 * 6**2
+    charge, ahead = writes._charge(6, 2)
+    assert ahead and charge - stage._write_bytes(6, 2) == (
+        memory_management.pinned_allocation_bytes(size) - size + memory_management.pinned_allocation_bytes(4))

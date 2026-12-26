@@ -5,7 +5,7 @@ control that shows a changed row, normalizer or addition order in the bits."""
 from concurrent.futures import Future
 from contextlib import closing, nullcontext
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import asdict, replace
 from threading import Event, get_ident
 from types import SimpleNamespace
 from weakref import ref
@@ -18,7 +18,7 @@ from prismaquant.layer_major import LayerMajor, probe_draws
 from prismaquant.pact_b2_rows import B2Rows, host_rows, ordered_sum, scale_row_batch, scale_rows
 from prismaquant.pact_campaign_probe import B2Part, measure_b2
 from prismaquant.pact_wire_catalog import join_wire_catalogs
-from prismaquant.sequence_group_sharding import plan_sequence_groups, batch_row_ranges
+from prismaquant.sequence_group_sharding import batch_row_ranges, mask_targets, plan_sequence_groups
 from tests.pact_campaign_checkout import put  # noqa: F401
 from tests.priced_model_screen import priced_model_screen  # noqa: F401
 
@@ -26,7 +26,7 @@ W, A8, A4 = "TESSERA_BF16_K1_R1024", "TESSERA_E4M3_K1_R1024@e4m3_per_row_unfloor
 WAIT = 60  # A failure bound for a worker that never signals. No assertion reads a clock.
 
 
-def last_first(run, items, replicas, devices):
+def last_first(run, items, replicas, devices, **options):
     """The real pool, but each item of a window can only end after the item behind it."""
     from prismaquant.tessera_calibration_forward import replica_windows
 
@@ -42,7 +42,7 @@ def last_first(run, items, replicas, devices):
             return value
         finally:
             done[j].set()
-    return replica_windows(gated, enumerate(items), replicas, devices)
+    return replica_windows(gated, enumerate(items), replicas, devices, **options)
 
 
 # --- the plan and the global draw
@@ -63,7 +63,7 @@ def test_shard_rows_tile_the_draw_in_whole_batches():
 
 def test_masked_plan_keeps_the_global_target_count_and_refuses_another_mask():
     mask = torch.tensor([[1, 0, 1], [0, 0, 0], [1, 1, 1], [0, 1, 0]]).bool()
-    targets = mask.sum(1).tolist()
+    targets = mask_targets(mask)
     plan = plan_sequence_groups(4, 2, **DRAW, targets=targets)
     assert plan.token_count == 6 and [s.token_count for s in plan.shards] == [2, 4]
     everything = plan_sequence_groups(4, 2, **DRAW)
@@ -75,13 +75,16 @@ def test_masked_plan_keeps_the_global_target_count_and_refuses_another_mask():
         for got, expected in zip(plan.probe_draws(shard, logits[rows], position_mask=mask[rows]), whole, strict=True):
             assert torch.equal(got, expected[rows])
     left = plan.shards[0]
-    for bad in (None, mask[2:4]):
+    moved = mask[:2].roll(1, 1)  # Equal counts at other positions give other probes.
+    assert moved.sum(1).tolist() == mask[:2].sum(1).tolist()
+    assert plan_sequence_groups(4, 2, **DRAW, targets=mask_targets(mask.roll(1, 1))).shards[0].draw_seed_binding != left.draw_seed_binding
+    for bad in (None, mask[2:4], moved):
         with pytest.raises(ValueError, match="differs from the planned targets"):
             plan.probe_draws(left, logits[:2], position_mask=bad)
     with pytest.raises(ValueError, match="differs from the planned targets"):
         everything.probe_draws(everything.shards[0], logits[:2], position_mask=mask[:2])
-    for bad in ([0, 0, 0, 0], [1, 1, 1], [4, 0, 0, 0], [True, 0, 0, 0]):
-        with pytest.raises(ValueError, match="targets must count"):
+    for bad in ([()] * 4, [(0,)] * 3, [(3,), (), (), ()], [(True,), (), (), ()], [(1, 1), (), (), ()], [(2, 1), (), (), ()], [1, 1, 1, 1]):
+        with pytest.raises(ValueError, match="targets must list"):
             plan_sequence_groups(4, 2, **DRAW, targets=bad)
 
 
@@ -258,7 +261,7 @@ def test_b2_join_is_a_left_fold_and_not_a_compensated_sum():
     key = "p", W
 
     def part(rows, *values):
-        return B2Part(rows, 1, frozenset([key]), dict(total={key: list(zip(rows, values))}, a16={}, a8={}), {"p": 1}, {}, None)
+        return B2Part(rows, 1, frozenset([key]), dict(total={key: list(zip(rows, values))}, a16={}, a8={}), {"p": len(rows)}, {}, None)
     parts = [part(range(2, 3), 1.0), part(range(0, 2), 1e16, 1.0)]
     totals, *_ = probe._join_b2(parts, 3, 1, frozenset([key]))
     assert totals == {key: 1e16} and 1.0 + 1.0 + 1e16 == 1e16 + 2
@@ -324,8 +327,9 @@ def test_batched_scale_rows_keep_every_tile_gemm_and_share_the_casts(monkeypatch
 
 
 def test_host_rows_use_one_transfer_and_own_their_bytes(monkeypatch):
-    rows = {("u", f): dict(z=torch.randn(4, 2).double(), b2_seq=torch.randn(4).double()) for f in "ab"}
-    rows["u", "a"]["b2_grad_out"] = torch.randn(3).double()
+    gen = torch.Generator().manual_seed(29)
+    rows = {("u", f): dict(z=torch.randn(4, 2, generator=gen).double(), b2_seq=torch.randn(4, generator=gen).double()) for f in "ab"}
+    rows["u", "a"]["b2_grad_out"] = torch.randn(3, generator=gen).double()
     calls, cpu = [], torch.Tensor.cpu
     monkeypatch.setattr(torch.Tensor, "cpu", lambda t: calls.append(t.numel()) or cpu(t))
     out = host_rows(rows, ("b2_seq", "z", "b2_grad_out"))
@@ -392,8 +396,8 @@ def test_replica_guards_admit_only_what_every_device_and_the_one_host_hold():
         return SimpleNamespace(check=check, reservation_probe=lambda: fits)
     both = probe._ReplicaGuards([guard(50), guard(20)])
     ask = lambda **charge: memory_management.reserve_allocation(both.reservation_probe(), "wave", **charge)
-    assert ask(cpu_bytes=50, device_bytes=20)
-    assert not ask(cpu_bytes=51) and not ask(device_bytes=21)  # Two host copies, and the smaller device.
+    assert ask(cpu_bytes=100, device_bytes=20)
+    assert not ask(cpu_bytes=101) and not ask(device_bytes=21)  # The host total of the process, and the smaller device.
     assert memory_management.reserve_allocation(both.check, "wave", device_bytes=20) == dict(device=50)
     with pytest.raises(memory_management.ResourceRefusal):
         memory_management.reserve_allocation(both.check, "wave", device_bytes=21)
@@ -469,15 +473,15 @@ def stage1_case(tmp_path, monkeypatch, put, draw):  # noqa: F811
         specs[tag] = spec | dict(wire_shard=put(f"shard-{tag}", dict(inputs=spec, catalog=held)))
         return specs[tag]
 
-    def run(kind, name, peers=0, mask=None, **changes):
+    def run(kind, name, peers=0, mask=None, folds=None, **changes):
         spec = request(kind, mask)
         out = tmp_path / name
         out.mkdir()
         loads.clear()
-        probe.stage1(spec | changes, tmp_path, out, device="cpu", peers=["cpu"] * peers)
+        probe.stage1(spec | changes, tmp_path, out, device="cpu", peers=["cpu"] * peers, folds=folds)
         assert loads == [False] + [True] * min(peers, 2)  # Three batches keep at most three replicas.
         return {p.name: p.read_bytes() for p in sorted(out.iterdir())}
-    return SimpleNamespace(run=run, model=model, fit=fit)
+    return SimpleNamespace(run=run, model=model, fit=fit, request=request, plan=plan, dense=dense, root=tmp_path, guard=guard)
 
 
 @pytest.mark.parametrize("kind", ["experts", "dense"])
@@ -599,6 +603,9 @@ def test_discrete_copies_use_their_own_stream_and_event(monkeypatch, unified):
         def wait_event(self, event):
             log.append(("wait", self.name, event))
 
+        def synchronize(self):
+            log.append(("synchronize", self.name))
+
     class Leaf(torch.Tensor):
         is_cuda = True
 
@@ -628,7 +635,8 @@ def test_discrete_copies_use_their_own_stream_and_event(monkeypatch, unified):
     if unified:
         assert log == [("prepare", 0, "main")]
     else:
-        assert log == [("prepare", 0, "copies"), ("record", "copies"), ("wait", "main", "event-2"), ("lifetime", "main"), ("lifetime", "main")]
+        assert log == [("prepare", 0, "copies"), ("record", "copies"), ("wait", "main", "event-2"), ("lifetime", "main"),
+                       ("lifetime", "main"), ("synchronize", "copies")]
 
 
 @pytest.mark.parametrize("packed", [False, True])
@@ -649,12 +657,25 @@ def test_cap_one_and_batched_experts_publish_the_same_files(tmp_path, monkeypatc
     assert a == b and len([n for n in a if n.endswith(".tessera")]) == len(units)
 
 
+def wire_role(digest, **fields):
+    return dict(blob_bytes=1, blob_sha256=digest * 64, source_wire_sha256=digest * 64, weight_wire_key=digest, identity={}) | fields
+
+
 def test_wire_catalogs_join_in_order_and_refuse_a_repeated_unit():
-    parts = [{"f": {"b": 1}}, {"g": {"b": 2}}, {"f": {"a": 3}}]
-    joined = join_wire_catalogs(iter(parts))
-    assert joined == {"f": {"b": 1, "a": 3}, "g": {"b": 2}} and list(joined["f"]) == ["b", "a"]
+    one, two, three = map(wire_role, "123")
+    parts = [{"f": {"b": one}}, {"g": {"b": two}}, {"f": {"a": three}}]
+    joined = join_wire_catalogs(iter(parts), roster={"f": {"a", "b"}, "g": {"b"}})
+    assert joined == {"f": {"b": one, "a": three}, "g": {"b": two}} and list(joined["f"]) == ["b", "a"]
+    joined["f"]["b"]["identity"]["later"] = True
+    assert one["identity"] == {}  # The join owns its nested records.
     with pytest.raises(ValueError, match="repeated wire units \\['b'\\]"):
-        join_wire_catalogs([*parts, {"g": {"b": 2}}])
+        join_wire_catalogs([*parts, {"g": {"b": two}}])
+    for roster in ({"f": {"a", "b"}}, {"f": {"a", "b", "c"}, "g": {"b"}}, {"f": {"b"}, "g": {"b"}}):
+        with pytest.raises(ValueError, match="planned format and unit roster"):
+            join_wire_catalogs(parts, roster=roster)
+    with pytest.raises(ValueError, match="different weight wires"):  # Two activation aliases of one weight format.
+        join_wire_catalogs([{W: {"b": one}}, {W + "@e4m3_per_row_unfloored_t2": {"b": two}}])
+    join_wire_catalogs([{W: {"b": one}}, {W + "@e4m3_per_row_unfloored_t2": {"b": one}}])
 
 
 def test_b2_part_is_a_host_record():
@@ -663,3 +684,579 @@ def test_b2_part_is_a_host_record():
     assert isinstance(part, B2Part) and part.rows == range(SEQUENCES)
     assert all(type(v) is float for table in part.terms.values() for terms in table.values() for _, v in terms)
     assert replace(plan_sequence_groups(4, 2, **DRAW), weights=(1,)).shards[0].seq_indices == (0, 1, 2, 3)
+
+
+# --- R2: the join takes each expected visit once, from one draw and one wave
+
+def edited(parts, at, table, key, change):
+    """``parts`` with one term list of part ``at`` changed."""
+    part = parts[at]
+    terms = part.terms | {table: part.terms[table] | {key: change(part.terms[table][key])}}
+    return [*parts[:at], part._replace(terms=terms), *parts[at + 1:]]
+
+
+def test_b2_join_refuses_a_repeated_dropped_or_moved_visit():
+    fit, _, renders, windows = b2_case(idle=())
+    parts = b2_shards(fit, renders, windows, (1, 1, 1), order=(0, 1, 2))
+    key = "p", W
+    double, drop = (lambda terms: terms[:1] + terms), (lambda terms: terms[1:])
+    with pytest.raises(ValueError, match="invalid B2 shard terms"):
+        join(fit, renders, edited(parts, 1, "total", key, double))
+    with pytest.raises(ValueError, match="visits differ from the draw"):  # The other formats of the unit keep the row.
+        join(fit, renders, edited(parts, 1, "total", key, drop))
+    lost = parts
+    for fmt in (W, A8, A4):  # Every format of the unit loses the row: only the draw or the trace can tell.
+        lost = edited(lost, 1, "total", ("p", fmt), drop)
+    lost[1] = lost[1]._replace(seen={"p": 3, "q": 4})
+    owner = {"p": torch.nn.Linear(COLS, ROWS)}
+    assert join(fit, renders, lost)[0] != join(fit, renders, parts)[0]
+    for facts in (dict(visits={"p": range(SEQUENCES)}), dict(dense=owner)):
+        assert joined(fit, renders, parts, **facts) == join(fit, renders, parts)
+        with pytest.raises(ValueError, match="visits differ from the draw"):
+            joined(fit, renders, lost, **facts)
+    with pytest.raises(ValueError, match="visits differ from the draw"):  # The trace never routes row zero to q.
+        joined(fit, renders, parts, visits={"q": range(1, SEQUENCES)})
+
+
+def joined(fit, renders, parts, *, dense=None, menus=(W, A8, A4), **options):
+    return measure_b2(fit, dense or {}, renders, list(menus), {}, PROBES, parts=parts, **options)
+
+
+def test_b2_join_drops_no_dense_window_and_keeps_the_sparse_absence():
+    fit, _, renders, windows = b2_case()
+    windows[2] = [row for row in windows[2] if row[0] != ("p",)]
+    parts = b2_shards(fit, renders, windows, (1, 1, 1), order=(0, 1, 2))
+    trace = {"q": [n for n in range(SEQUENCES) if n != 4]}
+    with pytest.raises(ValueError, match="visits differ from the draw"):
+        joined(fit, renders, parts, dense={"p": torch.nn.Linear(COLS, ROWS)}, visits=trace)
+    fit, _, renders, windows = b2_case()
+    parts = b2_shards(fit, renders, windows, (1, 1, 1), order=(0, 1, 2))
+    serial = measure_b2(fit, {}, renders, [W, A8, A4], {}, PROBES, windows=windows, batch=2)
+    assert joined(fit, renders, parts, dense={"p": torch.nn.Linear(COLS, ROWS)}, visits=trace) == serial
+
+
+def test_b2_join_checks_counts_against_the_visits():
+    fit, _, renders, windows = b2_case()
+    parts = b2_shards(fit, renders, windows, (1, 1, 1), order=(0, 1, 2))
+    good = dict(parts[1].seen)
+    assert good == {"p": 4, "q": 3}  # Row four never visits q.
+    for seen in ({}, good | {"p": 0}, good | {"p": 3}, good | {"p": 1000}, good | {"q": 4}, good | {"p": True}, good | {"foreign": 1}):
+        with pytest.raises(ValueError, match="invalid gradient count"):
+            join(fit, renders, [parts[0], parts[1]._replace(seen=seen), parts[2]])
+    empty = parts[0]._replace(rows=range(0, 0), terms=dict(total={}, a16={}, a8={}), seen={"foreign": 7})
+    with pytest.raises(ValueError, match="missing, repeated or foreign"):
+        join(fit, renders, [empty, *parts])
+
+
+def envelope_case(rows=True):
+    """A real A4 contract: it needs its A16 and A8 tables on every visit."""
+    fit, weights, _, windows = b2_case(seed=61, idle=())
+    menus = ("NVFP4", W)
+    renders = {(n, f): (w.float() * 0.9).to(w.dtype) for n, w in weights.items() for f in menus}
+    mask = torch.rand(fit.shape, generator=torch.Generator().manual_seed(6)) < 0.5
+    mask[:, 0], mask[:, 1] = True, False
+    maxima = {n: 4.0 for n in weights}
+
+    def call(where, **options):
+        part = slice(where.start, where.stop)
+        return measure_b2(fit[part], {}, renders, list(menus), maxima, PROBES, decode_always_a16=True,
+                          completion_mask=mask[part], batch=2, **options)
+    ranges = batch_row_ranges(SEQUENCES, 2, (1, 1, 1))
+    parts = [call(r, windows=windows[r.start:r.stop], shard=r, sequence_rows=B2Rows(SEQUENCES, PROBES, shard=True) if rows else None)
+             for r in ranges]
+
+    def fold(parts, held=None, mask_of=None):
+        held = held or (B2Rows(SEQUENCES, PROBES) if rows else None)
+        return measure_b2(fit, {}, renders, list(menus), maxima, PROBES, decode_always_a16=True, parts=parts,
+                          completion_mask=mask if mask_of is None else mask_of, sequence_rows=held)
+    return parts, fold, lambda held: call(range(SEQUENCES), windows=windows, sequence_rows=held), mask
+
+
+def test_b2_envelope_needs_both_upgrades_of_every_visit():
+    parts, fold, serial, mask = envelope_case(rows=False)
+    key = "p", "NVFP4"
+    assert fold(parts) == serial(None) and parts[0].terms["a16"].keys() == parts[0].terms["a8"].keys() == {key, ("q", "NVFP4")}
+    for table in ("a16", "a8"):
+        bare = [part._replace(terms=part.terms | {table: {}}) for part in parts]
+        for bad in (bare, [bare[0], *parts[1:]], edited(parts, 1, table, key, lambda terms: terms[1:])):
+            with pytest.raises(ValueError, match="misses paired activation terms"):
+                fold(bad)
+    with pytest.raises(ValueError, match="invalid B2 shard terms"):  # A weight-only cell has no upgrade.
+        fold([parts[0]._replace(terms=parts[0].terms | dict(a16=parts[0].terms["a16"] | {("p", W): []})), *parts[1:]])
+    for other in (~mask, mask.roll(1, 1)):  # Another mask, and equal counts at other positions.
+        with pytest.raises(ValueError, match="draw, renders or activation policy"):
+            fold(parts, mask_of=other)
+
+
+def test_b2_signed_rows_are_checked_before_they_join():
+    """The squared replay cannot see a sign. So no shard may write another shard's row."""
+    parts, fold, serial, _ = envelope_case()
+    key, (whole, got) = ("p", "NVFP4"), (B2Rows(SEQUENCES, PROBES) for _ in range(2))
+    assert fold(parts, got) == serial(whole)
+    a, b = whole.result(), got.result()
+    assert a.keys() == b.keys() and all(torch.equal(a[k][f], b[k][f]) for k in a for f in a[k])
+
+    def signed(at, change):
+        held = {k: {bit: dict(rows) for bit, rows in bits.items()} for k, bits in parts[at].by_bits.items()}
+        change(held)
+        return [*parts[:at], parts[at]._replace(by_bits=held), *parts[at + 1:]]
+    first = parts[0].by_bits[key]
+    assert first.keys() == {4, 8, 16}
+
+    def flip(held):  # The last shard rewrites row zero with the other sign at each precision.
+        for bit, rows in held[key].items():
+            rows[0] = -first[bit][0]
+    for bad in (signed(2, flip), signed(1, lambda held: held.pop(key)), signed(1, lambda held: held[key].pop(8)),
+                signed(1, lambda held: held[key][4].popitem()), signed(1, lambda held: held[key][16].update({4: torch.ones(1).double()})),
+                signed(1, lambda held: held[key][4].update({4: 2 * held[key][4][4]}))):
+        with pytest.raises(ValueError, match="signed B2 rows differ from their terms"):
+            fold(bad)
+    with pytest.raises(ValueError, match="foreign signed B2 rows"):
+        fold(signed(1, lambda held: held.update({("p", W): held[key]})))
+    with pytest.raises(ValueError, match="no per-sequence rows"):
+        fold([parts[0]._replace(sequence_rows=None), *parts[1:]])
+    with pytest.raises(ValueError, match="signed B2 rows differ from their terms"):  # The weight-only cells too.
+        fold([parts[0]._replace(sequence_rows=B2Rows(SEQUENCES, PROBES, shard=True)), *parts[1:]])
+
+
+def test_b2_shards_bind_one_draw_and_one_wave():
+    fit, _, renders, windows = b2_case(idle=())
+    stale = b2_case(seed=99, idle=())[3]
+    mine = b2_shards(fit, renders, windows, (1, 1, 1), order=(0, 1, 2), identity="draw-17")
+    theirs = b2_shards(fit, renders, stale, (1, 1, 1), order=(0, 1, 2), identity="draw-99")
+    assert joined(fit, renders, mine, identity="draw-17") == measure_b2(fit, {}, renders, [W, A8, A4], {}, PROBES, windows=windows, batch=2)
+    for parts, identity in (([mine[0], theirs[1], mine[2]], "draw-17"), (mine, "draw-99"), (mine, None)):
+        with pytest.raises(ValueError, match="draw, renders or activation policy"):
+            joined(fit, renders, parts, identity=identity)
+    other = b2_shards(fit, renders, windows, (1, 1, 1), order=(0, 1, 2), identity="draw-17", a16_only=frozenset({"p"}))
+    with pytest.raises(ValueError, match="draw, renders or activation policy"):  # Another activation policy for p.
+        joined(fit, renders, other, identity="draw-17")
+
+
+def test_b2_rows_merge_checks_folds_reads_an_iterator_once_and_keeps_zero_keys():
+    key = "u", W
+
+    def shard(n, fold=(0.5,), **state):
+        rows = B2Rows(2, 1, shard=True, folds={key: torch.tensor(fold)})
+        rows.bind("cpu")
+        rows.add(key, n, torch.ones(1), torch.ones(1, 1))
+        for name, value in state.items():
+            setattr(rows, name, value)
+        return rows
+
+    def merged(shards):
+        rows = B2Rows(2, 1, folds={key: torch.tensor((0.5,))})
+        rows.bind("cpu")
+        rows.merge(shards)
+        return rows
+    from_list, from_iterator = (merged(s).result()[key] for s in ([shard(1), shard(0)], iter([shard(1), shard(0)])))
+    assert from_list.keys() == from_iterator.keys() >= {"b2_grad_out", "b2_fold"}
+    assert torch.equal(from_iterator["b2_grad_out"], torch.tensor([2.0]).double())
+    for bad in (shard(1, (3.0,)), shard(1, folds={key: torch.tensor((0.5,)).double()}), shard(1, folds={key: torch.tensor((0.5, 0.5))})):
+        with pytest.raises(ValueError, match="differ in their fold vectors"):
+            merged([shard(0), bad])
+    with pytest.raises(ValueError, match="scale gradient without its rows"):
+        merged([shard(0), shard(1, _grad={("ghost", W): [(1, torch.ones(1))]})])
+    with pytest.raises(ValueError, match="marks a visited key as zero"):
+        merged([shard(0), shard(1, zero_keys={key})])
+    kept = merged([shard(0, zero_keys={("idle", W), ("late", W)}), shard(1, zero_keys={("idle", W)})])
+    assert kept.zero_keys == {("idle", W), ("late", W)} and not kept.result()["idle", W]["z"].any()
+
+
+# --- R2: Stage 1b with peers, and what each device is charged for
+
+@pytest.fixture
+def folded_case(stage1_case, put):  # noqa: F811
+    """One dense URTQ1 shard with its Stage 1b fold, over the same teacher and draw."""
+    from prismaquant import pact_stage1b, urtq_spec
+    from prismaquant.pqx_cache import PqxCache
+    from prismaquant.pqx_pool import CacheKey
+
+    case = stage1_case
+    gen = torch.Generator().manual_seed(71)
+    weight = case.model.get_submodule(case.dense).weight
+    rows, cols = weight.shape
+    layout = urtq_spec.urtq_linear_bytes(cols, rows, 4)
+    key = CacheKey(case.dense, 4, "urtq1_cubic", "src", "cal", "enc", 0.025, 19021, "refit_p2", "ieee_fp32", quant_format="urtq1")
+    cache = PqxCache(case.root / "pool")
+    cache.put_tensors(key, {"ext.trellis": torch.randint(-2**15, 2**15, tuple(layout.trellis_shape), dtype=torch.int16, generator=gen),
+                            "urtq1": torch.tensor(urtq_spec.URTQ1_MARKER, dtype=torch.int32),
+                            "su": (0.1 * (1 + torch.rand(layout.in_pad, generator=gen))).half(),
+                            "sv": (1 + torch.rand(layout.out_pad, generator=gen)).half()})
+    x = torch.randn(4 * cols, cols, generator=gen).double()
+
+    class Metric:
+        cal_id, digests = "cal", {}
+
+        def __call__(self, name):
+            return x.T @ x / len(x), torch.ones(rows).double()
+    topology = put("fold-topology", dict(blocks=[dict(module=case.dense, members=[case.dense], candidate_formats=[[A4, A4]])]))
+    plan = put("fold-plan", case.plan | dict(lane="pqx", topology_sha256=topology["sha256"]))
+    spec = case.request("dense", None) | dict(topology=topology, plan_inputs=plan, encoder_capture={})
+    spec.pop("wire_shard")
+    record = dict(cache_key=asdict(key), file=key.path, size=cache.get(key)["size"], sha256=cache.entry_digests(key)[0])
+    shard = dict(inputs=spec, pools=[str(case.root / "pool")], catalog={A4: {case.dense: record}})
+    changes = spec | dict(wire_shard=put("fold-shard", shard))
+
+    def run(name, peers=0, **more):
+        folds = lambda plan, fit, wires, scope: {0: pact_stage1b.Folder(cache, Metric(), "full")}
+        return case.run("dense", name, peers, folds=folds, **changes | more)
+    return SimpleNamespace(run=run, rows=rows, weight=weight, case=case)
+
+
+def storage(tensors):
+    """The bytes of the distinct buffers behind some tensors."""
+    return sum({t.untyped_storage().data_ptr(): t.untyped_storage().nbytes() for t in tensors}.values())
+
+
+def held_rows(rows):
+    return [*(z for held in rows._z.values() for z in held.values()),
+            *(t for g in rows._grad.values() for t in ([v for _, v in g] if isinstance(g, list) else [g]))]
+
+
+def test_stage1b_with_peers_writes_the_serial_shard_within_its_row_charge(folded_case, monkeypatch):
+    """The first device holds one gradient per visit of its own shard beside the merged rows and the flat copy."""
+    from prismaquant import pact_campaign_workspace as workspace
+
+    serial = folded_case.run("serial")
+    assert "b2_rows.safetensors" in serial
+    charged, measured, whole = [], [], []
+    waves, merge, host = workspace.stage1_waves, B2Rows.merge, probe.host_rows
+
+    def merged(self, shards):
+        shards = list(shards)
+        merge(self, shards)
+        measured.append(storage(held_rows(self) + held_rows(shards[0])))
+        whole.append(2 * self.retained_bytes(folded_case.rows))
+
+    def transfer(rows, fields):
+        out = host(rows, fields)
+        measured.append(storage([t for row in rows.values() for t in row.values()]) + storage([t for r in out.values() for t in r.values()]))
+        return out
+    monkeypatch.setattr(workspace, "stage1_waves", lambda spaces, guard: charged.append(sum(s.renders for s in spaces.values())) or waves(spaces, guard))
+    monkeypatch.setattr(B2Rows, "merge", merged)
+    monkeypatch.setattr(probe, "host_rows", transfer)
+    monkeypatch.setattr(probe, "replica_windows", last_first)
+    for peers in (1, 2):
+        for log in (charged, measured, whole):
+            log.clear()
+        assert folded_case.run(f"peers-{peers}", peers) == serial
+        rows = charged[0] - 2 * 4 * folded_case.weight.numel()  # Two FP32 renders: the encoder's and the fold's.
+        assert max(measured) <= rows and max(measured) > whole[0]  # Control: one vector per key is not enough.
+
+
+def test_stage1b_rows_must_sum_to_their_price(folded_case, monkeypatch):
+    host = probe.host_rows
+
+    def changed(rows, fields):
+        out = host(rows, fields)
+        next(iter(out.values()))["b2_seq"][0] += 1
+        return out
+    monkeypatch.setattr(probe, "host_rows", changed)
+    with pytest.raises(ValueError, match="per-sequence B2 rows differ from their prices"):
+        folded_case.run("changed")
+
+
+def test_only_the_first_device_is_charged_for_the_wire_decode(stage1_case, monkeypatch):
+    """A peer's guard refuses the decode bytes, and one host pool holds one decode, not one for each replica."""
+    from prismaquant import memory_management, pact_campaign_workspace as workspace
+
+    decode, host, space = 1 << 40, 1 << 38, workspace.stage1_space
+    monkeypatch.setattr(workspace, "stage1_space", lambda *a, **k: space(*a, **k)._replace(decode=decode, host=host))
+    guards = []
+
+    def guard(_):
+        limit, asked = (decode if guards else 2 * decode), []
+
+        def fits(label, reserve_bytes=0, reserve_device_bytes=0):
+            asked.append((label, reserve_bytes, reserve_device_bytes))
+            return reserve_bytes < 2 * host and reserve_device_bytes < limit
+
+        def check(label, reserve_bytes=0, reserve_device_bytes=0):
+            if not fits(label, reserve_bytes, reserve_device_bytes):
+                raise memory_management.ResourceRefusal(f"{label}: {reserve_bytes} {reserve_device_bytes}")
+            return {}
+        for call in (fits, check):
+            setattr(call, memory_management.SEPARATE_RESERVATIONS, True)
+        guards.append(SimpleNamespace(check=check, reservation_probe=lambda: fits, asked=asked, device=torch.device("cpu")))
+        return guards[-1]
+    monkeypatch.setattr(probe, "campaign_capture_guard", guard)
+    serial = stage1_case.run("experts", "serial")
+    guards.clear()
+    assert stage1_case.run("experts", "peered", 1) == serial
+    home, peer = (max(device for _, _, device in g.asked) for g in guards)
+    assert home >= decode > peer > 0
+
+
+def test_stage1_observes_every_replica_on_its_own_device(monkeypatch):
+    from prismaquant.wire_producer_contract import WIRE_GPU_ARCH
+
+    monkeypatch.setenv("PACT_IMAGE_DIGEST", "sha256:" + "0" * 64)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: {0: (8, 6), 1: (12, 1)}[torch.device(device).index])
+    device = torch.device("cuda", 1)
+    head = SimpleNamespace(weight=SimpleNamespace(device=device, dtype=torch.bfloat16))
+    model = SimpleNamespace(get_output_embeddings=lambda: head)
+    seen = probe._stage1_observation(dict(stacks={}), {}, model, {}, device)["numeric_class"]
+    assert seen["device_arch"] == WIRE_GPU_ARCH["aarch64-cuda"] == "sm_121" and seen["dtype_contract"] == "bf16"
+
+
+def test_stage1_refuses_a_replica_of_another_numeric_class(stage1_case, monkeypatch):
+    seen = []
+    monkeypatch.setattr(probe, "_stage1_observation", lambda *a: seen.append(a[-1]) or {"numeric_class": dict(n=len(seen))})
+    with pytest.raises(ValueError, match="differ in their numeric class"):
+        stage1_case.run("dense", "classes", 1)
+    assert seen == [torch.empty(1).device] * 2
+
+
+# --- R2: the wire inputs, the pooled check and the catalog
+
+def test_one_weighted_input_stays_within_its_charge(tmp_path, monkeypatch):
+    """Three output-weighted slices of one tensor share its metric. Real prepared tensors, distinct live storage."""
+    from safetensors.torch import save_file
+    from tessera.export import ActivationSource
+    from tests.test_pact_campaign_wire_fp8 import FMT, partition_members
+    from torch.utils._pytree import tree_iter
+
+    rows, cols, gen = 96, 256, torch.Generator().manual_seed(73)
+    keys = {f"model.layers.{i}.qkv_proj": f"model.layers.{i}.qkv_proj.weight" for i in range(2)}
+    save_file({k: torch.randn(rows, cols, generator=gen).bfloat16() for k in keys.values()}, tmp_path / "w.safetensors")
+    plan = dict(model=str(tmp_path), tensor_parallel=1, format_entries={}, source_keys=keys, producer_modules=dict(m="m"),
+                runtime_modules=dict(m="m"), stacks={}, expert_units={})
+    parts = {v: partition_members(k, [v], {v: rows}, [32, 32, 32]) for k, v in keys.items()}
+    diags = {k: torch.rand(rows, generator=gen) + 0.5 for k in keys}
+    activation = ActivationSource({k: torch.eye(cols) for k in keys}, dict(text_sha256="a" * 64, fit_tokens=2, fit_ids_sha256="b" * 64),
+                                  hout_diags=diags, refit_objective="hessian")
+    prefetch, seen = wire._prefetch_chunks, []
+
+    def measured(chunks, prepare, device, *, charge, limit, admit):
+        def one(chunk):
+            data = prepare(chunk)
+            weights = [row[3]["row_weight"] for row in data]
+            name = keys_of[chunk[0][1]]
+            assert all(torch.equal(w, diags[name][32 * j:32 * (j + 1)]) for j, w in enumerate(weights)) and len(weights) == 3
+            seen.append((charge(chunk), storage([t for t in tree_iter(data) if isinstance(t, torch.Tensor)]), limit))
+            return data
+        yield from prefetch(chunks, one, device, charge=charge, limit=limit, admit=admit)
+    keys_of = {v: k for k, v in keys.items()}
+    monkeypatch.setattr(wire, "_dense_roles", lambda *a: (parts, {}))
+    monkeypatch.setattr(wire, "_wire_chunk_budget", lambda _: 8 * cols * (rows + cols))
+    monkeypatch.setattr(wire, "_prefetch_chunks", measured)
+    encoded = []
+    monkeypatch.setattr(wire, "_encode_chunk", lambda inputs, recipes, slots, *a, **k: encoded.extend(row[-1][0] for row in inputs))
+    with pytest.raises(ValueError, match="incomplete wire roles for m"):  # The encoder double publishes nothing.
+        wire._encode_module(plan, {}, tmp_path, tmp_path, "cpu", "m", list(keys), [FMT], activation, ({}, dict.fromkeys(keys.values(), "w.safetensors")))
+    assert encoded == [(i, 0, j) for i in range(2) for j in range(3)] and len(seen) == 2
+    assert all(live <= charge for charge, live, _ in seen) and sum(live for _, live, _ in seen) <= seen[0][2]
+
+
+def test_prefetch_reads_the_memory_of_the_moment(monkeypatch):
+    monkeypatch.setattr(wire, "ordered_io_windows", submit_inline)
+    live, beside = [], {}
+
+    class Input:
+        pass
+
+    def prepare(i):
+        beside[i] = [j for j, held in live if held() is not None]
+        value = Input()
+        live.append((i, ref(value)))
+        return value
+    for value in wire._prefetch_chunks(range(4), prepare, "cpu", limit=1, admit=lambda i: i != 2):
+        del value
+    assert beside == {0: [], 1: [0], 2: [], 3: [2]}  # The refused input waits until the caller drops its own.
+
+
+def test_wire_room_counts_the_spare_blocks_and_keeps_an_eighth_free(monkeypatch):
+    from prismaquant import memory_management
+
+    assert wire._wire_room("cpu", 1 << 60)
+    monkeypatch.setattr(memory_management, "cuda_memory_info", lambda device: (300, 800))
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device: 90)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device: 40)
+    assert wire._wire_room("cuda", 250) and not wire._wire_room("cuda", 251)
+
+
+def test_every_producer_path_asks_for_the_second_input(tmp_path, monkeypatch):
+    from tests.test_pact_campaign_wire_fp8 import expert_source
+
+    run, *_ = expert_source(tmp_path, False)
+    asked = []
+    monkeypatch.setattr(wire, "_wire_room", lambda device, nbytes: asked.append(nbytes) or False)
+    refused = run(1, tmp_path / "refused")
+    assert len(asked) == 8 and min(asked) >= 8 * 32 * 64 + (8 + 16) * 32**2  # Nine units: each one after the first asks.
+    monkeypatch.setattr(wire, "_wire_room", lambda device, nbytes: True)
+    assert wire.codec.encoded(refused) == wire.codec.encoded(run(1, tmp_path / "admitted"))
+
+
+def copy_streams(monkeypatch, log):
+    """Discrete CUDA streams as doubles."""
+    class Stream:
+        def __init__(self, name):
+            self.name = name
+
+        def record_event(self):
+            return object()
+
+        def wait_event(self, event):
+            pass
+
+        def synchronize(self):
+            log.append(self.name)
+    monkeypatch.setattr(wire, "_copy_stream", lambda device: (Stream("main"), Stream("copies")))
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
+
+
+@pytest.mark.parametrize("end", ["error", "close", "load", "complete"])
+def test_an_ended_prefetch_leaves_no_copy_in_flight(monkeypatch, end):
+    """The unconsumed input has queued copies. The walk waits for them after its worker ended, before the caller goes on."""
+    log, ahead = [], Event()
+    copy_streams(monkeypatch, log)
+
+    def prepare(i):
+        if i == 1:
+            ahead.set()
+            if end == "load":
+                raise OSError("read failed")
+        log.append(i)
+        return i
+    walk = wire._prefetch_chunks([0, 1], prepare, "cuda")
+    if end == "complete":
+        assert list(walk) == [0, 1]
+    elif end == "load":
+        with pytest.raises(OSError, match="read failed"):
+            list(walk)
+    else:
+        with pytest.raises(RuntimeError, match="encode failed") if end == "error" else nullcontext():
+            with closing(walk):
+                assert next(walk) == 0 and ahead.wait(WAIT)
+                if end == "error":
+                    raise RuntimeError("encode failed")
+    assert log == ([0, "copies"] if end == "load" else [0, 1, "copies"])
+
+
+def test_the_last_leaf_of_an_input_dies_before_the_next_load(monkeypatch):
+    class Leaf(torch.Tensor):
+        is_cuda = True
+
+        def record_stream(self, stream):
+            pass
+    copy_streams(monkeypatch, [])
+    monkeypatch.setattr(wire, "ordered_io_windows", submit_inline)
+    held, alive = [], []
+
+    def prepare(i):
+        alive.append([r() is not None for r in held])
+        value = torch.ones(8).as_subclass(Leaf)
+        held.append(ref(value))
+        return {"last": value}
+    for value in wire._prefetch_chunks(range(3), prepare, "cpu", charge=lambda _: 32, limit=32):
+        del value
+    assert alive == [[], [False], [False, False]]
+
+
+@pytest.fixture
+def pqx_catalog(tmp_path):
+    from prismaquant.digests import file_sha256hex
+    from tests import test_pqx_stage1_pricing as pq
+
+    pool, records = pq.cache.PqxCache(tmp_path), {}
+    for name in "abcd":
+        key = replace(pq.key(), unit=name)
+        size = pool.put_tensors(key, pq.tensors(2))["size"]
+        records[name] = dict(cache_key=asdict(key), size=size, file=key.path, sha256=file_sha256hex(tmp_path / key.path))
+
+    def read(records):
+        ref = wire.write(tmp_path, f"wire-{len(list(tmp_path.iterdir()))}.json", wire.codec.encoded(dict(inputs={}, catalog={pq.K2: records})))
+        return wire.stage1_wire_catalog(dict(wire_shard=ref), tmp_path, dict(lane="pqx", stacks={}))[1][pq.K2]
+    return SimpleNamespace(read=read, records=records, root=tmp_path, fmt=pq.K2)
+
+
+def test_a_failed_pool_check_joins_the_checks_that_started(pqx_catalog, monkeypatch):
+    """The first error reaches the caller only after the started check ends. ``joining`` opens in the join alone."""
+    started, joining, ended, join, get = Event(), Event(), [], wire.wait, wire.PqxReader.get
+
+    def slow(self, key, **options):
+        if key.unit == "a":
+            assert started.wait(WAIT)
+            raise ValueError("first failed")
+        started.set()
+        assert joining.wait(WAIT)
+        ended.append(key.unit)
+        return get(self, key, **options)
+    monkeypatch.setattr(wire.PqxReader, "get", slow)
+    monkeypatch.setattr(wire, "wait", lambda checks, **k: joining.set() or join(checks, **k))
+    with pytest.raises(ValueError, match="first failed"):
+        pqx_catalog.read(pqx_catalog.records)
+    assert "b" in ended
+    count = len(ended)
+    wire.ENGINE.submit(int).result()  # A later pool task runs, and no abandoned check is left behind it.
+    assert len(ended) == count
+
+
+def test_an_unpinned_entry_states_no_byte_digest(pqx_catalog):
+    """A size check is not a byte check. The receipt of an entry without a trusted pin says so with a null digest."""
+    records, root = pqx_catalog.records, pqx_catalog.root
+    assert pqx_catalog.read(records) == records
+    path = root / records["b"]["file"]
+    data = path.read_bytes()
+    path.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+    with pytest.raises(ValueError):
+        pqx_catalog.read(records)
+    bare = pqx_catalog.read({"b": {k: v for k, v in records["b"].items() if k != "sha256"}})
+    weights = {n: torch.ones(257, 129, dtype=torch.bfloat16) for n in "ab"}
+    held = {pqx_catalog.fmt: dict(a=records["a"], b=bare["b"])}
+    cells = wire.pqx_wires(weights, [pqx_catalog.fmt], root, held, header_only=True)[1]
+    assert cells["a"][pqx_catalog.fmt]["wire_sha256"] == records["a"]["sha256"]
+    assert cells["b"][pqx_catalog.fmt]["wire_sha256"] is None
+
+
+@pytest.mark.parametrize("fault", [None, "unit", "missing file", "changed file"])
+def test_mtp_publishes_no_pin_for_an_incomplete_catalog(tmp_path, monkeypatch, fault):
+    from prismaquant import tessera_serving_runtime_pin
+    from prismaquant.digests import bytes_sha256hex
+
+    plan = dict(mtp_plan=dict(members=dict(m=["q", "k"]), formats=dict(m="f")), topology_sha256="T")
+    spec = dict(plan_inputs="P", topology=dict(sha256="T"))
+    members = ["q"] if fault == "unit" else ["q", "k"]
+
+    def encode(*_a, **_k):
+        out = {}
+        for name in members:
+            digest = bytes_sha256hex(name.encode())
+            if (fault, name) != ("missing file", "k"):
+                (tmp_path / name).write_bytes(b"x" if (fault, name) == ("changed file", "k") else name.encode())
+            out[name] = dict(blob_bytes=1, blob_sha256=digest, source_wire_sha256=digest, rel_path=name, identity={})
+        return dict(f=out)
+    for name, double in dict(require_spark_host=lambda: None, measured_environment=lambda *a: None, read_pin=lambda *a: plan,
+                             _wire_activations=lambda *a, **k: nullcontext(lambda module: None), _wire_checkpoint=lambda *a: None,
+                             _encode_module=encode).items():
+        monkeypatch.setattr(wire, name, double)
+    monkeypatch.setattr(tessera_serving_runtime_pin, "require_pinned_tessera_runtime", lambda: None)
+    pinned = tmp_path / "wire-shard.pin.json"
+    if fault:
+        with pytest.raises((ValueError, FileNotFoundError)):
+            wire.wire_mtp(spec, tmp_path, tmp_path, device="cpu")
+        assert not pinned.exists() and not (tmp_path / "wire-shard.json").exists()
+    else:
+        wire.wire_mtp(spec, tmp_path, tmp_path, device="cpu")
+        assert pinned.exists()
+
+
+def test_an_added_producer_platform_is_refused_without_a_key_error(monkeypatch):
+    """The integrator adds ``x86_64-cuda`` to the platform table. Until host admission names its host, it is refused."""
+    from prismaquant.pact_campaign_io import WIRE_PLACEMENT
+    from prismaquant.wire_producer_contract import WIRE_GPU_ARCH
+
+    monkeypatch.setitem(WIRE_GPU_ARCH, "x86_64-cuda", "sm_86")
+    image = "repo/wire@sha256:" + "a" * 64
+    environment = dict(producers=dict.fromkeys(("aarch64-cuda", "x86_64-cuda"), image), serving=dict(image=image))
+    asked = []
+    monkeypatch.setattr(wire, "require_worker_host", lambda placement: asked.append(placement) or (_ for _ in ()).throw(ValueError(placement["placement_reason"])))
+    plan, spec = dict(environment=environment), dict(environment=environment)
+    with pytest.raises(ValueError, match="requires a qualified x86_64-cuda producer"):
+        wire._wire_provenance(plan, spec | dict(producer_platform="x86_64-cuda"))
+    with pytest.raises(ValueError):
+        wire._wire_provenance(plan, spec | dict(producer_platform="aarch64-cuda"))
+    assert asked[0]["allowed_hosts"] == [] and asked[1] is WIRE_PLACEMENT["aarch64-cuda"]
+    with pytest.raises(ValueError, match="missing wire producer platform"):
+        wire._wire_provenance(plan, spec | dict(producer_platform="riscv-cuda"))

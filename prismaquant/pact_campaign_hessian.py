@@ -1,7 +1,7 @@
 """Capture the fit Hessians consumed by the PACT wire and arm exporters."""
 from collections import defaultdict
 from concurrent.futures import wait
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from contextvars import Context
 from dataclasses import asdict
 import errno
@@ -41,14 +41,14 @@ from .memory_management import ResourceRefusal, capability, pinned_allocation_by
 from .model_profiles import profile_from_config
 from .mtp_draft import mtp_draft_hidden
 from .pact_campaign_io import INDEX, campaign_experts, campaign_fit_draw, campaign_json, require_hessian_source, require_spark_host, captured_trace, measured_environment, pin, pinned_snapshot, read_pin, require, routed_hessian_policy, write
-from .pact_campaign_fisher import FisherFold, FisherShard, OutputFisher, check_logit_mask, draw_sizes, host_copy
+from .pact_campaign_fisher import FisherFold, FisherShard, OutputFisher, _token_chunks, check_logit_mask, draw_sizes, host_copy
 from .pact_campaign_plan import producer_blocks
 from .pact_planning_contracts import completion_logit_mask, stage1_token_scope
 from .pact_campaign_probe import block_projections, campaign_capture_guard, capture_teacher, native_teacher, projection_taps, require_fit_routes
 from .source_read_plan import read_artifact_header, source_descriptor
 from .streaming_initialization import _prefix_layer_index
 from .staged_tier_policy import policy_is_active
-from .tessera_calibration_forward import replica_devices, replica_windows
+from .tessera_calibration_forward import ReplicaStop, check_replicas, fp32_gram, replica_devices, replica_windows, scratch_shares
 from .vendored import registered_vendored_roots
 
 FINITE_SCRATCH_BYTES = 1 << 20
@@ -269,7 +269,7 @@ class _FitGram:
             rows = rows[mask]
         if not rows.shape[0]:
             return
-        gram = rows.t() @ rows
+        gram = fp32_gram(rows)
         if self.hessian is None:
             self.hessian = gram
             self.maximum = rows.abs().amax()
@@ -321,7 +321,8 @@ class _FitGram:
             self.maximum = torch.maximum(self.maximum, part.maximum.to(device))
         room = max_rows - self.count
         if room > 0:
-            self.prefix.append(torch.cat(part.prefix)[:room])
+            held = torch.cat(part.prefix)
+            self.prefix.append(held if len(held) <= room else held[:room].clone())  # A view would keep the cut rows.
         self.count += part.count
 
     def fork(self):
@@ -349,7 +350,7 @@ def _fold_fit(parts, max_rows, device):
                 total[key].merge(gram, max_rows, device)
         for kept, more in zip(observed, rows, strict=True):
             kept.extend(tuple(t.to(device) for t in row) for row in more)
-        del grams, rows
+        grams = rows = gram = more = None  # The next window must not start beside this result.
     return total, observed
 
 
@@ -436,14 +437,15 @@ class _DenseStreams:
 class _PackedFitRows:
     """Replay the default SiLU expert GEMMs in the exact routed row order."""
 
-    def __init__(self, module, groups, trace_ids, grams, max_rows):
+    def __init__(self, module, groups, trace_ids, grams, max_rows, *, batches=None):
+        """``batches`` gives the rows of ``trace_ids`` in each forward: one sequence each by default."""
         self.module, self.groups, self.grams, self.max_rows = module, groups, grams, max_rows
-        self.dispatch = iter(self._dispatch(trace_ids.cpu(), module.num_experts))
+        self.dispatch = iter(self._dispatch(trace_ids.cpu().split(1 if batches is None else batches), module.num_experts))
 
     @staticmethod
-    def _dispatch(ids, experts):
-        for sequence in ids:
-            slots = sequence.T.flatten()
+    def _dispatch(forwards, experts):
+        for ids in forwards:
+            slots = ids.flatten(0, -2).T.flatten()
             counts = slots.bincount(minlength=experts + 1).tolist()
             order = slots.argsort(stable=True)
             yield counts, order
@@ -452,6 +454,7 @@ class _PackedFitRows:
         require_fit_routes(top_k_index, top_k_weights, routes)
         experts = self.module
         counts, order = next(self.dispatch)
+        require(order.numel() == top_k_index.numel(), "packed fit rows differ from this forward's batch")
         order = order.to(hidden_states.device)
         positions, tokens = order.div(hidden_states.shape[0], rounding_mode="floor"), order % hidden_states.shape[0]
         result = torch.zeros_like(hidden_states)
@@ -768,6 +771,7 @@ def _fit_chunk(model, fit, chunk, traces, max_rows, guard, *, forwards=None, bat
 
     def observe(names, x, _weights, _out, **_rows):
         if len(names) == 1 and names[0] in dense:
+            visited.add(names[0])
             streams.observe(names[0], x, grams, max_rows, row_mask=_mask_for(names[0]))
         else:
             grams[names].accumulate(x, max_rows)
@@ -795,11 +799,12 @@ def _fit_chunk(model, fit, chunk, traces, max_rows, guard, *, forwards=None, bat
             )
         elif forwards is not None and _slot_replay(module):
             ids = traces[module][0][batches[0].start:batches[-1].stop]
-            direct[module] = _PackedFitRows(module, groups, ids, grams, max_rows)
+            direct[module] = _PackedFitRows(module, groups, ids, grams, max_rows, batches=list(map(len, batches)))
     if forwards is None:
         forwards = (partial(model, input_ids=fit[b.start:b.stop], use_cache=False) for b in batches)
 
     def observe_head(_head, args, kwargs):
+        visited.add(head_names[0])
         head_gram.accumulate(args[0] if args else next(iter(kwargs.values())), max_rows,
                              row_mask=_mask_for(head_names[0]))
 
@@ -818,12 +823,14 @@ def _fit_chunk(model, fit, chunk, traces, max_rows, guard, *, forwards=None, bat
             scope.enter_context(head.register_forward_pre_hook(observe_head, with_kwargs=True))
         scope.enter_context(projection_taps(taps, stacks, observe, capture_packed=direct))
         for sequence, forward in enumerate(forwards):
-            seen = set()
+            seen, visited = set(), set()
             forward()
             require(seen == traces.keys(), "native forward missed a routed stack")
             if head_gram is not None:
                 require(head_gram.visits == sequence + 1,
                         f"native forward must visit {head_names[0]} once per fit sequence")
+            # A mask or a route can leave no rows, but every dense projection runs in each forward.
+            require(visited == dense.keys(), f"no fit rows for {sorted(dense.keys() - visited)[:3]}: the native forward missed them")
     grams = streams.combine(grams)
     if partial_draw:
         return grams, list(hidden.values())
@@ -1012,6 +1019,25 @@ def _is_final_mlp_projection(name):
     return ("mlp" in parts or "feed_forward" in parts) and parts[-1] in _FINAL_MLP_LEAVES
 
 
+def _fit_replicas(home, peers, batches):
+    """The replicas that hold a batch. Each has its own model on its own device of one class."""
+    everyone = [home, *peers]
+    check_replicas([r.model for r in everyone], [r.fit.device for r in everyone])
+    return everyone[:len(batches)]
+
+
+def _joint_charge(charges, widths, max_rows):
+    """The host bytes of one replicated pass, and the device bytes of each replica.
+
+    The first device also holds the fold and one Gram in transfer, and the host the fold's own prefix rows."""
+    host, devices = sum(c["cpu_bytes"] for c in charges), [c["device_bytes"] for c in charges]
+    if len(charges) > 1:
+        sizes = [4 * cols**2 for cols in widths]
+        host += 4 * max_rows * sum(widths)
+        devices[0] += sum(sizes) + max(sizes, default=0)
+    return host, devices
+
+
 def _fit_view(replica, batches):
     """One replica's decoder walk over its own original batches."""
     view = SimpleNamespace(**replica._asdict(), batches=batches, layers=None)
@@ -1043,7 +1069,7 @@ def _fit_layers(model, _profile, fit, roster, traces, max_rows, guard, width, ba
 
     With ``peers``, batch ``j`` runs whole on replica ``j % N`` and ``_fold_fit`` adds the batches in order."""
     batches = [range(s, min(s + batch, fit.shape[0])) for s in range(0, fit.shape[0], batch)]
-    replicas = (Replica(model, fit, roster, traces, guard, stream), *peers)[:len(batches)]
+    replicas = _fit_replicas(Replica(model, fit, roster, traces, guard, stream), peers, batches)
     count = len(replicas)
     views = [_fit_view(replica, batches[r::count]) for r, replica in enumerate(replicas)]
     home, layers, devices_of = views[0], views[0].layers, [v.fit.device for v in views]
@@ -1070,10 +1096,7 @@ def _fit_layers(model, _profile, fit, roster, traces, max_rows, guard, width, ba
         selected = [{m: trace for i in indices for m, trace in v.routes[i].items()} if indices else v.traces for v in views]
         plans = plans or [_fit_plan(v.model, v.fit, chunk, trace, max_rows, v.batches, routed, bool(indices))
                           for v, chunk, trace in zip(views, chunks, selected, strict=True)]
-        host, devices = sum(plan[-1]["cpu_bytes"] for plan in plans), [plan[-1]["device_bytes"] for plan in plans]
-        if count > 1:  # The first device also holds the fold and one Gram in transfer.
-            sizes = [4 * cols**2 for cols in plans[0][3].values()]
-            devices[0] += sum(sizes) + max(sizes, default=0)
+        host, devices = _joint_charge([plan[-1] for plan in plans], plans[0][3].values(), max_rows)
         if all(hasattr(v.guard, "reservation_probe") for v in views):
             def admits(label, pending=0):
                 return all([reserve_allocation(v.guard.reservation_probe(), label, cpu_bytes=host + pending, device_bytes=size)
@@ -1093,6 +1116,11 @@ def _fit_layers(model, _profile, fit, roster, traces, max_rows, guard, width, ba
                         yield from capture([g[:mid] for g in groups], indices, False)
                         yield from capture([g[mid:] for g in groups], indices, final)
                         return
+                if count > 1:
+                    raise ResourceRefusal("the smallest replicated fit pass exceeds the memory budget")
+        if count > 1:  # Each worker checks its own part only. No worker starts without the whole charge.
+            for v, size in zip(views, devices, strict=True):
+                reserve_allocation(v.guard.check, "before replicated fit pass", cpu_bytes=host, device_bytes=size)
 
         def advance(view, sequence):
             h = view.hidden[sequence]
@@ -1117,7 +1145,8 @@ def _fit_layers(model, _profile, fit, roster, traces, max_rows, guard, width, ba
             return _fit_chunk(v.model, v.fit, chunks[r], selected[r], max_rows, v.guard, batches=[batches[j]], routed=routed,
                               forwards=[partial(advance, v, j // count)] if indices else None, row_masks=masks, partial_draw=True)
 
-        grams, observed = _fold_fit(replica_windows(fit_batch, range(len(batches)), range(count), devices_of), max_rows, fit.device)
+        with closing(replica_windows(fit_batch, range(len(batches)), range(count), devices_of)) as parts:
+            grams, observed = _fold_fit(parts, max_rows, fit.device)
         dense, packed, streamed = plans[0][:3]
         yield _finish_fit(grams, {m: (groups, rows) for (m, groups), rows in zip(streamed.items(), observed, strict=True)},
                           dense, packed, selected[0], routed, max_rows)
@@ -1151,9 +1180,11 @@ def _fit_layers(model, _profile, fit, roster, traces, max_rows, guard, width, ba
     if home.owned[None]:
         (name,), = (tuple(dense) for dense, _ in home.owned[None])
         cols = home.head.weight.shape[1]
-        for v in views:
-            reserve_allocation(v.guard.check, "before fit head Hessian", cpu_bytes=4 * cols * max_rows + row_cpu,
-                               device_bytes=4 * cols * (2 * cols + 3 * batch * length) + batch * mask_rope + row_device)
+        charge = dict(cpu_bytes=4 * cols * max_rows + row_cpu,
+                      device_bytes=4 * cols * (2 * cols + 3 * batch * length) + batch * mask_rope + row_device)
+        host, devices = _joint_charge([charge] * count, [cols], max_rows)
+        for v, size in zip(views, devices, strict=True):
+            reserve_allocation(v.guard.check, "before fit head Hessian", cpu_bytes=host, device_bytes=size)
         if completion_mask is not None and masked_units is not None:
             masked_units.add(name)
 
@@ -1167,8 +1198,10 @@ def _fit_layers(model, _profile, fit, roster, traces, max_rows, guard, width, ba
             return gram
 
         gram = _FitGram(cols)
-        for part in replica_windows(head_batch, range(len(batches)), views, devices_of):
-            gram.merge(part, max_rows, fit.device)
+        with closing(replica_windows(head_batch, range(len(batches)), views, devices_of)) as parts:
+            for part in parts:
+                gram.merge(part, max_rows, fit.device)
+                part = None
         expected_head_count = fit.numel() if completion_mask is None else int(completion_mask.sum())
         require(gram.visits == len(batches) and gram.count == expected_head_count, f"no fit rows for {name}")
         yield {(name,): gram}
@@ -1220,11 +1253,11 @@ def _fisher_planes(place, budget):
     return allocate
 
 
-def _fisher_fold_bytes(roster, traces, batches):
-    """The host vectors when every other replica waits: one per dense batch and per routed expert visit."""
+def _fisher_fold_bytes(roster, traces, batches, *, head=None, pulls=1):
+    """The vectors of ``batches`` batches: one per dense projection and routed expert visit, and ``pulls`` for ``head``."""
     rows = 0
     for dense, stack in (block for layer in roster.values() for block in layer):
-        rows += batches * sum(m.out_features for m in dense.values())
+        rows += batches * sum(m.out_features * (pulls if m is head else 1) for m in dense.values())
         if stack is not None:
             module, groups = stack
             for parent, experts in groups.items():
@@ -1232,6 +1265,18 @@ def _fisher_fold_bytes(roster, traces, batches):
                 visits = traces[module][0].flatten().long().bincount(minlength=len(weight)).clamp(max=batches).tolist()
                 rows += weight.shape[-2] * sum(visits[expert] for expert in experts)
     return 4 * rows
+
+
+def _fisher_fold_charge(roster, traces, waiting, **head):
+    """Host: the waiting batches and the running sums. Device: one layer's vectors of one batch and their joined copy."""
+    layers = [_fisher_fold_bytes({0: layer}, traces, 1, **head) for layer in roster.values()]
+    return dict(cpu_bytes=_fisher_fold_bytes(roster, traces, waiting, **head) + _fisher_fold_bytes(roster, traces, 1),
+                device_bytes=2 * max(layers, default=0))
+
+
+def _head_pulls(model, batch, length):
+    """The head chunks of one original batch. A chunk without a scored position still gives a vector."""
+    return batch * -(-length // _token_chunks(model.lm_head.out_features))
 
 
 def _fit_fisher(model, fit, roster, traces, batch, guard, stream=None, *, sweep_budget_bytes=None, logit_mask=None, peers=()):
@@ -1243,34 +1288,45 @@ def _fit_fisher(model, fit, roster, traces, batch, guard, stream=None, *, sweep_
         check_logit_mask(logit_mask, fit.shape)
         fisher.provenance["token_scope"] = "completion"
     batches = [range(i, min(i + batch, len(fit))) for i in range(0, len(fit), batch)]
-    replicas = (Replica(model, fit, roster, traces, guard, stream), *peers)[:len(batches)]
+    replicas = _fit_replicas(Replica(model, fit, roster, traces, guard, stream), peers, batches)
     count, options = len(replicas), dict(sweep_budget_bytes=sweep_budget_bytes, logit_mask=logit_mask)
     if count == 1:
         _sweep_fisher(replicas[0], batch, fisher, **options)
         return fisher
-    require(all(grouped_experts.active(module) for module in traces),
+    require(all(grouped_experts.active(module) for r in replicas for module in r.traces),
             "an eager expert tap patches the process: use one Fisher replica")
-    reserve_allocation(guard.check, "Fisher contribution fold", cpu_bytes=_fisher_fold_bytes(roster, traces, len(batches)))
     masks = [None] * len(fit) if logit_mask is None else logit_mask.cpu()
     vocab, whole = model.lm_head.out_features, _replay_layers(model) is None
+    # At most ``count`` batches of a layer wait on the host. Every later placement still sees this charge.
+    charge = _fisher_fold_charge(roster, traces, count, head=model.lm_head,
+                                 pulls=1 if whole else _head_pulls(model, min(batch, len(fit)), fit.shape[1]))
+    for r in replicas:
+        reserve_allocation(r.guard.check, "Fisher contribution fold", **charge)
     states = fisher.draw_states((draw_sizes(fit.shape[1], vocab, mask, whole=whole) for mask in masks), vocab)
-    fold = FisherFold(fisher, len(batches))
+    stop = ReplicaStop()
+    fold, scratch = FisherFold(fisher, len(batches), window=count, stop=stop), scratch_shares(_scratch_directories(), count)
 
     def sweep(replica, r):
         own = range(r, len(batches), count)
         rows = [row for j in own for row in batches[j]]
         shard = FisherShard(fold, own, rows, states)
         local = replica._replace(fit=replica.fit[rows], traces={m: (ids[rows], w[rows]) for m, (ids, w) in replica.traces.items()})
-        _sweep_fisher(local, batch, shard, share=count, **options | dict(logit_mask=None if logit_mask is None else logit_mask[rows]))
+        _sweep_fisher(local, batch, shard, share=count, scratch=scratch, beside=charge, **options | dict(logit_mask=None if logit_mask is None else logit_mask[rows]))
         return shard
 
-    fold.close(list(replica_windows(sweep, range(count), replicas, [r.fit.device for r in replicas])), fit.device)
+    fold.close(list(replica_windows(sweep, range(count), replicas, [r.fit.device for r in replicas], stop=stop)), fit.device)
     return fisher
 
 
-def _sweep_fisher(replica, batch, fisher, *, sweep_budget_bytes=None, logit_mask=None, share=1):
-    """Sweep the whole draw of one replica. ``share`` replicas divide the host memory and the scratch bytes."""
+def _scratch_directories():
     import tempfile
+    return campaign_json(os.environ.get("PRISMAQUANT_SCRATCH_TIERS", "[]").encode()) or [dict(path=tempfile.gettempdir())]
+
+
+def _sweep_fisher(replica, batch, fisher, *, sweep_budget_bytes=None, logit_mask=None, share=1, scratch=None, beside=None):
+    """Sweep the whole draw of one replica. ``share`` replicas divide the host memory and the ``scratch`` bytes.
+
+    ``beside`` is the charge of the fold that they share."""
     from .hardware_tiers import planes, scratch_tiers
     from .layer_major import reverse_fisher_sweep
     from .pact_campaign_probe import _stage1_layer_bytes
@@ -1352,16 +1408,21 @@ def _sweep_fisher(replica, batch, fisher, *, sweep_budget_bytes=None, logit_mask
     cap = capability(fit.device)
     device_work = workspace["device_bytes"] if fit.is_cuda else 0
     host_work = row_cpu + workspace["device_bytes"] - device_work
+    beside = beside or dict(cpu_bytes=0, device_bytes=0)
 
     def fits(cpu_bytes, device_bytes):
         return (not cap.unified or device_bytes <= 256 << 20) and reserve_allocation(
-            guard.reservation_probe(), "Fisher boundary placement", cpu_bytes=share * (cpu_bytes + host_work),
-            device_bytes=device_bytes + device_work)
+            guard.reservation_probe(), "Fisher boundary placement", cpu_bytes=share * (cpu_bytes + host_work) + beside["cpu_bytes"],
+            device_bytes=device_bytes + device_work + beside["device_bytes"])
 
-    declared = campaign_json(os.environ.get("PRISMAQUANT_SCRATCH_TIERS", "[]").encode())
-    declared = [d | {"max_bytes": d["max_bytes"] // share} if "max_bytes" in d else d for d in declared]
-    tiers = scratch_tiers(cap, declared or [dict(path=tempfile.gettempdir())], fits=fits)
-    for first, rows in _fisher_slices(batches, tiers, row_bytes, sweep_budget_bytes):
+    tiers = scratch_tiers(cap, scratch or _scratch_directories(), fits=fits)
+    slices = _fisher_slices(batches, tiers, row_bytes, sweep_budget_bytes)
+    if share > 1:  # The bounded fold makes a replica wait. Unequal slices could make two replicas wait for each other.
+        _, rows = next(slices)
+        fold = fisher.fold
+        most = fold.agree(fold.batches if rows.stop == len(fit) else sum(b.stop <= rows.stop for b in batches), share)
+        slices = ((i, slice(batches[i].start, batches[i:i + most][-1].stop)) for i in range(0, len(batches), most))
+    for first, rows in slices:
         pull_head, pulled = fisher.pull_head_chunks, []
         if logit_mask is not None:
             def pull_head(hidden, lm_head, mask=logit_mask[rows], pulled=pulled):
@@ -1535,7 +1596,7 @@ class _FitWrites:
     def _charge(self, cols, rows):
         """The host bytes of one entry, and whether its copy can run ahead. A pinned request rounds up."""
         size, charge = 4 * cols**2, _write_bytes(cols, rows)
-        pinned = charge + pinned_allocation_bytes(size) - size
+        pinned = charge + pinned_allocation_bytes(size) - size + pinned_allocation_bytes(4)  # The maximum has its own page.
         return (pinned, True) if self.ahead and pinned <= self.budget else (charge, False)
 
     def collect(self, job):
@@ -1739,7 +1800,8 @@ def capture_hessians(spec, base, output, *, final_output, device="cuda", peers=(
                                     peer_guard, peer_stream))
         writes = _FitWrites(output, keys, guard, limit, required_clones)
         routed = (_RoutedFit(spec, writes, {modules[n]: n for n in plan["stacks"]},
-                             inflight=getattr(stream, "inflight", None))
+                             inflight=stream and (lambda: (stream.inflight()[0], sum(
+                                 s.inflight()[1] for s in (stream, *(r.stream for r in replicas)) if s))))
                   if routed_hessian_policy(spec) else None)
         masked_units = set()
         passes = _fit_layers(model, profile, fit, layers, traces, max_rows, guard, width,
@@ -1946,16 +2008,19 @@ def _fit_mtp_layer(model, profile, mtp_wrapper, fit, dense, packed, traces, max_
     require(fit.shape[1] >= 2, "MTP Hessian capture requires sequence length >= 2")
     use_grouped = experts_impl == grouped_experts.IMPLEMENTATION
     batches = [range(s, min(s + batch, fit.shape[0])) for s in range(0, fit.shape[0], batch)]
-    replicas = [home, *peers][:len(batches)]
+    replicas = _fit_replicas(home, peers, batches)
     count = len(replicas)
     owned, devices = [batches[r::count] for r in range(count)], [v.fit.device for v in replicas]
     inputs = list(replica_windows(
         lambda v, own: _collect_mtp_body_hidden(v.model, v.profile, v.fit, v.traces, v.guard, own), owned, replicas, devices))
-    fishers = [fisher] * count
+    fishers, fold_charge = [fisher] * count, dict(cpu_bytes=0, device_bytes=0)
     if fisher is not None and count > 1:
         length, vocab = fit.shape[1] - 1, home.model.lm_head.out_features
         states = fisher.draw_states((draw_sizes(length, vocab) for _ in range(len(fit))), vocab)
-        fold = FisherFold(fisher, len(batches))
+        fold = FisherFold(fisher, len(batches))  # Each window joins its batches, so at most ``count`` of them wait.
+        visited = {m: (torch.arange(m.num_experts).repeat(count), None) for m in home.packed}
+        fold_charge = _fisher_fold_charge({"mtp": [(home.dense, None), *(({}, stack) for stack in home.packed.items())]}, visited,
+                                          count, head=home.model.lm_head, pulls=_head_pulls(home.model, min(batch, len(fit)), length))
         fishers = [FisherShard(fold, range(r, len(batches), count), [row for b in own for row in b], states)
                    for r, own in enumerate(owned)]
     owners = [{child: i for i, layer in enumerate(v.wrapper.mtp.layers) for child in layer.modules()} for v in replicas]
@@ -1969,8 +2034,14 @@ def _fit_mtp_layer(model, profile, mtp_wrapper, fit, dense, packed, traces, max_
         if count == 1:
             grams, observed = fit_batches(0, range(len(batches)))
         else:
-            grams, observed = _fold_fit(replica_windows(fit_batches, ([j // count] for j in range(len(batches))), range(count), devices),
-                                        max_rows, fit.device)
+            plans = [_fit_mtp_plan(v, own, on, max_rows, routed) for v, own, on in zip(replicas, owned, active, strict=True)]
+            host, sizes = _joint_charge([plan[-1] for plan in plans], plans[0][1].values(), max_rows)
+            for v, size in zip(replicas, sizes, strict=True):  # A Fisher fold that is closed charges nothing.
+                extra = fold_charge if fishers[0] is not None else dict(cpu_bytes=0, device_bytes=0)
+                reserve_allocation(v.guard.check, "before replicated MTP pass", cpu_bytes=host + extra["cpu_bytes"],
+                                   device_bytes=size + extra["device_bytes"])
+            with closing(replica_windows(fit_batches, ([j // count] for j in range(len(batches))), range(count), devices)) as parts:
+                grams, observed = _fold_fit(parts, max_rows, fit.device)
         counts = {name: gram.count for names, gram in grams.items() for name in names}
         expected_tokens = fit.shape[0] * (fit.shape[1] - 1)
         missing = {name for name, module in home.dense.items() if module in active[0] and counts[name] != expected_tokens}
@@ -1987,22 +2058,29 @@ def _mtp_routed(view, active, routed):
     return [m for m in view.packed if m in active and routed and "gate_up_proj" in view.packed[m]]
 
 
-def _fit_mtp_pass(view, batches, sequences, inputs, active, max_rows, use_grouped, fisher, routed):
-    """Run ``sequences`` of this replica's ``batches``. Return the Grams and the routed gate/up inputs."""
-    model, profile, mtp_wrapper, fit, dense, packed, _, guard = view
-    body, residuals, head_inputs = inputs
+def _fit_mtp_plan(view, batches, active, max_rows, routed):
+    """The selected projections, their input widths, the sibling streams and the memory charge of one replica's pass."""
+    fit, dense, packed = view.fit, view.dense, view.packed
     projections = {n: m for n, m in dense.items() if m in active}
     widths = {(name,): mod.weight.shape[1] for name, mod in projections.items()}
     widths.update((siblings, getattr(experts, parent).shape[-1]) for experts, parents in packed.items() if experts in active
                   for parent, exps in parents.items() if routed is None or parent != "gate_up_proj" for siblings in exps.values())
-    grams = {names: _FitGram(cols) for names, cols in widths.items()}
-    streams = _DenseStreams(projections)
-    observations = {m: [] for m in _mtp_routed(view, active, routed)}
+    streams, stacks = _DenseStreams(projections), _mtp_routed(view, active, routed)
     tokens = max(map(len, batches)) * (fit.shape[1] - 1)
     scratch = 8 * max(widths.values(), default=0)**2
-    streams.reserve(guard, "before MTP Hessian pass", dict(cpu_bytes=4 * max_rows * sum(widths.values()),
+    return projections, widths, streams, dict(cpu_bytes=4 * max_rows * sum(widths.values()),
         device_bytes=streams.gram_bytes(widths, tokens) + scratch
-        + (routed.workspace(observations, fit.shape[0] * (fit.shape[1] - 1)) if observations else 0)))
+        + (routed.workspace(stacks, fit.shape[0] * (fit.shape[1] - 1)) if stacks else 0))
+
+
+def _fit_mtp_pass(view, batches, sequences, inputs, active, max_rows, use_grouped, fisher, routed):
+    """Run ``sequences`` of this replica's ``batches``. Return the Grams and the routed gate/up inputs."""
+    model, profile, mtp_wrapper, fit, dense, packed, _, guard = view
+    body, residuals, head_inputs = inputs
+    projections, widths, streams, charge = _fit_mtp_plan(view, batches, active, max_rows, routed)
+    grams = {names: _FitGram(cols) for names, cols in widths.items()}
+    observations = {m: [] for m in _mtp_routed(view, active, routed)}
+    streams.reserve(guard, "before MTP Hessian pass", charge)
     with torch.set_grad_enabled(fisher is not None), ExitStack() as scope:
         for name, mod in dense.items():
             def observe_linear(_mod, args, kwargs, _name=name):

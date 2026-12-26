@@ -59,9 +59,14 @@ def batch_row_ranges(total, batch, weights):
     return shards
 
 
+def mask_targets(position_mask):
+    """The scored logit positions of each sequence, as ``SequenceGroupPlan.targets`` binds them."""
+    return tuple(tuple(row.nonzero().flatten().tolist()) for row in position_mask.cpu())
+
+
 @dataclass(frozen=True)
 class SequenceGroupPlan:
-    """``targets`` gives the scored logit positions of each sequence for a completion draw. None scores all."""
+    """``targets`` gives the exact scored logit positions of each sequence for a completion draw. None scores all."""
     total_seqs: int
     seq_len: int
     vocab_size: int
@@ -71,7 +76,7 @@ class SequenceGroupPlan:
     numeric_class: Mapping[str, str]
     batch_size: int
     weights: tuple[int | float, ...]
-    targets: tuple[int, ...] | None = None
+    targets: tuple[tuple[int, ...], ...] | None = None
     shards: tuple[SequenceShard, ...] = field(init=False)
 
     def __post_init__(self):
@@ -87,9 +92,10 @@ class SequenceGroupPlan:
         scope = dict(token_scope="all")
         if self.targets is not None:
             _check.require(type(self.targets) is tuple and len(self.targets) == self.total_seqs
-                           and all(type(n) is int and 0 <= n <= self.seq_len for n in self.targets) and any(self.targets),
-                           "targets must count the scored positions of each sequence")
-            scope = dict(token_scope="completion", targets=list(self.targets))
+                           and all(type(row) is tuple and all(type(n) is int and 0 <= n < self.seq_len for n in row)
+                                   and all(a < b for a, b in zip(row, row[1:])) for row in self.targets) and any(self.targets),
+                           "targets must list the scored positions of each sequence")
+            scope = dict(token_scope="completion", targets=list(map(list, self.targets)))
         binding = codec.sha256(dict(layout=_DRAW_LAYOUT, seed_base=self.probe_seed, k_probes=self.k_probes,
                                     **scope, distribution="rademacher", temperature=1.0,
                                     shape=[self.total_seqs, self.seq_len, self.vocab_size], batch_size=self.batch_size,
@@ -100,7 +106,7 @@ class SequenceGroupPlan:
             for index, rows in enumerate(ranges)))
 
     def _tokens(self, rows):
-        return len(rows) * self.seq_len if self.targets is None else sum(self.targets[row] for row in rows)
+        return len(rows) * self.seq_len if self.targets is None else sum(len(self.targets[row]) for row in rows)
 
     @property
     def token_count(self):
@@ -117,7 +123,7 @@ class SequenceGroupPlan:
 
     def probe_draws(self, shard: SequenceShard, logits, *, local_row: int | None = None, position_mask=None):
         """Give the first local row for a partial batch. Omit it only for a whole shard. A completion plan needs the
-        batch's ``position_mask``, and its counts must be the planned ones."""
+        batch's ``position_mask``, and its positions must be the planned ones."""
         from .kl_fisher import ROW_PROBE_LAYOUT
         from .layer_major import probe_draws
 
@@ -132,7 +138,7 @@ class SequenceGroupPlan:
         _check.require(0 < logits.shape[0] <= len(shard.seq_indices) - local_row, "draw outside sequence shard")
         rows = shard.seq_indices[local_row:local_row + logits.shape[0]]
         _check.require((position_mask is None) == (self.targets is None)
-                       and (position_mask is None or position_mask.sum(-1).tolist() == [self.targets[row] for row in rows]),
+                       and (position_mask is None or mask_targets(position_mask) == tuple(self.targets[row] for row in rows)),
                        "position_mask differs from the planned targets")
         return probe_draws(logits, self.k_probes, self.probe_seed, rows[0], self.token_count, position_mask=position_mask)
 
@@ -165,7 +171,7 @@ class SequenceGroupPlan:
 def plan_sequence_groups(total_seqs: int, hosts: int, *, seq_len: int, vocab_size: int, k_probes: int,
                          probe_seed: int, trace_digest: str, numeric_class: Mapping[str, str],
                          weights: Sequence[int | float] | None = None, batch_size: int = 1,
-                         targets: Sequence[int] | None = None) -> SequenceGroupPlan:
+                         targets: Sequence[Sequence[int]] | None = None) -> SequenceGroupPlan:
     """Partition the pinned fit draw in host order. Only the final batch can be short."""
     _check.integer(total_seqs, where="total_seqs", minimum=1)
     _check.integer(hosts, where="hosts", minimum=1, maximum=total_seqs)

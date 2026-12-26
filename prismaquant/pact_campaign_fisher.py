@@ -1,8 +1,9 @@
 """Capture output-channel Fisher weights for a PACT fit population."""
 from contextlib import contextmanager, nullcontext
-from threading import Lock
 
 import torch
+
+from .tessera_calibration_forward import ReplicaStop
 
 
 HEAD_CHUNK = 256
@@ -214,15 +215,32 @@ class OutputFisher:
 class FisherFold:
     """Add the squared rows of N replicas in batch order at each decoder layer: the serial FP32 left fold.
 
-    A waiting batch holds one host vector per visited unit. No replica restarts the draw, and none gives a partial sum:
-    FP32 addition is not associative."""
+    A waiting batch holds one host vector per visited unit and head chunk. No replica restarts the draw, and none gives
+    a partial sum: FP32 addition is not associative.
 
-    def __init__(self, total, batches):
-        self.total, self.batches = total, batches
-        self.lock, self.waiting, self.done = Lock(), {}, {}
+    With ``window``, at most that many batches of one layer are on the host. A replica that is ahead waits before its
+    host copy. Every replica must then cut its sweep alike (``agree``): the oldest batch is never behind a wait."""
+
+    def __init__(self, total, batches, *, window=None, stop=None):
+        self.total, self.batches, self.window = total, batches, window or batches
+        self.stop = stop or ReplicaStop()
+        self.lock, self.waiting, self.done, self.cuts = self.stop.changed, {}, {}, []
+
+    def agree(self, batches, replicas):
+        """The one slice length of every replica, in batches: the smallest that any of them can place."""
+        with self.lock:
+            self.cuts.append(batches)
+            self.lock.notify_all()
+            self.stop.wait_for(lambda: len(self.cuts) == replicas)
+            return min(self.cuts)
+
+    def admit(self, owner, batch):
+        with self.lock:
+            self.stop.wait_for(lambda: batch < self.done.get(owner, 0) + self.window)
 
     def put(self, owner, batch, parts):
         with self.lock:
+            self.stop.check()
             waiting, done = self.waiting.setdefault(owner, {}), self.done.get(owner, 0)
             if not done <= batch < self.batches or batch in waiting:
                 raise ValueError(f"repeated or foreign Fisher batch {batch} at {owner}")
@@ -232,6 +250,7 @@ class FisherFold:
                     self.total.add(name, part)
                 done += 1
             self.done[owner] = done
+            self.lock.notify_all()
 
     def close(self, shards, device):
         """Refuse a missing batch, then give the total its integer counts and its sums on the device that divides."""
@@ -260,6 +279,7 @@ class FisherShard(OutputFisher):
 
     def commit(self, owner, sequence):
         parts, self.parts = self.parts, []
+        self.fold.admit(owner, self.batches[sequence])
         if parts:
             names, vectors = zip(*parts)
             parts = list(zip(names, torch.cat(vectors).cpu().split([len(v) for v in vectors])))  # One host transfer.
