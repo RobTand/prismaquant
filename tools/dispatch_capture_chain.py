@@ -5,7 +5,6 @@ import argparse
 import json
 from pathlib import Path
 import sys
-import time
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -29,8 +28,6 @@ ROUND_NAME = "round.json"
 PRIORITY = 0
 #: The phase a capture chain quantum reports its journalled layers in.
 QUANTUM_PROGRESS_PHASE = "capture"
-#: How often ``submit --wait`` looks for a pipelined predecessor's first window.
-POLL_S = 15.0
 
 
 class ChainDispatchRefused(SplitDispatchRefused):
@@ -189,7 +186,7 @@ def main(argv=None) -> int:
     sealing.add_argument("--priority", type=int, default=PRIORITY,
                          help="native default 0; other queue priorities are unqualified")
     sealing.add_argument("--pipeline", action="store_true",
-                         help="start each quantum when its running predecessor seals their boundary's first window")
+                         help="record a pipelined capture in the plan")
     planning = sub.add_parser("plan", help="print the sealed rows")
     planning.add_argument("--workspace", required=True)
     args = ap.parse_args(argv)

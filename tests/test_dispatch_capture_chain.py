@@ -1,12 +1,4 @@
-"""The capture chain dispatcher (PQ #1885).
-
-The rows a sealed chain submits are real ``tessera_campaign`` rows, which
-need a model and a GPU; here a fake submitter prints the detach line,
-the test writes each row's PrismaBuild ending, and the chain fixture of
-``test_capture_layer_chain`` does what the row would have done. So every
-output the dispatcher checks before submitting a successor is one the
-chain module itself wrote.
-"""
+"""Check capture plans and saved job records against real capture outputs (PQ #1885)."""
 from __future__ import annotations
 
 import json

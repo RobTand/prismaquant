@@ -647,11 +647,7 @@ def row_predecessors(document, row):
 
 
 def ready_rows(round_dir, document) -> list[str]:
-    """The rows not submitted yet whose every predecessor succeeded, in round order.
-
-    Rows of one level (the quanta, then each boundary's join, then each band)
-    share no output, so one ``submit ready`` starts all of them.
-    """
+    """List unstarted rows whose predecessors succeeded, in round order."""
     def succeeded(name):
         return submission_path(round_dir, name).exists() and _succeeded(native_result(round_dir, name))
     return [row["name"] for row in document["rows"]
