@@ -714,6 +714,12 @@ def test_stage1_profile_cannot_exceed_the_measured_memory(tmp_path):
 
     (_, _, span), = bundles(device_bytes=120 << 30)
     assert span.host == "spark3"
+    host = spark3(tmp_path, probe=held(tmp_path, numeric_class="sm_121", kernel_sha="eager")) | dict(host_bytes=50 << 30)
+    limited = pio.host_fleet(tmp_path, eligibility(tmp_path, host, name="limited.json"))
+    assert bundles(fleet=limited, device_bytes=100 << 30, host_bytes=50 << 30)[0][2].host == "spark3"
+    for claim in ({}, dict(host_bytes=0), dict(host_bytes=(50 << 30) + 1)):
+        with pytest.raises(ValueError, match="measured memory"):
+            bundles(fleet=limited, device_bytes=100 << 30, **claim)
     for bad in (dict(device_bytes=(120 << 30) + 1), dict(device_bytes=1 << 30, uma=False), dict(device_bytes=1, host_bytes=1)):
         with pytest.raises(ValueError, match="measured memory"):
             bundles(**bad)
@@ -867,6 +873,9 @@ def test_a_dependency_survives_any_iterable(native, tmp_path, make):
     assert json.loads((saved.record_dir / "launch.json").read_bytes())["afterok"] == ["101"]
     flux.validate_launch(saved, argv=["x"], source=flux._source_identity(None), resources=resources, afterok=make(["101"]))
     producer = submit("producer", ())
+    assert flux._producer_ids(make([producer, "101"])) == [producer.job_id, "101"]
+    with pytest.raises(ValueError):
+        submit("invalid", make(["101", "not an id"]))
     path = producer.record_dir / "launch.json"
     held_profile = flux._saved_launch
     try:
@@ -1715,17 +1724,21 @@ DONE = JobStatus(JobState.SUCCEEDED)
 
 def test_an_appended_host_keeps_attempts_and_a_replaced_document_refuses_them(tmp_path):
     """One GPU node ran on an added host. A later generation must not change that attempt."""
-    first = eligibility(tmp_path, spark3(tmp_path, encode=held(tmp_path, numeric_class="sm_121")))
+    first = eligibility(tmp_path, spark3(tmp_path, encode=held(tmp_path, numeric_class="sm_121")) | dict(device_bytes=50 << 30))
     second = eligibility(tmp_path, trixie(tmp_path), name="second.json", generation=3)
     backend = Fleet()
     backend.reconcile = lambda key: backend.records.get(key)
 
-    def run(refs, ledger):
+    def run(refs, ledger, memory=None):
         documents = {}
         fleet = pio.host_fleet(tmp_path, refs, documents=documents)
         backend.host_capacity = lambda: adapter.fleet_capacity(fleet)
-        node = Node(("w",), resource_req=ResourceReq(gpus=1, placement="host:spark3", output_bytes=1, filesystem="/pool"),
-                    bind_host=controller._bind_eligibility(documents, None))
+        req = controller._stage_resources(dict(resources=dict(output_bytes=1, filesystem="/pool", memory_gib=memory or 24),
+                                          stages={} if memory else {"wire-mtp": dict(placement="host:spark3")}),
+                                          "wire-mtp", fleet=fleet, needs=dict(image=IMAGE, kernel=kernel()))
+        if memory:
+            assert "spark3" not in req.eligible_hosts and "sparky" in req.eligible_hosts
+        node = Node(("w",), resource_req=req, bind_host=controller._bind_eligibility(documents, None))
         graph = CampaignGraph({"wire-mtp": node}, root=tmp_path / "objects", prepare=lambda *_: dict(measurement={}),
                               accept=lambda stage, spec, root: dict(data=controller._file(root / "data")), store=controller.CampaignStore)
         return Reconciler(graph, backend, ledger, tmp_path / "pins",
@@ -1733,6 +1746,7 @@ def test_an_appended_host_keeps_attempts_and_a_replaced_document_refuses_them(tm
 
     with closing(ControllerLedger(tmp_path / "ledger")) as ledger:
         record = run([first], ledger).records["wire-mtp"]
+        assert "saved host outside" in run([first], ledger, 60).jobs["wire-mtp"].detail
         path, digest = backend.specs[record.node_key].argv[-3:-1]
         assert controller._doc(dict(path=path, sha256=digest))["spec"]["host_eligibility"] == first
         directory = Path(path).parent / "1"
@@ -1741,6 +1755,7 @@ def test_an_appended_host_keeps_attempts_and_a_replaced_document_refuses_them(tm
                             tree=controller._campaign_tree(directory / "result", "wire-mtp")))
         backend.status["job-0"] = DONE
         assert run([first], ledger).accepted.keys() == {"wire-mtp"}
+        assert run([first], ledger, 60).accepted.keys() == {"wire-mtp"}
         assert run([first, second], ledger).accepted.keys() == {"wire-mtp"} and len(backend.status) == 1
         changed = eligibility(tmp_path, spark3(tmp_path, encode=held(tmp_path, numeric_class="sm_121", rate=2)), name="changed.json")
         refused = run([changed], ledger)

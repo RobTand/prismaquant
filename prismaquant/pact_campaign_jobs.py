@@ -551,7 +551,8 @@ def _planned_bundles(spec, base, shards, plan, fleet):
     require(all(h.name in admitted for h in hosts), "ineligible Stage 1 host")
     # A new host cannot claim more memory than its qualification measured.
     require(all(h.name in BUILTIN_FLEET or h.uma == admitted[h.name].uma and h.device_bytes <= admitted[h.name].device_bytes
-                and h.host_bytes <= admitted[h.name].host_bytes for h in hosts), "Stage 1 host exceeds its measured memory")
+                and h.host_bytes <= admitted[h.name].host_bytes and (h.host_bytes or not admitted[h.name].host_bytes)
+                for h in hosts), "Stage 1 host exceeds its measured memory")
     if "head" in profile:
         profile["head"] = LayerCostProfile(**profile["head"])
     schedule, bundles = plan_stage1_bundles(shards, plan, layers, hosts, **profile)

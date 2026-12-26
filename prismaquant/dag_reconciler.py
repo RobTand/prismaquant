@@ -439,6 +439,9 @@ class Reconciler:
         try:
             node = self.graph.nodes[name]
             chosen = result.hosts[name] = _chosen_hosts(spec, record.lease, intent)
+            # A pinned attempt ran with the saved limits. New limits apply to new work.
+            if (record.node_key, record.attempt) in self.terminal:
+                node = replace(node, resource_req=spec.resource_req)
             check.require(not node.resource_req.eligible_hosts or chosen and set(chosen) <= set(node.resource_req.eligible_hosts),
                           "saved host outside eligible_hosts")
             dispatch = bound.on_hosts(node, record.attempt, chosen)

@@ -1549,10 +1549,10 @@ class _TorchCap:
     """
 
     def find_spec(self, name, path, target=None):
-        import sys
-
         if name != "torch":
             return None
+        import sys
+
         others = (finder for finder in sys.meta_path if finder is not self)
         spec = next(filter(None, (finder.find_spec(name, path, target) for finder in others)), None)
         if spec is not None and spec.loader is not None:
@@ -1561,8 +1561,8 @@ class _TorchCap:
             def capped(module):
                 run(module)
                 self.apply(module)
-                with suppress(ValueError):  # An earlier loader already ran.
-                    sys.meta_path.remove(self)
+                # A concurrent lookup can still be iterating the old list.
+                sys.meta_path = [finder for finder in sys.meta_path if finder is not self]
 
             spec.loader.exec_module = capped
         return spec
@@ -1605,7 +1605,7 @@ def _ordered_map(items, start, *, window, chunksize=1, max_bytes=math.inf, size_
     """
     pool, stop, submit = start()
     pending: deque[tuple[int, Future, int]] = deque()
-    lock = threading.Lock()
+    lock = threading.RLock()
 
     def halt(index):
         with lock:

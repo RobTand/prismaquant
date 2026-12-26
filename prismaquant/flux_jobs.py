@@ -712,13 +712,15 @@ def _producer_ids(afterok, profile=None):
 
     With the ``profile`` of a consumer, each saved producer must have the same instance URI and broker start value.
     """
+    ids = []
     for producer in afterok:
         if profile is not None and isinstance(producer, FluxSubmission):
             held = _saved_launch(producer)['profile']
             if any(held[key] != profile[key] for key in ('uri', 'broker_starttime')):
                 raise RuntimeError(f'Flux instance changed; producer {producer.job_id} in {producer.record_dir} belongs to '
                                    'another instance than its consumer')
-    return [_job_id(p.job_id if isinstance(p, FluxSubmission) else p) for p in afterok]
+        ids.append(_job_id(producer.job_id if isinstance(producer, FluxSubmission) else producer))
+    return ids
 
 
 def _validate_submission(submission):
@@ -749,7 +751,7 @@ def validate_launch(submission: FluxSubmission, *, argv, source, resources,
         from .staged_launch import validate_binding
         validate_binding(staged_input, placement=resources.placement)
     env = _environment(submission.record_dir, environment)
-    dependencies = _producer_ids(tuple(afterok), launch['profile'])
+    dependencies = _producer_ids(afterok, launch['profile'])
     if [job_id_number(value) for value in launch['afterok']] != [job_id_number(value) for value in dependencies]:
         raise ValueError('saved dependencies differ from application intent')
     expected = _native_arguments(argv, source,

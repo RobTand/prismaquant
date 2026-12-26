@@ -132,7 +132,13 @@ def _torch_after(order):
         importlib.util.find_spec("torch"), importlib.util.find_spec("torch")
     elif order == "transformers":
         import transformers  # noqa: F401
+    elif order == "concurrent_lookup":
+        lookup = iter(sys.meta_path)
+        assert isinstance(next(lookup), io_engine._TorchCap)
+        following = sys.meta_path[1]
     import torch
+    if order == "concurrent_lookup":
+        assert next(lookup) is following
     return fresh, (torch.get_num_threads(), torch.get_num_interop_threads()), sum(
         isinstance(finder, io_engine._TorchCap) for finder in sys.meta_path)
 
@@ -262,7 +268,7 @@ def test_children_load_with_one_native_thread_and_the_parent_is_restored(monkeyp
     assert list(ordered_process_map(_torch_threads, range(2), max_workers=2)) == [(1, 1), (1, 1)]
 
 
-@pytest.mark.parametrize("order", ["torch", "find_spec", "transformers"])
+@pytest.mark.parametrize("order", ["torch", "find_spec", "transformers", "concurrent_lookup"])
 def test_the_torch_limits_hold_for_each_import_order(order):
     """Transformers looks for Torch, drops the answer, and imports Torch later."""
     [(fresh, counts, hooks)] = ordered_process_map(_torch_after, [order])
