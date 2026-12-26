@@ -98,7 +98,7 @@ from prismaquant.source_prefetch import (
 from .campaign_tier_store import AsyncDoubleBufferedPrefetcher
 from .digests import DIRECT_UTF8_STRICT, bytes_sha256hex, file_digest_sha256hex, file_sha256hex, is_sha256hex
 from .quality_stage import (
-    io_pool, join_shards, load_shard, parse_shard, publish_new, replica, runtime_identity, shard_record, take_shard, write_shard,
+    io_pool, join_shards, load_shard, parse_shard, publish_new, replica, runtime_identity, shard_provenance, shard_record, take_shard, write_shard,
 )
 
 
@@ -1314,7 +1314,7 @@ def join_kl_shards(records) -> dict:
     runs = join_shards(range(len(parts) * repeats), binding, records)
     # A full sequence of two or more tokens always has a next-token label. The last token never has one.
     labelled = out["calibration"]["kl_scope"] == "full_sequence" and out["calibration"].get("calib_seqlen") != 1
-    out["measurement"], out["teacher_record_sha256"] = binding["measurement"], []
+    out["measurement"], out["teacher_record_sha256"] = dict(binding["measurement"], shards=shard_provenance(records)), []
     for repeat in range(repeats):
         teachers = {run["teacher_record_sha256"] for run in runs[repeat::repeats]}
         if len(teachers) != 1 or not all(map(is_sha256hex, teachers)):

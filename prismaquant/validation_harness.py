@@ -189,8 +189,10 @@ def validate_artifact(
         "wikitext_split": "test",
     }
     if shards is not None:  # This process measured nothing. Report the facts of the replicas.
+        from .quality_stage import shard_provenance
         binding = shards[0]["binding"]
-        eval_meta.update(device=binding["runtime"]["device"], shard_runtime=binding["runtime"], shard_execution=binding["execution"])
+        eval_meta.update(device=binding["runtime"]["device"], shard_runtime=binding["runtime"], shard_execution=binding["execution"],
+                         shards=shard_provenance(shards))
         metrics["eval_seconds"] = raw_metrics["eval_seconds"]
     for key in ("model_sha", "eval_split", "metric_era"):
         metrics[key] = eval_meta[key]

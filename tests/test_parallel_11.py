@@ -154,7 +154,11 @@ def test_outputs_follow_no_symlink_and_shard_files_take_an_external_pin(tmp_path
     (tmp_path / "out").symlink_to(tmp_path / "s")
     with pytest.raises(ValueError, match="already exists"):  # A joined output cannot replace one of its inputs.
         qs.publish_new(tmp_path / "out", b"joined")
-    assert qs.load_shard(tmp_path / "s") == qs.load_shard(f"{pin['path']}@{pin['sha256']}") == record
+    loaded = qs.load_shard(f"{pin['path']}@{pin['sha256']}")
+    assert qs.load_shard(tmp_path / "s") == loaded == record
+    loaded.update(qs.shard_record("b", owner(), [(0, 2)]))
+    with pytest.raises(ValueError, match="external pin"):
+        qs.join_shards([0], "b", [loaded])
     (tmp_path / "s").write_bytes(codec.encoded(qs.shard_record("b", owner(), [(0, 2)])))  # It has a valid digest of its own.
     assert qs.load_shard(tmp_path / "s")["units"] == [[0, 2]]
     with pytest.raises(ValueError, match="external pin"):
@@ -162,7 +166,18 @@ def test_outputs_follow_no_symlink_and_shard_files_take_an_external_pin(tmp_path
 
 
 def test_runtime_identity_names_code_image_and_device_type(monkeypatch):
+    import importlib.metadata
+
+    monkeypatch.setattr(qs.platform, "machine", lambda: "aarch64")
+    versions = {"transformers": "5.16.1", "tessera-quant": "1.89.0", "compressed-tensors": "0.13.0"}
+    monkeypatch.setattr(importlib.metadata, "version", versions.__getitem__)
     here = qs.runtime_identity("cpu", commit="a" * 40)
+    assert (here["cpu_arch"], here["transformers"], here["tessera"], here["compressed_tensors"]) == (
+        "aarch64", "5.16.1", "1.89.0", "0.13.0")
+    versions["transformers"] = "4.57.5"
+    changed = qs.runtime_identity("cpu", commit="a" * 40)
+    with pytest.raises(ValueError, match="different measurement"):
+        qs.join_shards([0], here, [qs.shard_record(changed, owner(), [(0, 1)])])
     assert here["git_commit"] == "a" * 40 and here["torch"] == torch.__version__ and here["device"] == "cpu"
     assert len(here["package_sha256"]) == 64 and here["device_name"] is None
     monkeypatch.setenv("PACT_IMAGE_DIGEST", "sha256:" + "b" * 64)
@@ -341,6 +356,17 @@ def kl_cli(tmp_path, monkeypatch):
         yield kl, run, tmp_path
 
 
+def _pinned_files(paths):
+    """Read the file digest and the producer digest independently. Pin alternate files."""
+    inputs, expected = [], {}
+    for i, path in enumerate(paths):
+        raw = path.read_bytes()
+        pin = hashlib.sha256(raw).hexdigest() if i % 2 == 0 else None
+        inputs.append(f"{path}@{pin}" if pin else str(path))
+        expected[json.loads(raw)["sha256"]] = pin
+    return inputs, [dict(record_sha256=k, external_pin=expected[k]) for k in sorted(expected)]
+
+
 def _without_host_facts(document):
     document = deepcopy(document)
     for name in ("source_prefetch", "measurement", "teacher_record_sha256"):
@@ -362,8 +388,10 @@ def test_kl_shards_reproduce_the_serial_document(kl_cli, mode, counts):
         for k in reversed(range(count)):
             assert run(mode, paths[k], "--shard", f"{k}/{count}", "--teacher-records", str(root / "teacher")) == 0
         joined = root / f"joined-{count}.json"
-        assert kl.main(["join", "--output", str(joined), *map(str, reversed(paths))]) == 0
+        inputs, expected = _pinned_files(reversed(paths))
+        assert kl.main(["join", "--output", str(joined), *inputs]) == 0
         document = json.loads(joined.read_text())
+        assert document["measurement"]["shards"] == expected
         assert _without_host_facts(document) == _without_host_facts(serial)
         assert set(document["teacher_record_sha256"]) == {file_sha256hex(path) for path in (root / "teacher").glob("*/refs.json")}
         assert document["measurement"]["dtype"] == "torch.bfloat16" and document["measurement"]["runtime"]["torch"] == torch.__version__
@@ -718,6 +746,9 @@ def harness(tmp_path, monkeypatch):
                        calib_seqlen=8, calib_n_samples=5, progress=False)
         result = vh.validate_artifact(str(root), assignment, **{**options, **changed})
         result.pop("eval_seconds", None)
+        if "shards" in changed:
+            assert result["eval_meta"].pop("shards") == [
+                dict(record_sha256=d, external_pin=None) for d in sorted(r["sha256"] for r in changed["shards"])]
         for name in ("shard_runtime", "shard_execution") if "shards" in changed else ():
             assert result["eval_meta"].pop(name) == changed["shards"][0]["binding"][name.removeprefix("shard_")]
         return result
@@ -1044,14 +1075,20 @@ def test_emulated_kl_shards_join_to_the_serial_result(tmp_path, monkeypatch):
 
     serial = measure()
     assert serial["kl_all"] > 0 and 0 < serial["n_confident"] < serial["n_positions"] and serial["provenance"]["activation_operations"]["proj"]
+    measurements = set()
     for count in (1, 2, 6):
         paths = [tmp_path / f"{count}-{k}" for k in range(count)]
         for k, path in enumerate(paths):
             qs.write_shard(path, measure((k, count)))
-        assert emu.main(["join", "--output", str(tmp_path / f"out-{count}"), *map(str, reversed(paths))]) == 0
+        inputs, expected = _pinned_files(reversed(paths))
+        assert emu.main(["join", "--output", str(tmp_path / f"out-{count}"), *inputs]) == 0
         joined = json.loads((tmp_path / f"out-{count}").read_text())
+        assert joined["provenance"].pop("shards") == expected
+        measurements.add(json.dumps(joined, indent=2).encode())
+        ordered = emu.join_emulated_kl([qs.load_shard(path) for path in reversed(inputs)])
+        assert (tmp_path / f"out-{count}").read_bytes() == json.dumps(ordered, indent=2).encode()
         assert joined["provenance"].pop("runtime")["torch"] == torch.__version__ and joined == serial
-    assert len({(tmp_path / f"out-{count}").read_bytes() for count in (1, 2, 6)}) == 1
+    assert len(measurements) == 1
     raw = paths[0].read_bytes()
     (tmp_path / "alias").symlink_to(paths[0])
     for output in (paths[0], tmp_path / "alias"):
@@ -1210,7 +1247,11 @@ def test_exl3_shards_keep_each_device_census(exl3_arm, tmp_path):  # noqa: F811
 
     serial = run()
     shards = [qs.read_shard(codec.encoded(run((k, 2)))) for k in (1, 0)]
-    joined = ev.join_exl3(shards)
+    for i, shard in enumerate(shards):
+        qs.write_shard(tmp_path / f"part{i}", shard)
+    inputs, expected = _pinned_files([tmp_path / "part0", tmp_path / "part1"])
+    joined = ev.join_exl3([qs.load_shard(path) for path in inputs])
+    assert joined.pop("shards") == expected
     assert joined.pop("shard_runtime")["torch"] == torch.__version__
     assert len(joined.pop("replica_reconciliations")) == 2 and joined == serial
     second = deepcopy(shards[0])  # The census of part 1 differs, and its replica finishes first.
@@ -1481,6 +1522,10 @@ def test_native_slots_keep_the_facts_of_their_own_arm(native_arms, monkeypatch):
     pins = [f"{root / name}@{file_sha256hex(root / name)}" for name in ("eager", "graph")]
     assert run("--join-verdicts", *pins, "--prompt", "The capital of France is", "--tensor-parallel-size", "1") == 0
     slots = _slots(card)
+    expected = sorted([dict(record_sha256=json.loads((root / arm).read_bytes())["sha256"],
+                            external_pin=file_sha256hex(root / arm)) for arm in ("eager", "graph")],
+                      key=lambda item: item["record_sha256"])
+    assert all(slot["shards"] == expected for slot in slots)
     assert [slot["git_commit"] for slot in slots] == ["a" * 40] * 2
     assert [slot["filled_at"][:13] for slot in slots] == ["2026-12-26T01", "2026-12-26T02"]
     binding = qs.load_shard(root / "eager")["binding"]

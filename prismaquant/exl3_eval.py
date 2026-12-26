@@ -331,7 +331,7 @@ def join_exl3(shards):
     ``resident_reconciliation`` is the census of the replica that scored window 0.
     """
     from prismaquant.pact_campaign_io import require
-    from prismaquant.quality_stage import join_shards, ordered_shards
+    from prismaquant.quality_stage import join_shards, ordered_shards, shard_provenance
 
     require(shards, "no EXL3 shards")
     binding = shards[0]["binding"]
@@ -344,7 +344,7 @@ def join_exl3(shards):
     if not e["variant"]:
         for census in censuses:
             _validate(dict(e, resident_reconciliation=census))
-    return dict(e, shard_runtime=binding["runtime"], replica_reconciliations=[
+    return dict(e, shard_runtime=binding["runtime"], shards=shard_provenance(shards), replica_reconciliations=[
         dict(replica=owner["id"], **owner["resident_reconciliation"]) for owner in owners])
 
 

@@ -821,22 +821,14 @@ def write_arm_verdict(path, args, spec, verdict) -> dict:
     This process owns one complete engine: ``_verify_loaded_engine_binding`` checked its world size. The record
     has the complete slot record with this process's commit and time, and the installed serving packages.
     """
-    from importlib.metadata import PackageNotFoundError, version
-
     from .checkpoint_identity import parse_checkpoint_identity
-    from .quality_stage import replica, runtime_identity, shard_record, write_shard
-
-    def installed(name):
-        try:
-            return version(name)
-        except PackageNotFoundError:
-            return None
+    from .quality_stage import installed_version, replica, runtime_identity, shard_record, write_shard
 
     import torch
     slot = _slot_record(spec, verdict)
     runtime = runtime_identity("cuda" if torch.cuda.is_available() else "cpu", commit=slot["git_commit"])
     binding = {"request": {name: getattr(args, name, None) for name in _ARM_REQUEST}, "spec": spec,
-               "runtime": runtime, "packages": {name: installed(name) for name in _SERVING_PACKAGES},
+               "runtime": runtime, "packages": {name: installed_version(name) for name in _SERVING_PACKAGES},
                "checkpoint_identity": parse_checkpoint_identity(verdict.get("checkpoint_identity"))}
     return write_shard(path, shard_record(binding, replica(), [(verdict["metrics"]["arm"], {**verdict, "slot_record": slot})]))
 
@@ -849,7 +841,7 @@ def _checked_arm_verdicts(records, given) -> dict:
     """
     from .checkpoint_identity import parse_checkpoint_identity
     from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, is_sha256hex
-    from .quality_stage import join_shards
+    from .quality_stage import join_shards, shard_provenance
     from .shipcard_slots import _engine_override_problems
 
     if any(len(record["units"]) != 1 for record in records) or len({record["replica"]["id"] for record in records}) != len(_ARMS):
@@ -893,7 +885,8 @@ def _checked_arm_verdicts(records, given) -> dict:
     if all(verdict["passed"] for verdict in verdicts.values()) and len({
             codec.sha256(verdict["metrics"]["engine_overrides"]) for verdict in verdicts.values()}) != 1:
         raise ValueError("the arms ran with different engine overrides or tokenizer trees")
-    return {f"native_export.{arm}": verdict["slot_record"] for arm, verdict in verdicts.items()}
+    shards = shard_provenance(records)
+    return {f"native_export.{arm}": dict(verdict["slot_record"], shards=shards) for arm, verdict in verdicts.items()}
 
 
 def _update_own_card(model_dir: Path, shipcard, snapshot, slots) -> None:

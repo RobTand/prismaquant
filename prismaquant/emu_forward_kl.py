@@ -462,7 +462,7 @@ def _check_row(row, positions):
 
 def join_emulated_kl(records) -> dict:
     """Build the result of ``measure_emulated_kl`` from the shard records of all chunks."""
-    from .quality_stage import join_shards, ordered_shards
+    from .quality_stage import join_shards, ordered_shards, shard_provenance
 
     if not records:
         raise ValueError("emu_forward_kl: no shards")
@@ -473,7 +473,9 @@ def join_emulated_kl(records) -> dict:
         raise ValueError("emu_forward_kl: the shards name no runtime")
     for row, positions in zip(rows, binding["positions"], strict=True):
         _check_row(row, positions)
-    return _emulated_result(binding, rows, [record["replica"] for record in ordered_shards(chunks, records)])
+    result = _emulated_result(binding, rows, [record["replica"] for record in ordered_shards(chunks, records)])
+    result["provenance"]["shards"] = shard_provenance(records)
+    return result
 
 
 # ---------------------------------------------------------------------------

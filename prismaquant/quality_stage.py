@@ -5,6 +5,7 @@ import argparse
 from contextlib import closing, contextmanager
 from functools import cache
 import os
+import platform
 from pathlib import Path
 import sys
 from .quality_replay import finite_number, verify_g3_result, verify_task_result
@@ -59,6 +60,15 @@ def _package_sha256():
     return producer_package_sha256()
 
 
+def installed_version(name):
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        return version(name)
+    except PackageNotFoundError:
+        return None
+
+
 def runtime_identity(device="cpu", *, commit=None):
     """Name the code, the libraries, the image and the device type that compute the rows of a shard.
 
@@ -72,6 +82,8 @@ def runtime_identity(device="cpu", *, commit=None):
     cuda = device.type == "cuda" and torch.cuda.is_available()
     return {"git_commit": commit or producer_git_commit(), "package_sha256": _package_sha256(),
             "torch": torch.__version__, "cuda": torch.version.cuda, "device": device.type,
+            "cpu_arch": platform.machine(), "transformers": installed_version("transformers"),
+            "tessera": installed_version("tessera-quant"), "compressed_tensors": installed_version("compressed-tensors"),
             "device_name": torch.cuda.get_device_name(device) if cuda else None,
             "image": os.environ.get("PACT_IMAGE_DIGEST") or os.environ.get("PQ_SERVE_IMAGE")}
 
@@ -134,13 +146,27 @@ def split_pin(value):
     return (Path(path), digest) if path and is_sha256hex(digest) else (Path(value), None)
 
 
+class _PinnedShard(dict):
+    """Keep the verified input pin outside the producer's signed fields."""
+
+
 def load_shard(value):
     """Read the shard file ``PATH`` or ``PATH@SHA256``. The digest inside a file is not a pin: its editor can renew it."""
     path, digest = split_pin(value)
     raw = path.read_bytes()
     if digest not in (None, bytes_sha256hex(raw)):
         raise ValueError(f"validation shard differs from its external pin: {path}")
-    return read_shard(raw)
+    record = read_shard(raw)
+    if digest:
+        record = _PinnedShard(record)
+        record.pinned_sha256, record.external_pin = record["sha256"], digest
+    return record
+
+
+def shard_provenance(records):
+    """Pair each record digest with its verified external pin, in stable order."""
+    return [{"record_sha256": r["sha256"], "external_pin": getattr(r, "external_pin", None)}
+            for r in sorted(records, key=lambda r: r["sha256"])]
 
 
 def _authentic(record):
@@ -151,6 +177,8 @@ def _authentic(record):
     body = {key: record[key] for key in ("binding", "replica", "units")}
     if record["schema"] != SHARD_SCHEMA or record["sha256"] != DIRECT_ASCII_STRICT.sha256(body):
         raise ValueError("validation shard schema or digest differs")
+    if isinstance(record, _PinnedShard) and record["sha256"] != record.pinned_sha256:
+        raise ValueError("validation shard differs from its external pin")
     return record
 
 
@@ -355,8 +383,7 @@ def cli(stage, measure, preflight, argv=None, *, join=None):
                  else join(config, args.output, records))
         result.update(facts)
         if parts is not None:
-            result["identity"]["shards"] = sorted(({"record_sha256": record["sha256"], "external_pin": split_pin(path)[1]}
-                for path, record in zip(parts, records, strict=True)), key=lambda row: row["record_sha256"])
+            result["identity"]["shards"] = shard_provenance(records)
         result["measurement"] = {"status": "preflight" if args.preflight else "succeeded",
                                  "metric_kind": kind, "metrics": facts.get("metrics", {}), "error": None}
         result.pop("metrics", None)
