@@ -412,6 +412,15 @@ def test_standalone_b2_facts_checks_every_span(world):
     for active in ({"1:999": 7, "0:1": 2}, {"0:1": 2, "1:3": 4}, {"0:3": 6, "1:4": 7}):
         with pytest.raises(ValueError, match="tile"):
             D.b2_facts(dict(b2=dict(world.tuning, active=active), pins=world.pins, runtime=world.runtime), None, None, A, A)
+    name = world.tuning["draw"]
+    mask = bytes([0, 1, 0, 0] * 24)
+    header = json.dumps(dict(completion_mask=dict(dtype="BOOL", shape=[24, 4], data_offsets=[0, 96]))).encode()
+    draw = put(Path(world.runtime["draws"]) / name, len(header).to_bytes(8, "little") + header + mask)
+    world.pins["draws"][name] = dict(rows=24, active_targets=24, sha256=draw["sha256"], mask_sha256=hashlib.sha256(mask).hexdigest())
+    tuning = dict(world.tuning, active={"0:8": 8, "16:24": 8, "8:16": 8})
+    facts = D.b2_facts(dict(b2=tuning, pins=world.pins, runtime=world.runtime), None,
+                       SimpleNamespace(sha256=A, bound={}, guard=GUARD), A, A)
+    assert facts["b2"]["draw_sha256"] == draw["sha256"]
 
 
 def test_a_b2_setting_changes_no_key_of_the_encode(world):
