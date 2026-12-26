@@ -35859,7 +35859,7 @@ release does not change.
 `prismaquant/pqx_spec.py:1` prices each padded linear, token embedding and
 PLE ring. The validator checks parsed physical headers, the model index and
 each four-byte marker. A PLE sidecar requires an index even for one model shard.
-`prismaquant/pqx_checkpoint.py:16` reads the shard files. A malformed checkpoint fails both profiles.
+`prismaquant/pqx_checkpoint.py:17` reads the shard files. A malformed checkpoint fails both profiles.
 The strict profile requires integer DSV4 attention rates and one rate per
 MoE layer and projection. Gate and up share a rate. Down is independent.
 Extended checkpoints must declare all required extensions in `must_understand`.
@@ -36114,6 +36114,8 @@ nanoseconds as the budget). `allocate_joint` also chooses the weight rate
 (`allocator_solver.solve_runtime_frontier`); all times are integer ns.
 `fit_leaf_costs` shrinks probe values toward the measured KL of whole
 allocations (empirical Gaussian prior, closed form, negative means become 0).
+Without SciPy, the fit accepts only a unique least-squares solution with
+nonnegative format scales.
 The command `python -m prismaquant.pact_activation_modes` writes the formats
 into the checkpoint metadata (supporting both expanded `tensor_storage` and
 compact/Zstd-compressed `compile_pqx_release` checkpoints while refreshing
@@ -36124,9 +36126,12 @@ older readers fail closed rather than silently promoting to A16). The
 assignment must name every URTQ1 leaf, and older declarations are removed.
 Grouped projections with a suffix such as `.g0` or `.g12` require A16.
 PACT, Stage 4 and the wire validator use the same rule
-(`prismaquant/urtq_spec.py:202`). PACT recreates nested directories and
-links or copies their files before one atomic rename. It rejects symlinks
-and special files (`prismaquant/pact_activation_modes.py:201`).
+(`prismaquant/urtq_spec.py:202`). PACT rejects symlinks, special files and
+malformed `SHA256SUMS` entries before it stages the checkpoint. It links or
+copies files and syncs new files and directories before publication
+(`prismaquant/pact_activation_modes.py:216`). If the filesystem rejects
+rename flags, PACT and Stage 4 check the destination again before a plain rename.
+Use one writer per destination on these filesystems.
 The token covers URTQ1 leaves only: it does not change a native FP8 leaf of the
 same checkpoint. A native FP8 leaf has no activation field, so `vllm-pqx` runs a
 dense one, other than an output head, at the precision that PrismaQuant prices: channel `FP8_E4M3` can use A8
@@ -36290,10 +36295,11 @@ share this byte check). A shard
 never splits a leaf, so Stage 4 reads each leaf from one file.
 
 **Stage 4 SVH-QAD and promotion (URTQ step 8).** Before the first fit,
-the opt-in v2 stage checks the proposed PQX 1.0 metadata, calibration headers,
-supplied digests and norm weights (`prismaquant/pqx_svhqad_v2.py:603`).
-It tests hardlinks from each applicable source directory to the nearest
-existing destination parent (`prismaquant/pqx_svhqad_v2.py:469`).
+the opt-in v2 stage requires PQX 1.0 metadata and checks the receipt path,
+supplied digests and norm weights. It checks tensor shapes, dtypes, row counts
+and prompt fields for both splits in each calibration header (`prismaquant/pqx_svhqad_v2.py:560`).
+It parses `SHA256SUMS` if present and tests each eligible shard for hardlink
+support at the nearest existing destination parent (`prismaquant/pqx_svhqad_v2.py:464`).
 The QAD leaf inventory
 (`prismaquant/pqx_qad.py:1`) dispatches on the `.urtq1` marker before any mul1
 rule. Fitting is SV-only by default; joint input and output scale fitting needs

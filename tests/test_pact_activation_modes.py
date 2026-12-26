@@ -11,9 +11,9 @@ import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
-from prismaquant import pqx_spec, pqx_svhqad_v2 as stage, urtq_spec
+from prismaquant import pqx_checkpoint, pqx_spec, pqx_svhqad_v2 as stage, urtq_spec
 from prismaquant.pact_activation_modes import A16, allocate, allocate_joint, declare, fit_leaf_costs, group_options, main, write_checkpoint
-from tests.test_pqx_svhqad_v2 import _check_hashes, _checkpoint, _nested_assets
+from tests.test_pqx_svhqad_v2 import _calibration, _check_hashes, _checkpoint, _nested_assets
 
 FORMATS = (A16, "fp8_e4m3", "int8", "nvfp4")
 SPEED = {A16: 100, "int8": 75, "fp8_e4m3": 60, "nvfp4": 40}
@@ -200,13 +200,23 @@ def test_nested_deepseek_checkpoint_feeds_stage_four(tmp_path, monkeypatch, copy
         with pytest.raises(ValueError, match="A16 activations"):
             write_checkpoint(base, pact, modes | {groups[0]: fmt}, verify_runtime=False)
         assert not pact.exists()
+    fsync, synced = os.fsync, []
+
+    def record_sync(fd):
+        fsync(fd)
+        synced.append(os.fstat(fd).st_ino)
+
     with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", record_sync)
         if copy:
             patch.setattr(os, "link", Mock(side_effect=OSError(errno.EXDEV, "cross-device link")))
         write_checkpoint(base, pact, modes, verify_runtime=False)
+    assert synced[-2:] == [pact.stat().st_ino, tmp_path.stat().st_ino]
     for path in base.rglob("*"):
         target = pact / path.relative_to(base)
         assert not target.is_symlink()
+        if not path.samefile(target):
+            assert synced.index(target.stat().st_ino) < synced.index(target.parent.stat().st_ino)
         if path.is_dir():
             assert target.is_dir() and target.stat().st_mode & 0o777 == 0o755
         elif path.name not in {sidecar, "config.json", "SHA256SUMS"}:
@@ -236,6 +246,59 @@ def test_nested_deepseek_checkpoint_feeds_stage_four(tmp_path, monkeypatch, copy
             side = pqx_spec.read_pqx_sidecar(root)
             storage = pqx_spec.expand_leaf_storage(side["leaf_defaults"], side["leaf_overrides"], [*modes, "input_norm"])
             assert {name: storage[name].get("activation_format", A16) for name in modes} == modes
+
+
+@pytest.mark.parametrize("code", [errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP])
+def test_checkpoint_writers_publish_without_rename_flags(tmp_path, monkeypatch, code):
+    base, pact, out = tmp_path / "base", tmp_path / "pact", tmp_path / "out"
+    _checkpoint(base)
+    _nested_assets(base)
+    monkeypatch.setattr(pqx_checkpoint, "rename_new_at", Mock(side_effect=OSError(code, os.strerror(code))))
+    write_checkpoint(base, pact, {"q_proj": A16, "lm_head": A16})
+    assert stage.write_svhqad_checkpoint_atomic(pact, out)["resident_delta_bytes"] == 0
+    for root in (pact, out):
+        _check_hashes(root)
+        assert not any(p.is_symlink() for p in root.rglob("*"))
+        assert (root / "engram/L14.safetensors").samefile(base / "engram/L14.safetensors")
+    assert set(tmp_path.iterdir()) == {base, pact, out}
+
+
+@pytest.mark.parametrize("code", [errno.EINVAL, errno.EACCES, errno.EEXIST, errno.EXDEV])
+def test_failed_rename_preserves_destination_and_cleans_stage(tmp_path, monkeypatch, code):
+    dst = tmp_path / "dst"
+    error = OSError(code, os.strerror(code))
+    monkeypatch.setattr(pqx_checkpoint, "rename_new_at", Mock(side_effect=error))
+    with pytest.raises(OSError) as caught:
+        with pqx_checkpoint.staged_checkpoint(dst) as stage_dir:
+            (stage_dir / "new").touch()
+            if code == errno.EINVAL:
+                dst.mkdir()
+                (dst / "winner").write_bytes(b"original")
+    if code == errno.EINVAL:
+        assert isinstance(caught.value, FileExistsError) and caught.value.__cause__ is error
+        assert (dst / "winner").read_bytes() == b"original" and list(tmp_path.iterdir()) == [dst]
+    else:
+        assert caught.value is error and not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("fault", ["binary", "comment", "duplicate", "separator"])
+def test_bad_sums_stop_pact_before_staging_and_stage_four_before_fitting(tmp_path, monkeypatch, fault):
+    src, out = tmp_path / "src", tmp_path / "out"
+    _checkpoint(src)
+    sums = src / "SHA256SUMS"
+    text = sums.read_text()
+    line = text.splitlines()[0]
+    bad = {"binary": line.replace("  ", " *"), "comment": "#  files", "duplicate": line, "separator": line.replace("  ", "\t")}
+    sums.write_text(text + bad[fault] + "\n")
+    _calibration(tmp_path / "fit")
+    data = {"q_proj": dict(path=str(tmp_path / "fit"))}
+    monkeypatch.setattr("prismaquant.pact_activation_modes.staged_checkpoint", lambda *args: pytest.fail("staging started"))
+    monkeypatch.setattr(stage, "_fit_leaf", lambda *args: pytest.fail("fit started"))
+    with pytest.raises(ValueError, match="SHA256SUMS"):
+        write_checkpoint(src, out, {"q_proj": A16, "lm_head": A16})
+    with pytest.raises(ValueError, match="SHA256SUMS"):
+        stage.run_svhqad_v2_stage(dict(schema=stage.SCHEMA, src_dir=str(src), calibration=data), out)
+    assert set(tmp_path.iterdir()) == {src, tmp_path / "fit"}
 
 
 @pytest.mark.parametrize("fault", ["file link", "dir link", "fifo", "existing", "dangling", "copy error"])
@@ -359,6 +422,19 @@ def test_the_fit_refuses_what_it_cannot_validate():
             fit_leaf_costs(true, [("a", modes, 1.0, 1.0), ("b", modes, 1.0, 1.0)])
     only_int8 = [(run, {k: "int8" for k, f in modes.items() if f == "int8"}, y, e) for run, modes, y, e in rows]
     assert {f for row in fit_leaf_costs(true, only_int8)[0].values() for f in row} == {A16, "int8"}
+
+
+def test_fit_without_scipy_requires_unique_nonnegative_scales(monkeypatch):
+    monkeypatch.setattr("prismaquant.pact_activation_modes.nnls", None)
+
+    def fit(probe, loss):
+        rows = [(run, {"q": "int8"}, loss, 1.) for run in ("a", "b")]
+        return fit_leaf_costs({"q": {"int8": probe}}, rows)[0]["q"]["int8"]
+
+    assert fit(2., 6.) == pytest.approx(6.)
+    for probe, loss in ((2., -1.), (0., 1.)):
+        with pytest.raises(ImportError, match="SciPy"):
+            fit(probe, loss)
 
 
 def test_the_command_writes_a_checkpoint_with_the_optimal_formats_and_the_same_weights(tmp_path):

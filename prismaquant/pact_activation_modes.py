@@ -22,12 +22,19 @@ from decimal import Decimal
 from pathlib import Path
 
 import numpy as np
-from scipy.optimize import nnls
+
+try:
+    from scipy.optimize import nnls
+except ImportError:
+    nnls = None
 
 from .allocator_solver import Candidate, solve_runtime_frontier
 from .digests import DIRECT_ASCII_LAX, bytes_sha256hex
 from .exact_mckp import exact_integer_costs, solve_exact_mckp
-from .pqx_checkpoint import checkpoint_entries, read_checkpoint_headers, refresh_checkpoint_sums, staged_checkpoint
+from .pqx_checkpoint import (
+    checkpoint_entries, fsync_dir, fsync_file, read_checkpoint_headers, read_checkpoint_sums, refresh_checkpoint_sums,
+    staged_checkpoint,
+)
 from .pqx_spec import (
     compact_leaf_storage,
     compress_pqx_sidecar,
@@ -84,7 +91,15 @@ def fit_leaf_costs(probes: LeafCosts, measured: Sequence[tuple[str, Mapping[str,
         se = np.maximum(err, np.median(err[rows]) / 2)
         design, target = per_format[rows] / se[rows, None], y[rows] / se[rows]
         minimum = np.finfo(float).eps
-        scale = minimum + nnls(design, target - minimum * design.sum(axis=1))[0]
+        rhs = target - minimum * design.sum(axis=1)
+        if nnls is None:
+            # A unique nonnegative least-squares solution also solves the constrained problem.
+            raw_scale, _, rank, _ = np.linalg.lstsq(design, rhs, rcond=None)
+            if rank != len(formats) or (raw_scale < 0).any():
+                raise ImportError("SciPy is required for constrained or rank-deficient activation cost fits")
+        else:
+            raw_scale = nnls(design, rhs)[0]
+        scale = minimum + raw_scale
         mean = np.maximum((probe * scale).ravel(), support)
         width = np.sqrt(mean) * np.sqrt(mean.mean())
         a = x[rows] / se[rows, None]
@@ -228,6 +243,8 @@ def write_checkpoint(base: Path, out: Path, modes: Mapping[str, str], *, verify_
     if out.resolve().is_relative_to(base.resolve()):
         raise ValueError(f"{out} is inside the input checkpoint")
     entries = checkpoint_entries(base)
+    if "SHA256SUMS" in entries:
+        read_checkpoint_sums(base / "SHA256SUMS")
     has_low = any(fmt != A16 for fmt in modes.values())
     should_verify = has_low and (verify_runtime is True or (verify_runtime is None and importlib.util.find_spec("vllm_pqx") is not None))
     if should_verify:
@@ -251,23 +268,31 @@ def write_checkpoint(base: Path, out: Path, modes: Mapping[str, str], *, verify_
     side_bytes = side_json + b"\n" if compression == "none" else compress_pqx_sidecar(side_json, compression)
     metadata = {sidecar_name: side_bytes, "config.json": (json.dumps(config, indent=2) + "\n").encode()}
     with staged_checkpoint(out) as stage:
+        directories = []
         for name, info in entries.items():
             src, dst = base / name, stage / name
             if stat.S_ISDIR(info.st_mode):
                 dst.mkdir()
-                dst.chmod(0o755)
-            elif name in metadata:
+                directories.append(dst)
+                continue
+            if name == "SHA256SUMS":
+                continue
+            if name in metadata:
                 dst.write_bytes(metadata[name])
-                dst.chmod(0o644)
-            elif name != "SHA256SUMS":
+            else:
                 try:
                     os.link(src, dst)
+                    continue
                 except OSError:
                     shutil.copyfile(src, dst)
-                    dst.chmod(0o644)
+            dst.chmod(0o644)
+            fsync_file(dst)
         if "SHA256SUMS" in entries:
             changed = {name: bytes_sha256hex(raw) for name, raw in metadata.items()}
             refresh_checkpoint_sums(base / "SHA256SUMS", stage / "SHA256SUMS", changed)
+        for directory in reversed(directories):
+            directory.chmod(0o755)
+            fsync_dir(directory)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

@@ -1,11 +1,12 @@
 """Read and publish PQX checkpoint trees without loading the encoder or allocator."""
 from contextlib import contextmanager
+import errno
 import os
 from pathlib import Path
 import stat
 from tempfile import TemporaryDirectory
 
-from .digests import bytes_sha256hex
+from .digests import bytes_sha256hex, is_sha256hex
 from .io_buffers import rename_new_at
 from .pqx_spec import MUL1_MARKER_BYTES, is_ring_sidecar
 from .safetensors_header import read_descriptor_header, safetensors_header_spans
@@ -55,12 +56,20 @@ def read_checkpoint_headers(directory):
     return shards, markers, starts, sizes
 
 
-def fsync_dir(path):
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+def _fsync(path, flags):
+    fd = os.open(path, os.O_RDONLY | flags)
     try:
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+def fsync_file(path):
+    _fsync(path, os.O_NOFOLLOW)
+
+
+def fsync_dir(path):
+    _fsync(path, os.O_DIRECTORY)
 
 
 def checkpoint_entries(root):
@@ -79,23 +88,28 @@ def checkpoint_entries(root):
     return entries
 
 
-def refresh_checkpoint_sums(src, dst, changed):
-    """Keep the file order and the digests of all unchanged files, including nested files."""
+def read_checkpoint_sums(src):
     entries = {}
     for line in src.read_text().splitlines():
         if line.strip():
             digest, sep, name = line.partition("  ")
-            if not sep or not name or name in entries:
+            if not sep or not is_sha256hex(digest.lower()) or not name or name in entries:
                 raise ValueError("invalid SHA256SUMS")
             entries[name] = digest
-    entries.update(changed)
+    return entries
+
+
+def refresh_checkpoint_sums(src, dst, changed):
+    """Keep the file order and the digests of all unchanged files, including nested files."""
+    entries = read_checkpoint_sums(src) | changed
     dst.write_text("".join(f"{digest}  {name}\n" for name, digest in entries.items()))
     dst.chmod(0o644)
+    fsync_file(dst)
 
 
 @contextmanager
 def staged_checkpoint(dst):
-    """Publish a complete sibling directory in one rename. Never replace an existing destination."""
+    """Publish a complete sibling directory in one rename. Check the destination first if rename flags fail."""
     with TemporaryDirectory(dir=dst.parent, prefix=f".{dst.name}.") as tmp:
         stage = Path(tmp)
         yield stage
@@ -103,7 +117,14 @@ def staged_checkpoint(dst):
         fsync_dir(stage)
         parent = os.open(dst.parent, os.O_RDONLY | os.O_DIRECTORY)
         try:
-            rename_new_at(parent, stage.name, dst.name)
+            try:
+                rename_new_at(parent, stage.name, dst.name)
+            except OSError as error:
+                if error.errno not in (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP):
+                    raise
+                if os.path.lexists(dst):
+                    raise FileExistsError(dst) from error
+                os.rename(stage, dst)
             os.fsync(parent)
         finally:
             os.close(parent)

@@ -464,11 +464,19 @@ def test_preflight_overlay_keeps_the_original_modes_and_tokens(tmp_path):
     assert source.config == json.loads((src / "config.json").read_text())
 
 
+def _calibration(path):
+    x = torch.eye(16)
+    batch = dict(inputs=x, teacher_logits=2 * x, eval_inputs=-x, eval_teacher_logits=-2 * x)
+    save_file(batch, path)
+    return batch
+
+
 @pytest.mark.parametrize("fault,match", [
     ("wire", "rotation"), ("missing", "calibration file"), ("directory", "regular calibration file"),
     ("digest", "digest"), ("eval_inputs", "held-out"), ("extra", "held-out"), ("header", "header"),
-    ("norm_key", "missing norm"), ("eps", "RMSNorm"), ("shape", "norm weight"), ("dtype", "norm weight"),
-    ("readonly", "writable"), ("bind", "hardlink"),
+    ("norm_key", "missing norm"), ("eps", "RMSNorm"), ("shape", "norm weight"), ("dtype", "input_norm plain dtype"),
+    ("no profile", "summary"), ("extended", "summary"), ("pqx-1.1", "summary"),
+    ("readonly", "writable"), ("unreadable", "readable"), ("bind", "hardlink"),
 ])
 def test_preflight_checks_every_leaf_and_mount_before_fitting(tmp_path, monkeypatch, fault, match):
     src, parent = tmp_path / "src", tmp_path / "parent"
@@ -476,16 +484,14 @@ def test_preflight_checks_every_leaf_and_mount_before_fitting(tmp_path, monkeypa
     out = parent / "missing" / "out"
     sidecar = src / _checkpoint(src)
     _nested_assets(src)
-    x = torch.eye(16)
-    batch = dict(inputs=x, teacher_logits=2 * x, eval_inputs=-x, eval_teacher_logits=-2 * x)
     first, second = tmp_path / "first.safetensors", tmp_path / "second.safetensors"
-    save_file(batch, first)
+    batch = _calibration(first)
     entry = dict(path=str(second), norm_key="input_norm.weight", eps=1e-6)
     data = {"lm_head": dict(path=str(first), sha256=hashlib.sha256(first.read_bytes()).hexdigest()), "q_proj": entry}
     if fault == "eval_inputs":
         del batch["eval_inputs"]
     elif fault == "extra":
-        batch["unexpected"] = x.clone()
+        batch["unexpected"] = batch["inputs"].clone()
     if fault == "directory":
         second.mkdir()
     elif fault in ("header", "digest"):
@@ -498,6 +504,15 @@ def test_preflight_checks_every_leaf_and_mount_before_fitting(tmp_path, monkeypa
         side = json.loads(sidecar.read_text())
         side["tensor_storage"]["q_proj"]["rotation"]["kind"] = "invalid"
         sidecar.write_text(json.dumps(side))
+    elif fault in ("no profile", "extended", "pqx-1.1"):
+        for path in (sidecar, src / "config.json"):
+            doc = json.loads(path.read_text())
+            summary = doc.get("quantization_config", doc)
+            if fault == "no profile":
+                del summary["compat_profile"]
+            else:
+                summary["compat_profile"] = fault
+            path.write_text(json.dumps(doc))
     elif fault == "norm_key":
         entry["norm_key"] = "missing_norm.weight"
     elif fault == "eps":
@@ -508,21 +523,19 @@ def test_preflight_checks_every_leaf_and_mount_before_fitting(tmp_path, monkeypa
         tensors["input_norm.weight"] = torch.ones(15).half() if fault == "shape" else torch.ones(16).int()
         save_file(tensors, shard)
         if fault == "dtype":
-            # Exercise the norm check even on a checkpoint without a PQX 1.0 profile.
-            for path in (sidecar, src / "config.json"):
-                doc = json.loads(path.read_text())
-                doc.get("quantization_config", doc).pop("compat_profile")
-                path.write_text(json.dumps(doc))
-    elif fault == "readonly":
-        parent.chmod(0o555)
+            with pytest.raises(ValueError, match="invalid norm weight"):
+                stage._Checkpoint(src).check_norm("q_proj", entry["norm_key"], entry["eps"])
+    elif fault in ("readonly", "unreadable"):
+        parent.chmod(0o555 if fault == "readonly" else 0o333)
     elif fault == "bind":
         link, probed = os.link, set()
+        nested = {src / "engram/L1.safetensors", src / "engram/L14.safetensors"}
 
         def cross_mount(path, target):
             assert path.stat().st_dev == parent.stat().st_dev
             assert target.parent.parent == parent and target.parent.name.startswith(".checkpoint.preflight.")
-            probed.add(path.parent)
-            if path.parent == src / "engram":
+            probed.add(path)
+            if nested <= probed:
                 raise OSError(errno.EXDEV, "cross-device link")
             link(path, target)
 
@@ -532,7 +545,10 @@ def test_preflight_checks_every_leaf_and_mount_before_fitting(tmp_path, monkeypa
     try:
         with pytest.raises(ValueError, match=match):
             stage.run_svhqad_v2_stage(dict(schema=stage.SCHEMA, src_dir=str(src), calibration=data), out)
-        if fault in ("wire", "readonly", "bind"):
+        if fault == "bind":
+            assert probed == nested | {src / "model.safetensors"}
+            probed.clear()
+        if fault in ("wire", "readonly", "unreadable", "bind"):
             with pytest.raises(ValueError, match=match):
                 stage.write_svhqad_checkpoint_atomic(src, out / "checkpoint")
     finally:
@@ -540,7 +556,59 @@ def test_preflight_checks_every_leaf_and_mount_before_fitting(tmp_path, monkeypa
     fit.assert_not_called()
     assert not out.exists() and not list(parent.iterdir())
     if fault == "bind":
-        assert probed == {src, src / "engram"}
+        assert probed == nested | {src / "model.safetensors"}
+
+
+@pytest.mark.parametrize("split", ["", "eval_"])
+@pytest.mark.parametrize("fault", [
+    "input width", "teacher width", "rows", "rank", "integer input", "integer teacher", "too few",
+    "no mask", "mask dtype", "mask shape", "prompt dtype", "prompt shape", "rel_mse", "no spare row",
+])
+def test_last_calibration_header_stops_all_fits(tmp_path, monkeypatch, split, fault):
+    src, out = tmp_path / "src", tmp_path / "out"
+    _checkpoint(src)
+    first, last = tmp_path / "first", tmp_path / "last"
+    batch = _calibration(first)
+    x = batch["inputs"]
+    config = {"min_eval_rows" if split else "min_fit_rows": 16 if fault == "no spare row" else 8}
+    mask = torch.arange(16) == 0
+    changes = {
+        "input width": dict(inputs=x[:, :15].contiguous()), "teacher width": dict(teacher_logits=torch.ones(16, 17)),
+        "rows": dict(teacher_logits=x[:15].clone()), "rank": dict(teacher_logits=torch.ones(16)),
+        "integer input": dict(inputs=x.int()), "integer teacher": dict(teacher_logits=x.int()),
+        "too few": dict(inputs=x[:7].clone(), teacher_logits=2 * x[:7]),
+        "no mask": dict(prompt_logits=3 * x), "mask dtype": dict(prompt_mask=mask.int()),
+        "mask shape": dict(prompt_mask=mask[:15]), "prompt dtype": dict(prompt_mask=mask, prompt_logits=x.int()),
+        "prompt shape": dict(prompt_mask=mask, prompt_logits=torch.ones(16, 15)),
+        "rel_mse": dict(prompt_mask=mask), "no spare row": dict(prompt_mask=mask),
+    }
+    if fault == "rel_mse":
+        config["loss_mode"] = "rel_mse"
+    batch.update({split + key: value for key, value in changes[fault].items()})
+    save_file(batch, last)
+    data = {"lm_head": dict(path=str(first)), "q_proj": dict(path=str(last))}
+    monkeypatch.setattr(stage, "_fit_leaf", lambda *args: pytest.fail("fit started before preflight"))
+    with pytest.raises(ValueError, match="(calibration shape|prompt mask).*q_proj"):
+        stage.run_svhqad_v2_stage(dict(schema=stage.SCHEMA, src_dir=str(src), config=config, calibration=data), out)
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("symlink", [False, True])
+def test_unsafe_receipt_stops_fitting_and_publication(tmp_path, monkeypatch, symlink):
+    src, out = tmp_path / "src", tmp_path / "out"
+    _checkpoint(src)
+    out.mkdir()
+    receipt = out / "svhqad_v2_receipt.json"
+    if symlink:
+        receipt.symlink_to(tmp_path / "missing")
+    else:
+        receipt.mkdir()
+    _calibration(tmp_path / "fit")
+    data = {"q_proj": dict(path=str(tmp_path / "fit"))}
+    monkeypatch.setattr(stage, "_fit_leaf", lambda *args: pytest.fail("fit started before preflight"))
+    with pytest.raises(ValueError, match="receipt"):
+        stage.run_svhqad_v2_stage(dict(schema=stage.SCHEMA, src_dir=str(src), calibration=data), out)
+    assert list(out.iterdir()) == [receipt]
 
 
 @pytest.mark.parametrize("mutation", ["dtype", "shape", "keys", "symlink"])
