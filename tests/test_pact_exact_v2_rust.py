@@ -5,6 +5,7 @@ from fractions import Fraction
 import json
 import os
 import shlex
+import signal
 import sys
 
 import pytest
@@ -19,7 +20,7 @@ from tests.pact_v2_fixtures import BF, D, historical_frontier_inputs, one_block,
 from prismaquant.pact_v2_binder import (
     BlockOption, OperatorUse, TraceEdge, _verify_witnesses, replay_pareto_v2, solve_and_publish_v2, verify_frontier_v2,
 )
-from rust.benchmark import read_frontier
+from rust.benchmark import compare_receipts, measure, read_frontier
 
 
 @pytest.fixture
@@ -275,6 +276,61 @@ def test_native_process_executes_the_sealed_descriptor(tmp_path, monkeypatch, pr
 
     monkeypatch.setattr(adapter.subprocess, "run", inspect_seals)
     assert solve(problem).points[0].assignment == (("x", "A"),)
+
+
+def test_benchmark_compares_single_solve_receipts(tmp_path, monkeypatch):
+    full, synthetic, native, independent = dirs = [tmp_path / d for d in ("full", "synthetic", "rust", "independent")]
+    for directory in dirs:
+        directory.mkdir()
+    monkeypatch.setenv("OUT", str(tmp_path))
+    monkeypatch.setattr("rust.benchmark.collect_host_series", lambda windows, out: {})
+    historical = "frontier_292083c93"
+    calls, _ = install_reply(tmp_path, monkeypatch, [0, 1])
+    handler, timer = signal.getsignal(signal.SIGPROF), signal.getitimer(signal.ITIMER_PROF)
+    try:
+        measure(historical, historical_frontier_inputs(tmp_path), "rust", native)
+    finally:
+        signal.signal(signal.SIGPROF, handler)
+        signal.setitimer(signal.ITIMER_PROF, *timer)
+    assert calls.read_text().splitlines() == ["called"]
+    stats_path = native / f"{historical}.json"
+    stats = json.loads(stats_path.read_bytes())
+    assert stats["solve_backends"] == ["rust"] and stats["solve_calls"] == [stats["solve_s"]]
+    doc = read_frontier(native / f"{historical}.frontier.json", native=True)
+    assert doc["replay_backend"] is None and doc["independent_python_verified"] is True
+
+    limited = "prefill_m512_tight_ram_fast_slo"
+    cases = (historical, "moe45", "moe80", limited, "prefill_m512_unconstrained_ram_fast_slo",
+             "prefill_m512_tight_ram_12p5ms", "prefill_m512_tight_ram_14p5ms",
+             "prefill_m512_strict_1x_ram_12p5ms", "prefill_m512_strict_1x_ram_14p5ms")
+    best = doc["points"][0]
+    optimum = doc | dict(goal="optimum", points=[best], selected_point_id=best["point_id"])
+    for name in cases:
+        path = f"{name}.frontier.json"
+        before = full if name.startswith("prefill") else synthetic
+        if name != historical:
+            (native / path).write_bytes(DIRECT_ASCII_STRICT.encoded(optimum))
+            result = stats | dict(name=name, replayed=1, point_ids=[best["point_id"]])
+            (native / f"{name}.json").write_text(json.dumps(result))
+        oracle = (doc if name == historical else optimum) | dict(
+            solver_backend="python", solver_binary_sha256=None, independent_python_verified=False)
+        if name == limited:
+            (independent / path).write_bytes(DIRECT_ASCII_STRICT.encoded(oracle))
+            oracle.update(status="search_limit", complete=False, points=[], selected_point_id=None,
+                          first_refusal="max_dominance_checks")
+        (before / path).write_bytes(DIRECT_ASCII_STRICT.encoded(oracle))
+        baseline = dict(name=name, backend="python", status=oracle["status"], start=1, end=2,
+                        solve_s=1, solve_calls=[1], solve_backends=["python"])
+        (before / f"{name}.json").write_text(json.dumps(baseline))
+
+    compare_receipts(*dirs)
+    rows = json.loads((tmp_path / "comparison.json").read_bytes())["cases"]
+    assert [(r["name"], r["replay_discrepancies"]) for r in rows] == [(name, 0) for name in sorted(cases)]
+    assert [r["name"] for r in rows if r["python"]["status"] == "search_limit"] == [limited]
+    for backends, timings in [(["rust", "rust"], [1, 1]), (["rust"], [1, 1]), (["python"], [1])]:
+        stats_path.write_text(json.dumps(stats | dict(solve_backends=backends, solve_calls=timings)))
+        with pytest.raises(AssertionError):
+            compare_receipts(*dirs)
 
 
 def test_benchmark_compares_stored_frontier_bytes(tmp_path, monkeypatch):
