@@ -11,7 +11,7 @@ import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
-from prismaquant import pqx_checkpoint, pqx_spec, pqx_svhqad_v2 as stage, urtq_spec
+from prismaquant import pqx_checkpoint, pqx_qad, pqx_spec, pqx_svhqad_v2 as stage, urtq_spec
 from prismaquant.pact_activation_modes import A16, allocate, allocate_joint, declare, fit_leaf_costs, group_options, main, write_checkpoint
 from tests.test_pqx_svhqad_v2 import (
     A16_LEAVES, SMALL, _calibration, _check_hashes, _checkpoint, _nested_assets, check_production_stage_and_cli,
@@ -190,7 +190,8 @@ def test_similar_dense_names_can_use_int8(leaf):
     assert storage[leaf]["activation_format"] == "int8"
 
 
-def test_compiled_release_through_production_stage_and_cli(tmp_path, monkeypatch):
+@pytest.fixture
+def compiled_release(tmp_path, monkeypatch):
     from prismaquant.pqx_compile import Plane, compile_pqx_release
     from tests import pqx_release_fixtures as release
 
@@ -207,7 +208,56 @@ def test_compiled_release_through_production_stage_and_cli(tmp_path, monkeypatch
     compile_pqx_release(src, leaves, config=release.CONFIG, private=release.PRIVATE, sidecar_compression="zstd",
                         files=files, assets={"encoding/encoding.py": asset}, workers=2,
                         passthrough={norm: torch.ones(32, dtype=torch.bfloat16)})
-    check_production_stage_and_cli(src, dense, norm)
+    return src, dense, norm
+
+
+def test_compiled_release_through_production_stage_and_cli(compiled_release):
+    check_production_stage_and_cli(*compiled_release)
+
+
+@pytest.mark.parametrize("fault", ["trellis", "config.json", "sidecar", "unlisted", "missing"])
+def test_stage_refuses_changed_compiler_output_before_fit(tmp_path, monkeypatch, compiled_release, fault):
+    src, (leaf, *_), _ = compiled_release
+    shard, sums = src / "model.safetensors", src / "SHA256SUMS"
+    tokens = torch.arange(2048).reshape(8, 256)
+    x = torch.randn(2048, 32, generator=torch.Generator().manual_seed(6531))
+    calibration = tmp_path / "calibration"
+    save_file(dict(inputs=x[:1024], eval_inputs=x[1024:], teacher_logits=x[:1024, :16].contiguous(),
+                   eval_teacher_logits=x[1024:, :16].contiguous(), token_ids=tokens[:4], eval_token_ids=tokens[4:]), calibration)
+
+    def substitute(path, raw):
+        replacement = tmp_path / "changed"
+        replacement.write_bytes(raw)
+        replacement.replace(path)
+
+    if fault == "trellis":
+        header = pqx_qad.read_safetensors_header(shard)
+        raw = bytearray(shard.read_bytes())
+        raw[len(header.prefix) + header.tensors[leaf + ".ext.trellis"]["data_offsets"][0]] ^= 1
+        substitute(shard, raw)
+    elif fault == "unlisted":
+        substitute(sums, b"".join(line for line in sums.read_bytes().splitlines(True) if not line.endswith(b"  model.safetensors\n")))
+    elif fault == "missing":
+        sums.unlink()
+    else:
+        path = src / ("quantization_config.json.zst" if fault == "sidecar" else fault)
+        if fault == "sidecar":
+            side = pqx_spec.read_pqx_metadata(path)
+            substitute(path, pqx_spec.compress_pqx_sidecar(json.dumps(side, indent=2).encode() + b" ", "zstd"))
+        else:
+            substitute(path, path.read_bytes() + b" ")
+    optimize = Mock(side_effect=AssertionError("fit started"))
+    monkeypatch.setattr(stage, "optimize_svhqad_v2", optimize)
+    spec = dict(schema=stage.SCHEMA, src_dir=str(src), calibration={leaf: dict(path=str(calibration))})
+    out = tmp_path / "out"
+    match = {"missing": "requires source SHA256SUMS", "unlisted": "missing SHA256SUMS entry"}.get(fault, "SHA256SUMS mismatch")
+    with pytest.raises(ValueError, match=match):
+        stage.run_svhqad_v2_stage(spec, out)
+    optimize.assert_not_called()
+    if fault != "missing":
+        with pytest.raises(ValueError, match=match):
+            stage.write_svhqad_checkpoint_atomic(src, out, {leaf: (None, torch.ones(16))})
+    assert not out.exists()
 
 
 @pytest.mark.parametrize("copy", [False, True])

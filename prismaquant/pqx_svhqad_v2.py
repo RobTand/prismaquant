@@ -2,7 +2,8 @@
 
 A stage spec names src_dir and optional config, modes and calibration maps.
 Each calibration file supplies inputs, teacher_logits, eval_inputs and
-eval_teacher_logits. Each split can supply a prompt mask and prompt logits.
+eval_teacher_logits. Production files also supply token_ids and eval_token_ids.
+Each split can supply a prompt mask and prompt logits.
 The stage selects each hidden leaf by held-out relative output error.
 Only the output head and prompt-masked fits use logit KL by default.
 A norm_key and eps specify an RMSNorm before that leaf. Without calibration
@@ -13,7 +14,6 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from dataclasses import asdict, dataclass
-import hashlib
 import math
 import os
 from pathlib import Path
@@ -23,19 +23,20 @@ from tempfile import TemporaryDirectory
 
 import torch
 from safetensors import SafetensorError, safe_open
-from safetensors.torch import load
+from safetensors.torch import load, load_file
 from torch import nn
 
 from . import pqx_qad as qad, pqx_spec, urtq_spec
 from .contract_checks import Contract
 from .cost_stage_checkpoint import atomic_write_json
-from .digests import DIRECT_ASCII_STRICT, bytes_sha256hex, file_sha256hex, indent2_json_file_bytes
+from .digests import DIRECT_ASCII_STRICT, bytes_sha256digest, bytes_sha256hex, file_sha256hex, indent2_json_file_bytes
 from .pact_scale_projection import TRUST_REGION
 from .pqx_a8_fake_quant import ACT_MODES, A8UrtqLinear, is_a16_only_leaf
 from .pqx_checkpoint import (
     checkpoint_entries, fsync_dir, fsync_file, read_checkpoint_headers, read_checkpoint_sums, refresh_checkpoint_sums,
     staged_checkpoint,
 )
+from .trace_disjointness import require_disjoint_rows
 
 SCHEMA = "prismaquant.pqx_svhqad_v2.v1"
 RECEIPT = "prismaquant.pqx_svhqad_v2_receipt.v1"
@@ -118,9 +119,8 @@ def _rel_mse(student, target):
 
 def _batch(model, objective, inputs, teacher, prompt, mask, minimum, split):
     _need(isinstance(teacher, torch.Tensor) and teacher.ndim >= 2 and teacher.numel()
-          and teacher.is_floating_point() and teacher.isfinite().all(), f"invalid {split} teacher logits")
-    _need(isinstance(inputs, torch.Tensor) and inputs.numel() and inputs.device == teacher.device
-          and inputs.isfinite().all(), f"invalid {split} inputs")
+          and teacher.is_floating_point(), f"invalid {split} teacher logits")
+    _need(isinstance(inputs, torch.Tensor) and inputs.numel() and inputs.device == teacher.device, f"invalid {split} inputs")
     rows_shape = inputs.shape[:-1] if inputs.is_floating_point() else inputs.shape
     _need(rows_shape == teacher.shape[:-1] and (inputs.is_floating_point() or inputs.dtype in (torch.int32, torch.int64)),
           f"invalid {split} input dimensions or dtype")
@@ -132,7 +132,7 @@ def _batch(model, objective, inputs, teacher, prompt, mask, minimum, split):
               and mask.shape == target.shape[:-1] and mask.any() and (~mask).any(), f"invalid {split} prompt mask")
         prompt = target if prompt is None else prompt
         _need(isinstance(prompt, torch.Tensor) and prompt.is_floating_point() and prompt.device == target.device
-              and prompt.shape == target.shape and prompt.isfinite().all(), f"invalid {split} prompt logits")
+              and prompt.shape == target.shape, f"invalid {split} prompt logits")
         prompt, target = prompt.detach()[mask], target[~mask]
     rows = target.numel() // target.shape[-1]
     _need(rows >= minimum, f"too few {split} rows")
@@ -157,28 +157,71 @@ def _lr_factor(step, config):
 
 
 def _row_hashes(rows):
-    """Hash feature vectors or whole token sequences. Ignore the sign of floating-point zero."""
-    rows = rows.reshape(-1, rows.shape[-1]) if rows.ndim >= 2 else rows.reshape(1, -1)
-    if rows.is_floating_point():
-        rows = rows.masked_fill(rows == 0, 0)
-    raw = rows.contiguous().cpu().view(torch.uint8).numpy()
-    return {hashlib.sha256(memoryview(row)).digest() for row in raw}
+    """Keep row order and multiplicity. Ignore the sign of zero."""
+    rows = rows.reshape(-1, rows.shape[-1])
+    raw = rows.masked_fill(rows == 0, 0).contiguous().cpu().view(torch.uint8).numpy()
+    return [bytes_sha256digest(memoryview(row)) for row in raw]
+
+
+def _check_token_layout(ids, shape):
+    _need(len(ids) == 2 and min(ids) > 0, "invalid token_ids shape")
+    _need(ids == shape[:2] if len(shape) == 3 else math.prod(ids) == math.prod(shape[:-1]),
+          "token_ids do not match activation shape")
 
 
 @torch.no_grad()
-def _require_disjoint_inputs(inputs, eval_inputs):
+def _validate_calibration(inputs, teacher_logits, *, eval_inputs, eval_teacher_logits, config, production,
+                          token_ids=None, eval_token_ids=None, prompt_mask=None, eval_prompt_mask=None,
+                          prompt_logits=None, eval_prompt_logits=None):
+    """Check both splits before any fit and again for direct optimizer calls."""
+    for tensor in (inputs, eval_inputs, teacher_logits, eval_teacher_logits, prompt_logits, eval_prompt_logits):
+        if tensor is not None and tensor.is_floating_point():
+            _need(tensor.isfinite().all(), "non-finite calibration tensor")
     _need(inputs.device == eval_inputs.device and inputs.is_floating_point() == eval_inputs.is_floating_point(),
           "expected distinct held-out inputs of the same kind on the same device")
-    if inputs.dtype != eval_inputs.dtype:
-        dtype = torch.result_type(inputs, eval_inputs)
-        inputs, eval_inputs = inputs.to(dtype), eval_inputs.to(dtype)
-    _need(_row_hashes(inputs).isdisjoint(_row_hashes(eval_inputs)),
-          "expected distinct held-out inputs with no overlapping rows")
+    floating = inputs.is_floating_point()
+    _need((token_ids is None) == (eval_token_ids is None), "pair token_ids with eval_token_ids")
+    if not floating:
+        _need(token_ids is None, "integer inputs already supply token_ids")
+        token_ids, eval_token_ids = (x.reshape(-1, x.shape[-1]) for x in (inputs, eval_inputs))
+    _need(not production or token_ids is not None, "production requires token_ids and eval_token_ids")
+    splits = ((inputs, token_ids, prompt_mask, config.min_fit_rows),
+              (eval_inputs, eval_token_ids, eval_prompt_mask, config.min_eval_rows))
+    if token_ids is not None:
+        for x, ids, _, _ in splits:
+            _need(isinstance(ids, torch.Tensor) and ids.dtype in (torch.int32, torch.int64), "invalid token_ids dtype")
+            if floating:
+                _check_token_layout(ids.shape, x.shape)
+            _need((ids >= 0).all(), "invalid token_ids")
+            _need(len(set(map(tuple, ids.tolist()))) == len(ids), "duplicate token sequences")
+        require_disjoint_rows(token_ids, eval_token_ids)
+
+    dtype = inputs.dtype if inputs.dtype == eval_inputs.dtype else torch.result_type(inputs, eval_inputs)
+    full, scored = [], []
+    for x, ids, mask, minimum in splits:
+        keep = None if mask is None else ~mask.reshape(-1)
+        distinct = min(2, minimum)
+        if ids is not None:
+            tokens = ids.reshape(-1)
+            count = len(torch.unique(tokens if keep is None else tokens[keep.to(ids.device)]))
+            if not floating:
+                _need(count >= distinct, "collapsed scored tokens")
+                continue
+            distinct = max(distinct, count // 2)
+        rows = _row_hashes(x.to(dtype))
+        full.append(Counter(rows))
+        scored.append(full[-1] if keep is None else Counter(r for r, k in zip(rows, keep.tolist(), strict=True) if k))
+        _need(len(scored[-1]) >= distinct, "collapsed scored activation rows")
+    if token_ids is None:
+        _need(full[0].keys().isdisjoint(full[1]), "expected distinct held-out inputs with no overlapping rows")
+    elif floating:
+        _need(full[0] != full[1] and scored[0] != scored[1], "expected distinct held-out activation rows")
 
 
 def optimize_svhqad_v2(model, inputs, teacher_logits, *, eval_inputs, eval_teacher_logits,
                         config=SvhQadV2Config(), modes=None, prompt_logits=None, prompt_mask=None,
-                        eval_prompt_logits=None, eval_prompt_mask=None, production: bool = True):
+                        eval_prompt_logits=None, eval_prompt_mask=None, token_ids=None, eval_token_ids=None,
+                        production: bool = True):
     """Fit a resident student. Select the step on separate rows, including the source at step zero."""
     config.check_row_floors(production)
     layers = {}
@@ -206,7 +249,10 @@ def optimize_svhqad_v2(model, inputs, teacher_logits, *, eval_inputs, eval_teach
                            config.min_fit_rows, "fit")
     eval_rows, evaluate = _batch(model, objective, eval_inputs, eval_teacher_logits, eval_prompt_logits,
                                  eval_prompt_mask, config.min_eval_rows, "eval")
-    _require_disjoint_inputs(inputs, eval_inputs)
+    _validate_calibration(inputs, teacher_logits, eval_inputs=eval_inputs, eval_teacher_logits=eval_teacher_logits,
+                          config=config, production=production, token_ids=token_ids, eval_token_ids=eval_token_ids,
+                          prompt_mask=prompt_mask, eval_prompt_mask=eval_prompt_mask,
+                          prompt_logits=prompt_logits, eval_prompt_logits=eval_prompt_logits)
     model.eval().requires_grad_(False)
     scales, norms = [], []
     for name, layer in layers.items():
@@ -461,7 +507,7 @@ def verify_fresh_reload_parity(checkpoint_dir, leaf_name, inputs, expected, *, n
     return metrics
 
 
-def _rewrite_shard(source, path, target, ratios, norms):
+def _rewrite_shard(source, path, target, ratios, norms, expected_sums):
     updates, balances, shapes = {}, {}, {}
     joint = any(ru is not None for ru, _ in ratios.values())
     for name, (ru, rv) in ratios.items():
@@ -479,8 +525,11 @@ def _rewrite_shard(source, path, target, ratios, norms):
         updates[name + ".sv"] = v
     for key, norm in norms.items():
         updates[key] = norm.detach().cpu().to(source.tensor(key).dtype)
-    return qad.rewrite_trellis_scales_safetensors(path, target, updates, balances=balances,
-                                                  logical_shapes=shapes, norm_keys=norms).after_sha256
+    receipt = qad.rewrite_trellis_scales_safetensors(path, target, updates, balances=balances,
+                                                    logical_shapes=shapes, norm_keys=norms)
+    if expected_sums is not None:
+        _need(receipt.before_sha256 == expected_sums[path.name].lower(), f"SHA256SUMS mismatch for {path.name}")
+    return receipt.after_sha256
 
 
 def _link_shard(path, target):
@@ -499,8 +548,6 @@ def _preflight_publish(source, dst, *, joint_leaves=(), sv_only_leaves=(), norm_
     parent = next(p for p in dst.absolute().parents if p.exists() or p.is_symlink())
     _need(parent.is_dir(), "invalid checkpoint destination parent")
     _need(os.access(parent, os.R_OK | os.W_OK | os.X_OK), f"checkpoint destination parent is not readable or writable: {parent}")
-    if "SHA256SUMS" in source.entries:
-        read_checkpoint_sums(source.root / "SHA256SUMS")
     device = parent.stat().st_dev
     joint = set(joint_leaves)
     updates = joint | set(sv_only_leaves)
@@ -515,6 +562,12 @@ def _preflight_publish(source, dst, *, joint_leaves=(), sv_only_leaves=(), norm_
             dtype = tensors[name + suffix]["dtype"]
             _need(dtype in allowed, f"{name}{suffix} needs {' or '.join(allowed)} wire scales, got {dtype}")
         rewrite.add(path.name)
+    sums = None
+    if "SHA256SUMS" in source.entries:
+        sums = read_checkpoint_sums(source.root / "SHA256SUMS")
+        for name in sorted({"config.json", source.name} | rewrite):
+            _need(name in sums, f"missing SHA256SUMS entry for {name}")
+            _need(file_sha256hex(source.root / name) == sums[name].lower(), f"SHA256SUMS mismatch for {name}")
     shards = []
     for name, info in source.entries.items():
         if name.endswith(".safetensors") and (may_keep_source or name not in rewrite) and stat.S_ISREG(info.st_mode):
@@ -524,18 +577,24 @@ def _preflight_publish(source, dst, *, joint_leaves=(), sv_only_leaves=(), norm_
     with TemporaryDirectory(dir=parent, prefix=f".{dst.name}.preflight.") as tmp:
         for i, path in enumerate(shards):
             _link_shard(path, Path(tmp) / f"{i}.safetensors")
-    return rewrite
+    return rewrite, sums
 
 
 def write_svhqad_checkpoint_atomic(src_dir, dst_dir, scale_ratios=None, *, norm_updates=None,
                                     modes=None, default_mode="fp8_e4m3", probes=None, preserve_existing_modes: bool = False):
     """Write {leaf: (input_ratio_or_None, output_ratio)} and declared norm weights. Never replace a checkpoint."""
     source = _Checkpoint(src_dir)
-    src, dst = source.root, Path(dst_dir)
+    dst = Path(dst_dir)
     ratios, norms = scale_ratios or {}, norm_updates or {}
     joint = {name for name, (ru, _) in ratios.items() if ru is not None}
-    rewrite = _preflight_publish(source, dst, joint_leaves=joint, sv_only_leaves=ratios.keys() - joint, norm_keys=norms)
+    plan = _preflight_publish(source, dst, joint_leaves=joint, sv_only_leaves=ratios.keys() - joint, norm_keys=norms)
     chosen = source.modes(modes, default_mode, preserve_existing_modes)
+    return _publish_svhqad_checkpoint(source, dst, ratios, norms, chosen, probes, *plan)
+
+
+def _publish_svhqad_checkpoint(source, dst, ratios, norms, chosen, probes, rewrite, expected_sums):
+    """Keep the source manifest from preflight through the last rename."""
+    src = source.root
     metadata = source.metadata(chosen)
     changed = {name: bytes_sha256hex(raw) for name, raw in metadata.items()}
     dst.parent.mkdir(parents=True, exist_ok=True)
@@ -548,6 +607,8 @@ def write_svhqad_checkpoint_atomic(src_dir, dst_dir, scale_ratios=None, *, norm_
                 directories.append(target)
                 continue
             if name in metadata:
+                if expected_sums is not None:
+                    _need(file_sha256hex(path) == expected_sums[name].lower(), f"SHA256SUMS mismatch for {name}")
                 target.write_bytes(metadata[name])
             elif name == "SHA256SUMS":
                 continue
@@ -555,7 +616,12 @@ def write_svhqad_checkpoint_atomic(src_dir, dst_dir, scale_ratios=None, *, norm_
                 keys = source.shards[name]["tensors"]
                 active = {leaf: ratios[leaf] for leaf in ratios if leaf + ".sv" in keys}
                 local = {key: norms[key] for key in norms.keys() & keys.keys()}
-                changed[name] = _rewrite_shard(source, path, target, active, local)
+                if not active and not local:
+                    _link_shard(path, target)
+                    if expected_sums is not None:
+                        _need(file_sha256hex(target) == expected_sums[name].lower(), f"SHA256SUMS mismatch for {name}")
+                    continue
+                changed[name] = _rewrite_shard(source, path, target, active, local, expected_sums)
             elif name.endswith(".safetensors"):
                 _link_shard(path, target)
                 continue
@@ -563,8 +629,8 @@ def write_svhqad_checkpoint_atomic(src_dir, dst_dir, scale_ratios=None, *, norm_
                 shutil.copyfile(path, target)
             target.chmod(0o644)
             fsync_file(target)
-        if "SHA256SUMS" in source.entries:
-            refresh_checkpoint_sums(src / "SHA256SUMS", stage / "SHA256SUMS", changed)
+        if expected_sums is not None:
+            refresh_checkpoint_sums(src / "SHA256SUMS", stage / "SHA256SUMS", changed, expected=expected_sums)
         receipt = verify_zero_resident_delta(src, stage)
         fresh = _Checkpoint(stage)
         _need({n: fresh.mode(n) for n in fresh.leaves} == chosen, "activation modes changed on reload")
@@ -581,21 +647,21 @@ def emit_a8_overlay_checkpoint(src_dir, dst_dir, modes=None, *, default_mode="fp
                                           preserve_existing_modes=preserve_existing_modes)
 
 
-def _check_calibration_keys(keys):
+def _check_calibration_keys(keys, production):
     required = {"inputs", "teacher_logits", "eval_inputs", "eval_teacher_logits"}
-    optional = {"prompt_logits", "prompt_mask", "eval_prompt_logits", "eval_prompt_mask"}
+    optional = {"prompt_logits", "prompt_mask", "eval_prompt_logits", "eval_prompt_mask", "token_ids", "eval_token_ids"}
     _need(required <= keys <= required | optional, "invalid calibration tensors, need fit and held-out rows")
+    _need(("token_ids" in keys) == ("eval_token_ids" in keys) and (not production or "token_ids" in keys),
+          "expected paired token_ids and eval_token_ids")
 
 
-def _preflight_calibration(source, name, entry, config):
+def _preflight_calibration(source, name, entry, config, production):
     path = Path(_check.string(entry["path"], where="calibration path"))
     _need(not path.is_symlink() and path.is_file(), f"missing or non-regular calibration file at {name}: {path}")
-    if "sha256" in entry:
-        _need(file_sha256hex(path) == entry["sha256"], f"calibration digest mismatch at {name}")
     try:
         with safe_open(path, framework="pt") as header:
             keys = header.keys()
-            _check_calibration_keys(set(keys))
+            _check_calibration_keys(set(keys), production)
             meta, prompts = {}, {}
             for key in keys:
                 tensor = header.get_slice(key)
@@ -612,6 +678,10 @@ def _preflight_calibration(source, name, entry, config):
         _need(len(x) >= 2 and x[:-1] == y[:-1] and x[-1:] == su and y[-1:] == sv
               and {xt, yt} <= _FLOAT_DTYPES and rows >= minimum,
               f"invalid {split}calibration shape, dtype or row count at {name}")
+        if split + "token_ids" in meta:
+            ids, dtype = meta[split + "token_ids"]
+            _need(dtype in ("I32", "I64"), "invalid token_ids dtype")
+            _check_token_layout(ids, x)
         mask, prompt = meta.get(split + "prompt_mask"), meta.get(split + "prompt_logits")
         if mask is not None or prompt is not None:
             _need(mask == (x[:-1], "BOOL") and config.loss_mode != "rel_mse"
@@ -620,6 +690,9 @@ def _preflight_calibration(source, name, entry, config):
                   f"invalid {split}prompt mask or logits at {name}")
     if "norm_key" in entry:
         source.check_norm(name, entry["norm_key"], entry["eps"])
+    if "sha256" in entry:
+        _need(file_sha256hex(path) == entry["sha256"], f"calibration digest mismatch at {name}")
+    _validate_calibration(**load_file(path), config=config, production=production)
 
 
 def _fit_leaf(source, name, entry, device, config, mode, production):
@@ -627,7 +700,7 @@ def _fit_leaf(source, name, entry, device, config, mode, production):
     digest = bytes_sha256hex(raw)
     _need(entry.get("sha256", digest) == digest, f"calibration digest mismatch at {name}")
     batch = {key: tensor.to(device) for key, tensor in load(raw).items()}
-    _check_calibration_keys(batch.keys())
+    _check_calibration_keys(batch.keys(), production)
     norm_key, eps = entry.get("norm_key"), entry.get("eps")
     model = source.layer(name, norm_key, eps, device=device, mode=mode)
     fit = optimize_svhqad_v2(model, **batch, modes={name: mode}, config=config, production=production)
@@ -664,6 +737,7 @@ def run_svhqad_v2_stage(spec, output_dir, *, production: bool = True):
     device = spec.get("device", "cpu")
     _need(device in ("cpu", "cuda"), "invalid device")
     source = _Checkpoint(src)
+    _need(not production or "SHA256SUMS" in source.entries, "production requires source SHA256SUMS")
     modes = source.modes(spec.get("modes", {}), config.default_mode, config.preserve_existing_modes)
     _need(config.a8_aware or set(modes.values()) == {"a16"}, "A8 override with A8 disabled")
     _need(data.keys() <= modes.keys(), "unknown calibration leaf")
@@ -680,10 +754,10 @@ def run_svhqad_v2_stage(spec, output_dir, *, production: bool = True):
             key = _check.string(entry["norm_key"], where="norm_key")
             _need(key not in norm_keys, "a norm cannot have two independent fits")
             norm_keys.add(key)
-    _preflight_publish(source, output / "checkpoint", joint_leaves=data, norm_keys=norm_keys, may_keep_source=True)
+    plan = _preflight_publish(source, output / "checkpoint", joint_leaves=data, norm_keys=norm_keys, may_keep_source=True)
     source.overlay(modes)
     for name, entry in data.items():
-        _preflight_calibration(source, name, entry, config)
+        _preflight_calibration(source, name, entry, config, production)
     ratios, norms, probes, fits = {}, {}, {}, {}
     with torch.random.fork_rng(devices=[torch.cuda.current_device()] if device == "cuda" else []):
         torch.manual_seed(config.seed)
@@ -692,7 +766,7 @@ def run_svhqad_v2_stage(spec, output_dir, *, production: bool = True):
             if not fits[name]["kept_source"]:
                 ratios[name], probes[name] = ratio, probe
                 norms.update(updates)
-    record = write_svhqad_checkpoint_atomic(src, output / "checkpoint", ratios, norm_updates=norms, modes=modes, probes=probes)
+    record = _publish_svhqad_checkpoint(source, output / "checkpoint", ratios, norms, modes, probes, *plan)
     statuses = {f["guardrail_status"] for f in fits.values()} - {"ok"}
     status = "rollback" if statuses - {"no_heldout_improvement"} else "no_heldout_improvement" if statuses else "ok"
     receipt = dict(record, schema=RECEIPT, config=asdict(config), fits=fits, spec_sha256=DIRECT_ASCII_STRICT.sha256(spec),

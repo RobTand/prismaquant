@@ -159,7 +159,7 @@ def test_fit_refuses_even_one_shared_row_before_forward(case):
 
     model = _student()
     model.register_forward_pre_hook(lambda *_: pytest.fail("fit started with overlapping inputs"))
-    with pytest.raises(ValueError, match="distinct held-out.*overlapping rows"):
+    with pytest.raises(ValueError, match="overlap encoder rows" if case == "tokens" else "distinct held-out.*overlapping rows"):
         stage.optimize_svhqad_v2(model, x, logits(x), eval_inputs=held, eval_teacher_logits=logits(held),
                                  config=stage.SvhQadV2Config(**SMALL), production=False)
     if case == "signed zero":
@@ -191,13 +191,16 @@ def test_production_counts_completion_rows_before_fitting_any_leaf(tmp_path, mon
     src, out = tmp_path / "src", tmp_path / "out"
     _checkpoint(src)
     x = torch.arange(1025 * 16.).reshape(1025, 16)
-    batch = dict(inputs=x, eval_inputs=-x, teacher_logits=2 * x, eval_teacher_logits=-2 * x)
+    ids = torch.arange(1025).unsqueeze(0)
+    batch = dict(inputs=x, eval_inputs=-x, teacher_logits=2 * x, eval_teacher_logits=-2 * x,
+                 token_ids=ids, eval_token_ids=ids + 1025)
     save_file(batch, tmp_path / "first")
     if masked:
         batch[split + "prompt_mask"] = torch.arange(len(x)) < 2
     else:
         for suffix in ("inputs", "teacher_logits"):
             batch[split + suffix] = batch[split + suffix][:1023]
+        batch[split + "token_ids"] = batch[split + "token_ids"][:, :1023]
     save_file(batch, tmp_path / "last")
     data = {"lm_head": dict(path=str(tmp_path / "first")), "q_proj": dict(path=str(tmp_path / "last"))}
     monkeypatch.setattr(stage, "_fit_leaf", lambda *_: pytest.fail("fit started before row checks"))
@@ -357,9 +360,14 @@ def _checkpoint(root, *, form="tensor_storage", stem="quantization_config", suff
         tensors[leaf + ".sv"] = torch.linspace(.25, 1., 16).to(dtype)
     save_file(tensors, root / "model.safetensors")
     (root / "tokenizer.json").write_text("{}")
-    (root / "SHA256SUMS").write_text("".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n"
-                                            for p in sorted(root.iterdir())))
+    _sign_fixture(root)
     return name
+
+
+def _sign_fixture(root):
+    files = (p for p in sorted(root.rglob("*")) if p.is_file() and p.name != "SHA256SUMS")
+    (root / "SHA256SUMS").write_text("".join(
+        f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(root)}\n" for p in files))
 
 
 def _check_hashes(root):
@@ -440,6 +448,7 @@ def test_preserve_wire_formats_and_only_train_supported_modes(tmp_path):
     for leaf, fmt in (("k_proj", "nvfp4"), ("v_proj", "bf16"), ("o_proj", "fp16")):
         side["tensor_storage"][leaf]["activation_format"] = fmt
     (src / name).write_text(json.dumps(side))
+    _sign_fixture(src)
     spec = dict(schema=stage.SCHEMA, src_dir=str(src), config=dict(preserve_existing_modes=True))
     receipt = stage.run_svhqad_v2_stage(spec, out)
     assert receipt["activation_format_counts"] == {"int8": 1, "nvfp4": 1, "a16": 3}
@@ -464,9 +473,7 @@ def _nested_assets(src):
     (src / "model.safetensors.index.json").write_text("{}")
     for i in (1, 14):
         save_file({"block": torch.tensor([i])}, src / f"engram/L{i}.safetensors")
-    with (src / "SHA256SUMS").open("a") as sums:
-        for rel in ("encoding/encoding.py", "model.safetensors.index.json", "engram/L1.safetensors", "engram/L14.safetensors"):
-            sums.write(f"{hashlib.sha256((src / rel).read_bytes()).hexdigest()}  {rel}\n")
+    _sign_fixture(src)
 
 
 def test_nested_checkpoint_links_shards_and_copies_metadata_with_readable_modes(tmp_path):
@@ -559,6 +566,139 @@ def _calibration(path):
     return batch
 
 
+def _causal_batch(*, masked=False):
+    gen = torch.Generator().manual_seed(6531)
+    ids = torch.randint(1, 32, (8, 256 + masked), generator=gen)
+    ids[:, 0] = 0
+    ids[4:, ::2] = ids[:4, ::2]
+    table = nn.functional.rms_norm(torch.randn(32, 16, generator=gen), (16,))
+    x, held = table[ids].chunk(2)
+    batch = dict(inputs=x, teacher_logits=2 * x, eval_inputs=held, eval_teacher_logits=2 * held,
+                 token_ids=ids[:4].clone(), eval_token_ids=ids[4:].clone())
+    if masked:
+        batch.update(prompt_mask=ids[:4] == 0, eval_prompt_mask=ids[4:] == 0)
+    return batch
+
+
+def test_production_accepts_shared_bos_and_layer_zero_token_embeddings(tmp_path):
+    src, out = tmp_path / "src", tmp_path / "out"
+    leaf = "layers.0.attn.wq_a"
+    _checkpoint(src, extra=(leaf,))
+    batch = _causal_batch()
+    shared = (batch["inputs"] == batch["eval_inputs"]).all(-1)
+    assert shared[:, 0].all() and shared.sum() > shared.numel() // 4
+    model = stage._Checkpoint(src).layer(leaf, mode="fp8_e4m3")
+    direct = stage.optimize_svhqad_v2(model, **batch, config=stage.SvhQadV2Config(steps=1))
+    path = tmp_path / "fit"
+    save_file(batch, path)
+    spec = dict(schema=stage.SCHEMA, src_dir=str(src), calibration={leaf: dict(path=str(path))}, config=dict(steps=1))
+    fit = stage.run_svhqad_v2_stage(spec, out)["fits"][leaf]
+    assert fit == direct | dict(calibration_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+    assert fit["production"] and fit["fit_rows"] == fit["eval_rows"] == 1024
+    _check_hashes(out / "checkpoint")
+
+
+@pytest.mark.parametrize("fault,match", [
+    ("span", "overlap encoder"), ("permuted sequences", "overlap encoder"), ("missing", "token_ids"),
+    ("unpaired", "token_ids"), ("negative", "invalid token_ids"), ("dtype", "invalid token_ids"),
+    ("rank", "invalid token_ids"), ("shape", "activation shape"), ("duplicate", "duplicate token"),
+    ("constant", "collapsed"), ("two rows", "collapsed"), ("alias", "distinct held-out"),
+    ("permuted", "distinct held-out"), ("scored alias", "distinct held-out"),
+    ("inputs", "non-finite"), ("eval_inputs", "non-finite"), ("teacher_logits", "non-finite"),
+    ("eval_teacher_logits", "non-finite"), ("prompt_logits", "non-finite"), ("eval_prompt_logits", "non-finite"),
+    ("float only", "overlapping rows"),
+])
+def test_bad_last_split_stops_every_fit(tmp_path, monkeypatch, fault, match):
+    src, out = tmp_path / "src", tmp_path / "out"
+    _checkpoint(src)
+    first, last = tmp_path / "first", tmp_path / "last"
+    batch = _causal_batch(masked=fault == "scored alias" or "prompt" in fault)
+    save_file(batch, first)
+    x, ids = batch["inputs"], batch["token_ids"]
+    if fault == "span":
+        batch["eval_token_ids"][2, 80:144] = ids[0, 1:65]
+    elif fault == "permuted sequences":
+        batch["eval_token_ids"] = ids.flip(0)
+    elif fault in ("missing", "unpaired"):
+        del batch["token_ids"]
+        if fault == "missing":
+            del batch["eval_token_ids"]
+    elif fault == "negative":
+        ids[1, 2] = -1
+    elif fault in ("dtype", "rank", "shape"):
+        batch["token_ids"] = {"dtype": ids.float(), "rank": ids.flatten(), "shape": ids.reshape(2, 512)}[fault]
+    elif fault == "duplicate":
+        batch["token_ids"] = ids[0, :64].repeat(16, 1)
+        for key in ("inputs", "teacher_logits"):
+            batch[key] = batch[key].reshape(16, 64, 16)
+    elif fault in ("constant", "two rows"):
+        n = 1 if fault == "constant" else 2
+        batch["inputs"] = x[0, :n].repeat(4, 256 // n, 1)
+    elif fault in ("alias", "permuted"):
+        batch["eval_inputs"] = x.clone() if fault == "alias" else x.flip(1)
+    elif fault == "float only":
+        batch = _calibration(first)
+        batch["eval_inputs"][3] = batch["inputs"][1]
+    elif fault == "scored alias":
+        batch["eval_inputs"][:, 1:] = x[:, 1:].flip(1)
+        batch["eval_inputs"][:, 0] += 1
+    elif "prompt" in fault:
+        batch[fault] = torch.full_like(x, torch.nan)
+    else:
+        batch[fault][0, 0, 0] = torch.nan
+    save_file(batch, last)
+    data = {"lm_head": dict(path=str(first)), "q_proj": dict(path=str(last))}
+    production = fault != "float only"
+    spec = dict(schema=stage.SCHEMA, src_dir=str(src), calibration=data, config={} if production else SMALL)
+    optimize = Mock(side_effect=AssertionError("fit started"))
+    monkeypatch.setattr(stage, "optimize_svhqad_v2", optimize)
+    with pytest.raises(ValueError, match=match):
+        stage.run_svhqad_v2_stage(spec, out, production=production)
+    optimize.assert_not_called()
+    assert not out.exists()
+
+
+def test_integer_inputs_use_sequences_and_scored_tokens():
+    model = nn.Sequential(nn.Embedding.from_pretrained(torch.eye(8, 2)), _student())
+    target = torch.ones(4, 2)
+    cfg = stage.SvhQadV2Config(min_fit_rows=2, min_eval_rows=2, steps=1)
+
+    def fit(ids, held, **kw):
+        return stage.optimize_svhqad_v2(model, ids, target, eval_inputs=held, eval_teacher_logits=target[:len(held)],
+                                       config=cfg, production=False, **kw)
+
+    x, held = torch.arange(4), torch.tensor([0, 2, 1, 3], dtype=torch.int32)
+    assert fit(x, held)["fit_rows"] == 4
+    with pytest.raises(ValueError, match="overlap encoder"):
+        fit(x, x[1:3])
+    with pytest.raises(ValueError, match="invalid token_ids"):
+        fit(-x, held)
+    with pytest.raises(ValueError, match="already supply"):
+        fit(x, held, token_ids=x[None], eval_token_ids=held[None])
+    with pytest.raises(ValueError, match="collapsed scored tokens"):
+        fit(torch.tensor([1, 2, 3, 3]), held, prompt_mask=torch.arange(4) < 2)
+
+
+def test_direct_optimizer_binds_tokens_to_scored_rows_before_forward():
+    batch = _causal_batch(masked=True)
+    for key, value in batch.items():
+        if not key.endswith("token_ids"):
+            batch[key] = value.unflatten(0, (2, 2))
+    model = a8.A8UrtqLinear(torch.eye(16), torch.ones(16).half(), torch.ones(16).half(), leaf_name="q_proj")
+    report = stage.optimize_svhqad_v2(model, **batch, config=stage.SvhQadV2Config(steps=1))
+    assert report["fit_rows"] == report["eval_rows"] == 1024
+    model.register_forward_pre_hook(lambda *_: pytest.fail("invalid split reached the model"))
+    for fault, match in [
+        (dict(token_ids=None, eval_token_ids=None), "production requires token_ids"),
+        (dict(token_ids=batch["token_ids"][:, :-1]), "activation shape"),
+        (dict(eval_token_ids=batch["token_ids"]), "overlap encoder"),
+        (dict(eval_inputs=batch["inputs"].flip(0)), "distinct held-out"),
+        (dict(eval_inputs=torch.zeros_like(batch["eval_inputs"])), "collapsed scored"),
+    ]:
+        with pytest.raises(ValueError, match=match):
+            stage.optimize_svhqad_v2(model, **(batch | fault))
+
+
 @pytest.mark.parametrize("fault,match", [
     ("wire", "rotation"), ("missing", "calibration file"), ("directory", "regular calibration file"),
     ("digest", "digest"), ("eval_inputs", "held-out"), ("extra", "held-out"), ("header", "header"),
@@ -582,12 +722,12 @@ def test_preflight_checks_every_leaf_and_mount_before_fitting(tmp_path, monkeypa
         batch["unexpected"] = batch["inputs"].clone()
     if fault == "directory":
         second.mkdir()
-    elif fault in ("header", "digest"):
+    elif fault == "header":
         second.write_bytes(b"invalid")
-        if fault == "digest":
-            entry["sha256"] = "0" * 64
     elif fault != "missing":
         save_file(batch, second)
+        if fault == "digest":
+            entry["sha256"] = "0" * 64
     if fault == "wire":
         side = json.loads(sidecar.read_text())
         side["tensor_storage"]["q_proj"]["rotation"]["kind"] = "invalid"
@@ -628,6 +768,8 @@ def test_preflight_checks_every_leaf_and_mount_before_fitting(tmp_path, monkeypa
             link(path, target)
 
         monkeypatch.setattr(os, "link", cross_mount)
+    if fault in ("wire", "no profile", "extended", "pqx-1.1", "shape", "dtype"):
+        _sign_fixture(src)
     fit = Mock(side_effect=AssertionError("fit started before preflight"))
     monkeypatch.setattr(stage, "_fit_leaf", fit)
     try:
@@ -743,6 +885,32 @@ def test_atomic_writeback_and_reload_reject_wrong_forward(tmp_path):
         stage.emit_a8_overlay_checkpoint(src, dst)
     with pytest.raises(ValueError, match="destination"):
         stage.emit_a8_overlay_checkpoint(src, src / "child")
+
+
+@pytest.mark.parametrize("name", ["config.json", "quantization_config.json", "model.safetensors", "SHA256SUMS"])
+def test_writer_keeps_preflight_digests_through_publication(tmp_path, monkeypatch, name):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    _checkpoint(src)
+    path = src / name
+    metadata = stage._Checkpoint.metadata
+
+    def change_after_preflight(source, modes):
+        result = metadata(source, modes)
+        if name == "model.safetensors":
+            header = pqx_qad.read_safetensors_header(path)
+            raw = bytearray(path.read_bytes())
+            raw[len(header.prefix) + header.tensors["q_proj.ext.trellis"]["data_offsets"][0]] ^= 1
+            path.write_bytes(raw)
+        elif name == "SHA256SUMS":
+            path.write_text("".join(line for line in path.read_text().splitlines(True) if "model.safetensors" not in line))
+        else:
+            path.write_bytes(path.read_bytes() + b" ")
+        return result
+
+    monkeypatch.setattr(stage._Checkpoint, "metadata", change_after_preflight)
+    with pytest.raises(ValueError, match="SHA256SUMS"):
+        stage.write_svhqad_checkpoint_atomic(src, dst, {"q_proj": (None, torch.ones(16))})
+    assert list(tmp_path.iterdir()) == [src]
 
 
 def test_overlay_refuses_symlink_and_failed_link(tmp_path, monkeypatch):
@@ -899,6 +1067,7 @@ def check_production_stage_and_cli(src, dense, norm):
     shard = src / "model.safetensors"
     original = load_file(shard)
     width = len(original[norm])
+    ids = torch.arange(2048).reshape(8, 256)
     inputs = torch.randn(2048, width, generator=torch.Generator().manual_seed(6531))
     x, held = inputs.chunk(2)
     z = nn.functional.rms_norm(inputs, (width,), eps=1e-6)
@@ -908,7 +1077,7 @@ def check_production_stage_and_cli(src, dense, norm):
         u, v = original[name + ".su"], original[name + ".sv"]
         fit, target = a8.a8_urtq_linear(z, c, u, v, fp16_ste=False).chunk(2)
         path = tmp_path / f"{name}.safetensors"
-        save_file(dict(inputs=x, teacher_logits=1.25 * fit, eval_inputs=held,
+        save_file(dict(inputs=x, teacher_logits=1.25 * fit, eval_inputs=held, token_ids=ids[:4], eval_token_ids=ids[4:],
                        eval_teacher_logits=target if name == v_leaf else 1.25 * target), path)
         calibration[name] = dict(path=str(path), norm_key=norm, eps=1e-6)
     spec = dict(schema=stage.SCHEMA, src_dir=str(src), calibration=calibration, config=dict(steps=4, warmup_steps=1, lr=.05))
@@ -966,8 +1135,9 @@ def test_production_keeps_distinct_native_rows_that_round_to_the_same_float32():
     x = torch.arange(1, 2049, dtype=torch.float64).reshape(1024, 2)
     held = torch.nextafter(x, x + 1)
     assert torch.equal(x.float(), held.float())
+    ids = torch.arange(1024).reshape(4, 256)
     report = stage.optimize_svhqad_v2(_student(), x, x, eval_inputs=held, eval_teacher_logits=held,
-                                      config=stage.SvhQadV2Config(steps=1))
+                                      token_ids=ids, eval_token_ids=ids + 1024, config=stage.SvhQadV2Config(steps=1))
     assert report["production"] is True and report["fit_rows"] == report["eval_rows"] == 1024
 
 
@@ -1028,7 +1198,9 @@ def test_malformed_prompt_and_calibration_pin_refuse_publication(tmp_path):
                                      prompt_logits=x, prompt_mask=mask, config=stage.SvhQadV2Config(**SMALL), production=False)
     src = tmp_path / "src"
     _checkpoint(src)
-    pin = dict(path=str(src / "model.safetensors"), sha256="0" * 64)
+    path = tmp_path / "calibration"
+    save_file(_causal_batch(), path)
+    pin = dict(path=str(path), sha256="0" * 64)
     with pytest.raises(ValueError, match="digest"):
         stage.run_svhqad_v2_stage(dict(schema=stage.SCHEMA, src_dir=str(src), calibration={"q_proj": pin}), tmp_path / "out")
     assert not (tmp_path / "out").exists()
