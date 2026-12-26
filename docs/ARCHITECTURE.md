@@ -27333,17 +27333,20 @@ The optional `rco` stage takes a pinned catalog and an optional pinned assignmen
 It minimizes teacher-to-student KL with projected Adam. Each step restores the expected budgets in FP64.
 Only the final discrete assignment must satisfy the hard caps. This stage does not grant promotion or change export gates.
 
-For the one-Spark v89 comparison, run this command inside the allocated Flux job with the reviewed image.
-Supply the trusted job spec and factory in that job's working directory.
+Run either command directly inside the reviewed container in the allocated Flux job.
+The container launcher does not include `rco` in `PACT_CONTAINER_STAGES`.
+Supply a trusted spec and factory.
 
 ```sh
+python3 -B -m prismaquant.pact_rco_runner v89-rco.json v89-rco
 python3 -B -m prismaquant.pact_campaign rco v89-rco.json v89-rco
 ```
 
-Use `python3 -B -m prismaquant.pact_rco_runner v89-rco.json v89-rco` for the standalone stage.
-Set these fields in `v89-rco.json`.
+The standalone runner accepts an absent or empty output directory.
+The campaign command requires an absent output path. Both commands check the destination before search.
+Use only the fields below in `v89-rco.json`. Put factory settings in the optional `factory_config` field.
 
-- Set `catalog` and optional `warm_start` to objects with `path` and `sha256`. Paths start at the spec directory.
+- Set `catalog` and optional `warm_start` to file pins.
   The catalog lists `groups`, shared or per-group `candidate_formats`, `costs[N,K]` or `costs[N,K,M]`, and optional boolean `valid[N,K]`.
   Use a group-to-format map for the warm start. Use `fixed_groups` to lock names or row indices to those choices.
 - Set `target` to a number or a vector of caps. For the v89 a16 comparison, use the same 18 GB accounting scope.
@@ -27362,9 +27365,13 @@ Set these fields in `v89-rco.json`.
   The provider must use resident, prefetched inputs and refuse missing data.
   Each linear operation releases one materialized candidate before it requests the next one.
 - Set optional `factory_pins` to an object with nonempty teacher and window names. Each value must be a file pin.
-  Each pin has only `path`, `sha256` and an optional nonnegative integer `byte_count`. Use 64 lowercase hex digits for SHA-256.
-  Use a nonempty path without padding, control characters or `..` components. The factory verifies its own files.
-  The runner checks pin fields and records the factory pins. It verifies the digest and size, if supplied, of each file it reads.
+
+The same pin rules apply to `catalog`, `warm_start`, `plan`, `caps` and each entry in `factory_pins`.
+Each pin has only `path`, `sha256` and an optional nonnegative integer `byte_count`. Use 64 lowercase hex digits for SHA-256.
+Use a nonempty path without padding, control characters, Unicode format characters, line or paragraph separators, or `..` components.
+Relative paths, including `--plan` and `--caps`, start in the directory of the resolved spec file.
+For a spec symlink, use its target directory.
+The runner verifies the digest and optional size of each file it reads. The factory verifies its own files.
 
 The allocator DP uses exact common units when they fit (`exact_single_dp`). Otherwise it rounds each extra charge up to a bin
 (`binned_single_dp` when no further upgrade fits or improves score). Each upgraded group can then lose up to one bin. A greedy
@@ -27378,25 +27385,35 @@ resident bytes per rank, plus the first-use items that only its block needs. `of
 from the caps. It refuses blocks with more than one member and priced items that two blocks share.
 
 To re-price the rounded assignment, pass `plan=` and `caps=` to `run_rco_campaign` or set `plan` and `caps` in the spec.
-Pin the JSON plan from `priced_plan_to_json` (schema `prismaquant.pact_priced_plan.v1`). It stores each phase weight as an integer numerator and denominator.
-Pin the JSON caps file or set `caps` to the object from `caps_to_json`. Supply `wire`, `resident`, `placement` and `latency`.
+Pin the JSON plan from `priced_plan_to_json` (schema `prismaquant.pact_priced_plan.v1`). Supply positive integers for `ticks_per_ms` and `loss_scale` from the same bound problem.
+The plan stores each phase weight as an integer numerator and denominator.
+Pin the JSON caps file or set `caps` to the object from `caps_to_json`. Supply `wire`, `resident`, `placement`, `latency` and the plan's `ticks_per_ms`.
 Use bytes for wire and each rank, and integer ticks for latency. Set an unused rank vector to `null`.
 The caps object can include `schema` with value `prismaquant.pact_caps.v1`.
-Both commands accept `--plan PATH --plan-sha256 SHA256` and `--caps PATH --caps-sha256 SHA256`. Relative paths start at the spec directory.
-To supply caps without a file, use `--wire-cap-bytes N --latency-cap-ticks N`.
+Both commands accept `--plan PATH --plan-sha256 SHA256` and `--caps PATH --caps-sha256 SHA256`.
+To supply caps without a file, use `--wire-cap-bytes N --latency-cap-ticks N --ticks-per-ms N`.
 Use `--resident-cap-bytes N[,N...]` and `--placement-cap-bytes N[,N...]` for optional limits in rank order.
+Use ASCII digits. Only the latency cap accepts a leading minus sign.
 Supply each input once. Supply both the plan and caps or omit both.
+With Python objects for both, the two scales default to 1. With a Python plan and JSON caps, supply `ticks_per_ms` explicitly.
+Each supplied scale must match the pinned plan. A change to the latency cap can change the tick scale without changing the scope.
 The catalog must have the same nonempty `scope_digest` as the plan.
+Before the factory runs, the runner checks the groups, valid formats and tick scale.
+For independent blocks, all valid prices and any supplied `offset` must match one projection of the plan.
+Use wire bytes, resident bytes in rank order, or wire bytes followed by resident bytes.
+Each block must have a joint option after fixed groups restrict the mask.
+The runner refuses a wire cap below the fixed charges plus the smallest allowed wire price of each block.
 Before publication, `price_assignment` checks coverage and the runner refuses any exceeded cap.
 Without a plan the receipt records `repricing_verified: false`.
 
 `assignment.json` maps each group to its format. `rco_receipt.json` (schema `prismaquant.pact_rco.receipt.v2`) records the
 input pins, configuration, step data and final cost.
 It also records `rounding_mode`, `unused_budget` and the unused budget before the fill (`dp_unused_budget`), both from exact integers.
-It records `catalog_scope_digest`, `plan_scope_digest`, `plan_caps` and `repriced_totals`. Absent values are `null`.
+It records `catalog_scope_digest`, `plan_scope_digest`, `plan_ticks_per_ms`, `plan_loss_scale`, `plan_caps` (including `ticks_per_ms`) and `repriced_totals`.
+`plan_sha256` identifies the canonical JSON plan with both scales, including for Python plans. Absent values are `null`.
 `pins` includes the plan and caps only for pinned files. The receipt also records the Git commit, factory name, device and torch version.
 In a container the commit comes from `PRISMAQUANT_IDENTITY_GIT_COMMIT`.
-The run writes both files in a temporary directory next to `output` and then renames it. `output` must be absent or empty.
+The run writes both files in a temporary directory next to `output` and then renames it.
 The backward pass multiplies BF16 and FP16 terms of each candidate gradient in FP32 and sums them in FP64.
 Measure paired completion KL on the same 64 held-out windows for this assignment, v89 a16 at 18 GB and `pilot_assignment.json`.
 Keep the calibration, sequence length, teacher, cache policy and parameter population fixed.

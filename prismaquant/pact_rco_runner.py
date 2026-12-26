@@ -6,6 +6,7 @@ from copy import deepcopy
 import os
 import re
 import subprocess
+import unicodedata
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from pkgutil import resolve_name
@@ -16,9 +17,10 @@ from torch import Tensor
 
 from .contract_checks import Contract
 from .digests import DIRECT_ASCII_STRICT as codec, is_sha256hex
-from .pact_rco import (RCOOptimizer, RCOSearchStep, caps_from_json, caps_to_json, fixed_mask,
-                       init_logits_from_assignment, number, priced_plan_from_json, reprice_on_plan,
-                       require, retraction, round_assignment_dp_detailed, validate_repricing)
+from .pact_rco import (RCOOptimizer, RCOSearchStep, caps_to_json, caps_with_scale_from_json, fixed_mask,
+                       init_logits_from_assignment, minimum_wire_bytes, number, priced_plan_to_json,
+                       priced_plan_with_scales_from_json, reprice_on_plan, require, retraction,
+                       round_assignment_dp_detailed, validate_catalog_against_plan, validate_repricing)
 
 _check = Contract(ValueError, prefix="RCO refused: ")
 
@@ -72,13 +74,14 @@ def _names(names, size):
 
 
 def run_rco_search(group_names, candidate_formats, costs, valid, target, make_forward, *,
-                   warm_start=None, fixed_groups=(), config=RCOConfig(), plan=None, caps=None):
+                   warm_start=None, fixed_groups=(), config=RCOConfig(), plan=None, caps=None,
+                   loss_scale=None, ticks_per_ms=None, offset=None, base=Path(".")):
     """Use a common format list or one ordered list per group.
 
     make_forward(valid) gets the effective [N,K] mask after fixed groups and returns the window function.
     With a PACT plan and its caps, the rounded assignment must also fit after exact PACT re-pricing.
     """
-    require((plan is None) == (caps is None), "supply a PACT plan with its caps")
+    plan, caps, loss_scale, ticks_per_ms = _pricing_inputs(plan, caps, loss_scale, ticks_per_ms, base, {})
     require(isinstance(costs, Tensor) and costs.ndim in (2, 3) and costs.numel(), "invalid prices")
     costs = costs.detach().clone()
     if isinstance(target, Tensor):
@@ -98,6 +101,9 @@ def run_rco_search(group_names, candidate_formats, costs, valid, target, make_fo
         require(isinstance(valid, Tensor) and valid.shape == (n, k) and valid.dtype == torch.bool
                 and valid.any(1).all(), "invalid mask")
         valid = valid.detach().to(device=device, copy=True)
+    if plan is not None:
+        validate_repricing(plan, caps, loss_scale=loss_scale, ticks_per_ms=ticks_per_ms)
+        validate_catalog_against_plan(plan, names, menus, costs, valid, offset=offset)
     if not isinstance(fixed_groups, Tensor):
         positions = {name: i for i, name in enumerate(names)}
         fixed_groups = [positions.get(g, g) for g in fixed_groups]
@@ -113,6 +119,9 @@ def run_rco_search(group_names, candidate_formats, costs, valid, target, make_fo
         valid = fixed_mask(valid, fixed_groups, torch.tensor(chosen, device=device))
         alpha = init_logits_from_assignment(chosen, valid, costs, target, sharpness=config.sharpness, **opts)
     opt = RCOOptimizer(alpha.requires_grad_(), costs, target, valid=valid, lr=config.lr, **opts)
+    if plan is not None:
+        minimum = minimum_wire_bytes(plan, names, menus, opt.valid)
+        require(minimum <= caps.wire, f"minimum wire bytes {minimum} exceed cap {caps.wire}")
     require((opt.valid.sum(1) > 1).any(), "every group is fixed")
     step = RCOSearchStep(opt, make_forward(opt.valid.clone()), grad_accum_steps=config.grad_accum_steps,
                          hard=config.hard, generator=torch.Generator(device=device).manual_seed(config.seed),
@@ -135,7 +144,8 @@ def run_rco_search(group_names, candidate_formats, costs, valid, target, make_fo
     assignment = {name: menu[j] for name, menu, j in zip(names, menus, rounding.chosen)}
     return RCORunResult(assignment, rounding.cost, stats.expected_cost, telemetry, alpha, probs,
                         rounding.rounding_mode, rounding.unused_budget, rounding.dp_unused_budget,
-                        None if plan is None else reprice_on_plan(plan, caps, assignment))
+                        None if plan is None else reprice_on_plan(plan, caps, assignment, loss_scale=loss_scale,
+                                                                 ticks_per_ms=ticks_per_ms))
 
 
 def _numeric_tensor(data, device):
@@ -172,23 +182,47 @@ def _rco_pin(pin, where):
     require(isinstance(pin, dict) and pin.keys() in ({"path", "sha256"}, {"path", "sha256", "byte_count"}),
             f"invalid {where} pin fields")
     path = _check.string(pin["path"], where=f"{where} path")
-    require(".." not in Path(path).parts, f"invalid {where} path")
+    require(".." not in Path(path).parts and not any(unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp")
+                                                     for c in path), f"invalid {where} path")
     require(is_sha256hex(pin["sha256"]), f"invalid {where} SHA-256")
     size = pin.get("byte_count", 0)
     require(type(size) is int and size >= 0, f"invalid {where} byte_count")
     return dict(pin)
 
 
-def _rco_inputs(spec, base, plan, caps):
+def _read_rco_pin(base, pins, name, pin):
     from .pact_campaign_io import campaign_json, pinned_bytes
 
-    pins = {}
+    pins[name] = _rco_pin(pin, name)
+    raw = pinned_bytes(base, pin)
+    require(pin.get("byte_count", len(raw)) == len(raw), f"{name} byte_count differs")
+    return campaign_json(raw)
 
-    def read(name, pin):
-        pins[name] = _rco_pin(pin, name)
-        raw = pinned_bytes(base, pin)
-        require(pin.get("byte_count", len(raw)) == len(raw), f"{name} byte_count differs")
-        return campaign_json(raw)
+
+def _pricing_inputs(plan, caps, loss_scale, ticks_per_ms, base, pins):
+    require((plan is None) == (caps is None), "supply a PACT plan with its caps")
+    if plan is None:
+        require(loss_scale is ticks_per_ms is None, "scales require a PACT plan")
+        return None, None, None, None
+    if isinstance(plan, dict):
+        plan, loss, ticks = priced_plan_with_scales_from_json(_read_rco_pin(base, pins, "plan", plan))
+        for name, supplied, bound in (("loss_scale", loss_scale, loss), ("ticks_per_ms", ticks_per_ms, ticks)):
+            require(supplied is None or type(supplied) is int and supplied == bound, f"{name} differs from plan")
+        loss_scale, ticks_per_ms = loss, ticks
+    if isinstance(caps, dict):
+        if "path" in caps or "sha256" in caps:
+            caps = _read_rco_pin(base, pins, "caps", caps)
+        caps, ticks = caps_with_scale_from_json(caps)
+        require(ticks_per_ms is not None, "supply plan ticks_per_ms with JSON caps")
+        require(ticks == ticks_per_ms, f"caps ticks_per_ms {ticks} differs from plan ticks_per_ms {ticks_per_ms}")
+    return plan, caps, 1 if loss_scale is None else loss_scale, 1 if ticks_per_ms is None else ticks_per_ms
+
+
+def _rco_inputs(spec, base, plan, caps, loss_scale, ticks_per_ms):
+    unknown = spec.keys() - {"catalog", "warm_start", "plan", "caps", "target", "fixed_groups", "config",
+                             "device", "forward_factory", "factory_pins", "factory_config"}
+    require(not unknown, f"unknown spec fields: {sorted(map(str, unknown))}")
+    pins = {}
 
     def source(name, supplied):
         if name not in spec:
@@ -201,26 +235,24 @@ def _rco_inputs(spec, base, plan, caps):
     for name, pin in factory_pins.items():
         require(isinstance(name, str) and name, "invalid factory_pins key")
         _rco_pin(pin, f"factory_pins.{name}")
-    plan, caps = source("plan", plan), source("caps", caps)
-    require((plan is None) == (caps is None), "supply a PACT plan with its caps")
+    pricing = _pricing_inputs(source("plan", plan), source("caps", caps), loss_scale, ticks_per_ms, base, pins)
+    plan = pricing[0]
     require("catalog" in spec, "missing catalog pin")
-    catalog = _check.mapping(read("catalog", spec["catalog"]), where="catalog")
+    catalog = _check.mapping(_read_rco_pin(base, pins, "catalog", spec["catalog"]), where="catalog")
     scope = catalog.get("scope_digest")
     require("scope_digest" not in catalog or isinstance(scope, str) and scope, "invalid catalog scope_digest")
     warm = None
     if "warm_start" in spec:
-        warm = _check.mapping(read("warm_start", spec["warm_start"]), where="warm_start")
+        warm = _check.mapping(_read_rco_pin(base, pins, "warm_start", spec["warm_start"]), where="warm_start")
     if plan is not None:
-        if isinstance(plan, dict):
-            plan = priced_plan_from_json(read("plan", plan))
-        if isinstance(caps, dict):
-            caps = caps_from_json(read("caps", caps) if "path" in caps or "sha256" in caps else caps)
-        validate_repricing(plan, caps)
-        require(scope == plan.scope_digest, "catalog scope_digest is missing or differs from the PACT plan")
-    return catalog, warm, plan, caps, pins, factory_pins
+        require(scope is not None and scope == getattr(plan, "scope_digest", None),
+                "catalog scope_digest is missing or differs from the PACT plan")
+        require("offset" not in catalog or isinstance(catalog["offset"], list), "invalid catalog offset")
+    return catalog, warm, pricing, pins, factory_pins
 
 
-def run_rco_campaign(spec, base, output, *, forward_factory=None, plan=None, caps=None):
+def run_rco_campaign(spec, base, output, *, forward_factory=None, plan=None, caps=None,
+                     loss_scale=None, ticks_per_ms=None):
     """Only run trusted specs. Publish the output directory atomically; it must be absent or empty.
 
     The factory receives (spec, base, verified_catalog, valid). valid is the effective [N,K] mask after
@@ -232,7 +264,8 @@ def run_rco_campaign(spec, base, output, *, forward_factory=None, plan=None, cap
     spec = deepcopy(spec)
     output = Path(output).absolute()
     require(not output.exists() or output.is_dir() and not any(output.iterdir()), "output must be absent or empty")
-    catalog, warm, plan, caps, pins, factory_pins = _rco_inputs(spec, base, plan, caps)
+    catalog, warm, pricing, pins, factory_pins = _rco_inputs(spec, base, plan, caps, loss_scale, ticks_per_ms)
+    plan, caps, loss_scale, ticks_per_ms = pricing
     spec_sha256 = codec.sha256(spec)
     config = RCOConfig(**spec.get("config", {}))
     device = torch.device(spec.get("device", "cpu"))
@@ -247,7 +280,8 @@ def run_rco_campaign(spec, base, output, *, forward_factory=None, plan=None, cap
     result = run_rco_search(catalog["groups"], catalog["candidate_formats"], costs, valid, target,
                             lambda mask: forward_factory(deepcopy(spec), base, deepcopy(catalog), mask),
                             warm_start=warm, fixed_groups=spec.get("fixed_groups", ()), config=config,
-                            plan=plan, caps=caps)
+                            plan=plan, caps=caps, loss_scale=loss_scale, ticks_per_ms=ticks_per_ms,
+                            offset=catalog.get("offset"))
     totals = result.repriced
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output.parent, prefix=f".{output.name}-") as tmp:
@@ -260,7 +294,10 @@ def run_rco_campaign(spec, base, output, *, forward_factory=None, plan=None, cap
             unused_budget=result.unused_budget.tolist(), dp_unused_budget=result.dp_unused_budget.tolist(),
             catalog_scope_digest=catalog.get("scope_digest"),
             plan_scope_digest=None if plan is None else plan.scope_digest,
-            plan_caps=None if caps is None else caps_to_json(caps),
+            plan_loss_scale=loss_scale, plan_ticks_per_ms=ticks_per_ms,
+            plan_sha256=None if plan is None else codec.sha256(
+                priced_plan_to_json(plan, loss_scale=loss_scale, ticks_per_ms=ticks_per_ms)),
+            plan_caps=None if caps is None else caps_to_json(caps, ticks_per_ms=ticks_per_ms),
             repricing_verified=totals is not None, repriced_totals=None if totals is None else dict(
                 loss=totals.loss, wire=totals.wire, resident_by_rank=totals.resident_by_rank,
                 placement_by_rank=totals.placement_by_rank, workload_ticks=totals.workload_ticks),
@@ -272,16 +309,45 @@ def run_rco_campaign(spec, base, output, *, forward_factory=None, plan=None, cap
     return result
 
 
+def _parse_nonneg_int(value):
+    if not re.fullmatch("[0-9]+", value):
+        raise argparse.ArgumentTypeError("expected a nonnegative integer in ASCII digits")
+    return int(value)
+
+
+def _parse_pos_int(value):
+    n = _parse_nonneg_int(value)
+    if not n:
+        raise argparse.ArgumentTypeError("expected a positive integer")
+    return n
+
+
+def _parse_signed_int(value):
+    if not re.fullmatch("-?[0-9]+", value):
+        raise argparse.ArgumentTypeError("expected an integer in ASCII digits with an optional minus sign")
+    return int(value)
+
+
+def _parse_nonneg_int_list(value):
+    return [_parse_nonneg_int(item) for item in value.split(",")]
+
+
 def add_rco_arguments(parser):
     group = parser.add_argument_group("RCO exact re-pricing")
     for name in ("plan", "caps"):
-        group.add_argument(f"--{name}", action="append", metavar="PATH")
-        group.add_argument(f"--{name}-sha256", action="append", metavar="SHA256")
-    group.add_argument("--wire-cap-bytes", action="append", type=int)
-    group.add_argument("--latency-cap-ticks", action="append", type=int)
+        group.add_argument(f"--{name}", action="append", metavar="PATH",
+                           help=f"Read the {name} JSON file. Relative paths start in the directory of the resolved spec file.")
+        group.add_argument(f"--{name}-sha256", action="append", metavar="SHA256",
+                           help=f"Verify the {name} file against this lowercase SHA-256 digest.")
+    group.add_argument("--wire-cap-bytes", action="append", type=_parse_nonneg_int, metavar="N",
+                       help="Limit total wire bytes. Supply --latency-cap-ticks and --ticks-per-ms too.")
+    group.add_argument("--latency-cap-ticks", action="append", type=_parse_signed_int, metavar="N",
+                       help="Limit workload latency in signed plan ticks.")
+    group.add_argument("--ticks-per-ms", action="append", type=_parse_pos_int, metavar="N",
+                       help="Set the positive tick count per millisecond. It must match the plan.")
     for name in ("resident", "placement"):
-        group.add_argument(f"--{name}-cap-bytes", action="append", metavar="N[,N...]",
-                           type=lambda value: list(map(int, value.split(","))))
+        group.add_argument(f"--{name}-cap-bytes", action="append", metavar="N[,N...]", type=_parse_nonneg_int_list,
+                           help=f"Limit {name} bytes per rank. Supply one value per rank in rank order.")
 
 
 def rco_cli_inputs(args):
@@ -298,11 +364,12 @@ def rco_cli_inputs(args):
         if path is not None:
             inputs[name] = dict(path=path, sha256=digest)
     limits = dict(wire=single("wire_cap_bytes"), resident=single("resident_cap_bytes"),
-                  placement=single("placement_cap_bytes"), latency=single("latency_cap_ticks"))
+                  placement=single("placement_cap_bytes"), latency=single("latency_cap_ticks"),
+                  ticks_per_ms=single("ticks_per_ms"))
     if any(v is not None for v in limits.values()):
         require("caps" not in inputs, "--caps conflicts with explicit caps")
-        require(limits["wire"] is not None and limits["latency"] is not None,
-                "explicit caps require --wire-cap-bytes and --latency-cap-ticks")
+        require(all(limits[key] is not None for key in ("wire", "latency", "ticks_per_ms")),
+                "explicit caps require --wire-cap-bytes, --latency-cap-ticks and --ticks-per-ms")
         inputs["caps"] = limits
     return inputs
 
@@ -318,7 +385,7 @@ def main(argv=None):
     try:
         run_rco_campaign(campaign_json(args.spec.read_bytes()), args.spec.resolve().parent, args.output,
                          **rco_cli_inputs(args))
-    except (KeyError, TypeError, ValueError, OSError, RuntimeError) as exc:
+    except (KeyError, TypeError, ValueError, OSError) as exc:
         parser.error(str(exc))
 
 

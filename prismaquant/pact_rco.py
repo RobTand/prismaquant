@@ -18,7 +18,7 @@ from torch import Tensor
 from torch.nn import functional as F
 
 from . import pact_exact_v2 as pact
-from .contract_checks import Contract
+from .contract_checks import Contract, exact_json_equals
 from .kl_fisher import forward_kl_per_token
 
 _check = Contract(ValueError, prefix="RCO refused: ")
@@ -463,25 +463,40 @@ def _checked_plan(plan):
     return plan
 
 
-def priced_plan_to_json(plan):
+def _pricing_scale(value, name):
+    require(type(value) is int and value > 0, f"{name} must be a positive integer")
+    return value
+
+
+def priced_plan_to_json(plan, *, ticks_per_ms: int, loss_scale: int):
     """Return a JSON object with exact weights and full physical prices."""
-    return dict(schema=_PLAN_SCHEMA, **_pricing_json(_checked_plan(plan)))
+    return dict(schema=_PLAN_SCHEMA, ticks_per_ms=_pricing_scale(ticks_per_ms, "ticks_per_ms"),
+                loss_scale=_pricing_scale(loss_scale, "loss_scale"), **_pricing_json(_checked_plan(plan)))
 
 
 def priced_plan_from_json(doc):
+    return priced_plan_with_scales_from_json(doc)[0]
+
+
+def priced_plan_with_scales_from_json(doc):
     require(isinstance(doc, dict) and doc.get("schema") == _PLAN_SCHEMA, "invalid PACT plan schema")
+    row = doc.copy()
+    del row["schema"]
+    loss = _pricing_scale(row.pop("loss_scale", None), "loss_scale")
+    ticks = _pricing_scale(row.pop("ticks_per_ms", None), "ticks_per_ms")
 
     def blocks(rows):
         return tuple(tuple(_pricing_record(pact.PricedBlockOption, o, needs=_identities)
                            for o in _pricing_array(menu)) for menu in _pricing_array(rows))
 
-    return _checked_plan(_pricing_record(
-        pact.PricedExecutionPlan, {k: v for k, v in doc.items() if k != "schema"},
+    plan = _pricing_record(
+        pact.PricedExecutionPlan, row,
         blocks=blocks, fixed_ids=_identities, first_use=_price_map,
         checkpoint_ticks=lambda rows: _price_map(rows, _identities),
         edges=lambda rows: tuple(_pricing_record(pact.EdgeFactor, e, ticks=_price_map) for e in _pricing_array(rows)),
         placement=lambda row: _pricing_record(pact.PlacementRule, row),
-        phase_weights=lambda rows: tuple(map(_phase_weight, _pricing_array(rows)))))
+        phase_weights=lambda rows: tuple(map(_phase_weight, _pricing_array(rows))))
+    return _checked_plan(plan), loss, ticks
 
 
 def _checked_caps(caps):
@@ -497,13 +512,20 @@ def _checked_caps(caps):
     return caps
 
 
-def caps_to_json(caps):
-    return _pricing_json(_checked_caps(caps))
+def caps_to_json(caps, *, ticks_per_ms: int):
+    return dict(ticks_per_ms=_pricing_scale(ticks_per_ms, "ticks_per_ms"), **_pricing_json(_checked_caps(caps)))
 
 
 def caps_from_json(doc):
+    return caps_with_scale_from_json(doc)[0]
+
+
+def caps_with_scale_from_json(doc):
     require(isinstance(doc, dict) and doc.get("schema", _CAPS_SCHEMA) == _CAPS_SCHEMA, "invalid PACT caps schema")
-    return _checked_caps(_pricing_record(pact.Caps, {k: v for k, v in doc.items() if k != "schema"}))
+    row = doc.copy()
+    row.pop("schema", None)
+    ticks = _pricing_scale(row.pop("ticks_per_ms", None), "ticks_per_ms")
+    return _checked_caps(_pricing_record(pact.Caps, row)), ticks
 
 
 def catalog_from_plan(plan, *, columns=("wire",)):
@@ -516,17 +538,26 @@ def catalog_from_plan(plan, *, columns=("wire",)):
     """
     require(columns and set(columns) <= {"wire", "resident"}, "unknown catalog column")
     require(len(set(columns)) == len(columns), "duplicate catalog column")
-    _checked_plan(plan)
+    priced, coupling = _catalog_items(_checked_plan(plan))
+    require(not coupling, coupling)
+    return _project_catalog(plan, columns, priced)
+
+
+def _catalog_items(plan):
     priced = {i for i, (wire, resident) in plan.first_use.items()
               if i not in plan.fixed_ids and (wire or any(resident))}
     owner = {}
     for b, menu in enumerate(plan.blocks):
+        if len(menu[0].assignment) != 1:
+            return None, f"block {b} couples several members"
         for option in menu:
-            require(len(option.assignment) == 1 and option.assignment[0][0] == menu[0].assignment[0][0],
-                    f"block {b} couples several members")
             for identity in option.needs & priced:
-                require(owner.setdefault(identity, b) == b, f"shared item {identity} couples blocks")
+                if owner.setdefault(identity, b) != b:
+                    return None, f"shared item {identity} couples blocks"
+    return priced, None
 
+
+def _project_catalog(plan, columns, priced):
     def price(wire, resident, ids):
         extra = [plan.first_use[i] for i in ids]
         wire += sum(w for w, _ in extra)
@@ -542,19 +573,58 @@ def catalog_from_plan(plan, *, columns=("wire",)):
                 valid=[[f in m for f in formats] for m in menus], offset=offset, scope_digest=plan.scope_digest)
 
 
-def validate_repricing(plan, caps):
+def validate_catalog_against_plan(plan, group_names, candidate_formats, costs, valid, *, offset=None):
+    """Check the declared choices. Independent blocks must match one complete price projection."""
+    require(set(group_names) == _checked_plan(plan)._index.members, "catalog groups differ from plan")
+    menus = [candidate_formats] * len(group_names) if isinstance(candidate_formats[0], str) else candidate_formats
+    choices = {(name, fmt): (i, j) for i, (name, menu, mask) in enumerate(zip(group_names, menus, valid.tolist()))
+               for j, (fmt, ok) in enumerate(zip(menu, mask)) if ok}
+    allowed = {pair for block in plan.blocks for option in block for pair in option.assignment}
+    require(choices.keys() <= allowed, "catalog format is absent from the plan menu")
+    priced, coupling = _catalog_items(plan)
+    if coupling:
+        return
+    width = 1 if costs.ndim == 2 else costs.size(2)
+    rows = costs.squeeze(-1).tolist() if costs.ndim == 3 and width == 1 else costs.tolist()
+    ranks = len(plan.fixed_resident)
+    for columns, size in ((("wire",), 1), (("resident",), ranks), (("wire", "resident"), 1 + ranks)):
+        if width != size:
+            continue
+        ref = _project_catalog(plan, columns, priced)
+        if offset is not None and not exact_json_equals(offset, ref["offset"]):
+            continue
+        by_name = dict(zip(ref["groups"], ref["costs"]))
+        by_format = {fmt: j for j, fmt in enumerate(ref["candidate_formats"])}
+        if all(rows[i][j] == by_name[name][by_format[fmt]] for (name, fmt), (i, j) in choices.items()):
+            return
+    _check.fail("catalog prices or offset differ from the plan")
+
+
+def minimum_wire_bytes(plan, group_names, menus, valid):
+    """Include signed option prices. Additional first-use charges can only increase the total."""
+    allowed = {(name, fmt) for name, menu, mask in zip(group_names, menus, valid.tolist())
+               for fmt, ok in zip(menu, mask) if ok}
+    total = plan.fixed_wire + sum(plan.first_use[i][0] for i in plan.fixed_ids)
+    for i, block in enumerate(plan.blocks):
+        low = min((o.wire for o in block if allowed.issuperset(o.assignment)), default=None)
+        require(low is not None, f"no valid joint option for block {i}")
+        total += low
+    return total
+
+
+def validate_repricing(plan, caps, *, loss_scale=1, ticks_per_ms=1):
     require(isinstance(plan, pact.PricedExecutionPlan) and isinstance(caps, pact.Caps),
             "supply a PACT plan with its caps")
     require(isinstance(plan.scope_digest, str) and plan.scope_digest, "invalid plan scope_digest")
     try:
-        pact.validate_problem(pact.PactV2Problem(plan, caps, 1, 1))
+        pact.validate_problem(pact.PactV2Problem(plan, caps, loss_scale, ticks_per_ms))
     except pact.CoverageError as exc:
         _check.fail(f"PACT re-pricing: {exc}")
 
 
-def reprice_on_plan(plan, caps, assignment):
+def reprice_on_plan(plan, caps, assignment, *, loss_scale=1, ticks_per_ms=1):
     """Price a group-to-format map on the original PACT plan. Refuse a missing group or any exceeded cap."""
-    validate_repricing(plan, caps)
+    validate_repricing(plan, caps, loss_scale=loss_scale, ticks_per_ms=ticks_per_ms)
     try:
         totals = pact.price_assignment(plan, tuple(sorted(assignment.items())))
     except pact.CoverageError as exc:
