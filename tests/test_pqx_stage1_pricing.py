@@ -671,6 +671,6 @@ def test_pqx_stage1_wire_health_escapes_only_flipped_row_in_prices(tmp_path):
     units = {"p": dict(structure="dense", in_features=129, out_features=130)}
     costs = {"p": {EXT45: dict(b2=1.0, guard=dict(rel_frob=0.1, max_row_rel_frob=0.5, reasons=[]), wire_health=verdict),
                    "FP8_E4M3": dict(b2=2.0)}}
-    schedule = prices(tmp_path, units, costs, compat_profile="extended")
+    schedule = prices(tmp_path, units, costs, compat_profile="extended", must_understand=[EXT_HALF])
     assert schedule["row_collapse_escapes"] == {"p": {EXT45: dict(wire_health=verdict)}}
     assert [option["assignment"] for block in schedule["blocks"] for option in block] == [{"p": "FP8_E4M3"}]
