@@ -9,9 +9,8 @@ use bounds::Bounds;
 use indexmap::IndexMap;
 use integer::{Values, ZERO, plus, zeros};
 use model::{BATCH, Budget, Case, Counters, Fold, Goal, Mask, Point, Refusal, Request, maxima};
-use num::Zero;
 use serde::Serialize;
-use skyline::{Row, skyline};
+use skyline::{Code, Row, skyline};
 use std::{
     fmt,
     io::{self, Read},
@@ -59,7 +58,7 @@ fn search(req: &Request, case: &Case, b: &mut Budget) -> Result<Vec<Point>> {
     let n = f.menus.len();
     let seed = Row {
         sums: f.seed.clone(),
-        code: Zero::zero(),
+        code: Code::default(),
         peaks: zeros(2 * req.placement.fixed.len()),
     };
     let mut front = IndexMap::from([((f.fixed.clone(), 0usize), vec![seed])]);
@@ -110,7 +109,7 @@ fn search(req: &Request, case: &Case, b: &mut Budget) -> Result<Vec<Point>> {
                     candidates[slot].push(Row {
                         sums,
                         peaks,
-                        code: &old.code + &o.code,
+                        code: f.extend(&old.code, i, k),
                     });
                 }
             }
@@ -165,7 +164,7 @@ fn search(req: &Request, case: &Case, b: &mut Budget) -> Result<Vec<Point>> {
     };
     let mut points = Vec::new();
     for r in winners {
-        let p = f.price(&f.indices(r.code));
+        let p = f.price(&f.indices(&r.code));
         ensure!(
             p.vector == r.sums,
             "folded terminal disagrees with original signed prices"

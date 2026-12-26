@@ -4,12 +4,79 @@ use crate::{
     model::Budget,
 };
 use anyhow::Result;
-use num::BigUint;
+use std::{cmp::Ordering, rc::Rc};
+
+// One leaf per varying run in logical name order. All rows at a given depth
+// have the same occupied leaves. Updates copy only the path to a changed digit.
+#[derive(Clone, Debug)]
+pub enum Code {
+    Digit(usize),
+    Split(Rc<[Code; 2]>),
+}
+impl Default for Code {
+    fn default() -> Self {
+        Self::Digit(0)
+    }
+}
+impl Ord for Code {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Self::Digit(a), Self::Digit(b)) => a.cmp(b),
+            (Self::Split(a), Self::Split(b)) if Rc::ptr_eq(a, b) => Ordering::Equal,
+            (Self::Split(a), Self::Split(b)) => a.cmp(b),
+            (Self::Digit(_), _) => Ordering::Less,
+            (_, Self::Digit(_)) => Ordering::Greater,
+        }
+    }
+}
+impl PartialOrd for Code {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl PartialEq for Code {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+impl Eq for Code {}
+
+impl Code {
+    pub fn set(&mut self, width: usize, i: usize, value: usize) {
+        if width == 1 {
+            *self = Self::Digit(value);
+            return;
+        }
+        if matches!(self, Self::Digit(_)) {
+            *self = Self::Split(Rc::default());
+        }
+        let Self::Split(pair) = self else {
+            unreachable!()
+        };
+        let mid = width / 2;
+        let [left, right] = Rc::make_mut(pair);
+        if i < mid {
+            left.set(mid, i, value)
+        } else {
+            right.set(width - mid, i - mid, value)
+        }
+    }
+    pub fn digits(&self, out: &mut [usize]) {
+        match self {
+            Self::Digit(v) => out.fill(*v),
+            Self::Split(pair) => {
+                let (left, right) = out.split_at_mut(out.len() / 2);
+                pair[0].digits(left);
+                pair[1].digits(right);
+            }
+        }
+    }
+}
 
 #[derive(Eq, PartialEq, Ord, PartialOrd)]
 pub struct Row {
     pub sums: Values,
-    pub code: BigUint,
+    pub code: Code,
     pub peaks: Values,
 }
 impl Row {
@@ -154,8 +221,8 @@ fn dominated(
     depth: usize,
 ) -> Result<bool> {
     // Charge each indexed query and each unindexed pair to the same global budget.
-    let mut chunks = kept.chunks_exact(WIDTH);
-    for (i, rows) in chunks.by_ref().enumerate() {
+    let (chunks, tail) = kept.as_chunks::<WIDTH>();
+    for (i, rows) in chunks.iter().enumerate() {
         budget.compare(depth)?;
         if i == batches.len() {
             batches.push(Batch::new(rows, axes));
@@ -164,7 +231,7 @@ fn dominated(
             return Ok(true);
         }
     }
-    for old in chunks.remainder() {
+    for old in tail {
         budget.compare(depth)?;
         if axes.iter().all(|&j| old.coord(j) <= row.coord(j)) {
             return Ok(true);
@@ -242,12 +309,12 @@ mod tests {
         let expected: Vec<_> = points
             .iter()
             .enumerate()
-            .filter_map(|(i, (p, code))| {
-                (!points[..i]
+            .filter(|&(i, (p, _))| {
+                !points[..i]
                     .iter()
-                    .any(|(q, _)| (1..5).all(|j| q[j] <= p[j])))
-                .then(|| BigUint::from(*code))
+                    .any(|(q, _)| (1..5).all(|j| q[j] <= p[j]))
             })
+            .map(|(_, (_, code))| Code::Digit(*code))
             .collect();
         assert_eq!(expected.len(), 4001);
         let rows = points
@@ -256,7 +323,7 @@ mod tests {
             .map(|(p, code)| Row {
                 sums: p[..3].iter().copied().map(Z::Small).collect(),
                 peaks: p[3..].iter().copied().map(Z::Small).collect(),
-                code: code.into(),
+                code: Code::Digit(code),
             })
             .collect();
         let mut budget = Budget::new(&limits, Z::Small(0));
@@ -287,7 +354,7 @@ mod tests {
         .enumerate()
         .map(|(i, v)| Row {
             sums: v.into_iter().map(Z::Small).collect(),
-            code: i.into(),
+            code: Code::Digit(i),
             peaks: Values::new(),
         })
         .collect();
@@ -296,7 +363,7 @@ mod tests {
             .into_iter()
             .map(|r| r.code)
             .collect();
-        assert_eq!(codes, vec![1u32.into(), 0u32.into(), 3u32.into()]);
+        assert_eq!(codes, [1, 0, 3].map(Code::Digit));
         assert_eq!(budget.stats.dominance_checks, 5);
     }
 }

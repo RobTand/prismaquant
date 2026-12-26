@@ -306,6 +306,8 @@ fn batch_replies_equal_single_replies_for_any_thread_count() {
     let mut outputs = Vec::new();
     for (threads, env) in [
         (Some(1), None),
+        (Some(2), None),
+        (Some(8), None),
         (Some(4), None),
         (Some(999_999), None),
         (None, Some("8")),
@@ -402,4 +404,34 @@ fn batch_requests_refuse_invalid_shapes() {
     let out = run_env(serde_json::to_vec(&good).unwrap().as_slice(), Some("0"));
     assert_eq!(out.status.code(), Some(2));
     assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn signed_loss_and_weighted_ticks_cross_machine_limits() {
+    let mut req = request();
+    let huge = i128::MAX;
+    let unsigned = u64::MAX;
+    req["goal"] = json!("optimum");
+    req["limits"]["use_lagrangian"] = json!(true);
+    req["weights"] = json!([[huge, 1]]);
+    req["caps"] = json!({"wire":unsigned,"latency":u128::MAX-1,"resident":[unsigned],"placement":[u128::MAX]});
+    req["placement"]["fixed"] = json!([unsigned]);
+    req["blocks"][0][0]["amounts"] = json!([huge, unsigned, unsigned]);
+    req["blocks"][0][0]["phases"] = json!([2]);
+    req["blocks"][0][0]["peaks"] = json!([huge, 0]);
+    req["blocks"][0][1]["amounts"] = json!([i128::MIN, huge, huge]);
+    req["blocks"][0][1]["phases"] = json!([3]);
+    let result = response(&req);
+    let v = &result["points"][0];
+    assert_eq!(v["choices"], json!([0]));
+    assert_eq!(
+        v["vector"],
+        json!([
+            huge,
+            unsigned,
+            u128::MAX - 1,
+            unsigned,
+            huge as u128 + 2 * unsigned as u128
+        ])
+    );
 }
