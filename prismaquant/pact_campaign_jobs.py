@@ -19,7 +19,7 @@ from .pact_campaign_plan import (
     require_wire_damping, require_wire_window_source, structural_edge_id, wire_damping_policy, wire_scale_policy,
     wire_unit_shapes, wire_window_policy,
 )
-from .pact_campaign_io import INTERNAL_PIN_KEYS, SPARK_HOST_FILE, SPARK_PLACEMENT, WIRE_PLACEMENT, X86_PLACEMENT, catalog_roles, lane_bound, placement_feasible, placement_layout, require_plan_serving_image, wire_roles
+from .pact_campaign_io import INDEX, INTERNAL_PIN_KEYS, SPARK_HOST_FILE, SPARK_PLACEMENT, WIRE_PLACEMENT, X86_PLACEMENT, catalog_roles, lane_bound, placement_feasible, placement_layout, require_plan_serving_image, wire_roles
 from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_campaign_contract, read_pin, require, require_body_view, serving_cell_code, shard_suffix, recorded_trace_digests, trace_digests, trace_pins, write
 from .pact_campaign_io import expected_wire_producer, require_wire_producer_receipt, routed_hessian_policy, sensitivity_shards_digest, stage1_sequence_batch
 from .pact_campaign_io import Stage2TokenWindows, stage2_split, owns_lookup, route_capture_input_dirs
@@ -1049,22 +1049,32 @@ def jobs(spec, base, output, published, *, shard_row=None, stage2_arm=None, host
         if capture or stage in ("wire-shard", "wire-mtp") or (serving and (traces or payload.get("kind") == "teacher")):
             source = Path(plan["model"]).resolve(strict=True)
             mount(source, source)
-        if (capture or stage in ("stage2", "stage4")) and plan["shared_files"]:
+        if (capture or serving) and plan["shared_files"]:
             replica, = {Path(row["source"]).parent for row in plan["shared_files"]["files"].values()}
             mount(replica, replica)
-        exported = serving or stage in PACT_HOST_STAGES
-        if exported and plan["shared_files"] and (not embedding or "body_source" in payload):
-            view = payload["checkpoint_mounts"]
-            target = Path(payload["checkpoint" if serving else "body_source"])
-            require(target.is_absolute(), "checkpoint mount target must be absolute")
-            source_dir = pin(base,view).path.parent
-            table = read_pin(base,view)
-            require("model.safetensors.index.json" in table and "config.json" in table, "incomplete checkpoint mounts")
+
+        def mount_view(key, blocked=()):
+            path = canonical_absolute(payload.get(key))
+            require(path and "," not in path, "checkpoint mount target must be canonical and absolute")
+            target = Path(path)
+            require(not any(mount_paths_overlap(target, other) for other in blocked),
+                    "checkpoint mount target overlaps a protected or mounted path")
+            view = payload.get("checkpoint_mounts")
+            require(isinstance(view, dict), "missing checkpoint mounts")
+            source_dir = pin(base, view).path.parent
+            table = read_pin(base, view)
+            require(INDEX in table and "config.json" in table, "incomplete checkpoint mounts")
             for filename, entry in table.items():
-                require(Path(filename).name == filename and entry["read_only"] is True, "invalid checkpoint mount")
-                source = (source_dir/entry["source"]).resolve(strict=True)
-                mount(source, target/filename)
-        elif exported:
+                require(filename not in ("", "..") and Path(filename).name == filename and entry["read_only"] is True,
+                        "invalid checkpoint mount")
+                source = (source_dir / entry["source"]).resolve(strict=True)
+                require(not serving or not mount_paths_overlap(target, source.parent),
+                        "checkpoint mount target overlaps a source directory")
+                mount(source, target / filename)
+
+        if stage in PACT_HOST_STAGES and plan["shared_files"] and (not embedding or "body_source" in payload):
+            mount_view("body_source")
+        elif stage in PACT_HOST_STAGES or serving and not plan["shared_files"]:
             model = payload.get("body_source", plan["model"]) if embedding else plan["model"]
             target = Path(payload["checkpoint"] if serving else model).resolve(strict=True)
             mount(target, target)
@@ -1138,6 +1148,8 @@ def jobs(spec, base, output, published, *, shard_row=None, stage2_arm=None, host
         for path in sorted(directories - {root}):
             if str(path) not in mounts:
                 mount(path, path)
+        if serving and plan["shared_files"]:
+            mount_view("checkpoint", (*protected, *writable_paths, Path(plan["model"]), *map(Path, mounts)))
         for path in sorted(writable):
             require(path.is_absolute() and str(path) not in mounts
                     and not Path(checkout["source"]).is_relative_to(path.resolve())

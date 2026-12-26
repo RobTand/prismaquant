@@ -1428,14 +1428,14 @@ def test_offload_split_source_and_arm_view(tmp_path, campaign_checkout):
         arm_view(view_spec, tmp_path, tmp_path/"tampered")
     shard.write_bytes(rows)
     block = dict(module="weight", members=["weight"], candidate_formats=[[BF + "_R1024", BF + "_R1024"]])
-    topo = write(tmp_path, "topology.json", codec.encoded({"blocks": [block]}))
-    job_plan = write(tmp_path, "job-plan.json", codec.encoded(plan | dict(
+    topo = write(tmp_path, "inputs/topology.json", codec.encoded({"blocks": [block]}))
+    job_plan = write(tmp_path, "inputs/job-plan.json", codec.encoded(plan | dict(
         tensor_parallel=1, topology_sha256=topo["sha256"], architectures=["Qwen4MoeForConditionalGeneration"])))
-    jobs(dict(stage="stage2", plan_inputs=job_plan, topology=topo, work_dir=str(tmp_path/"work"),
+    request = dict(stage="stage2", plan_inputs=job_plan, topology=topo, work_dir=str(tmp_path/"work"),
         measurement={"checkpoint_mounts":file_pin(view/"mounts.json")}, image=QWEN4_IMAGE,
         arms={"baseline": dict(checkpoint="/checkpoint", placement={"layout": "uniform"},
-                               assignment=write(tmp_path, "assignment.json", codec.encoded({"weight": BF + "_R1024"})))}),
-         tmp_path, tmp_path/"jobs", tmp_path/"jobs")
+                               assignment=write(tmp_path, "inputs/assignment.json", codec.encoded({"weight": BF + "_R1024"})))})
+    jobs(request, tmp_path, tmp_path/"jobs", tmp_path/"jobs")
     job, = campaign_json((tmp_path/"jobs/jobs.json").read_bytes())
     assert job["name"] == "stage2-baseline" and job["argv"][-1] == str(tmp_path/"work/stage2-baseline")
     launch = campaign_json(job["argv"][4].encode())
@@ -1451,6 +1451,11 @@ def test_offload_split_source_and_arm_view(tmp_path, campaign_checkout):
     assert all(any(Path(crate["path"]).is_relative_to(target) and source == target and readonly
                    for target, (source, readonly) in mounts.items())  # a Spark container sees every aarch64 engine
                for crate in campaign_json(DEFAULT_MANIFESTS_PATH.read_bytes())["architectures"]["aarch64"]["crates"].values())
+    for target in ("relative", "/safe/../usr", "/workspace", "/run/prismaquant/view", "/opt", "/bad,target",
+                   src / "unused", body, shared, view, tmp_path / "work/subdir", tmp_path / "jobs"):
+        request["arms"]["baseline"]["checkpoint"] = str(target)
+        with pytest.raises(ValueError, match="checkpoint mount target"):
+            jobs(request, tmp_path, tmp_path/"jobs", tmp_path/"jobs")
     env = dict(capture=dict(image="capture@sha256:"+"d"*64), serving=dict(image=None))
     hplan = write(tmp_path, "capture-plan.json", codec.encoded(plan | dict(environment=env, architectures=[], topology_sha256=topo["sha256"])))
     digest_cache, work = tmp_path/"digests", tmp_path/"work"
