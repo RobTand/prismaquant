@@ -655,10 +655,11 @@ def _pool_batches(ctx, weights, rates, batch_bytes):
             gram, chunk, tiles = k * k, k * min(n, COL_CHUNK), min(GAIN_TILES, n * k // 256)
             # Each unit: its factor, one source chunk, the planes of all rates, and the largest of three phases: the axis
             # scales, the gain trials, the feedback loop.
-            # Full-length prices and stacks, FP64 reference, mask, axis and search scales, and each rate's scale pair.
-            vectors = 32 * n + 4 * (n + k) * len(words)
+            # Reserve eight FP64 vectors for full prices, references, masks, axis and search temporaries.
+            # The axis pass also joins two sets of FP64 sums over 16-column blocks.
+            vectors = 64 * n + 4 * (n + k) * len(words)
             unit = 8 * gram + 4 * chunk + vectors + n * k * sum(words) // 16 + max(
-                16 * chunk, 256 * 24 * len(GAINS) * tiles + n * k // 16, 4 * gram + 12 * chunk + 640 * min(n, COL_CHUNK))
+                16 * chunk + n * k, 256 * 24 * len(GAINS) * tiles + n * k // 16, 4 * gram + 12 * chunk + 640 * min(n, COL_CHUNK))
             # Once for each batch: the search workspace, and the factorization or the decode and refit of one unit.
             size = max(1, (batch_bytes - work - max(32 * gram, 16 * gram + 48 * chunk + 32 * n)) // unit)
         yield from (units[i:i + size] for i in range(0, len(units), size))
