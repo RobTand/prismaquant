@@ -1371,11 +1371,18 @@ class DigestVerifyPool:
 # Bounded ordered maps and one background writer
 # --------------------------------------------------------------------------
 
+# Here, not at the top: ``docs/ARCHITECTURE.md`` cites the lines above by number.
+from collections import deque  # noqa: E402
+from concurrent.futures import Executor  # noqa: E402
+from contextlib import suppress  # noqa: E402
+from contextvars import copy_context  # noqa: E402
+
 # A native library reads these once, when it loads.
 _SINGLE_THREAD_ENV = dict.fromkeys((
-    "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
-    "NUMEXPR_NUM_THREADS", "RAYON_NUM_THREADS", "TORCH_NUM_THREADS"), "1")
-_SPAWN_ENV_LOCK = threading.Lock()
+    "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS", "RAYON_NUM_THREADS",
+    "TORCH_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "POLARS_MAX_THREADS"), "1") | {"TOKENIZERS_PARALLELISM": "false"}
+_NEVER = 2**63 - 1
+_child_stop = None  # In a pool child: the shared stop indices of its map.
 
 
 def _positive(name: str, value) -> int:
@@ -1384,13 +1391,12 @@ def _positive(name: str, value) -> int:
     return value
 
 
-def _byte_charge(size, limit) -> int:
-    """``size`` as a charge against ``limit``. One item above the limit is refused, never admitted alone."""
+def _byte_size(size) -> int:
     import operator
 
     size = operator.index(size)
-    if not 0 <= size <= limit:
-        raise ValueError(f"an item of {size} bytes does not fit the declared limit of {limit} bytes")
+    if size < 0:
+        raise ValueError(f"{size} bytes is not a size")
     return size
 
 
@@ -1412,122 +1418,277 @@ def _chunks(items, chunksize):
         raise error
 
 
-def _run_chunk(fn, first, chunk):
-    """Apply ``fn`` to each item. Drop each item before the result is published."""
+def _run_chunk(stop, fn, first, chunk):
+    """``(results, error)`` of the items up to the first failure. An item above a ``stop`` index does not run.
+
+    Each item is dropped before its result is published.
+    """
     chunk.reverse()
     results = []
-    while chunk:
+    while chunk and first + len(results) <= min(stop):
         try:
             results.append(fn(chunk.pop()))
         except BaseException as exc:
-            exc.add_note(f"ordered map item {first + len(results)}")
-            raise
-    return results
+            with suppress(Exception):  # An error class can refuse attributes.
+                exc.add_note(f"ordered map item {first + len(results)}")
+            return results, exc
+    return results, None
 
 
-def _submit_inline(_pool, fn, *args) -> Future:
-    future: Future = Future()
+def _drop_worker_frames(error):
+    """Clear the frames that called ``_run_chunk``. Their thread has ended, and the pool is a local of one of them."""
+    link = error.__traceback__
+    while link is not None and link.tb_frame.f_code is not _run_chunk.__code__:
+        link = link.tb_next  # An error of a child has no such frame.
+    frame = link and link.tb_frame
+    while frame is not None:
+        with suppress(RuntimeError):  # An inline run: the caller still runs.
+            frame.clear()
+        frame = frame.f_back
+
+
+class _RebuiltError:
+    """Unpickles as ``error``, for a class whose ``__init__`` does not accept ``error.args``."""
+
+    def __init__(self, error):
+        self.error = error
+
+    def __reduce__(self):
+        return _rebuild_error, (type(self.error), self.error.args, vars(self.error))
+
+
+def _rebuild_error(cls, args, state):
+    error = cls.__new__(cls, *args)
+    error.args = args
+    error.__dict__.update(state)
+    return error
+
+
+class _ChildError:
+    """Unpickles as ``error``, with the traceback of the child as its cause."""
+
+    def __init__(self, error):
+        import pickle
+        import traceback
+
+        self.text = "".join(traceback.format_exception(error))
+        for form in (error, _RebuiltError(error)):
+            try:
+                self.data = pickle.dumps(form)
+                copy = pickle.loads(self.data)
+                if type(copy) is type(error) and str(copy) == str(error):
+                    return
+            except Exception:  # noqa: BLE001, S112 -- the next form, or the text alone
+                continue
+        self.data = b""
+
+    def __reduce__(self):
+        return _load_error, (self.data, self.text)
+
+
+def _load_error(data, text):
+    """An error here would break the pool, so an error that does not load becomes its text."""
+    import pickle
+
     try:
-        future.set_result(fn(*args))
-    except Exception as exc:
-        future.set_exception(exc)
-    return future
+        error = pickle.loads(data)
+        error.__cause__ = RuntimeError(f"traceback of the child:\n{text}")
+    except Exception:  # noqa: BLE001 -- the text names the first error
+        error = RuntimeError(f"an ordered map item failed with an error that does not pickle:\n{text}")
+    return error
 
 
-def _ordered_map(fn, items, make_pool, submit, *, window, chunksize=1, max_bytes=math.inf, size_fn=None):
-    """The one loop of both maps. ``window`` counts chunks; ``make_pool`` is ``None`` for an inline run.
+def _run_child_chunk(fn, first, chunk):
+    stop = _child_stop.get_obj()
+    results, error = _run_chunk(stop, fn, first, chunk)
+    if error is None:
+        return results, None
+    with _child_stop.get_lock():  # Before this child takes the next chunk.
+        stop[0] = min(stop[0], first + len(results))
+    return results, _ChildError(error)
 
-    Results resolve in input order, so the error that the consumer sees is
-    always the one of the lowest failing index. A failure anywhere in the
-    window stops admission at once.
+
+class _PinnedName(str):
+    """A process name that sets the thread limits in the child, and only there.
+
+    A spawned child unpickles its name before it imports ``__main__`` (and so
+    NumPy or Torch). A pool initializer runs after that import. The standard
+    library has no argument for the environment of the child. The expression
+    needs only builtins, because the child has no ``sys.path`` of the parent yet.
     """
-    from collections import deque
 
-    pool = None if make_pool is None else make_pool()
-    pending: deque[tuple[Future, int]] = deque()
-    failed = threading.Event()
+    def __reduce__(self):
+        return eval, (f"__import__('os').environ.update({_SINGLE_THREAD_ENV!r}) or {str(self)!r}",)
 
-    def settled(future):
-        if not future.cancelled() and future.exception() is not None:
-            failed.set()
 
-    chunks, chunk, error = _chunks(items, chunksize), None, None
+class _PinnedContext:
+    """``context``, with a :class:`_PinnedName` on each process."""
+
+    def __init__(self, context):
+        self._context = context
+
+    def __getattr__(self, name):
+        return getattr(self._context, name)
+
+    def Process(self, *args, **kwargs):
+        process = self._context.Process(*args, **kwargs)
+        process.name = _PinnedName(process.name)
+        return process
+
+
+class _TorchCap:
+    """Hold Torch at one thread when the child imports it. No variable sets its inter-op count."""
+
+    def find_spec(self, name, _path, _target=None):
+        import importlib.util
+        import sys
+
+        if name != "torch":
+            return None
+        sys.meta_path.remove(self)
+        spec = importlib.util.find_spec(name)
+        if spec is not None:
+            run = spec.loader.exec_module
+            spec.loader.exec_module = lambda module: (run(module), self.apply(module))
+        return spec
+
+    @staticmethod
+    def apply(torch):
+        torch.set_num_threads(1)
+        with suppress(RuntimeError):  # ``__main__`` of the program already set it, and Torch takes it once.
+            torch.set_num_interop_threads(1)
+
+
+def _start_child(stop, single_thread):
+    import sys
+
+    global _child_stop
+    _child_stop = stop
+    if single_thread and "torch" in sys.modules:
+        _TorchCap.apply(sys.modules["torch"])
+    elif single_thread:
+        sys.meta_path.insert(0, _TorchCap())
+
+
+class _InlineExecutor(Executor):
+    """Runs each call in ``submit``."""
+
+    def submit(self, fn, /, *args):
+        future: Future = Future()
+        future.set_result(fn(*args))
+        return future
+
+
+def _ordered_map(items, start, *, window, chunksize=1, max_bytes=math.inf, size_fn=None):
+    """The one loop of both maps. ``window`` counts chunks. ``start`` makes ``(pool, stop, submit)``.
+
+    ``stop`` holds the lowest failed index. The parent owns its last entry. A
+    failure anywhere in the window stops admission, cancels the queued chunks
+    behind it, and keeps an item behind it that a worker already holds out of
+    ``fn``. The items before it still run, so the consumer sees the error of
+    the lowest failing index.
+    """
+    pool, stop, submit = start()
+    pending: deque[tuple[int, Future, int]] = deque()
+    lock = threading.Lock()
+
+    def halt(index):
+        with lock:
+            stop[-1] = min(stop[-1], index)
+            behind = [future for at, future, _size in pending if at > index]
+        for future in behind:
+            future.cancel()
+
+    def settled(at, future):
+        if not future.cancelled():
+            broken = future.exception()  # A dead child, or a value that does not pickle.
+            results, error = ((), broken) if broken is not None else future.result()
+            if error is not None:
+                halt(at + len(results))
+
+    chunks, chunk = _chunks(items, chunksize), None
+    results = future = failure = error = None
     first = held = size = 0
     try:
         while True:
-            while error is None and len(pending) < window and not failed.is_set():
+            while error is None and len(pending) < window and held < max_bytes and min(stop) == _NEVER:
                 try:
                     if chunk is None:
                         chunk = next(chunks, None)
                         if chunk is None:
                             break
-                        size = 0 if size_fn is None else _byte_charge(size_fn(chunk[0]), max_bytes)
+                        size = 0 if size_fn is None else _byte_size(size_fn(chunk[0]))
+                        if size > max_bytes:
+                            raise ValueError(
+                                f"an item of {size} bytes does not fit the declared limit of {max_bytes} bytes")
+                        continue  # ``items`` can block: look for a failure again.
                     if held + size > max_bytes:
                         break
                     count = len(chunk)
-                    future = submit(pool, _run_chunk, fn, first, chunk)
+                    future = submit(first, chunk)
                 except Exception as exc:
                     error = exc  # Raised after the items before this one.
+                    if chunk is not None:
+                        chunk.clear()  # ``chunks`` also holds this list.
+                    halt(first - 1)  # A submit that raises can leave its call in the queue.
                     break
-                chunk = None
-                first += count
-                held += size
-                pending.append((future, size))
-                future.add_done_callback(settled)
-                del future
+                with lock:
+                    pending.append((first, future, size))
+                future.add_done_callback(partial(settled, first))
+                first, held, chunk, future = first + count, held + size, None, None
             if not pending:
                 break
-            future, charge = pending.popleft()
-            results = future.result()
-            del future
+            with lock:
+                _, future, charge = pending.popleft()
+            results, failure = future.result()
+            future = None
             results.reverse()
             while results:
                 yield results.pop()
+            if failure is not None:
+                raise failure
             held -= charge
         if error is not None:
             raise error
     finally:
-        if pool is not None:
-            pool.shutdown(wait=True, cancel_futures=True)
-
-
-@contextmanager
-def _spawn_environment(values):
-    """Hold ``values`` in ``os.environ`` while a child starts, then restore it."""
-    with _SPAWN_ENV_LOCK:
-        saved = {name: os.environ.get(name) for name in values}
-        os.environ.update(values)
-        try:
-            yield
-        finally:
-            for name, value in saved.items():
-                if value is None:
-                    os.environ.pop(name, None)
-                else:
-                    os.environ[name] = value
+        halt(-1)
+        pool.shutdown(wait=True, cancel_futures=True)
+        pending.clear()
+        if failure is not None:
+            _drop_worker_frames(failure)
+        # An error that the caller keeps also keeps this frame.
+        items = start = submit = pool = chunks = chunk = results = future = failure = error = None
 
 
 def ordered_process_map(fn, items, *, max_workers=None, mp_context="spawn",
                         single_thread_children=True, max_in_flight=None, chunksize=1):
     """``map(fn, items)`` on processes, for CPU-bound Python. A lazy iterator in input order.
 
-    * Nothing runs until the caller iterates. Consume it (``list``), or close it.
+    * Nothing runs until the caller iterates. Consume it (``list``), or wrap it
+      in ``contextlib.closing``: an error in the loop body does not close an
+      iterator that a variable or a kept traceback still holds.
     * ``max_workers`` is a ceiling. The CPU affinity of the caller always caps
-      it, and is the default. One worker runs inline: no process, no pickle,
-      and the environment and thread counts of the caller.
+      it, and is the default (the CPU count, if the system cannot tell).
+      ``max_workers=1`` runs inline: no process, no pickle, and the environment
+      and thread counts of the caller. No other limit selects the inline run.
     * ``max_in_flight`` bounds the items submitted and not yet yielded, finished
       results included (default: two chunks per worker). ``chunksize`` items
       travel as one task; it shrinks until each worker has a chunk in the window.
-    * The first failing item in input order raises its own exception, after the
-      results before it. Queued items are cancelled. Running items finish
-      before the error leaves this iterator: a pool cannot stop a running call.
+    * The first failing item in input order raises its own exception, after all
+      results before it. From the failure on, no later item starts. Running
+      items finish before the error leaves this iterator: a pool cannot stop a
+      running call. If a child cannot start, the item of that submission may
+      have run.
     * ``single_thread_children`` starts each child with its native thread
-      counts at 1. They must be set before the child imports ``__main__`` (and
-      so NumPy or Torch), which is before a pool initializer runs. So they are
-      in ``os.environ`` of this process while a child starts, under a lock, and
-      this needs the ``spawn`` method.
+      counts at 1, before the child imports ``__main__`` (and so NumPy or
+      Torch). The environment of this process does not change. This needs the
+      ``spawn`` method.
+    * Each call starts its own children: 0.15 s, or 2 s if ``__main__`` imports
+      Torch. Map many items in one call, not one call per layer.
 
-    ``fn``, the items, the results and the errors of ``fn`` must pickle.
+    ``fn``, the items and the results must pickle. A result that does not fails
+    its whole chunk. An error that does not pickle arrives as a
+    ``RuntimeError`` with its text. A ``ContextVar`` does not reach a child.
     """
     import multiprocessing
     from concurrent.futures import ProcessPoolExecutor
@@ -1538,94 +1699,130 @@ def ordered_process_map(fn, items, *, max_workers=None, mp_context="spawn",
     window = 2 * workers * chunksize if max_in_flight is None else _positive("max_in_flight", max_in_flight)
     workers = min(workers, window)
     chunksize = min(chunksize, window // workers)
-    context = multiprocessing.get_context(mp_context) if isinstance(mp_context, str) else mp_context
+    context = mp_context or "spawn"
+    if isinstance(context, str):
+        context = multiprocessing.get_context(context)
     if single_thread_children and context.get_start_method() != "spawn":
         raise ValueError("single_thread_children needs the spawn start method")
-    if workers == 1:
-        return _ordered_map(fn, items, None, _submit_inline, window=1)
-    environment = _SINGLE_THREAD_ENV if single_thread_children else {}
+    if max_workers == 1:
+        return _ordered_map(items, partial(_start_threads, _InlineExecutor, fn), window=1)
 
-    def submit(pool, *call):
-        with _spawn_environment(environment):  # A spawn pool starts its children in submit.
-            return pool.submit(*call)
+    def start():
+        stop = context.Array("q", [_NEVER, _NEVER])  # The children write the first entry.
+        pool = ProcessPoolExecutor(
+            workers, mp_context=_PinnedContext(context) if single_thread_children else context,
+            initializer=_start_child, initargs=(stop, single_thread_children))
+        return pool, stop.get_obj(), partial(pool.submit, _run_child_chunk, fn)
 
-    return _ordered_map(fn, items, partial(ProcessPoolExecutor, workers, mp_context=context),
-                        submit, window=window // chunksize, chunksize=chunksize)
+    return _ordered_map(items, start, window=window // chunksize, chunksize=chunksize)
+
+
+def _start_threads(make_pool, fn):
+    pool, stop = make_pool(), [_NEVER]
+    return pool, stop, lambda first, chunk: pool.submit(copy_context().run, _run_chunk, stop, fn, first, chunk)
 
 
 def ordered_thread_map(fn, items, *, max_workers=None, max_in_flight=None,
                        max_in_flight_bytes=None, size_fn=None):
     """``map(fn, items)`` on threads, for IO, hashing and RPC. A lazy iterator in input order.
 
-    Consumption, order, errors and the inline run at one worker are those of
-    :func:`ordered_process_map`. ``max_workers`` defaults to the CPU affinity;
-    an explicit value may exceed it, because these calls wait.
+    Consumption, order, errors and the inline run at ``max_workers=1`` are
+    those of :func:`ordered_process_map`. An error that the caller keeps holds
+    the frames of ``fn``, as any error does, but no other item, result or
+    worker. ``max_workers`` defaults to the CPU affinity; an explicit value may
+    exceed it, because these calls wait. Each item runs in a copy of the
+    caller's context, inline too: it reads each ``ContextVar`` of the caller,
+    and a value that it sets stays its own.
 
     ``size_fn(item)`` is the bytes that the item, its work and its result hold.
     ``max_in_flight_bytes`` bounds their sum from the submission of an item
     until the caller asks for the result after it. An item above the limit
-    raises ``ValueError`` in its turn. ``items`` is read one item past the
-    window, because its size is not known before: yield descriptors, and let
-    ``fn`` make the buffers.
+    raises ``ValueError`` in its turn. While the sum is below the limit,
+    ``items`` is read one item past the window, because its size is not known
+    before: yield descriptors, and let ``fn`` make the buffers.
     """
     workers = _digest_verify_workers() if max_workers is None else _positive("max_workers", max_workers)
     window = 2 * workers if max_in_flight is None else _positive("max_in_flight", max_in_flight)
     limits = {}
-    if max_in_flight_bytes is not None:
-        if size_fn is None:
-            raise ValueError("max_in_flight_bytes needs size_fn")
+    if (max_in_flight_bytes is None) != (size_fn is None):
+        raise ValueError("max_in_flight_bytes and size_fn need each other")
+    if size_fn is not None:
         limits = {"max_bytes": _positive("max_in_flight_bytes", max_in_flight_bytes), "size_fn": size_fn}
-    workers = min(workers, window)
-    if workers == 1:
-        return _ordered_map(fn, items, None, _submit_inline, window=1, **limits)
-    return _ordered_map(fn, items, partial(ThreadPoolExecutor, workers, thread_name_prefix="pq-map"),
-                        ThreadPoolExecutor.submit, window=window, **limits)
+    make_pool = partial(ThreadPoolExecutor, min(workers, window), thread_name_prefix="pq-map")
+    if max_workers == 1:
+        make_pool, window = _InlineExecutor, 1
+    return _ordered_map(items, partial(_start_threads, make_pool, fn), window=window, **limits)
 
 
 class AsyncWriteError(RuntimeError):
-    """A background write failed (``__cause__``). No write submitted after it ran."""
+    """A background write failed (``__cause__``). No write that was queued at that time ran."""
 
 
-def _clear_frames(error) -> None:
-    """Drop the locals (staged buffers) of an error and its causes. Keep the traceback lines."""
+def _release_frames(error) -> None:
+    """Move the traceback of an error to a note, and drop the frames (staged buffers) of its whole graph.
+
+    A traceback also holds the closure of each function, which
+    ``traceback.clear_frames`` does not clear, and the frame of the writer.
+    """
     import traceback
 
+    with suppress(Exception):
+        error.add_note("".join(traceback.format_exception(error)))
     links, seen = [error], set()
     while links:
         link = links.pop()
-        if link is not None and id(link) not in seen:
-            seen.add(id(link))
-            traceback.clear_frames(link.__traceback__)
-            links += (link.__cause__, link.__context__)
+        if link is None or id(link) in seen:
+            continue
+        seen.add(id(link))
+        links += (link.__cause__, link.__context__)
+        if isinstance(link, BaseExceptionGroup):
+            links += link.exceptions
+        with suppress(Exception):
+            frames, link.__traceback__ = link.__traceback__, None
+            traceback.clear_frames(frames)
 
 
 class BoundedAsyncWriter:
-    """Run writes in submission order on one background thread, within a count and a byte limit.
+    """Run writes in the background, started in submission order, within a count and a byte limit.
 
     ``submit(write, *args, nbytes=n)`` queues ``write(*args)`` and blocks while
     the queued and running writes would exceed ``max_pending`` or
-    ``max_pending_bytes``. The writer owns the arguments from there: the caller
-    must not change them, and the writer drops them before it returns the
-    credit. The limit does not see the buffer that a blocked caller still
-    holds; pass a ``write`` that makes its bytes when that matters.
+    ``max_pending_bytes``. A write above the byte limit is admitted alone, when
+    no other byte is pending. The writer owns the arguments from there: the
+    caller must not change them, and the writer drops them before it returns
+    the credit. ``write`` runs in a copy of the caller's context.
 
-    The first failure is final. Later queued writes are dropped, not run, and
-    each ``submit``, ``flush`` and ``close`` from then on raises
-    :class:`AsyncWriteError`. Only ``flush`` or ``close`` proves that the
-    writes ran; neither one calls ``fsync``.
+    The limit does not see a buffer that the caller makes before it submits.
+    To count it, make it in ``write``, or under a reservation::
 
-    Use it as a context manager: a clean exit is ``close``; an exception in the
-    body is ``abort``, and is not replaced. ``write`` must not call the writer.
+        with writer.reserve(n) as submit:
+            submit(handle.write, to_host(tensor))
+
+    With one worker (the default), a write starts after the one before it ends.
+    More workers suit independent files.
+
+    The first failure is final. Queued writes are dropped, not run, and each
+    ``submit``, ``flush``, ``close`` and ``abort`` from then on raises
+    :class:`AsyncWriteError`. The kept error holds no frame of the write: its
+    traceback is a note. It still holds what its ``args`` hold. Only ``flush``
+    or ``close`` without ``abort`` proves that the writes ran; neither one
+    calls ``fsync``. A ``submit`` that raises has not queued its write.
+
+    Use it as a context manager: a clean exit is ``close``, and an exception in
+    the body is ``abort``. If a write also failed, ``AsyncWriteError`` leaves
+    the block, with the exception of the body as its ``__context__``. ``write``
+    must not call the writer.
     """
 
-    def __init__(self, *, max_pending: int, max_pending_bytes: int, name: str = "pq-writer"):
+    def __init__(self, *, max_pending: int, max_pending_bytes: int, max_workers: int = 1, name: str = "pq-writer"):
         self._max_pending = _positive("max_pending", max_pending)
         self._max_bytes = _positive("max_pending_bytes", max_pending_bytes)
-        self._pool = ThreadPoolExecutor(1, thread_name_prefix=name)
+        self._pool = ThreadPoolExecutor(_positive("max_workers", max_workers), thread_name_prefix=name)
         self._cond = threading.Condition()
-        self._pending = self._pending_bytes = 0
+        self._queue: deque[tuple[list, int]] = deque()
+        self._running = self._admitted = self._admitted_bytes = 0
         self._error: BaseException | None = None
-        self._dropping = self._closed = False
+        self._closed = False
 
     def __enter__(self) -> BoundedAsyncWriter:
         return self
@@ -1638,60 +1835,99 @@ class BoundedAsyncWriter:
 
     def submit(self, write: Callable, *args, nbytes: int) -> None:
         """Queue ``write(*args)``, which holds ``nbytes``. Block until it fits."""
-        nbytes = _byte_charge(nbytes, self._max_bytes)
+        with self.reserve(nbytes) as submit:
+            submit(write, *args)
+
+    @contextmanager
+    def reserve(self, nbytes: int):
+        """Block until ``nbytes`` fit and hold them. Give the body a ``submit(write, *args)`` for its one write."""
         with self._cond:
             self._check()
-            while self._pending >= self._max_pending or self._pending_bytes + nbytes > self._max_bytes:
+            nbytes = _byte_size(nbytes)
+            while self._admitted >= self._max_pending or (
+                    self._admitted_bytes and self._admitted_bytes + nbytes > self._max_bytes):
                 self._cond.wait()
                 self._check()
-            self._pool.submit(self._run, [partial(write, *args)], nbytes)
-            self._pending += 1
-            self._pending_bytes += nbytes
+            self._admitted += 1
+            self._admitted_bytes += nbytes
+        unused = [nbytes]
+
+        def submit(write, *args):
+            if not callable(write):
+                raise TypeError(f"a write must be callable, not {write!r}")
+            call = [partial(copy_context().run, write, *args)]
+            with self._cond:
+                self._check()
+                if not unused:
+                    raise RuntimeError("a reservation is for one write")
+                # The pool holds only a wake-up, so a thread that cannot start leaves no write behind.
+                self._pool.submit(self._run_next)
+                self._queue.append((call, unused.pop()))
+
+        try:
+            yield submit
+        finally:
+            if unused:
+                self._settle(unused.pop())
 
     def flush(self) -> None:
         """Wait for every submitted write, then raise the first failure."""
         with self._cond:
-            while self._pending:
+            while self._queue or self._running:
                 self._cond.wait()
             self._check()
 
     def close(self) -> None:
-        """Finish the queued writes, join the thread, then raise the first failure."""
-        self._shutdown()
+        """Finish the queued writes, join the workers, then raise the first failure."""
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
+        self._pool.shutdown(wait=True)
         self._raise_error()
 
     def abort(self) -> None:
-        """Drop the queued writes, let the running one finish and join the thread. Raise nothing."""
-        self._shutdown(drop=True)
-
-    def _shutdown(self, *, drop=False) -> None:
+        """Drop the queued writes, then ``close``: a running write finishes, and a failure still raises."""
         with self._cond:
             self._closed = True
-            self._dropping |= drop
-            self._cond.notify_all()
-        self._pool.shutdown(wait=True)
+            self._drop_queue()
+        self.close()
 
     def _raise_error(self) -> None:
         if self._error is not None:
-            raise AsyncWriteError("a background write failed; no later write ran") from self._error
+            raise AsyncWriteError("a background write failed; no queued write ran after it") from self._error
 
     def _check(self) -> None:
         self._raise_error()
         if self._closed:
             raise RuntimeError("the background writer is closed")
 
-    def _run(self, call: list, nbytes: int) -> None:
-        error = None
-        try:
-            if not self._dropping:
-                call.pop()()
-        except BaseException as exc:  # noqa: BLE001 -- raised at the caller
-            _clear_frames(exc)
-            error = exc
-        call.clear()
+    def _drop_queue(self) -> None:
+        while self._queue:
+            self._settle(self._queue.pop()[1])
+
+    def _settle(self, nbytes: int) -> None:
         with self._cond:
-            if error is not None:
-                self._error, self._dropping = error, True
-            self._pending -= 1
-            self._pending_bytes -= nbytes
+            self._admitted -= 1
+            self._admitted_bytes -= nbytes
             self._cond.notify_all()
+
+    def _run_next(self) -> None:
+        with self._cond:
+            if not self._queue:
+                return  # The write of this wake-up was dropped, or never accepted.
+            call, nbytes = self._queue.popleft()
+            self._running += 1
+        try:
+            call.pop()()
+        except BaseException as exc:  # noqa: BLE001 -- raised at the caller
+            with self._cond:  # First of all: a cleanup that fails must not hide the failure.
+                if self._error is None:
+                    self._error = exc
+                else:  # With one worker there is no second failure.
+                    self._error.add_note(f"another background write failed: {exc!r}")
+                self._drop_queue()
+            _release_frames(exc)
+        finally:
+            with self._cond:
+                self._running -= 1
+                self._settle(nbytes)
