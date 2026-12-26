@@ -1143,9 +1143,14 @@ def _production_cache_read_ahead(assignment: dict[str, str], *, prefix: str) -> 
     The cache's entries and its LRU belong to the export thread. That thread finds the files here, and it alone
     loads the layer when the layer starts (``_production_cache_prefetch_assignment``). The pool thread only
     reads files. ``auto`` skips the read when the files do not fit in the free host memory above the headroom.
+    An entry that the cache refuses gives no read-ahead: the load refuses it when its own layer starts.
     """
-    keys, _ = _production_cache_layer_keys(assignment, prefix)
-    paths, _, _ = _PRODUCTION_WEIGHT_CACHE.assignment_file_paths(dict(keys))
+    try:
+        keys, _ = _production_cache_layer_keys(assignment, prefix)
+        paths, _, _ = _PRODUCTION_WEIGHT_CACHE.assignment_file_paths(dict(keys))
+    except Exception as exc:
+        print(f"[export-stream] WARN no production-cache read-ahead for {prefix}: {exc!r}", flush=True)
+        return None
     return io_engine.ENGINE.submit(partial(
         prefetch_files_to_page_cache, paths, mode="auto", workers=_PRODUCTION_CACHE_PREFETCH_WORKERS,
         progress=False)) if paths else None

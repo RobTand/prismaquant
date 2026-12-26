@@ -723,8 +723,9 @@ def each_on_io_pool(fn, items, *, weigh=None, budget=None, limit=None):
 
     Raise the first failure in item order after all calls end. At most ``limit`` calls are in flight. ``weigh`` gives
     the bytes that one call moves, and the calls in flight stay within ``budget`` bytes: by default the host memory
-    above the page-cache headroom. A call that is larger than the budget runs alone. Do not call this function from
-    the IO pool: it waits for the pool.
+    above the page-cache headroom, and at least one read block for each pool thread, so small calls stay parallel
+    when memory is short. A call that is larger than the budget runs alone. Do not call this function from the IO
+    pool: it waits for the pool.
     """
     from .io_engine import ENGINE
 
@@ -734,7 +735,7 @@ def each_on_io_pool(fn, items, *, weigh=None, budget=None, limit=None):
         from .io_spans import mem_available_bytes
         from .source_prefetch import DEFAULT_HEADROOM_GB
 
-        budget = mem_available_bytes() - int(DEFAULT_HEADROOM_GB * 1024**3)
+        budget = max(mem_available_bytes() - int(DEFAULT_HEADROOM_GB * 1024**3), ENGINE.width * FILE_BLOCK_BYTES)
     limit = 4 * ENGINE.width if limit is None else limit
     room, calls, held = Condition(), 0, 0
 

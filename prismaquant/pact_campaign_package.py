@@ -267,7 +267,7 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, pr
                     "invalid export shard name")
             # Each copy hashes in Rust without the GIL; every copy ends before the first failure is raised.
             each_on_io_pool(lambda row: freeze_file(checkpoint / row[0], frozen / row[0], row[1]), binding["files"].items(),
-                            weigh=lambda row: (checkpoint / row[0]).lstat().st_size)
+                            weigh=lambda row: (checkpoint / row[0]).stat().st_size)
             if digest := binding["body_index_sha256"]:
                 (frozen / WEIGHT_INDEX).write_bytes(pinned_bytes(checkpoint, dict(path=WEIGHT_INDEX, sha256=digest)))
             tables = authenticated_tables(checkpoint, doc, binding=binding, freeze=frozen)
@@ -426,7 +426,7 @@ def _components(fixed_floor, root, recipe, plan, shared, mapped, fixed, mtp_wire
             records[name] = (_link_table(source, root / name, ref) if patterns else
                              freeze_file(source, root / name, ref["sha256"], ref.get("bytes")))
 
-        each_on_io_pool(stage_table, sorted(by_file), weigh=lambda name: Path(ple["files"][name]["source"]).lstat().st_size)
+        each_on_io_pool(stage_table, sorted(by_file), weigh=lambda name: Path(ple["files"][name]["source"]).stat().st_size)
         for name, record in sorted(records.items()):
             frozen = root / name
             names = by_file[name]

@@ -23,7 +23,7 @@ from prismaquant import native_render_codec as codec
 from prismaquant import pact_campaign_offload as offload
 from prismaquant import pact_campaign_package as package
 from prismaquant import tessera_export_lane as lane
-from prismaquant.checkpoint_read_scope import use_checkpoint_reader
+from prismaquant.bound_checkpoint import BoundCheckpoint, open_bound_checkpoint
 from prismaquant.export_partition import dispatch_partitions, whole_layer_partitions
 from prismaquant.model_profiles import DefaultProfile
 from prismaquant.native_render_levers import NativeRenderLevers
@@ -31,7 +31,7 @@ from prismaquant.pact_checkpoint_files import checked_tensor_header, pinned_shar
 from prismaquant.production_weight_cache import ProductionWeightCache
 from tests.test_export_buffer_resume import _export_fixture, export_sources  # noqa: F401 -- a fixture
 
-GIB = 1024**3
+GIB, MIB = 1024**3, 1024**2
 WAIT = 60
 
 
@@ -150,9 +150,9 @@ def test_io_pool_window_blocks_the_submission_not_only_the_run(engine):
     assert not caller.is_alive() and submitted == [0, 1, 2]
 
 
-@pytest.mark.parametrize("options", [dict(limit=2), dict(limit=0), dict(weigh=int)])
+@pytest.mark.parametrize("options", [dict(limit=2), dict(limit=0), dict(weigh=lambda _: 65 * MIB)])
 def test_io_pool_call_limits(engine, monkeypatch, options):
-    monkeypatch.setattr(io_spans, "mem_available_bytes", lambda: 0)  # Below the headroom: one weighed call at a time.
+    monkeypatch.setattr(io_spans, "mem_available_bytes", lambda: 0)  # Below the headroom: a large call runs alone.
     load = Load()
 
     def call(item):
@@ -163,16 +163,17 @@ def test_io_pool_call_limits(engine, monkeypatch, options):
     assert load.most_calls <= max(1, options.get("limit", 1))
 
 
-def test_io_pool_default_budget_is_the_memory_above_the_headroom(engine, monkeypatch):
-    monkeypatch.setattr(io_spans, "mem_available_bytes", lambda: 16 * GIB + 10)
+@pytest.mark.parametrize("available, weight", [(16 * GIB + 100 * MIB, 50 * MIB), (0, 32 * MIB)])
+def test_io_pool_default_budget_is_the_memory_above_the_headroom(engine, monkeypatch, available, weight):
+    monkeypatch.setattr(io_spans, "mem_available_bytes", lambda: available)
     load, together = Load(), threading.Barrier(2, timeout=WAIT)
 
     def call(weight):
         with load(weight):
             together.wait()
 
-    offload.each_on_io_pool(call, [5, 5, 5, 5], weigh=int)
-    assert load.most_held == 10
+    offload.each_on_io_pool(call, [weight] * 4, weigh=int)
+    assert load.most_held == 2 * weight  # Short of memory, the floor is 8 MiB for each of the 8 threads.
 
 
 def test_io_pool_runs_every_item_and_raises_the_first_failure_in_item_order(engine):
@@ -580,6 +581,28 @@ def test_a_failed_read_ahead_changes_neither_the_bytes_nor_the_refusal(cached_ex
         cached_export.run()
 
 
+@pytest.mark.parametrize("refusal", ["no file roster", "key"])
+def test_a_refused_read_ahead_waits_for_its_own_layer(cached_export, engine, monkeypatch, refusal):
+    resume = cached_export.tmp_path / "resume"
+    if refusal == "no file roster":
+        def absent(self, assignment, **kwargs):
+            raise AttributeError("assignment_file_paths")
+        monkeypatch.setattr(ProductionWeightCache, "assignment_file_paths", absent)
+        assert cached_export.run(cache=resume) == cached_export.baseline
+        return
+    resolve = export._production_cache_lookup_key
+
+    def refuse(name, fmt):
+        if name.startswith("model.layers.1."):
+            raise ValueError("retired format in layer 1")
+        return resolve(name, fmt)
+
+    monkeypatch.setattr(export, "_production_cache_lookup_key", refuse)
+    with pytest.raises(ValueError, match="retired format in layer 1"):
+        cached_export.run(cache=resume)
+    assert (resume / "layer_000.pt").exists() and not (resume / "layer_001.pt").exists()
+
+
 def test_export_reads_nothing_ahead_for_a_replayed_layer(cached_export, engine, monkeypatch):
     calls = []
     monkeypatch.setattr(export, "prefetch_files_to_page_cache", lambda paths, **kwargs: calls.append(paths))
@@ -600,8 +623,7 @@ def _sharded_source(root, count, extra=()):
                    f"model.layers.{i}.norm.weight": torch.zeros(i + 1, dtype=torch.bfloat16),
                    **{name: torch.zeros(1) for shard, name in extra if shard == i}}
         save_file(tensors, root / f"s-{i:02d}.safetensors")
-        weight_map |= dict.fromkeys(tensors, f"s-{i:02d}.safetensors") | {
-            f"index.only.{i}": f"s-{i:02d}.safetensors"}
+        weight_map |= dict.fromkeys(tensors, f"s-{i:02d}.safetensors")
     (root / "model.safetensors.index.json").write_text(json.dumps(dict(weight_map=weight_map)))
     return root
 
@@ -639,20 +661,28 @@ def test_source_header_reads_are_bounded_and_refuse_in_shard_order(tmp_path, eng
     assert load.most_calls <= 4 and load.calls == 0
 
 
-def test_source_header_reads_keep_the_callers_checkpoint_reader(tmp_path, engine):
-    from prismaquant.safetensors_header import read_descriptor_header
+def test_source_header_reads_keep_the_callers_checkpoint_reader(tmp_path, engine, monkeypatch):
+    source, together, read = _sharded_source(tmp_path / "source", 6), threading.Barrier(6, timeout=WAIT), []
+    row = lambda path: dict(name=path.name, size=path.stat().st_size, sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+    binding = dict(metadata=[row(source / "model.safetensors.index.json")],
+                   shards=[row(path) for path in sorted(source.glob("*.safetensors"))])
+    read_header = BoundCheckpoint.read_header
 
-    source, read = _sharded_source(tmp_path / "source", 6), []
-
-    def read_header(path, *, loads):
+    def meet(self, path, **kwargs):
+        together.wait()  # All six reads use the one real owner at once.
         read.append(Path(path).name)
-        with open(path, "rb") as handle:
-            return read_descriptor_header(handle.fileno(), loads=loads)
+        return read_header(self, path, **kwargs)
 
+    monkeypatch.setattr(BoundCheckpoint, "read_header", meet)
     unbound = _shapes(source)
-    with use_checkpoint_reader(SimpleNamespace(roots={source.resolve()}, read_header=read_header)):
+    assert read == []
+    with open_bound_checkpoint(source, binding):
         assert _shapes(source) == unbound
-    assert sorted(read) == [f"s-{i:02d}.safetensors" for i in range(6)]
+        assert sorted(read) == [f"s-{i:02d}.safetensors" for i in range(6)]
+        with open(source / "s-04.safetensors", "ab") as handle:
+            handle.write(b"?")
+        with pytest.raises(ValueError, match="changed during load.*s-04"):
+            _shapes(source)
 
 
 PRODUCER = SimpleNamespace(
