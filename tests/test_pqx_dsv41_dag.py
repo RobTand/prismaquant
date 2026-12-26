@@ -271,6 +271,82 @@ def test_wrong_limits_sections_and_targets_are_refused(world):
 # ---- synthetic GPU results --------------------------------------------------------------------------------------------------
 
 
+ROUTED = "layers.2.ffn.experts.0.w1"
+NON_ROUTED = ("layers.2.ffn.shared_experts.w1", "layers.2.self_attn.wq_b", "layers.2.mlp.down_proj", "head")
+
+
+def fisher(leaf, visits=2, value=4):
+    import torch
+
+    inputs = K.Inputs.__new__(K.Inputs)
+    inputs.kind = "head" if leaf == "head" else "bank" if leaf == ROUTED else "dense"
+    inputs.dev, inputs.layer = "cpu", 2
+    inputs.t = dict(n_routed_experts=1, vocab_size=2, hidden_size=1)
+    inputs.common = SimpleNamespace(leaves=lambda *_: {leaf: (leaf, 0, (2, 1))})
+    inputs.gen = dict(identity=dict(method=dict(probes=2)), plan=dict(fishers=[dict(rows=[0, 2])]))
+    inputs.meta = [dict(draw=dict(rows=[0, 2]), hits=[visits])]
+    inputs.fishers = [({leaf + ".p_out": torch.tensor([value, 0.])} if visits else {},
+                       {leaf: dict(visits=visits, contributing=visits if value else 0, positive=int(bool(value)))}, 2)]
+    return inputs
+
+
+@pytest.mark.parametrize("visits,value,label", [(2, 4, "unit (routed policy)"), (2, 0, "unit (verified: 2 visits, 0 completion cotangents)"),
+                                                (0, 0, "unit (verified: 0 visits, 0 completion cotangents)")])
+def test_routed_unit_price_after_fisher_checks(visits, value, label):
+    inputs = fisher(ROUTED, visits, value)
+    inputs.check_fishers()
+    assert inputs.price(ROUTED) == (None, label)
+
+
+@pytest.mark.parametrize("leaf", NON_ROUTED)
+def test_non_routed_keeps_committed_fisher_and_refuses_zero(leaf):
+    inputs = fisher(leaf)
+    inputs.fishers.append((*fisher(leaf, value=8).fishers[0][:2], 6))
+    inputs.check_fishers()
+    p_out, price = inputs.price(leaf)
+    assert p_out.tolist() == [7., 0.]
+    assert price == ("exact completion diagonal" if leaf == "head" else "completion-masked Rademacher estimate")
+    for visits in (0, 2):
+        with pytest.raises(ValueError, match="without a price"):
+            fisher(leaf, visits, 0).check_fishers()
+
+
+@pytest.mark.parametrize("change", [dict(visits=1), dict(positive=2), dict(contributing=0), dict(contributing=5), dict(visits=-1), dict(positive=True)])
+def test_bad_fisher_counts(change):
+    inputs = fisher(ROUTED)
+    inputs.fishers[0][1][ROUTED].update(change)
+    with pytest.raises(ValueError, match="counts|routed"):
+        inputs.check_fishers()
+
+
+def test_missing_or_extra_fisher_vector_and_mismatched_marker(tmp_path):
+    for visits in (0, 2):
+        inputs = fisher(ROUTED, visits, 0)
+        inputs.fishers[0][0].clear()
+        inputs.fishers[0][0].update(fisher(ROUTED, 2 - visits).fishers[0][0])
+        with pytest.raises(ValueError, match="Fisher vector"):
+            inputs.check_fishers()
+    with pytest.raises(ValueError, match="marker and the committed part differ"):
+        inputs.committed(tmp_path, "v", dict(files=dict(v=dict(tensors_sha256=A))), dict(files=dict(v=dict(tensors_sha256="b" * 64))))
+
+
+@pytest.mark.parametrize("kind", ["experts", "dense", "head"])
+def test_row_reader_requires_exact_price_and_boolean(tmp_path, kind):
+    unit = dict(kind=kind, layer=2, experts=[0, 1])
+    unit_files(tmp_path, unit, dict(groups=1, menus=MENUS), {}, dict(unit="x"))
+    rows = D.read(tmp_path / "part0.json")["rows"]
+    head = D.header(tmp_path / "part0.safetensors")
+    routed = kind == "experts"
+    assert all(r["unit_price"] is routed for r in rows)
+    if routed:
+        rows[0]["price"] = "unit (verified: 0 visits, 0 completion cotangents)"
+    D.check_rows("unit", rows, head, GUARD)
+    for change in (dict(unit_price=not routed), dict(unit_price=int(routed)), dict(price=None),
+                   dict(price="unit (verified: bad)"), dict(price="exact completion diagonal" if routed else "unit (routed policy)")):
+        with pytest.raises(ValueError, match="price policy"):
+            D.check_rows("unit", [rows[0] | change, *rows[1:]], head, GUARD)
+
+
 def shape_of(leaf):
     return [16, 32] if leaf.endswith("w2") else [32, 16]
 
@@ -290,7 +366,9 @@ def unit_files(output, unit, plan, digests, bind, refuse=()):
                 bad = (x, rate) in refuse
                 guard = dict(rel_frob=0.3, max_row_rel_frob=2.4 if bad else 1.0, reasons=[])
                 why = D.rejections(0.5, guard, 2.0)
-                rows.append(dict(leaf=x, format=name, rate=rate, shape=[n, k], scale_dtype="fp16", guard=guard, guard_version=GUARD["version"], admitted=not why, rejected=why, proxy_error=0.5, unit_price=False, wire_bytes=lay.disk_bytes, resident_bytes=lay.resident_bytes))
+                routed = ".ffn.experts." in x
+                price = "unit (routed policy)" if routed else "exact completion diagonal" if x == "head" else "completion-masked Rademacher estimate"
+                rows.append(dict(leaf=x, format=name, rate=rate, shape=[n, k], scale_dtype="fp16", guard=guard, guard_version=GUARD["version"], admitted=not why, rejected=why, proxy_error=0.5, unit_price=routed, price=price, wire_bytes=lay.disk_bytes, resident_bytes=lay.resident_bytes))
         size = tensor_file(output / f"part{i}.safetensors", tensors)
         put(output / f"part{i}.json", dict(rows=rows, digests=digests, inputs=[], guard=GUARD, bind=bind, files={f"part{i}.safetensors": dict(bytes=size, tensors_sha256=hashlib.sha256(json.dumps([bind["unit"], i]).encode()).hexdigest())}))
 
@@ -300,7 +378,7 @@ def fake_encode(spec, output, env, refuse=()):
     bind = dict(unit=unit["id"], claim=f"{output.parent.parent.name}.{output.parent.name}")
     unit_files(output, unit, plan, spec["digests"], bind, refuse)
     got = D.check_unit(output, unit, plan, GUARD, spec["digests"], bind)
-    put(output / "unit.json", dict(got, schema="dsv41.encode_unit.v1", unit=unit, bind=bind, host=env["WSC_HOST"], job=dict(exit=0, job=env["WSC_JOB"]), read_back=len(got["files"]), capture=spec["capture"], env=env, code_sha256=A, peak_bytes=5 << 30, wall_s=100.0, unit_price_leaves=[],
+    put(output / "unit.json", dict(got, schema="dsv41.encode_unit.v1", unit=unit, bind=bind, host=env["WSC_HOST"], job=dict(exit=0, job=env["WSC_JOB"]), read_back=len(got["files"]), capture=spec["capture"], env=env, code_sha256=A, peak_bytes=5 << 30, wall_s=100.0,
                                    timings=dict(setup_s=20.0, io_read_s=15.0, io_wait_s=2.0, compute_s=70.0, write_s=5.0, cells=len(got["cells"]), units=1, peak_vram_bytes=4 << 30)))
 
 

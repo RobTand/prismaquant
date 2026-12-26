@@ -322,6 +322,10 @@ def header(path):
     return head
 
 
+def fisher_label(leaf):
+    return "exact completion diagonal" if leaf == "head" else "completion-masked Rademacher estimate"
+
+
 def check_rows(name, rows, head, guard):
     """Each row has exactly its four tensors, of the shapes and types of its rate, and no tensor is left. Its verdict follows from its record."""
     own = []
@@ -332,7 +336,11 @@ def check_rows(name, rows, head, guard):
         need(set(mine.values()) <= set(head) and r["format"] == format_urtq_name(r["rate"]), f"{where}: tensors")
         layout = check_urtq_tensors({k: head[v] for k, v in mine.items()}, r["rate"], r["scale_dtype"], r["shape"])
         need((r["wire_bytes"], r["resident_bytes"]) == (layout.disk_bytes, layout.resident_bytes), f"{where}: bytes")
-        need(r["guard_version"] == guard["version"] and set(g) == {"rel_frob", "max_row_rel_frob", "reasons"} and type(r["admitted"]) is bool and type(r["unit_price"]) is bool
+        routed, price = ".ffn.experts." in r["leaf"], r.get("price")
+        valid = (price == "unit (routed policy)" or isinstance(price, str) and re.fullmatch(
+            r"unit \(verified: (?:0|[1-9][0-9]*) visits, 0 completion cotangents\)", price)) if routed else price == fisher_label(r["leaf"])
+        need(r.get("unit_price") is routed and valid, f"{where}: wrong price policy")
+        need(r["guard_version"] == guard["version"] and set(g) == {"rel_frob", "max_row_rel_frob", "reasons"} and type(r["admitted"]) is bool
              and g["reasons"] == reasons(g, r["rate"], guard["base"]) and r["rejected"] == rejections(r["proxy_error"], g, guard["max_row_rel_frob"]) and r["admitted"] == (not r["rejected"]), f"{where}: guard")
     need(len(own) == len(set(own)) and set(own) == set(head), f"{name}: a tensor without a row, or two rows for one tensor")
 
@@ -356,6 +364,7 @@ def check_unit(here, unit, plan, guard, digests, bind):
     need(len(seen) == len(want) and set(seen) == want, f"{unit['id']}: {len(seen)} cells, the plan has {len(want)}")
     lost = sorted({x for x, _ in seen} - {x for x, _, ok in out["cells"] if ok})
     need(not lost, f"{unit['id']}: leaves without an admitted rate: {lost[:4]}. The reader of the pool refuses a native fallback, because it has no B2")
+    out["unit_price_leaves"] = sorted({x for x, _ in seen if ".ffn.experts." in x})
     return out
 
 

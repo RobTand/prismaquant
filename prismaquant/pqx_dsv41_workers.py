@@ -477,14 +477,18 @@ class Inputs:
         t = self.t
         spec = {"head": ("head", 0, (t["vocab_size"], t["hidden_size"]), "head")} if self.kind == "head" else self.common.leaves(t, self.layer)
         need(self.fishers, "no Fisher population")
-        for tensors, facts, _ in self.fishers:
+        for tensors, facts, active in self.fishers:
+            need(type(active) is int and active > 0, "invalid Fisher population")
             need(set(facts) == set(spec), f"the Fisher counts do not cover the leaves: {sorted(set(facts) ^ set(spec))[:4]}")
+            for k, f in facts.items():
+                need(all(type(f.get(field)) is int and f[field] >= 0 for field in ("visits", "positive", "contributing"))
+                     and f["contributing"] <= f["visits"] * self.gen["identity"]["method"]["probes"], f"{k}: invalid Fisher counts {f}")
             need(set(tensors) == {f"{k}.p_out" for k, f in facts.items() if f["visits"]}, "a Fisher vector is missing, or a leaf without a visit has one")
             for k, f in facts.items():
                 v = tensors.get(f"{k}.p_out")
-                need(f["contributing"] == 0 if v is None else list(v.shape) == [spec[k][2][0]] and bool((v.isfinite() & (v >= 0)).all()) and int((v > 0).sum()) == f["positive"]
+                need(f["contributing"] == f["positive"] == 0 if v is None else list(v.shape) == [spec[k][2][0]] and bool((v.isfinite() & (v >= 0)).all()) and int((v > 0).sum()) == f["positive"]
                      and (f["positive"] > 0) == (f["contributing"] > 0), f"{k}: the Fisher vector does not agree with its counts {f}")
-                need(".experts." in k or f["positive"] > 0, f"{k}: a dense leaf or the head without a price")
+                need(".ffn.experts." in k or f["positive"] > 0, f"{k}: a dense leaf or the head without a price")
         if self.kind == "bank":  # The reverse sweep must see the routes that the forward sweep stored for the same rows.
             hits, spans = [0] * t["n_routed_experts"], [f["rows"] for f in self.gen["plan"]["fishers"]]
             for m in self.meta:
@@ -501,14 +505,16 @@ class Inputs:
         return self.common.unpack_gram(h.float()), sum(m["samples"] if self.kind == "head" else m["dense"][owner] for m in self.meta)
 
     def price(self, leaf):
-        """``(p_out or None, label)``. Unit prices are allowed only with the proof that no population sent a cotangent to the leaf."""
+        """Keep the verified-zero reason first. Use unit prices for other routed experts and committed Fisher prices elsewhere."""
         facts = [f[leaf] for _, f, _ in self.fishers]
         if not any(f["contributing"] for f in facts):
             return None, f"unit (verified: {sum(f['visits'] for f in facts)} visits, 0 completion cotangents)"
+        if ".ffn.experts." in leaf:
+            return None, "unit (routed policy)"
         # A population is a mean over its own active targets. A leaf that a population did not visit has a verified zero there.
         total = sum(n for *_, n in self.fishers)
         p = sum(t[f"{leaf}.p_out"].to(self.dev).double() * n for t, _, n in self.fishers if f"{leaf}.p_out" in t) / total
-        return p.float(), "exact completion diagonal" if leaf == "head" else "completion-masked Rademacher estimate"
+        return p.float(), D.fisher_label(leaf)
 
     def bank(self, host):
         """The bank in memory, or from the local NVMe copy with every byte hashed in this job."""
