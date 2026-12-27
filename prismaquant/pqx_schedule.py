@@ -15,7 +15,9 @@ from . import exl3_lane, pqx_spec, urtq_spec
 from .contract_checks import Contract
 from .digests import DIRECT_ASCII_STRICT
 from .pqx_topology import check_expert_owners
+from .pqx_runtime import pricing_scope
 from .urtq_lane import trellis_lane
+from .urtq_names import URTQ1_QUARTER_RATES_TOKEN
 
 PQX_BYTE_SCOPE = "pqx_safetensors_v1_payload_bytes"
 PQX_COMPAT_STRICT = pqx_spec.COMPAT_STRICT
@@ -131,9 +133,9 @@ def pqx_cohorts(units, gated, *, compat_profile=PQX_COMPAT_STRICT, must_understa
     return groups.values(), roles
 
 
-def _urtq_shard_bytes(in_features, out_features, *, rate, has_bias, name, check: Contract = _default_check):
+def _urtq_shard_bytes(in_features, out_features, *, rate, has_bias, name, allow_v11, check: Contract = _default_check):
     try:
-        return urtq_spec.urtq_linear_bytes(in_features, out_features, rate, has_bias=has_bias)
+        return urtq_spec.urtq_linear_bytes(in_features, out_features, rate, has_bias=has_bias, allow_v11=allow_v11)
     except urtq_spec.UrtqUnalignedShard as exc:
         raise check.exception(f"{name}: {exc}") from exc
 
@@ -154,13 +156,20 @@ def _leaf_price(fmt, unit, name, compat_profile, tokens, *, check: Contract = _d
     if fmt in pqx_spec.NATIVE_LEAF_FORMATS:
         check.require(compat_profile == pqx_spec.COMPAT_EXTENDED, f"{fmt} requires the extended profile")
         return None, partial(pqx_spec.native_linear_bytes, fmt, has_bias=bias)
-    family, q256 = _trellis_format_rate(fmt, check=check)
-    half = _unit_allows_half_bits(unit, name, native=family == urtq_spec.FAMILY, check=check)
-    if family == urtq_spec.FAMILY:
+    native = urtq_spec.is_urtq_format_name(fmt)
+    half = _unit_allows_half_bits(unit, name, native=native, check=check)
+    if native:
         check.require(compat_profile == pqx_spec.COMPAT_EXTENDED, f"{fmt} requires the extended profile")
-        rate = urtq_spec.parse_urtq_format_name(fmt)
+        v11 = URTQ1_QUARTER_RATES_TOKEN in tokens
+        try:
+            rate = urtq_spec.parse_urtq_format_name(fmt, allow_v11=v11)
+        except ValueError as exc:
+            raise check.exception(f"{name}: {exc}") from exc
         check.require(half or type(rate) is int, f"{name}: fractional URTQ1 rate disabled")
-        return rate, partial(_urtq_shard_bytes, rate=rate, has_bias=bias, name=name, check=check)
+        if urtq_spec.is_v11_quarter_rate(rate):
+            check.require({"lm_head", "mtp", "embed_tokens"}.isdisjoint(name.split(".")), f"{name}: invalid quarter rate")
+        return rate, partial(_urtq_shard_bytes, rate=rate, has_bias=bias, name=name, allow_v11=v11, check=check)
+    family, q256 = _trellis_format_rate(fmt, check=check)
     if family == exl3_lane.EXTENDED_FAMILY:
         r = extended_assignment_rate(fmt, compat_profile, tokens, check=check)
         check.require(half or not r.mask, f"{name}: fractional PQX rate disabled")
@@ -171,7 +180,7 @@ def _leaf_price(fmt, unit, name, compat_profile, tokens, *, check: Contract = _d
     return rate, partial(pqx_spec.trellis_linear_bytes, tile_words=words, has_bias=bias)
 
 
-def _vllm_pqx_layout(layout, fmt, unit, name, routed, i, o, *, check: Contract = _default_check):
+def _vllm_pqx_layout(layout, fmt, unit, name, routed, i, o, *, rc, rate, v11, check: Contract = _default_check):
     """Resident bytes of one shard on the pinned vllm-pqx runtime, from its contract (principle 14).
 
     Clean-room ``vllm-pqx`` serves URTQ1, native FP8 E4M3, and BF16 leaves only (zero legacy EXL3/mul1 leaves).
@@ -179,16 +188,16 @@ def _vllm_pqx_layout(layout, fmt, unit, name, routed, i, o, *, check: Contract =
     in a 256 B slab slot with no bias and no resident marker."""
     from . import pqx_runtime
 
-    bias = pqx_runtime.bias_itemsize(unit)
+    bias = pqx_runtime.bias_itemsize(unit, rc=rc)
     if urtq_spec.is_urtq_format_name(fmt):
-        k2 = urtq_spec.k2_of(urtq_spec.parse_urtq_format_name(fmt))
-        rc = pqx_runtime.contract()
-        wire = rc.urtq1_leaf_bytes(i, o, k2, bias_itemsize=bias, wire=True)
+        price, code = ((rc.urtq1_leaf_bytes_k4, urtq_spec.k4_of(rate)) if v11
+                       else (rc.urtq1_leaf_bytes, urtq_spec.k2_of(rate)))
+        wire = price(i, o, code, bias_itemsize=bias, wire=True)
         if routed:
             check.require(not bias, f"{name}: a routed URTQ1 expert has no bias")
-            resident = sum(map(rc.aligned_slab_slot, (i * o * k2 // 16, 2 * i, 2 * o)))
+            resident = rc.urtq1_moe_slab_bytes((layout.trellis_bytes, 2 * i, 2 * o))
         else:
-            resident = pqx_runtime.urtq_leaf_resident(i, o, k2, bias)
+            resident = price(i, o, code, bias_itemsize=bias)
         return replace(layout, resident_bytes=resident, disk_bytes=wire)
     if trellis_lane(fmt) is not None:
         raise check.exception(f"{name}: legacy format {fmt!r} is not supported by runtime={PQX_RUNTIME!r}")
@@ -302,6 +311,10 @@ def validate_pqx_assignment(assignment, units, roles, gated, degree, *, compat_p
     check.require(runtime in (None, PQX_RUNTIME), f"unknown PQX runtime {runtime!r}")
     pqx_spec.resolve_cohort_capabilities(compat_profile, must_understand)
     tokens = frozenset(must_understand)
+    v11 = URTQ1_QUARTER_RATES_TOKEN in tokens
+    if runtime:
+        from . import pqx_runtime
+        rc = pqx_runtime.contract_v2() if v11 else pqx_runtime.contract()
     check.require(type(degree) is int and degree > 0, "invalid PQX degree")
     wire, resident = 0, [0] * degree
     projections, stacks, urtq, routed_native = {}, {}, {}, {}
@@ -312,8 +325,6 @@ def validate_pqx_assignment(assignment, units, roles, gated, degree, *, compat_p
         if unit.get("structure") in pqx_spec.LOOKUP_STRUCTURES:
             check.require(name not in roles, f"{name}: lookup cannot have an expert role")
             if runtime == PQX_RUNTIME:
-                from . import pqx_runtime
-                rc = pqx_runtime.contract()
                 check.require(
                     rc.URTQ1_RUNTIME_CONTRACT["dispatch"].get("ring_embedding_scope") == "excluded_from_route_census",
                     f"{name}: pinned runtime contract changed ring_embedding_scope",
@@ -349,7 +360,7 @@ def validate_pqx_assignment(assignment, units, roles, gated, degree, *, compat_p
         check.require(owners is None or len(owners) > 1 or axis == "replicated", f"{name}: a single-owner unit must be replicated")
         layout = price(i, o)
         if runtime == PQX_RUNTIME:
-            layout = _vllm_pqx_layout(layout, fmt, unit, name, name in roles, i, o, check=check)
+            layout = _vllm_pqx_layout(layout, fmt, unit, name, name in roles, i, o, rc=rc, rate=rate, v11=v11, check=check)
         elif unit.get("has_bias", False) and "bias_dtype" in unit:
             check.require(unit["bias_dtype"] in ("FP16", "BF16"),
                           f"{name}: bias_dtype {unit['bias_dtype']!r} requires runtime={PQX_RUNTIME!r}")
@@ -362,7 +373,7 @@ def validate_pqx_assignment(assignment, units, roles, gated, degree, *, compat_p
                 _check_native_tp_alignment(fmt, axis, i_l, o_l, name, check=check)
             layout = price(i_l, o_l)
             if runtime == PQX_RUNTIME:
-                layout = _vllm_pqx_layout(layout, fmt, unit, name, name in roles, i_l, o_l, check=check)
+                layout = _vllm_pqx_layout(layout, fmt, unit, name, name in roles, i_l, o_l, rc=rc, rate=rate, v11=v11, check=check)
         for r in ranks:
             resident[r] += layout.resident_bytes
     pqx_spec.validate_moe_projection_cohorts(projections, gated=gated, compat_profile=compat_profile,
@@ -388,7 +399,7 @@ def validate_pqx_assignment(assignment, units, roles, gated, degree, *, compat_p
     return wire, tuple(resident)
 
 
-def urtq1_moe_plan_tables(units, roles, gated, degree, runtime=None, *, check: Contract = _default_check):
+def urtq1_moe_plan_tables(units, roles, gated, degree, runtime=None, *, must_understand=(), check: Contract = _default_check):
     """``first_use`` identities of each routed layer: the ``Urtq1MoePlan`` device tables on each owning rank.
 
     They are charged once, and only when an option of that layer selects an URTQ1 expert. Their kind is not
@@ -401,15 +412,14 @@ def urtq1_moe_plan_tables(units, roles, gated, degree, runtime=None, *, check: C
         owners = pqx_spec.pqx_owner_ranks(units[name], degree, name, require=req) or tuple(range(degree))
         experts[layer].setdefault(expert, set()).update(owners)
     tables, roles_n = {}, 3 if gated else 2
+    price = urtq_spec.moe_plan_table_bytes
+    if experts and runtime == PQX_RUNTIME:
+        from . import pqx_runtime
+        rc = pqx_runtime.contract_v2() if URTQ1_QUARTER_RATES_TOKEN in must_understand else pqx_runtime.contract()
+        price = rc.urtq1_moe_table_bytes
     for layer, owners in experts.items():
         local = [sum(r in ranks for ranks in owners.values()) for r in range(degree)]
-        if runtime == PQX_RUNTIME:
-            from . import pqx_runtime
-            pqx_runtime.contract()
-            price = lambda n: pqx_runtime.moe_table_bytes(n, roles_n, len(owners))
-        else:
-            price = lambda n: urtq_spec.moe_plan_table_bytes(n, roles_n, len(owners))
-        tables[layer] = {("table", r, f"urtq1_moe_plan:{layer}"): (0, tuple(price(n) if q == r else 0 for q in range(degree)))
+        tables[layer] = {("table", r, f"urtq1_moe_plan:{layer}"): (0, tuple(price(n, roles_n, len(owners)) if q == r else 0 for q in range(degree)))
                          for r, n in enumerate(local) if n}
     return tables
 
@@ -454,6 +464,7 @@ def _check_pqx_option(o, mixed_layers, units, roles, gated, degree, *, runtime, 
     return buckets
 
 
+@pricing_scope()
 def pqx_schedule_info(schedule, *, verify_options: bool = False, check: Contract = _default_check,
                       option_from_json=PqxBlockOption.from_json) -> PqxScheduleInfo:
     """Parse and validate a pinned PQX schedule; optionally verify every block option's wire/resident bytes."""
@@ -520,8 +531,10 @@ def pqx_schedule_info(schedule, *, verify_options: bool = False, check: Contract
         scope = dict(units=units, compat_profile=compat_profile, must_understand=sorted(set(must_understand)),
                      max_buckets_per_layer=max_buckets) | ({"fused_groups": [list(g) for g in fused]} if fused else {})
         if runtime:
-            from .pqx_runtime import PIN
+            from .pqx_runtime import PIN, PIN_V2
             scope |= {"runtime": runtime, "runtime_contract_sha256": PIN["contract_sha256"]}
+            if URTQ1_QUARTER_RATES_TOKEN in must_understand:
+                scope["runtime_contract_v2_sha256"] = PIN_V2["contract_sha256"]
     if placed:
         scope |= {k: schedule[k] for k in ("fixed", "partition", "release_topology") if k in schedule}
     scope_digest = DIRECT_ASCII_STRICT.sha256(scope)
@@ -541,6 +554,9 @@ def pqx_schedule_info(schedule, *, verify_options: bool = False, check: Contract
     check.require(isinstance(escapes, Mapping) and all(isinstance(cells, Mapping) and cells and n in units
                                                        and unit_formats[n].isdisjoint(cells) for n, cells in escapes.items()),
                   "row_collapse_escapes names an unknown unit or a cell that the unit still offers")
+    for fmt in offered_formats | frozenset().union(*escapes.values()):
+        if urtq_spec.is_urtq_format_name(fmt):
+            urtq_spec.parse_urtq_format_name(fmt, allow_v11=URTQ1_QUARTER_RATES_TOKEN in must_understand)
     return PqxScheduleInfo(
         units=units, gated=gated, compat_profile=compat_profile, must_understand=tuple(must_understand),
         max_buckets_per_layer=max_buckets, mixed_ok=mixed_ok, fused=fused, cohorts=cohorts, roles=roles,

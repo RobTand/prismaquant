@@ -5452,6 +5452,7 @@ pq_py_library(
         ":prismaquant/pact_continuous_surface",
         ":prismaquant/pact_routed_tiered_dp",
         ":prismaquant/pact_v2_binder",
+        ":prismaquant/pqx_runtime",
         ":prismaquant/pqx_spec",
         ":prismaquant/urtq_spec",
     ],
@@ -7749,6 +7750,7 @@ pq_py_library(
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pqx_dsv41_contract",
         ":prismaquant/safetensors_header",
+        ":prismaquant/urtq_names",
         ":prismaquant/urtq_spec",
         "@pq_pip//safetensors",
     ],
@@ -7836,6 +7838,7 @@ pq_py_library(
         ":prismaquant/prompt_encoder",
         ":prismaquant/source_read_plan",
         ":prismaquant/urtq_lane",
+        ":prismaquant/urtq_names",
         ":prismaquant/urtq_spec",
     ],
 )
@@ -8681,6 +8684,7 @@ pq_py_library(
         ":prismaquant/pqx_topology",
         ":prismaquant/safetensors_header",
         ":prismaquant/source_read_plan",
+        ":prismaquant/urtq_names",
         ":prismaquant/urtq_spec",
         "@pq_pip//torch",
     ],
@@ -9728,6 +9732,7 @@ pq_py_library(
         ":prismaquant/pact_v2_block",
         ":prismaquant/pqx_runtime",
         ":prismaquant/pqx_spec",
+        ":prismaquant/urtq_names",
     ],
 )
 
@@ -10930,6 +10935,7 @@ pq_py_library(
         ":prismaquant/pqx_spec",
         ":prismaquant/pqx_topology",
         ":prismaquant/urtq_lane",
+        ":prismaquant/urtq_names",
         ":prismaquant/urtq_spec",
     ],
 )
@@ -12329,6 +12335,7 @@ pq_py_library(
         ":prismaquant/pact_embedding",
         ":prismaquant/pact_exact_v2",
         ":prismaquant/pact_v2_block",
+        ":prismaquant/pqx_runtime",
         ":prismaquant/pqx_schedule",
         ":prismaquant/pqx_spec",
         ":prismaquant/urtq_lane",

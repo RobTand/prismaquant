@@ -14,7 +14,7 @@ from prismaquant import pact_campaign, pact_campaign_plan as planner
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec
 from prismaquant.pact_campaign_io import write
 from prismaquant.pqx_b2_pool import pool_leaves
-from prismaquant.urtq_names import format_urtq_name
+from prismaquant.urtq_names import allows_v11, format_urtq_name
 from prismaquant.urtq_spec import URTQ1_MARKER, parse_urtq_format_name, urtq_linear_bytes
 
 RUNGS = (256, 384, 512, 640, 768, 896)
@@ -163,8 +163,8 @@ def write_pool(root, plan, topology, escaped=(), seed=11):
     for (part, local), units in files.items():
         tensors, rows, bind = {}, [], bound | dict(unit=part, claim=f"claim-{part}")
         for unit, fmt in ((u, f) for u in units for f in menus[u]):
-            n, k, rate, bad = plan["units"][unit]["out_features"], plan["units"][unit]["in_features"], parse_urtq_format_name(fmt), (unit, fmt) in escaped
-            layout, reasons = urtq_linear_bytes(k, n, rate), ["max_row_rel_frob"] * (bad and rate >= 2)
+            n, k, rate, bad = plan["units"][unit]["out_features"], plan["units"][unit]["in_features"], parse_urtq_format_name(fmt, allow_v11=allows_v11(plan)), (unit, fmt) in escaped
+            layout, reasons = urtq_linear_bytes(k, n, rate, allow_v11=allows_v11(plan)), ["max_row_rel_frob"] * (bad and rate >= 2)
             tensors |= {f"{names[unit]}|{fmt}.{s}": t for s, t in urtq1(g, k, n, rate).items()}
             rows.append(dict(leaf=names[unit], unit_price=".ffn.experts." in names[unit], format=fmt, rate=rate, shape=[n, k], scale_dtype="fp16", wire_bytes=layout.disk_bytes, resident_bytes=layout.resident_bytes,
                              guard=dict(rel_frob=0.4, max_row_rel_frob=2.5 if bad else 0.5, reasons=reasons), guard_version=GUARD["version"], proxy_error=4.0 ** -rate,
@@ -234,7 +234,7 @@ def campaign(root, topology="tp1", escaped=(), spans=SPANS, text=None, weights=N
             doc["contributing"][names[unit]] = 3
             menu = doc["b2"].setdefault(names[unit], {})
             if (unit, fmt) not in escaped:
-                doc["renders"][file], menu[fmt] = digest, weights[unit] * 4.0 ** -parse_urtq_format_name(fmt) * (1 + j)
+                doc["renders"][file], menu[fmt] = digest, weights[unit] * 4.0 ** -parse_urtq_format_name(fmt, allow_v11=allows_v11(plan)) * (1 + j)
     return plan, docs
 
 

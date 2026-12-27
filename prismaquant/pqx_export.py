@@ -31,6 +31,7 @@ from .pqx_tiered_solve import verify_arm
 from .pqx_topology import TOPOLOGIES
 from .safetensors_header import _read_shard_header
 from .source_read_plan import weight_block_size
+from .urtq_names import allows_v11
 from .urtq_spec import check_urtq_tensors, leaf_descriptor, moe_plan_table_bytes, parse_urtq_format_name
 
 SCHEMA = "prismaquant.pqx_export.v2"
@@ -119,7 +120,8 @@ def release_bytes(release, plan, memory_split, runtime=None):
     spans, resident, experts = _file_bytes(release), [0] * ranks, defaultdict(Counter)
     slot, table = (lambda n: n), moe_plan_table_bytes
     if runtime:
-        slot, table = pqx_runtime.contract().aligned_slab_slot, pqx_runtime.moe_table_bytes
+        rc = pqx_runtime.contract_v2() if allows_v11(plan) else pqx_runtime.contract()
+        slot, table = rc.aligned_slab_slot, rc.urtq1_moe_table_bytes
     stored, stacks = sum(spans.values()), defaultdict(set)
     for name, unit in plan["units"].items():
         trellis, su, sv = (spans.pop(f"{name}.{p}") for p in ("ext.trellis", "su", "sv"))
@@ -179,8 +181,10 @@ def export_pqx_arm(spec, base, output):
     require(spec["solved"]["sha256"] == spec["approved_solve_sha256"], "the solve is not the approved one")
     summary, root, workers = read_pin(base, spec["solved"]), pin(base, spec["solved"]).path.parent, spec.get("workers")
     require("points" in summary["arms"].get(spec["arm"], {}), f"arm {spec['arm']} has no solution: {summary['arms'].get(spec['arm'], {}).get('status', 'unknown arm')}")
-    require(summary["inputs"].get("runtime") == PQX_RUNTIME and summary["runtime"] == pqx_runtime.identity(), "a release needs a solve that is priced with the pinned runtime")
     plan, inputs = read_pin(root, summary["prices"])["inputs"], summary["inputs"]
+    v11 = allows_v11(plan)
+    identity = pqx_runtime.identity_v2 if v11 else pqx_runtime.identity
+    require(inputs.get("runtime") == PQX_RUNTIME and summary["runtime"] == identity(), "a release needs a solve that is priced with the pinned runtime")
     arm, assignment = verify_arm(summary, root, plan, spec["arm"])
     require(arm["use"] == "release" or spec.get(arm["use"]) is True, f"arm {spec['arm']} has the use {arm['use']}, so its export must say {arm['use']}: true")
     (point,), (costs,) = arm["points"].values(), (read_pin(root, ref) for ref in plan["sensitivity"])
@@ -213,11 +217,11 @@ def export_pqx_arm(spec, base, output):
     planes = dict(zip(wanted, ordered_process_map(pool_file_planes, wanted.items(), max_workers=workers), strict=True))
     leaves, atoms, key_of, file_of = {}, defaultdict(list), {}, {}
     for unit, (row, path, names) in chosen.items():
-        rate, leaf = parse_urtq_format_name(assignment[unit]), owners["recipe_to_leaf"][unit]
+        rate, leaf = parse_urtq_format_name(assignment[unit], allow_v11=v11), owners["recipe_to_leaf"][unit]
         entry, own = owners["expected_leaves"][leaf], {p: planes[path][n] for p, n in names.items()}
-        check_urtq_tensors({p: dict(dtype=x.dtype, shape=list(x.shape)) for p, x in own.items()}, rate, row["scale_dtype"], [entry["out_f"], entry["in_f"]])
+        check_urtq_tensors({p: dict(dtype=x.dtype, shape=list(x.shape)) for p, x in own.items()}, rate, row["scale_dtype"], [entry["out_f"], entry["in_f"]], allow_v11=v11)
         require(type(rate) is int or unit_allows_half_bits(entry, leaf, native=True), f"{leaf}: fractional URTQ1 rate disabled")
-        leaves[leaf] = PqxLeaf(leaf_descriptor(rate, row["scale_dtype"]), own, dict.fromkeys(own), entry["in_f"] * entry["out_f"])
+        leaves[leaf] = PqxLeaf(leaf_descriptor(rate, row["scale_dtype"], allow_v11=v11), own, dict.fromkeys(own), entry["in_f"] * entry["out_f"])
         for p, n in names.items():
             key_of[path, n], file_of[f"{leaf}.{p}"] = f"{leaf}.{p}", path
             atoms[leaf, path].append(f"{leaf}.{p}")
@@ -274,7 +278,7 @@ def export_pqx_arm(spec, base, output):
             output / "release", leaves, config=_deep(config, artifact["config"]), private=dict(
                 assignment_sha256=point["assignment"]["sha256"], roster_sha256=plan["roster_sha256"], solved_sha256=spec["solved"]["sha256"], decision_sha256=summary["decision"]["sha256"],
                 pool_manifest_sha256=costs["evidence"]["pool_manifest_sha256"], capture=list(costs["evidence"]["bound"].values()), paths=[str(source), str(pool)]),
-            passthrough=fixed, files=files, tokens=[artifact["moe_boundary"]], authenticate=authenticate,
+            passthrough=fixed, files=files, allow_v11=v11, tokens=[artifact["moe_boundary"]], authenticate=authenticate,
             late=[*fixed, *(k for table in files.values() for k in table)], assets=assets, asset_sha256=sums,
             sections=[[keys for _, keys in sorted(parts.items())] for _, parts in sorted(sections.items())], shard_size_mb=spec.get("shard_size_mb", 4096), workers=workers)
     stored, resident = release_bytes(output / "release", plan, tuple(release.fixed_split), PQX_RUNTIME)

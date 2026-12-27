@@ -3,6 +3,7 @@ import math
 from dataclasses import dataclass
 
 TILE, HALF_MASK = 16, 0xAAAA
+URTQ1_QUARTER_RATES_TOKEN = "urtq1_quarter_rates_v1"
 EXTENDED_RATES_Q16 = range(16, 129)
 STRICT_INT_RATES, STRICT_HALF_RATES = tuple(range(1, 9)), (1.5, 2.5, 3.5)
 STRICT_RATES = tuple(sorted(STRICT_INT_RATES + STRICT_HALF_RATES))
@@ -14,14 +15,9 @@ def _wire_ok(condition, where):
 
 
 @dataclass(frozen=True)
-class ResolvedRate:
+class TileRate:
     ka: int
     mask: int
-
-    def __post_init__(self):
-        _wire_ok(type(self.ka) is int and 1 <= self.ka <= 8, "ka")
-        _wire_ok(type(self.mask) is int and 0 <= self.mask <= 0xFFFE and (self.ka < 8 or self.mask == 0),
-                 "period16_mask")
 
     @property
     def words(self) -> int:
@@ -30,6 +26,14 @@ class ResolvedRate:
     @property
     def k(self) -> int | float:
         return self.words / TILE if self.mask else self.ka
+
+
+@dataclass(frozen=True)
+class ResolvedRate(TileRate):
+    def __post_init__(self):
+        _wire_ok(type(self.ka) is int and 1 <= self.ka <= 8, "ka")
+        _wire_ok(type(self.mask) is int and 0 <= self.mask <= 0xFFFE and (self.ka < 8 or self.mask == 0),
+                 "period16_mask")
 
     @property
     def strict(self) -> bool:

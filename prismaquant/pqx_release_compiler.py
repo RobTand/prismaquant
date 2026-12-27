@@ -1,4 +1,4 @@
-"""Shared PQX 1.0 release compiler core: shard writers, owner maps, provenance scans, and plane assembly."""
+"""Shared PQX release compiler core: shard writers, owner maps, provenance scans, and plane assembly."""
 from collections import Counter
 from contextlib import contextmanager
 import copy
@@ -473,13 +473,13 @@ class PqxLeaf:
     params: int
 
 
-def pqx_leaf(key, tensors, pins, params):
-    """The ``pqx-1.0`` leaf of one pool entry. Extended legacy leaves become ``rtq1``; both legacy forms carry the
+def pqx_leaf(key, tensors, pins, params, *, allow_v11=False):
+    """The PQX leaf of one pool entry. Extended legacy leaves become ``rtq1``; both legacy forms carry the
     integer ``mul1_multiplier`` the reader requires."""
     from . import urtq_spec
 
     if key.quant_format == urtq_spec.QUANT_FORMAT:
-        desc = urtq_spec.leaf_descriptor(key.rate, key.scale_dtype)
+        desc = urtq_spec.leaf_descriptor(key.rate, key.scale_dtype, allow_v11=allow_v11)
     elif key.descriptor.quant_format != EXTENDED_FORMAT:
         desc = dict(quant_format="mul1", bits_per_weight=_whole(key.rate), mul1_multiplier=MUL1_MULTIPLIER)
     else:
@@ -546,8 +546,8 @@ def _check_ring_source(config, source=None):
 
 def compile_pqx_release(output_dir, leaves, *, config, private, passthrough=None, sidecar_compression="zstd",
                         shard_size_mb=4096, assets=None, asset_sha256=None, tokens=(), sections=None, files=None, authenticate=None, late=(),
-                        workers=None, _write_planes_fn=None):
-    """Publish a native ``pqx-1.0`` release: ``quant_method: "pqx"``, ``compat_profile: "pqx-1.0"``.
+                        workers=None, allow_v11=False, _write_planes_fn=None):
+    """Publish PQX 1.0 or, with explicit permission and a quarter-rate leaf, PQX 1.1.
 
     ``leaves`` maps each selected leaf to a ``PqxLeaf``; ``passthrough`` maps plain tensor names to tensors or planes;
     ``assets`` maps file names to source paths, and ``asset_sha256`` pins the copy of each one; ``files`` maps other tensor files to their planes, outside the index. Fail-closed rules: a
@@ -561,8 +561,8 @@ def compile_pqx_release(output_dir, leaves, *, config, private, passthrough=None
     byte ranges and reads the shard back, in bounded blocks. ``late`` names plain tensors that take a pin in this way too. ``sections`` lists the groups of tensor names of consecutive shards: a shard has
     tensors of one section and never splits a group. By default one section has every owner. The bytes do not depend on ``workers``."""
     import torch
-    from .urtq_spec import (DESCRIPTOR_FIELDS, PQX_SUMMARY, derive_pqx_tokens,
-                            summary_codebook, tensor_owner, validate_pqx_1_0)
+    from .urtq_spec import (DESCRIPTOR_FIELDS, PQX_SUMMARY, PQX_V11_SUMMARY, QUANT_FORMAT, URTQ1_QUARTER_RATES_TOKEN,
+                            derive_pqx_tokens, summary_codebook, tensor_owner, urtq_rate, validate_pqx_1_0, validate_pqx_1_1)
 
     output_dir, passthrough, files = Path(output_dir), dict(passthrough or {}), dict(files or {})
     sidecar = SIDECAR_NAME_BY_COMPRESSION[require_sidecar_compression(sidecar_compression)]
@@ -570,11 +570,16 @@ def compile_pqx_release(output_dir, leaves, *, config, private, passthrough=None
         raise FileExistsError(f"{output_dir} exists or the release has no leaves")
     if not isinstance(private, dict) or not private:
         raise ValueError("the provenance scan needs the run's private identifiers")
+    tokens = tuple(tokens)
+    if URTQ1_QUARTER_RATES_TOKEN in tokens and allow_v11 is not True:
+        raise ValueError("the quarter-rate token requires allow_v11")
     planes, pins = {}, {}
     for leaf, entry in leaves.items():
         fmt = entry.descriptor.get("quant_format")
         if fmt not in DESCRIPTOR_FIELDS or not entry.descriptor.keys() <= DESCRIPTOR_FIELDS[fmt]:
             raise ValueError(f"{leaf}: descriptor field outside the public allowlist")
+        if fmt == QUANT_FORMAT:
+            urtq_rate(entry.descriptor.get("bits_per_weight"), allow_v11=allow_v11)
         if entry.pins.keys() != entry.tensors.keys() or type(entry.params) is not int or entry.params <= 0:
             raise ValueError(f"{leaf}: every plane needs a pin and the leaf a parameter count")
         for suffix, tensor in entry.tensors.items():
@@ -632,13 +637,15 @@ def compile_pqx_release(output_dir, leaves, *, config, private, passthrough=None
         weight_map = {k: name for name, group in zip(names, groups) for k in group}
         shards, markers, _, _ = read_checkpoint_headers(release)
         storage = compact_leaf_storage(storage)
-        derived, codecs = derive_pqx_tokens(storage, shards, markers)
-        summary = dict(PQX_SUMMARY, bits=8 * payload / sum(e.params for e in leaves.values()),
+        derived, codecs = derive_pqx_tokens(storage, shards, markers, allow_v11=allow_v11)
+        v11 = URTQ1_QUARTER_RATES_TOKEN in derived
+        summary = dict(PQX_V11_SUMMARY if v11 else PQX_SUMMARY, bits=8 * payload / sum(e.params for e in leaves.values()),
                        codebook=summary_codebook(codecs), must_understand=sorted({*derived, *tokens}))
         cfg["quantization_config"] = summary
         qcfg = summary | storage
-        if validate_pqx_1_0(cfg, qcfg, shards, markers) != derived:
-            raise RuntimeError("pqx-1.0 must_understand is not stable")
+        validate = validate_pqx_1_1 if v11 else validate_pqx_1_0
+        if validate(cfg, qcfg, shards, markers) != derived:
+            raise RuntimeError("PQX must_understand is not stable")
         files["config.json"] = _publish_bytes(release / "config.json", doc_codec.encoded(cfg) + b"\n")
         body = codec.encoded(qcfg)
         files[sidecar] = _publish_bytes(release / sidecar, body + b"\n" if sidecar_compression == "none"

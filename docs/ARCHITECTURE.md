@@ -12704,7 +12704,7 @@ by measurement, not by the cost model (§2).
 | Lane | Container | Runtime | Formats | Status |
 |---|---|---|---|---|
 | Native | `compressed-tensors` | vanilla vLLM, Blackwell CUTLASS | maintained: NVFP4, FP8_DYNAMIC/E4M3, BF16; FP8_SOURCE remains a source-artifact compatibility codec | production default for the maintained W4A4/W8A8/BF16 menu; W8A16/source FP8 is not SM120 performance eligibility |
-| PQX / URTQ1 | `pqx-1.0` safetensors | stock vLLM with `vllm-pqx` and `pqx-ext` | URTQ1, FP8 E4M3 and BF16 | Format-only lane. Use `prismaquant.pqx_compile` and verify the contract in `prismaquant/pqx_runtime.py` (§9). |
+| PQX / URTQ1 | `pqx-1.0` safetensors and opt-in `pqx-1.1` | stock vLLM with `vllm-pqx` and `pqx-ext` | URTQ1, FP8 E4M3 and BF16 | Format-only lane. Use `prismaquant.pqx_compile` and verify the contract in `prismaquant/pqx_runtime.py` (§9). |
 | GGUF | single `.gguf` | llama.cpp; vLLM via `vllm-gguf-plugin` | Q2_K…Q8_0 k-quants + IQ family + BF16 | deprecated 2026-10-17; retained implementation, no ongoing support commitment |
 
 Lane detail, defaults and proven results: §9. Export codecs: §6. Pipeline defaults: §3.3.
@@ -16116,7 +16116,7 @@ the no-two-names-differ-only-by-case precondition) and
 | `MXFP8_E4M3` | `REGISTRY["MXFP8_E4M3"]` | 8 / 32 / e8m0 | 8.25 | Registered, profile-allowed, **de-menued** |
 | `NVFP4A16`, `MXFP4`, `MXFP8A16`, `MXFP8_E5M2`, `FP8_E5M2`, `INT8_W8A16`, `INT4_W4A16_g128` | `REGISTRY` | — | — | Research / registry-only |
 | GGUF k-quants + IQ | `_make_gguf_spec` | GGUF k-quant and IQ layouts | 2.0625–8.5 | GGUF lane (§9.3) |
-| `URTQ1_*` | `prismaquant/urtq_lane.py` | 14 rates from 1 to 8 bits per weight | Include scales and marker in the wire price | PQX only (§5.7) |
+| `URTQ1_*` | `prismaquant/urtq_lane.py` | 14 rates from 1 to 8 bits per weight and four opt-in rates (§5.7) | Include scales and marker in the wire price | PQX only (§5.7) |
 
 MXFP8 is de-menued rather than denied — `vllm_packed_moe` still allows `MXFP8_E4M3` — because
 its E8M0 pow2 scale wastes ~√2 of a binade and exact-scale FP8 Pareto-dominates it; offered
@@ -16485,10 +16485,36 @@ by none.
 
 `prismaquant/lane_specs/pqx.json` declares the URTQ1 rate family.
 `prismaquant/urtq_spec.py` defines the codec and validates its layout.
-The 14 rates cover 1.0 through 7.0 bits per weight in half-bit steps and
+The 14 PQX 1.0 rates cover 1.0 through 7.0 bits per weight in half-bit steps and
 8.0 bits per weight. The encoder applies diagonal scales without channel
 rotation. `prismaquant/pqx_native_encode.py` handles native FP8 E4M3 and
 BF16 leaves. Legacy EXL3 formats serve as comparison controls.
+
+**Opt-in PQX 1.1 (#6593).** This research format keeps the original coordinates and the frozen `urtq1_cubic` codebook.
+A PACT plan must list `urtq1_quarter_rates_v1` in `must_understand` and select each candidate explicitly.
+No profile or default menu adds these rates. Use them for selected cold experts or dense projections.
+Output heads, MTP and token embeddings cannot use them.
+
+| bpw | k4 | q256 | PACT name | Shift widths |
+| --- | --- | --- | --- | --- |
+| 0.50 | 2 | 128 | `URTQ1_KA0_M5555` | 1, 0, 1, 0 |
+| 0.75 | 3 | 192 | `URTQ1_KA0_M7777` | 1, 1, 1, 0 |
+| 1.25 | 5 | 320 | `URTQ1_KA1_M1111` | 2, 1, 1, 1 |
+| 1.75 | 7 | 448 | `URTQ1_KA1_M7777` | 2, 2, 2, 1 |
+
+A zero shift emits the codeword for `ROL16(state, 5) XOR 0xA5C3`. The raw state stays in the ring.
+Each tile holds `4*k4` I16 words. The trellis uses `K*N*k4/32` bytes. Scale, bias, marker and slab rules stay the same.
+The encoder and compiler require `allow_v11=True` for the four rates.
+The encoder calls ABI 2 with keyword `k4` through `urtq_trellis_search_workspace_bytes_k4`,
+`urtq_trellis_search_k4` and `urtq_pack_k4`. Both ABIs use `urtq_codeword_table`.
+The 14 old rates keep ABI 1 for encoding. A release uses `1.1`, `pqx-1.1` and the new token together
+if and only if an effective URTQ1 leaf has a new rate. Mixed runtime plans use k4 for all URTQ1 leaves.
+`PIN` and the Bazel archive stay at the PQX 1.0 revision in §9.
+`PIN_V2` selects vllm-pqx commit `39edcd79de9c6373bccb65e5df397e74da799c04`,
+contract SHA-256 `0bf23998b4fc32adcb8609b4a31d81b01c2eba523241a9371b4a5d8b0aa9ae55`
+and source SHA-256 `1b64214ba74be81b398e50a9db10bbd1850dbfb39bfce8ac9f52f585c601bd3c`.
+Only opt-in runtime schedules add the v2 contract digest to the scope.
+Native parity, live residency, served KL, bpp and work per joule still require target measurements.
 
 `prismaquant/mul1_ring_encode.py` encodes untied input embeddings
 (`EMBEDDING_LOOKUP_OWNERS` in `prismaquant/pqx_spec.py`) on the CPU.
@@ -19287,7 +19313,7 @@ it to its stored render, and Stage 1 (`pqx_wires`) to each URTQ1 encoder and fol
 render. A verdict with reasons keeps the cell out of the allocation:
 `assemble_pqx_prices` drops it and records it in `row_collapse_escapes`, so the
 unit takes another rate, native FP8 or BF16; `allocation_from_prices` refuses it
-at export. A price row without a verdict is refused. At 1 and 1.5 bits the guard
+at export. A price row without a verdict is refused. Below 2 bits the guard
 subtracts the Gaussian rate-distortion bound `4^-rate` from the squared matrix
 error before the comparison, because the best possible error reaches the limits.
 
@@ -19392,8 +19418,8 @@ execution (`--enforce-eager`). Unified-memory and unknown topologies
 (`is_uma is not False`, e.g. GB10 / Strix Halo) refuse host-RAM spill tiers
 because device and host share one physical memory pool.
 
-**Stage 3 `pqx-1.0` emission (URTQ step 7).** `compile_pqx_release`
-(`prismaquant/pqx_release_compiler.py`) writes a `pqx-1.0` release from `pqx_leaf`
+**Stage 3 PQX emission (URTQ step 7).** `compile_pqx_release`
+(`prismaquant/pqx_release_compiler.py`) writes a `pqx-1.0` release by default from `pqx_leaf`
 records with a complete owner map, an allowlisted descriptor per leaf, and pins
 checked again on the written spans. A plane can be a tensor or a byte range of a file (`Plane`). Worker threads
 write the shards and never load a range, and the bytes do not depend on their number. `scan_provenance`
@@ -19796,7 +19822,7 @@ import (`AGENTS.md` forbids vendoring the serving runtime in a test).
 
 ### 9.2 Native PQX / URTQ1
 
-`prismaquant.pqx_compile` produces the `pqx-1.0` safetensors release.
+`prismaquant.pqx_compile` produces `pqx-1.0` safetensors by default and `pqx-1.1` with explicit quarter rates.
 The vLLM plugin loads it with `--quantization pqx`. It uses `pqx-ext`
 kernels. Check each target device and serving mode separately.
 The format-only declaration does not enable automatic shell export or
