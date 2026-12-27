@@ -62,6 +62,7 @@ class PqxScheduleInfo:
     unit_formats: Mapping[str, frozenset[str]]
     offered_formats: frozenset[str]
     escaped_formats: frozenset[str]  # formats with a row-collapsed cell on at least one unit
+    unified_memory: bool | None = None
 
 
 def _make_pqx_require(check: Contract):
@@ -108,6 +109,11 @@ def pqx_cohorts(units, gated, *, compat_profile=PQX_COMPAT_STRICT, must_understa
         check.require(isinstance(name, str) and isinstance(unit, Mapping) and "structure" in unit,
                       f"{name}: missing PQX structure")
         structure = unit["structure"]
+        if structure in pqx_spec.LOOKUP_STRUCTURES:
+            check.require("moe_role" not in unit and not {"expert", "projection"} & unit.keys(),
+                          f"{name}: lookup cannot be a routed expert")
+            groups[name].append(name)
+            continue
         check.require(type(structure) is str and structure in ("dense", "routed_moe"), f"{name}: invalid PQX structure")
         group = stacked.get(name, name)
         try:
@@ -286,7 +292,7 @@ def pqx_moe_cohort_overhead(assignment, units, roles, gated, degree, *, include_
 
 def validate_pqx_assignment(assignment, units, roles, gated, degree, *, compat_profile=PQX_COMPAT_STRICT,
                             must_understand=(), max_buckets_per_layer=None, runtime=None, fused=(),
-                            include_moe_tables=False, check: Contract = _default_check):
+                            include_moe_tables=False, unified_memory=None, check: Contract = _default_check):
     """Wire and per-rank resident bytes of one assignment. ``runtime="vllm-pqx"`` prices residency from the pinned
     clean-room vllm-pqx contract (URTQ1, native FP8 E4M3, and BF16 leaves only; legacy EXL3 formats fail closed).
 
@@ -301,6 +307,23 @@ def validate_pqx_assignment(assignment, units, roles, gated, degree, *, compat_p
     projections, stacks, urtq, routed_native = {}, {}, {}, {}
     for name, fmt in assignment.items():
         unit = units[name]
+        owners = pqx_spec.pqx_owner_ranks(unit, degree, name, require=req)
+        ranks = owners or range(degree)
+        if unit.get("structure") in pqx_spec.LOOKUP_STRUCTURES:
+            check.require(name not in roles, f"{name}: lookup cannot have an expert role")
+            if runtime == PQX_RUNTIME:
+                from . import pqx_runtime
+                rc = pqx_runtime.contract()
+                check.require(
+                    rc.URTQ1_RUNTIME_CONTRACT["dispatch"].get("ring_embedding_scope") == "excluded_from_route_census",
+                    f"{name}: pinned runtime contract changed ring_embedding_scope",
+                )
+            tp_ranks = len(ranks) if unit.get("tp_axis") == "column" else 1
+            layout = pqx_spec.pqx_lookup_bytes(name, unit, fmt, unified_memory, tp_ranks=tp_ranks, require=check.require)
+            wire += layout.disk_bytes
+            for r in ranks:
+                resident[r] += layout.resident_bytes
+            continue
         check.require(trellis_lane(fmt) is not None or fmt in pqx_spec.NATIVE_LEAF_FORMATS,
                       f"{name}: expected an EXL3, URTQ1, native or BF16 format")
         rate, price = _leaf_price(fmt, unit, name, compat_profile, tokens, check=check)
@@ -312,8 +335,6 @@ def validate_pqx_assignment(assignment, units, roles, gated, degree, *, compat_p
             if fmt != "BF16":
                 check.require("native_fp8_fp4" in tokens,
                               f"{name}: routed native expert {fmt} requires must_understand token 'native_fp8_fp4'")
-        # A unit without owners keeps every rank. One owner holds a whole stage unit; several split or replicate it.
-        owners = pqx_spec.pqx_owner_ranks(unit, degree, name, require=req)
         if name in roles:
             if rate is None:
                 routed_native[roles[name]] = fmt
@@ -326,7 +347,6 @@ def validate_pqx_assignment(assignment, units, roles, gated, degree, *, compat_p
         axis = unit.get("tp_axis", "replicated")
         check.require(axis in ("row", "column", "replicated"), f"{name}: invalid PQX geometry")
         check.require(owners is None or len(owners) > 1 or axis == "replicated", f"{name}: a single-owner unit must be replicated")
-        ranks = owners or range(degree)
         layout = price(i, o)
         if runtime == PQX_RUNTIME:
             layout = _vllm_pqx_layout(layout, fmt, unit, name, name in roles, i, o, check=check)
@@ -394,8 +414,15 @@ def urtq1_moe_plan_tables(units, roles, gated, degree, runtime=None, *, check: C
     return tables
 
 
-def _pqx_fixed_bytes(fixed, *, check: Contract = _default_check):
-    return pqx_spec.pqx_fixed_bytes(fixed, require=_make_pqx_require(check))
+def _pqx_fixed_bytes(fixed, *, units=None, check: Contract = _default_check):
+    """A lookup can leave the memory type unspecified. Only an explicit false admits host placement."""
+    if units and "unified_memory" in fixed and fixed["unified_memory"] is None and any(
+            u.get("structure") in pqx_spec.LOOKUP_STRUCTURES for u in units.values()):
+        fixed = {k: v for k, v in fixed.items() if k != "unified_memory"}
+    totals = pqx_spec.pqx_fixed_bytes(fixed, require=_make_pqx_require(check))
+    if units:
+        pqx_spec.check_lookup_ownership(units, fixed, require=check.require)
+    return totals
 
 
 def _mixed_native_layers(menus, roles):
@@ -444,7 +471,9 @@ def pqx_schedule_info(schedule, *, verify_options: bool = False, check: Contract
     # Tables and the memory model live only in "fixed"; the top-level totals must restate its prices.
     check.require(not {"tables", "unified_memory", "embedding", "ngram"} & schedule.keys(),
                   "top-level PQX fixed table or memory declaration")
-    wire, resident = _pqx_fixed_bytes(schedule["fixed"], check=check)
+    fixed = schedule["fixed"]
+    unified_memory = fixed.get("unified_memory")
+    wire, resident = _pqx_fixed_bytes(fixed, units=units, check=check)
     totals = schedule["fixed_wire"], schedule["fixed_resident"]
     check.require(type(totals[0]) is int and isinstance(totals[1], (list, tuple)) and all(type(n) is int for n in totals[1])
                   and (totals[0], tuple(totals[1])) == (wire, resident), "PQX fixed bytes differ")
@@ -461,6 +490,8 @@ def pqx_schedule_info(schedule, *, verify_options: bool = False, check: Contract
         check.require(bool(members) and all(o.assignment.keys() == members for o in menu),
                       "PQX block options differ in member roster")
         for n in members:
+            check.require(len(members) == 1 or units.get(n, {}).get("structure") not in pqx_spec.LOOKUP_STRUCTURES,
+                          f"{n}: lookup requires its own PQX block")
             check.require(n not in owners, f"{n}: appears in multiple PQX blocks")
             owners[n] = i
     check.require(owners.keys() == units.keys(), "PQX schedule differs from the unit roster")
@@ -501,7 +532,7 @@ def pqx_schedule_info(schedule, *, verify_options: bool = False, check: Contract
             if verify_options:
                 _check_pqx_option(o, mixed_layers, units, roles, gated, degree, runtime=runtime, fused=fused,
                                   compat_profile=compat_profile, must_understand=must_understand,
-                                  max_buckets_per_layer=max_buckets, check=check)
+                                  max_buckets_per_layer=max_buckets, unified_memory=unified_memory, check=check)
             for n, fmt in o.assignment.items():
                 by_unit[n].add(fmt)
     unit_formats = {n: frozenset(fmts) for n, fmts in by_unit.items()}
@@ -515,7 +546,7 @@ def pqx_schedule_info(schedule, *, verify_options: bool = False, check: Contract
         max_buckets_per_layer=max_buckets, mixed_ok=mixed_ok, fused=fused, cohorts=cohorts, roles=roles,
         fixed_wire=wire, fixed_resident=resident, degree=degree, runtime=runtime, menus=menus,
         scope_digest=scope_digest, unit_formats=unit_formats, offered_formats=offered_formats,
-        escaped_formats=frozenset().union(*escapes.values()),
+        escaped_formats=frozenset().union(*escapes.values()), unified_memory=unified_memory,
     )
 
 
@@ -527,6 +558,6 @@ def pqx_assignment_payload_bytes(assignment: Mapping[str, str], info: PqxSchedul
         assignment, info.units, info.roles, info.gated, info.degree,
         compat_profile=info.compat_profile, must_understand=info.must_understand,
         max_buckets_per_layer=info.max_buckets_per_layer, runtime=info.runtime, fused=info.fused,
-        check=check,
+        unified_memory=info.unified_memory, check=check,
     )
     return info.fixed_wire + wire

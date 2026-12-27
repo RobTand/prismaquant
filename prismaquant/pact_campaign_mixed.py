@@ -5,6 +5,7 @@ from fractions import Fraction
 from itertools import product
 from pathlib import Path
 
+from .pqx_spec import is_mul1_ring_ple_format_name
 from .pact_campaign_io import require
 from .pact_campaign_plan import assignment_tag
 from .pact_embedding import (
@@ -23,6 +24,8 @@ def pqx_codec(fmt):
 
     Preserves ``fp8_e4m3_block`` distinct from channel ``fp8_e4m3`` so block and channel FP8 never share
     measurement keys, dominance pruning buckets, or fused group residuals (P1-14)."""
+    if is_mul1_ring_ple_format_name(fmt):
+        return "mul1_ring"
     if fmt.startswith("URTQ1_"):
         return "urtq1"
     if fmt.startswith("EXL3_EXT_"):
@@ -70,7 +73,7 @@ def _fused_tuples(members, costs, price, admitted):
 
 
 def pqx_block_options(units, costs, *, gated, degree, phase_ms, compat_profile=PQX_COMPAT_STRICT, must_understand=(),
-                       fused_groups=(), runtime=None, serving_target=None):
+                       fused_groups=(), runtime=None, serving_target=None, unified_memory=None):
     """Intersect exact format names so each cohort shares the family, rate and mask.
 
     A fused group lists whole member tuples (E-tuple) in its declared physical order, limited to the codec tuples the
@@ -83,12 +86,13 @@ def pqx_block_options(units, costs, *, gated, degree, phase_ms, compat_profile=P
         from .pqx_runtime import stacked_admitted
     policy = dict(compat_profile=compat_profile, must_understand=must_understand)
     groups, roles = pqx_cohorts(units, gated, fused=tuple(fused), **policy)
-    policy |= dict(runtime=runtime, fused=tuple(fused))
+    policy |= dict(runtime=runtime, fused=tuple(fused), unified_memory=unified_memory)
     zero, priced = (0,) * degree, {}
 
     def price(assignment):
         """The bytes of an option. Two experts, or two dense units, of equal content have equal bytes, so each content is priced once."""
-        if len({roles[n][:2] if n in roles else n for n in assignment}) > 1:
+        if (len({roles[n][:2] if n in roles else n for n in assignment}) > 1
+                or any(units[n].get("structure") == "embed_tokens" for n in assignment)):
             return validate_pqx_assignment(assignment, units, roles, gated, degree, **policy)
         key = tuple((repr(sorted(units[n].items())), n in roles and roles[n][2], fmt) for n, fmt in assignment.items())
         if key not in priced:

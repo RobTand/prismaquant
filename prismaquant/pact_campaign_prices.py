@@ -427,7 +427,8 @@ def _apply_pqx_zero_visit_prior(units, costs, visits, routing_mass, unrouted, sp
 def assemble_pqx_prices(spec, base, output, *, gate_estimator=GATE_ESTIMATOR):
     """The PQX lane: URTQ1, native FP8, BF16 and legacy EXL3 (mul1/RTQ1) rows, all priced by measured B2."""
     from .urtq_spec import is_urtq_format_name, parse_urtq_format_name
-    from .pqx_spec import NATIVE_LEAF_FORMATS, pqx_check_partition, parse_exl3_format_name
+    from .pqx_spec import (HOST_BF16_FORMAT, LOOKUP_STRUCTURES, NATIVE_LEAF_FORMATS,
+                           pqx_check_partition, pqx_lookup_bytes, parse_exl3_format_name)
     from .pact_continuous_surface import measurement_protocol, require_b2_measurement, require_one_weight_delta
     from .pact_v2_binder import (PQX_BYTE_SCOPE, PQX_COMPAT_STRICT, pqx_fixed_bytes, pqx_schedule_policy,
                                  extended_assignment_rate, unit_allows_half_bits)
@@ -435,7 +436,10 @@ def assemble_pqx_prices(spec, base, output, *, gate_estimator=GATE_ESTIMATOR):
     compat_profile, must_understand, max_buckets, _ = pqx_schedule_policy(spec)
     tokens = frozenset(must_understand)
     units, costs, protocol, contracts = spec["units"], {}, None, {}
-    require(spec.get("q_half_bits", True) or not any(unit_allows_half_bits(u, n, native=True) for n, u in units.items()),
+    fixed = {k: spec[k] for k in ("fixed_wire", "fixed_resident", "embedding", "ngram", "tables", "unified_memory") if k in spec}
+    wire, resident = pqx_fixed_bytes(fixed, units=units)
+    require(spec.get("q_half_bits", True) or not any(unit_allows_half_bits(u, n, native=True) for n, u in units.items()
+                                                     if u.get("structure") not in LOOKUP_STRUCTURES),
             "q_half_bits is false, but a unit allows half rates")
     visits, routing_mass, unrouted, escapes = {}, {}, set(), {}
     for ref in spec["sensitivity"]:
@@ -483,21 +487,34 @@ def assemble_pqx_prices(spec, base, output, *, gate_estimator=GATE_ESTIMATOR):
             unit = units[name]
             shape = [unit["out_features"], unit["in_features"]]
             costs[name] = {}
+            lookup = unit.get("structure") in LOOKUP_STRUCTURES
             for fmt, row in menu.items():
-                rate = (None if fmt in NATIVE_LEAF_FORMATS else parse_urtq_format_name(fmt) if is_urtq_format_name(fmt)
+                if lookup:
+                    layout = pqx_lookup_bytes(name, unit, fmt, fixed.get("unified_memory"), require=require)
+                rate = (None if lookup or fmt in NATIVE_LEAF_FORMATS else parse_urtq_format_name(fmt) if is_urtq_format_name(fmt)
                         else extended_assignment_rate(fmt, compat_profile, tokens).k if fmt.startswith("EXL3_EXT_")
                         else parse_exl3_format_name(fmt))
                 native = is_urtq_format_name(fmt)
                 if native:
                     require("guard" in row, f"{name}/{fmt}: an URTQ1 price row without its row-collapse verdict")
-                guard = row["guard"] if native and row["guard"]["reasons"] else {}
+                if lookup and "guard" in row:
+                    require(isinstance(row["guard"], dict) and isinstance(row["guard"].get("reasons"), (list, tuple)),
+                            f"{name}/{fmt}: invalid lookup guard")
+                guard = row["guard"] if (native or (lookup and "guard" in row)) and row["guard"]["reasons"] else {}
                 if msg := wire_health(row):
                     guard = dict(guard, wire_health=msg)
                 if guard:
                     escapes.setdefault(name, {})[fmt] = guard
                     continue
                 require_b2_measurement(row)
-                b2 = row["b2"]
+                b2 = row.get("b2")
+                if lookup:
+                    require(row.get("shape") == shape and all(type(n) is int for n in row["shape"])
+                            and (fmt not in ("BF16", HOST_BF16_FORMAT) or b2 == 0)
+                            and row.get("pricing_basis") in (None, "lossless", "hessian", "diag_fisher", "measured_kl")
+                            and all(type(row[k]) is int and row[k] == getattr(layout, k)
+                                    for k in ("disk_bytes", "resident_bytes") if k in row),
+                            f"invalid lookup B2 shape, loss or bytes at {name}/{fmt}")
                 require(type(b2) in (int, float) and isfinite(b2) and b2 >= 0 and row.get("shape", shape) == shape,
                         f"invalid B2 at {name}/{fmt}")
                 if type(rate) is not float or unit_allows_half_bits(unit, name, native=native):
@@ -513,8 +530,6 @@ def assemble_pqx_prices(spec, base, output, *, gate_estimator=GATE_ESTIMATOR):
                 require(costs[name].keys() | escapes.get(name, {}).keys() == menu,
                         f"{name}: B2 cells differ from the planned menu: {sorted((costs[name].keys() | escapes.get(name, {}).keys()) ^ menu)}")
     zero_visit_prior = _apply_pqx_zero_visit_prior(units, costs, visits, routing_mass, unrouted, spec)
-    fixed = {k: spec[k] for k in ("fixed_wire", "fixed_resident", "embedding", "ngram", "tables", "unified_memory") if k in spec}
-    wire, resident = pqx_fixed_bytes(fixed)
     gated = spec.get("gated", True)
     fused = spec.get("fused_groups", [])
     if fused and "allowed_formats" in spec:  # Prune whole tuples only inside the allowed menu, so pruning stays exact.
@@ -522,7 +537,8 @@ def assemble_pqx_prices(spec, base, output, *, gate_estimator=GATE_ESTIMATOR):
             costs[name] = {f: row for f, row in costs[name].items() if f in spec["allowed_formats"]}
     blocks = pqx_block_options(units, costs, gated=gated, degree=len(resident), phase_ms=spec.get("phase_ms", {"capacity": 0}),
                                 compat_profile=compat_profile, must_understand=must_understand, fused_groups=fused,
-                                runtime=spec.get("runtime"), serving_target=spec.get("serving_target"))
+                                runtime=spec.get("runtime"), serving_target=spec.get("serving_target"),
+                                unified_memory=fixed.get("unified_memory"))
     part = {k: spec[k] for k in ("partition", "release_topology") if k in spec}
     if "partition" in part:
         pqx_check_partition(part["partition"], units, len(resident))
