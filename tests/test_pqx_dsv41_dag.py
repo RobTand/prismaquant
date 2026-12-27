@@ -2379,3 +2379,23 @@ def test_pool_deltas_uses_chunked_render_bit_exact_on_head(monkeypatch):
     assert torch.equal(source, source_orig)
     assert finished == [("head.safetensors", "head")]
     assert deltas("head") is out
+
+
+def test_pool_deltas_read_drops_page_cache(tmp_path, monkeypatch):
+    """PoolDeltas.read invokes _drop_page_cache on the read-once pool file path."""
+    from prismaquant import pqx_dsv41_workers as W
+
+    pool_file = tmp_path / "layer_39.safetensors"
+    pool_file.write_bytes(b"placeholder")
+    dropped = []
+    monkeypatch.setattr(W, "_drop_page_cache", lambda p: dropped.append(p))
+
+    deltas = object.__new__(W.PoolDeltas)
+    deltas.pool = SimpleNamespace(root=tmp_path)
+    deltas.t = {"vocab_size": 16, "hidden_size": 16}
+    deltas.common = SimpleNamespace(read_tensors=lambda p, sha: {"k": "v"})
+    deltas.source = SimpleNamespace(rows={"head.weight"}, raw=lambda k: f"raw:{k}")
+
+    got, raw = deltas.read("layer_39.safetensors", "deadbeef", ["head"])
+    assert got == {"k": "v"} and raw == {"head.weight": "raw:head.weight"}
+    assert dropped == [pool_file]

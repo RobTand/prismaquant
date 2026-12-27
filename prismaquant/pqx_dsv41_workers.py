@@ -823,6 +823,107 @@ def _render_urtq1_chunked(trellis, su, sv, rate, dev, tile_chunk=PARITY_N_TILE_C
         return out
 
 
+_TRITON_RENDER_SUB_KERNEL = None
+_TRITON_URTQ_TABLES = {}
+
+
+def _triton_render_sub_kernel():
+    global _TRITON_RENDER_SUB_KERNEL
+    if _TRITON_RENDER_SUB_KERNEL is not None:
+        return _TRITON_RENDER_SUB_KERNEL or None
+    try:
+        import triton
+        import triton.language as tl
+    except ImportError:
+        _TRITON_RENDER_SUB_KERNEL = False
+        return None
+
+    @triton.jit
+    def _urtq1_render_sub_kernel(
+        words_ptr,
+        su_ptr,
+        sv_ptr,
+        src_ptr,
+        out_ptr,
+        book_ptr,
+        slot_ptr,
+        M,
+        N,
+        W32: tl.constexpr,
+        K2: tl.constexpr,
+        HASH_MULT: tl.constexpr,
+    ):
+        pid = tl.program_id(0).to(tl.int64)
+        n64, m64 = N.to(tl.int64), M.to(tl.int64)
+        m, n = pid // n64, pid % n64
+        offs = tl.arange(0, 256)
+        r, c = (offs >> 4).to(tl.int64), (offs & 15).to(tl.int64)
+        p = tl.load(slot_ptr + offs).to(tl.int64)
+        end = ((p + 1) * K2) // 2
+        w_idx = (end - 1) // 32
+        prev_idx = (w_idx + W32 - 1) % W32
+        shift = (32 - (end & 31)) & 31
+        base = pid * W32
+        w_cur = tl.load(words_ptr + base + w_idx).to(tl.uint32, bitcast=True).to(tl.uint64)
+        w_prev = tl.load(words_ptr + base + prev_idx).to(tl.uint32, bitcast=True).to(tl.uint64)
+        pair = ((w_prev & tl.full([], 0xFFFF, tl.uint64)) << tl.full([], 32, tl.uint64)) | w_cur
+        state = (pair >> shift.to(tl.uint64)) & tl.full([], 0xFFFF, tl.uint64)
+        h = (state * tl.full([], HASH_MULT, tl.uint64)) & tl.full([], 0xFFFFFFFF, tl.uint64)
+        z = (h & 255) + ((h >> 8) & 255) + ((h >> 16) & 255) + (h >> 24)
+        code = tl.load(book_ptr + z.to(tl.int32)).to(tl.float32)
+        k_idx, n_idx = m * 16 + r, n * 16 + c
+        su = tl.load(su_ptr + k_idx).to(tl.float32)
+        sv = tl.load(sv_ptr + n_idx).to(tl.float32)
+        p1 = tl.inline_asm_elementwise("mul.rn.f32 $0, $1, $2;", "=f,f,f", [code, su], dtype=tl.float32, is_pure=True, pack=1)
+        val = tl.inline_asm_elementwise("mul.rn.f32 $0, $1, $2;", "=f,f,f", [p1, sv], dtype=tl.float32, is_pure=True, pack=1)
+        out_off = n_idx * (m64 * 16) + k_idx
+        src = tl.load(src_ptr + out_off)
+        diff = tl.inline_asm_elementwise("sub.rn.f32 $0, $1, $2;", "=f,f,f", [val, src], dtype=tl.float32, is_pure=True, pack=1)
+        tl.store(out_ptr + out_off, diff)
+
+    _TRITON_RENDER_SUB_KERNEL = _urtq1_render_sub_kernel
+    return _urtq1_render_sub_kernel
+
+
+def _render_urtq1_delta(trellis, su, sv, rate, source, dev):
+    """Bit-identical ``U.render_urtq1(trellis, su, sv, rate) - source`` on ``dev`` with zero large intermediates."""
+    import torch
+    from . import urtq_spec as U
+
+    dev = torch.device(dev)
+    k_tiles, n_tiles, w16 = trellis.shape
+    k, n = k_tiles * U.TILE, n_tiles * U.TILE
+    need(trellis.dtype == torch.int16 and trellis.ndim == 3 and w16 == U.urtq_rate(rate).words and w16 % 8 == 0, "trellis tensor")
+    need(su.shape == (k,) and sv.shape == (n,) and su.dtype == sv.dtype and su.dtype in (torch.float16, torch.bfloat16), "scale tensors")
+    need(tuple(source.shape) == (n, k), "render_urtq1_delta shape mismatch")
+    if dev.type == "cuda" and torch.cuda.is_available() and getattr(torch.version, "hip", None) is None and source.dtype == torch.float32:
+        kernel = _triton_render_sub_kernel()
+        if kernel is not None:
+            with torch.no_grad():
+                tables = _TRITON_URTQ_TABLES.get(dev)
+                if tables is None:
+                    tables = (torch.from_numpy(U.codeword_table()).to(dev), U.ring_slots().reshape(256).to(device=dev, dtype=torch.int32))
+                    _TRITON_URTQ_TABLES[dev] = tables
+                book_dev, slot_dev = tables
+                words = trellis.to(dev).contiguous().view(torch.int32)
+                su_dev, sv_dev = su.to(dev).contiguous(), sv.to(dev).contiguous()
+                src_dev = source if source.device == dev and source.is_contiguous() else source.to(dev).contiguous()
+                out = torch.empty((n, k), dtype=torch.float32, device=dev)
+                kernel[(k_tiles * n_tiles,)](words, su_dev, sv_dev, src_dev, out, book_dev, slot_dev, k_tiles, n_tiles, W32=w16 // 2, K2=w16 // 8, HASH_MULT=U.HASH_MULTIPLIER, num_warps=4)
+                return out
+    return _render_urtq1_chunked(trellis, su, sv, rate, dev).sub_(source)
+
+
+def _drop_page_cache(path):
+    """Best-effort release of read-once pool file pages so cgroup file cache stays bounded across layers."""
+    if hasattr(os, "posix_fadvise"):
+        try:
+            with open(path, "rb") as fd:
+                os.posix_fadvise(fd.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+        except OSError:
+            pass
+
+
 def _guard_render_chunked(common, ref, trellis, su, sv, rate, dev, tile_chunk=PARITY_N_TILE_CHUNK):
     """Bit-identical to ``common.Q.guard_render(ref, U.render_urtq1(...), rate)``, streamed in N-tile chunks."""
     import torch
@@ -1084,7 +1185,9 @@ class PoolDeltas:
 
     def read(self, file, sha, names):
         """``(pool tensors, source tensors)`` of one file. Both have their committed digests."""
-        got = self.common.read_tensors(self.pool.root / file, sha)
+        path = self.pool.root / file
+        got = self.common.read_tensors(path, sha)
+        _drop_page_cache(path)
         return got, {k: self.source.raw(k) for k in {f"{self.leaf_spec(x)[0]}{s}" for x in names for s in (".weight", ".scale")} if k in self.source.rows}
 
     def enter(self, layer):
@@ -1107,7 +1210,7 @@ class PoolDeltas:
                 used.add(file)
                 if not out:
                     source = self.common.Reader.fp32(SimpleNamespace(raw=raw.__getitem__), self.leaf_spec(leaf), self.device)
-                out[name] = _render_urtq1_chunked(*(got[f"{leaf}|{name}.{k}"] for k in ("ext.trellis", "su", "sv")), row["rate"], self.device).sub_(source)
+                out[name] = _render_urtq1_delta(*(got[f"{leaf}|{name}.{k}"] for k in ("ext.trellis", "su", "sv")), row["rate"], source, self.device)
         if ".experts." not in leaf:
             self.kept[leaf] = out
             [self.files.finished(f, leaf) for f in used]
