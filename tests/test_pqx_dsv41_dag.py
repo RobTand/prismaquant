@@ -4,8 +4,9 @@ The campaign test runs the real recipe reader, graph, controller, ledger, Flux b
 the GPU containers are fakes, on virtual time. Budget four cores and 8 GiB for one test process, including helpers.
 The tests of real fleet files have the ``fleet_data`` mark."""
 import builtins
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from copy import deepcopy
+from dataclasses import replace
 import hashlib
 import io
 import json
@@ -21,9 +22,12 @@ import pytest
 
 from prismaquant import dag_flux_backend as adapter, dag_reconciler, dag_telemetry as tel, dag_worker_telemetry as wtel, flux_jobs as flux
 from prismaquant import pact_campaign_reconcile as controller, pqx_dsv41_dag as D, pqx_dsv41_workers as K
-from prismaquant.dag_protocol import HOST_YIELD_PAUSE_S, AdmissionHold, HostYield
+from prismaquant.dag_protocol import (
+    HOST_YIELD_PAUSE_S, AdmissionHold, ExclusiveLease, HostYield, JobState, JobStatus, StorageTier, SubmissionId, SubmissionRecord,
+)
 from prismaquant.urtq_names import format_urtq_name
 from prismaquant.urtq_spec import urtq_linear_bytes
+from tests.dag_fixtures import pqx_dsv41_dag as fixtures
 from tests.dag_fixtures.pqx_dsv41_dag import (
     A,
     ATTENTION,
@@ -200,6 +204,17 @@ def test_all_encode_hosts_need_a_clean_pilot_before_bulk(world, broker, monkeypa
     assert all(n in pilots for n in result["attempts"] if n.startswith("dsv41_encode["))
 
 
+def test_inventory_passes_measured_storage_tiers_to_flux(world):
+    path = Path(world.execution["host_eligibility"]["path"])
+    inventory = D.read(path)
+    inventory["hosts"][0]["storage_tiers"] = [dict(name="rdma_nvme_stage", bandwidth_gbps=50, capacity_gib=300, shared=True)]
+    world.execution["host_eligibility"] = put(path, inventory)
+    _, docs = build(world)
+    caps = adapter.fleet_capacity(controller._fleet(docs))
+    assert caps["trixie"].storage_tiers == (StorageTier("rdma_nvme_stage", 50, 300, True),)
+    assert caps["dl380g10"].storage_tiers == ()
+
+
 def test_each_host_gets_its_own_amounts_and_settings(world):
     graph, _ = build(world)
     node = graph.nodes["dsv41_encode[L01-e000-016]"]
@@ -341,6 +356,124 @@ def test_numeric_b2_tiling_and_pilot_dependencies(world):
     graph, _ = build(world, "dsv41_b2", dict(world.tuning, decision=decision(world)))
     for name in ("dsv41_b2[000_002-L00_02]", "dsv41_b2[002_004-forward]", "dsv41_b2[000_002-drop]", "dsv41_b2"):
         assert "dsv41_b2_pilot" in graph.parents[name]
+
+
+def test_shared_preloads_follow_the_cut_order_and_feed_every_shard(world):
+    graph, _ = build(world, "dsv41_b2", dict(world.tuning, decision=decision(world)))
+    top, lower = "dsv41_b2[preload-L02_03]", "dsv41_b2[preload-L00_02]"
+    assert {n for n, node in graph.nodes.items() if node.resource_req.io_preload} == {top, lower}
+    assert graph.parents[top] == graph.parents["dsv41_b2[000_002-forward]"]
+    assert graph.parents[lower] == ("dsv41_capture", "dsv41_encode", "dsv41_b2_pilot", top)
+    for label, load in (("L02_03", top), ("L00_02", lower)):
+        req = graph.nodes[load].resource_req
+        assert (req.placement, req.cores, req.memory_gib, req.gpus, req.walltime_s, req.estimated_duration_s,
+                req.output_bytes, req.host_limit_bytes) == ("cpu", 2, 2, 0, 1800, 240, 1 << 20, 2 * GIB)
+        for shard in ("000_002", "002_004"):
+            reverse = graph.nodes[f"dsv41_b2[{shard}-{label}]"]
+            assert reverse.cache_group == f"dsv41_pool:{label}" and load in reverse.after
+            assert reverse.colocate == f"dsv41_b2[{shard}-{'forward' if load == top else 'L02_03'}]"
+
+
+@pytest.fixture
+def eight_shards(world):
+    world.pins["capture"].update(layers=40, fishers=[dict(rows=[0, 2], parts=[[0, 40]])])
+    world.encode["depth_layers"] = list(D.DEPTH_LAYERS)
+    world.pins["draws"]["b2_fit.safetensors"]["rows"] = 128
+    tuning = dict(world.tuning, active={f"{r}:{r+16}": 1 for r in range(0, 128, 16)},
+                  cuts=[f"{l}:{l+5}" for l in range(35, -1, -5)], decision=decision(world))
+    root = world.tmp / "capture40"
+    _, sha = write_capture(root, world.pins)
+    _, docs, builder, *_ = controller._family(Path(world.recipe(tuning)), "dsv41_b2")
+    docs["capture"].update(root=str(root), sha256=sha)
+    return builder(docs, world.tmp / "out", "dsv41_b2")
+
+
+def test_eight_shards_share_eight_preloads_with_one_cut_of_read_ahead(eight_shards):
+    graph = eight_shards
+    loads = {n for n, node in graph.nodes.items() if node.resource_req.io_preload}
+    assert len(loads) == 8
+    for lo in range(35, -1, -5):
+        label = f"L{lo:02d}_{lo+5:02d}"
+        load = f"dsv41_b2[preload-{label}]"
+        assert load in loads
+        cuts = {n for n, node in graph.nodes.items() if node.cache_group == f"dsv41_pool:{label}"}
+        assert len(cuts) == 8 and all(load in graph.parents[n] for n in cuts)
+        if lo >= 10:
+            later = graph.nodes[f"dsv41_b2[preload-L{lo-10:02d}_{lo-5:02d}]"]
+            assert set(later.any_after) == cuts and cuts.isdisjoint(later.after)
+    assert set(graph.parents["dsv41_b2[preload-L20_25]"]) == {
+        "dsv41_capture", "dsv41_encode", "dsv41_b2_pilot", "dsv41_b2[preload-L25_30]"}
+
+
+@pytest.fixture
+def schedule(world, broker):
+    """Run the production graph on virtual hosts. Each submission finishes on the next tick."""
+    records, held = {}, set()
+
+    def lease(pool, owner, ttl):
+        for h in pool.hosts:
+            if h not in held:
+                return ExclusiveLease(h, owner, broker.now + ttl)
+        raise BlockingIOError
+
+    def submit(spec, *, after):
+        records[spec.node_key] = SubmissionRecord(spec.node_key, SubmissionId(spec.argv[0]))
+        return records[spec.node_key]
+
+    backend = SimpleNamespace(host_capacity=lambda: adapter.fleet_capacity(adapter.BUILTIN_FLEET),
+                              reconcile=records.get, acquire_exclusive_lease=lease, submit=submit,
+                              reclaim_expired_leases=lambda **kw: None,
+                              poll=lambda ids: dict.fromkeys(ids, JobStatus(JobState.SUCCEEDED)))
+    with closing(dag_reconciler.ControllerLedger(world.tmp / "ledger")) as db:
+        def start(nodes):
+            projected = {n: replace(v, argv=(n,), after=tuple(p for p in v.after if p in nodes), bind_host=None,
+                                    resource_req=replace(v.resource_req, host_limit_bytes=None, output_bytes=0))
+                         for n, v in nodes.items()}
+            return dag_reconciler.Reconciler(D.CampaignGraph(projected), backend, db, world.tmp / "pins")
+        yield start, held
+
+
+def test_held_pilot_host_does_not_block_the_other_seven_shards(eight_shards, schedule):
+    start, held = schedule
+    run = start({n: v for n, v in eight_shards.nodes.items() if n.startswith("dsv41_b2")})
+    pilot = "dsv41_b2[000_016-forward]"
+    drops = {f"dsv41_b2[{r:03d}_{r+16:03d}-drop]" for r in range(16, 128, 16)}
+    for _ in range(len(run.graph.nodes)):
+        state = run.reconcile()
+        if "dsv41_b2_pilot" in state.records:
+            held.update(state.hosts[pilot])
+        live = [n for n in state.records if n.endswith("-forward]") and n != pilot
+                and n.replace("-forward]", "-drop]") not in state.accepted]
+        assert len(live) <= 1 and all(held.isdisjoint(state.hosts[n]) for n in live)
+        for n, node in run.graph.nodes.items():
+            if node.any_after and n in state.records:
+                assert state.accepted.keys() & set(node.any_after)
+        if drops <= state.accepted.keys():
+            break
+    assert drops <= state.accepted.keys() and len(state.accepted) == 82
+    assert "dsv41_b2[000_016-L30_35]" not in state.records
+    held.clear()
+    for _ in range(10):
+        state = run.reconcile()
+    assert state.accepted.keys() == run.graph.nodes.keys()
+
+
+def test_encode_groups_49_units_and_dispatches_the_same_layer_to_three_gpus(world, schedule):
+    start, _ = schedule
+    del world.execution["host_eligibility"]
+    graph, _ = build(world, encode=dict(world.encode, experts=384, experts_per_unit=8))
+    units = {n: node for n, node in graph.nodes.items() if n.startswith("dsv41_encode[")}
+    for n, node in units.items():
+        layer = graph.prepare(n, {})["unit"]["layer"]
+        assert node.cache_group == ("dsv41_source:head" if layer == -1 else f"dsv41_source:L{layer:02d}")
+    bulk = {n: node for n, node in units.items() if "dsv41_depth_gate" in node.after}
+    assert sum(n.startswith("dsv41_encode[L01-") for n in bulk) == 49
+    state = start(bulk).reconcile()
+    assert set(state.hosts.values()) == {(h,) for h in (*SPARKS, "celestia")}
+    events, bad = tel.read_events(world.tmp / "pins" / tel.EVENTS_FILE)
+    wave = [e for e in events if e["event"] == "dispatched"]
+    assert not bad and [e["wave_hit"] for e in wave] == [False, True, True]
+    assert all(e["node"].startswith("dsv41_encode[L01-") and e["cache_group"] == "dsv41_source:L01" for e in wave)
 
 
 def test_standalone_b2_facts_checks_every_span(world):
@@ -1372,7 +1505,36 @@ def test_final_peak_keeps_the_worker_peak_and_full_uma_envelope():
         D.check_final_memory(dict(sample(108), cgroup_peak_bytes=91 * GIB), budget, GIB)
 
 
-def test_the_whole_campaign_runs_on_the_one_controller_with_telemetry(world, broker):
+@pytest.fixture
+def sealed_tensors(world, monkeypatch):
+    """Replace the synthetic file IDs with the encoder digests of the small, zero-filled test tensors."""
+    def write(output, *args):
+        unit_files(output, *args)
+        for path in output.glob("part*.safetensors"):
+            raw = path.read_bytes()
+            start = 8 + int.from_bytes(raw[:8], "little")
+            h = hashlib.sha256()
+            for k, row in sorted(json.loads(raw[8:start]).items()):
+                kind = {"I16": "int16", "I32": "int32", "F16": "float16"}[row["dtype"]]
+                a, b = row["data_offsets"]
+                h.update(f"{k}|torch.{kind}|{tuple(row['shape'])}|".encode() + raw[start+a:start+b])
+            marker = D.read(path.with_suffix(".json"))
+            marker["files"][path.name]["tensors_sha256"] = h.hexdigest()
+            put(path.with_suffix(".json"), marker)
+
+    monkeypatch.setattr(fixtures, "unit_files", write)
+    # The approved Fisher arm must name the same L2 dense tensors as the encoder.
+    output = world.tmp / "paired"
+    write(output, dict(kind="dense", layer=2), D.make_plan(world.pins["capture"], world.encode), {}, dict(unit="L02-dense"))
+    path = Path(world.encode["paired_l2"]["path"])
+    doc = D.read(path)
+    for pair in doc["pairs"]:
+        file = "part1" if pair["leaf"] == SHARED else "part0"
+        pair["fisher"]["tensors_sha256"] = D.read(output / f"{file}.json")["files"][f"{file}.safetensors"]["tensors_sha256"]
+    world.encode["paired_l2"] = put(path, doc)
+
+
+def test_the_whole_campaign_runs_on_the_one_controller_with_telemetry(world, broker, sealed_tensors):
     end = campaign(world, broker, "dsv41_encode")
     assert end["exit_code"] == 0, (end["reason"], end["first_unmet"], [a["detail"] for a in end["attempts"].values() if a["detail"]])
     events, bad = tel.read_events(world.tmp / "out" / tel.EVENTS_FILE)
@@ -1435,10 +1597,14 @@ def test_the_whole_campaign_runs_on_the_one_controller_with_telemetry(world, bro
 
     good = dict(tuning, decision=record(facts))
     pilot = campaign(world, broker, "dsv41_b2_pilot", good)
-    assert pilot["exit_code"] == 0 and {n for n in pilot["attempts"] if n.startswith("dsv41_b2[")} == {"dsv41_b2[000_002-forward]", "dsv41_b2[000_002-L02_03]"}
+    assert pilot["exit_code"] == 0 and {n for n in pilot["attempts"] if n.startswith("dsv41_b2[")} == {
+        "dsv41_b2[000_002-forward]", "dsv41_b2[preload-L02_03]", "dsv41_b2[000_002-L02_03]"}
     end = campaign(world, broker, "dsv41_b2", good)
     assert end["exit_code"] == 0, (end["reason"], end["first_unmet"], [a["detail"] for a in end["attempts"].values() if a["detail"]])
-    done = {e["node"]: e["host"] for e in tel.read_events(world.tmp / "out" / tel.EVENTS_FILE)[0] if e["event"] == "completed"}
+    events, bad = tel.read_events(world.tmp / "out" / tel.EVENTS_FILE)
+    done = {e["node"]: e["host"] for e in events if e["event"] == "completed"}
+    assert bad == 0 and done["dsv41_b2[preload-L02_03]"] == done["dsv41_b2[preload-L00_02]"] == "dl380g10"
+    assert at("dsv41_b2[preload-L02_03]", "dispatched") == at("dsv41_b2[000_002-forward]", "dispatched")
     for shard in ("000_002", "002_004"):
         homes = {done[f"dsv41_b2[{shard}-{p}]"] for p in ("forward", "L02_03", "L00_02", "drop")}
         assert len(homes) == 1 and homes <= set(SPARKS)  # The state of a shard is on the NVMe of one host.
@@ -1463,9 +1629,126 @@ def released(world, broker, **changes):
 
 
 @pytest.fixture
-def bridge(world):
+def bridge(world, sealed_tensors):
     del world.encode["paired_l2"]
     return seal_earlier_pool(world)
+
+
+def test_preload_checks_the_sealed_cut_and_head_once(world, bridge, monkeypatch):
+    _, docs, builder, *_ = controller._family(bridge, "dsv41_b2")
+    graph = builder(docs, world.tmp / "out", "dsv41_b2")
+    spec = graph.prepare("dsv41_b2[preload-L02_03]", {})
+    root, output = world.tmp / "pool", world.tmp / "result"
+    files = [p for p in root.glob("*/*.safetensors") if p.parent.name.startswith(("L02-", "head"))]
+    size = sum(len(raw) - 8 - int.from_bytes(raw[:8], "little") for raw in (p.read_bytes() for p in files))
+    seen = []
+    read = D.dsv41_header
+
+    def observe(path, sha):
+        seen.append(path)
+        return read(path, sha)
+
+    monkeypatch.setattr(D, "dsv41_header", observe)
+    D.CPU[spec["op"]](spec, output)
+    ref = D.accept_dsv41("dsv41_b2", spec, output)["preload"]
+    assert seen == sorted(files, key=lambda p: (p.parent.name != "head", str(p)))
+    receipt = D.read(ref["path"])
+    # One head, three dense files and two files for each of the two routed units.
+    assert receipt == dict(schema="dsv41.b2_preload.v1", layers=[2, 3], files_count=8, bytes_warmed=size,
+                           pool_manifest_sha256=pin(root / "POOL_MANIFEST.json")["sha256"], digests_verified=True)
+    for change in (dict(bytes_warmed=size+1), dict(layers=[0, 2]), dict(files_count=6), dict(digests_verified=1), dict(tier="other")):
+        put(output / "preload.json", receipt | change)
+        with pytest.raises(ValueError, match="invalid preload receipt"):
+            D.accept_dsv41("dsv41_b2", spec, output)
+
+
+def test_preload_tier_cannot_change_the_receipt_or_the_reverse_key(world, bridge):
+    _, docs, builder, *_ = controller._family(bridge, "dsv41_b2")
+    graph = builder(docs, world.tmp / "out", "dsv41_b2")
+    load, forward = "dsv41_b2[preload-L02_03]", "dsv41_b2[000_002-forward]"
+    owner = world.tmp / A / "1" / "result"
+    ref = put(world.tmp / "evidence.json", {})
+    parents = dict(dsv41_b2_decision=dict(expected=ref, evidence=ref))
+    parents[forward] = dict(part=put(owner / "part.json", dict(state=dict(dir=D.state_dir(owner), sha256=A))))
+    outputs = []
+    for h, tier in (("dl380g10", "local_nvme"), ("sparky", "rdma_ram_arc")):
+        out = world.tmp / h
+        spec = dict(graph.prepare(load, {}), tier=tier)
+        D.preload_cut(spec, out)
+        receipt = D.accept_dsv41("dsv41_b2", spec, out)
+        bound = keys(graph, parents | {load: receipt})
+        outputs.append((receipt["preload"]["sha256"], bound["dsv41_b2[000_002-L02_03]"]))
+    assert outputs[0] == outputs[1]
+
+
+def test_preload_prefers_storage_even_with_a_faster_spark_tier(world, broker, bridge, monkeypatch):
+    capacity = adapter.fleet_capacity
+    tier = (StorageTier("rdma_ram_arc", 100, 180, True),)
+
+    def inventory(fleet):
+        return {h: replace(c, storage_tiers=tier) if h in SPARKS else c for h, c in capacity(fleet).items()}
+
+    def read(spec, output):
+        D.preload_cut(spec, output)
+        if broker.host in SPARKS:
+            (world.tmp / "memory.peak").write_text(str(3 * GIB))
+
+    monkeypatch.setattr(adapter, "fleet_capacity", inventory)
+    monkeypatch.setitem(D.CPU, "preload", read)
+    result = campaign(world, broker, "dsv41_b2", recipe=bridge, out="out_b2")
+    events, bad = tel.read_events(world.tmp / "out_b2" / tel.EVENTS_FILE)
+    assert not bad and result["exit_code"] == 0 and result["reason"] == "VERIFIED"
+    assert [e["hosts"] for e in events if e["event"] == "dispatched" and "preload" in e["node"]] == [["dl380g10"]] * 2
+
+
+def test_preload_advises_and_hashes_a_large_tensor_in_bounded_reads(tmp_path, monkeypatch):
+    path = tmp_path / "large.safetensors"
+    size = tensor_file(path, {"sv": ("BF16", [16777217], (32 << 20) + 2)})
+    start = path.stat().st_size - size
+    digest = hashlib.sha256(b"sv|torch.bfloat16|(16777217,)|" + bytes(size)).hexdigest()
+    calls, pread = [], os.pread
+    def read(fd, length, offset):
+        calls.append((offset, length))
+        return pread(fd, length, offset)
+    monkeypatch.setattr(os, "pread", read)
+    monkeypatch.setattr(os, "posix_fadvise", lambda fd, at, size, advice: calls.append((at, size, advice)))
+    D.dsv41_header(path, digest)
+    assert calls[:8] == [(start + (i << 22), 4 << 20) for i in range(8)]
+    assert calls[8:] == [(start, 32 << 20, os.POSIX_FADV_DONTNEED), (start + (32 << 20), 2),
+                         (0, start + size, os.POSIX_FADV_DONTNEED)]
+
+
+@pytest.mark.parametrize("damage", ["bit", "truncate"])
+def test_corrupt_preload_cannot_admit_reverse(world, broker, bridge, monkeypatch, damage):
+    def corrupt_after_decision(spec, output):
+        D.b2_decision(spec, output)
+        path = world.tmp / "pool/head/part0.safetensors"
+        raw = path.read_bytes()
+        path.write_bytes(raw[:-1] + (bytes([raw[-1] ^ 1]) if damage == "bit" else b""))
+
+    monkeypatch.setitem(D.CPU, "decision", corrupt_after_decision)
+    result = campaign(world, broker, "dsv41_b2", recipe=bridge, out="out_b2")
+    assert result["exit_code"] == 2 and result["first_unmet"] == "dsv41_b2[preload-L02_03]"
+    assert "dsv41_b2[000_002-L02_03]" not in result["attempts"]
+    assert not list((world.tmp / "out_b2").rglob("preload.json"))
+
+
+def test_lower_preload_overlaps_the_next_shards_top_cut_after_the_pilot(world, broker, bridge, monkeypatch):
+    def long_read(spec, output):
+        D.preload_cut(spec, output)
+        if spec["layers"] == [0, 2]:
+            broker.at += 200
+
+    monkeypatch.setitem(D.CPU, "preload", long_read)
+    run = campaign(world, broker, "dsv41_b2", recipe=bridge, out="out_b2")
+    assert run["exit_code"] == 0
+    def job(name):
+        return broker.jobs[int(run["attempts"][name]["id"].split("/")[-1])]
+
+    lower = job("dsv41_b2[preload-L00_02]")
+    top = job("dsv41_b2[002_004-L02_03]")
+    assert job("dsv41_b2_pilot")["end"] <= lower["start"] < top["start"] < lower["end"]
+    assert job("dsv41_b2[000_002-L00_02]")["start"] >= lower["end"]
 
 
 @pytest.mark.parametrize("encode", [False, True])
@@ -1480,7 +1763,7 @@ def test_pinned_pool_starts_at_decision_and_reuses_the_pilot(world, broker, brid
     assert old["manifest_sha256"] != D.digest([worker, NUMERICS, world.pins["harness"]])
     before = snapshot(world.tmp / "pool")
     pilot = None
-    for target, count in (("dsv41_b2_pilot", 4), ("dsv41_b2", 11)):
+    for target, count in (("dsv41_b2_pilot", 5), ("dsv41_b2", 13)):
         _, docs, build_graph, *_ = controller._family(bridge, target)
         graph = build_graph(docs, world.tmp / "out_b2", target)
         assert len(graph.nodes) == count and all(n.startswith("dsv41_b2") for n in graph.nodes)
@@ -1653,7 +1936,7 @@ def test_join_recomputes_receipts_and_manifest_from_accepted_layers(tmp_path, bo
             D.accept_dsv41("dsv41_b2", spec, tmp_path)
 
 
-def test_one_shard_one_cut_requires_pilot_before_drop_and_completion(world, broker):
+def test_one_shard_one_cut_requires_pilot_before_drop_and_completion(world, broker, sealed_tensors):
     tuning = released(world, broker, active={"0:4": 9}, cuts=["0:3"])
     result = campaign(world, broker, "dsv41_b2", tuning)
     assert result["exit_code"] == 0

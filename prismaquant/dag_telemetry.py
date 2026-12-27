@@ -158,9 +158,10 @@ class DagTelemetryCollector:
         self.emit("node_ready", once=True, node=name, key=bound.spec.node_key, attempt=1, gpus=req.gpus, eligible=list(hosts),
                   deps_done_utc=max((self.done[p] for p in parents if p in self.done), default=None))
 
-    def dispatched(self, name, record, hosts, req):
+    def dispatched(self, name, record, hosts, req, *, cache_group=None, wave_hit=None):
         self.emit("dispatched", once=True, node=name, key=record.node_key, attempt=record.attempt, hosts=list(hosts), gpus=req.gpus,
-                  id=record.submission_id, estimated_duration_s=req.estimated_duration_s)
+                  id=record.submission_id, estimated_duration_s=req.estimated_duration_s,
+                  cache_group=cache_group, wave_hit=wave_hit, preload_tier=req.preload_tier)
 
     def record_federated_events(self, events, node_by_key):
         for row in events:

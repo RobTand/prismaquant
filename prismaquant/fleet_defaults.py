@@ -76,6 +76,7 @@ class HostCapability:
     host_only: bool = False
     shared_memory_gib: int | None = None
     scratch: tuple[str, str] | None = None
+    storage_tiers: tuple[Mapping, ...] = ()
 
     @classmethod
     def measured(cls, record):
@@ -96,10 +97,11 @@ class HostCapability:
         runtime = _check.string(record["platform"], where="platform").partition("-")[2]
         _check.require(runtime in _DEVICES, f"{host}: unknown GPU runtime in platform {record['platform']}")
         _check.string(record["device"], where="device", pattern=_DEVICES[runtime])
-        for key in ("scratch", "exclusive_pools"):
-            _check.require(isinstance(record.get(key, []), list), f"{host}: {key} must be a list")
-            for item in record.get(key, []):
-                _check.string(item, where=f"{host} {key}")
+        lists = {}
+        for key, validate in (("scratch", _check.string), ("exclusive_pools", _check.string), ("storage_tiers", _check.mapping)):
+            if key in record:
+                _check.require(isinstance(record[key], list), f"{host}: {key} must be a list")
+                lists[key] = tuple(validate(item, where=f"{host} {key}") for item in record[key])
         _check.require(len(record["scratch"]) == 2, f"{host}: scratch needs a root and its filesystem")
         _check.absolute_posix_path(record["scratch"][0], where=f"{host} scratch")
         shared = record.get("shared_memory_gib")
@@ -119,7 +121,6 @@ class HostCapability:
                            f"{where} needs an evidence pin")
             measured[role] = Qualification(**item)
             HostEnvelope(host, 1, speed=item["rate"]).relative_speed()
-        lists = {k: tuple(record[k]) for k in ("scratch", "exclusive_pools") if k in record}
         return cls(**(record | lists | dict(qualifications=measured, host_only=True)))
 
     def attest(self, role, evidence):
