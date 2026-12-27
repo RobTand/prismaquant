@@ -1,7 +1,7 @@
 """Read the GLM MTP final hidden states that the capture published.
 
 MTP pricing reads these states and does not run the capture. These functions
-moved here from ``glm_mtp_capture`` so that ``glm_mtp_quantum`` can read them
+moved here from ``glm_mtp_capture`` so callers can read them
 without importing the capture and the campaign driver. ``glm_mtp_capture``
 imports them back, so its callers keep the same names.
 """
@@ -68,7 +68,7 @@ def final_hidden_stream(manifest, n_sequences, *, read_ahead_bytes):
     Records are checked against their sequence before any read, and the
     stream refuses an index that is not the next one.
     """
-    from .joint_adjoint_checkpoints import stream_exact_entry_tensors
+    from .joint_checkpoint_records import stream_exact_entry_tensors
 
     if manifest.get("schema") != FINAL_HIDDEN_SCHEMA:
         raise RuntimeError("not a GLM MTP final-hidden manifest")

@@ -57,42 +57,14 @@ MODULES = (
     'prismaquant/bound_checkpoint.py',
     'prismaquant/streamed_model_identity.py',
     "prismaquant/dev_mode.py",
-    "prismaquant/glm_kda_capture_kernel.py",
-    "prismaquant/joint_adjoint_band.py",
-    "prismaquant/stage_a_checkpoint_files.py",
     "prismaquant/joint_checkpoint_records.py",
-    "prismaquant/joint_adjoint_checkpoints.py",
-    "prismaquant/joint_catalog_extension.py",
-    "prismaquant/joint_catalog_schema.py",
-    "prismaquant/joint_campaign_ledger.py",
-    "prismaquant/joint_cost_quantum.py",
-    "prismaquant/joint_cost_read_schedule.py",
-    "prismaquant/joint_cost_stage_a.py",
-    "prismaquant/joint_dispatch_pilot.py",
-    "prismaquant/joint_forward_resume.py",
-    "prismaquant/joint_layer_quanta.py",
     "prismaquant/joint_projection_backend.py",
     "prismaquant/joint_projection_contract.py",
-    "prismaquant/joint_quanta_join.py",
-    "prismaquant/joint_quantum_handoff.py",
-    "prismaquant/joint_replay_spill.py",
-    "prismaquant/joint_retained_window_plan.py",
     "prismaquant/joint_served_activation.py",
-    "prismaquant/joint_stage_b_head.py",
-    "prismaquant/joint_stageb_resources.py",
-    "prismaquant/joint_statistics_replay.py",
     "prismaquant/memory_management.py",
-    "prismaquant/readset_coverage.py",
-    "prismaquant/stage_b_workspace_profile.py",
-    "prismaquant/stage_a_chain_resume.py",
-    "prismaquant/stage_a_chain_seed.py",
-    "prismaquant/stage_a_chain_split.py",
     "prismaquant/stage_inputs.py",
-    "prismaquant/joint_eval_panel.py",
-    "tools/dispatch_joint_quanta.py",
     "prismaquant/pact_campaign_container.py",
     "tools/pact_campaign_namespace.py",
-    "tools/regenerate_joint_quanta.py",
 )
 
 INTEGRITY = "integrity"
@@ -110,22 +82,12 @@ RESOURCE = "resource"
 ALLOWLIST = {
     # Native migration: these checks authenticate owned bytes, launch geometry,
     # and containment. They are independent of dev-mode resume compatibility.
-    ("prismaquant/streamed_boundary_artifacts.py", "bind_stage_a_publication"): (
-        1, RESOURCE, "the native declaration payload ceiling equals the effective Stage A budget"),
-    ("prismaquant/stage_a_chain_resume.py", "require_producer_contained"): (
-        1, STRUCTURE, "the stopped producer names the saved native job and immutable launch"),
-    ("prismaquant/streamed_boundary_artifacts.py", "StreamedBoundaryArtifacts.bind_produced_output"): (
-        1, RESOURCE, "runtime group and tensor ceilings equal the launch-bound declaration"),
-    ("tools/dispatch_joint_quanta.py", "parse_pilot_selector"): (
-        1, INTEGRITY, "explicit pilot selection bytes reproduce the caller's pinned digest"),
     ("prismaquant/pact_campaign_container.py", "staged_input_environment"): (
         1, INTEGRITY, "the staged manifest names the declared scientific read contract"),
     ("prismaquant/pact_campaign_container.py", "native_admission"): (
         1, INTEGRITY, "saved native launch bytes reproduce the authenticated launch digest"),
     ("prismaquant/pact_campaign_container.py", "run_owned_container"): (
         1, STRUCTURE, "actual container ID, image, CPU affinity and device roster match admission"),
-    ("tools/dispatch_joint_quanta.py", "Gateway.status"): (
-        1, STRUCTURE, "the saved native handle names the exact persisted job and launch receipt"),
     ("prismaquant/aura_checkpoint_journal.py", "_decode_unit"): (
         1, INTEGRITY, "a unit checkpoint's envelope digest against its payload bytes"),
     ("prismaquant/aura_cost.py", "compute_aura_cost_streamed"): (
@@ -147,10 +109,6 @@ ALLOWLIST = {
         "issued empty namespace, including byte ceilings; the requested completed "
         "metadata owner's session, policy, label and bound fields agree (structure). "
         "Ordinary resume byte-ceiling differences still go through seal_check"),
-    ('prismaquant/streamed_boundary_artifacts.py', "StreamedBoundaryArtifacts.authorize_resume_inputs"): (
-        1, STRUCTURE, "a resumed boundary entry belongs to this generation"),
-    ('prismaquant/streamed_boundary_artifacts.py', "StreamedBoundaryArtifacts.attach"): (
-        1, STRUCTURE, "the attached forward recovery is the session it records"),
     ('prismaquant/streamed_boundary_artifacts.py', "StreamedBoundaryArtifacts._entry_identity"): (
         1, STRUCTURE, "a boundary reference names a live generation"),
     ('prismaquant/streamed_model_identity.py', "_strict_streamed_digest_entries"): (
@@ -171,74 +129,8 @@ ALLOWLIST = {
         2, INTEGRITY, "the identity schema, and content_sha256 against its shard digests"),
     ('prismaquant/streamed_model_identity.py', "validate_cached_streamed_model_identity"): (
         1, INTEGRITY, "a cached identity whose tensor-to-shard map is not this checkpoint's"),
-    ("prismaquant/joint_adjoint_checkpoints.py", "unpack_shared_states"): (
-        1, INTEGRITY, "a pack member against its recorded digest"),
-    ("prismaquant/joint_adjoint_checkpoints.py", "AdjointCheckpointAttempt.reference_activation"): (
-        1, STRUCTURE, "a checkpoint names only its owner's cotangent at its boundary"),
-    ("prismaquant/joint_adjoint_checkpoints.py", "_load_checkpoint_shared_states"): (
-        1, INTEGRITY, "a shared-state entry against its recorded digest and size"),
-    ("prismaquant/joint_adjoint_checkpoints.py", "read_shared_state_pack"): (
-        1, INTEGRITY, "a shared-state entry against its recorded digest and size"),
-    ("prismaquant/joint_adjoint_checkpoints.py", "load_adjoint_receipt"): (
-        1, INTEGRITY, "receipt bytes against the pinned digest"),
-    ("prismaquant/joint_adjoint_checkpoints.py", "_validated_checkpoint_stream_plane"): (
-        1, STRUCTURE, "stored cotangent metadata reproduces its enclosing checkpoint's "
-        "session, slot, kind and coordinates; not a comparison with the running campaign"),
-    ("prismaquant/joint_dispatch_pilot.py", "_authenticated_quantum_record"): (
-        2, INTEGRITY, "the explicit consumer copy of the original quantum wire, read within "
-        "the declared bound, against the sealed argv digest and declared length; "
-        "the producer path remains provenance, with no running identity seal"),
-    ("prismaquant/joint_dispatch_pilot.py", "validate_pilot_completion"): (
-        1, INTEGRITY, "supplied counters bytes against the authenticated PB producer reference"),
-    ("prismaquant/joint_dispatch_pilot.py", "validate_pilot_source_contract"): (
-        1, STRUCTURE, "the independently reviewed pilot implementation names the proposed "
-        "code; this is the explicitly overridable fanout qualification gate, not a resume seal"),
-    ("prismaquant/joint_cost_quantum.py", "verify_quantum_identity"): (
-        2, AMBIGUOUS, "record bytes and each input file against its "
-        "digest (integrity); the Stage A slice binding (ambiguous, #1147 report)"),
-    ("prismaquant/joint_cost_quantum.py", "require_chain_readset"): (
-        1, INTEGRITY, "the staged data manifest is the readset the record names"),
     ("prismaquant/joint_served_activation.py", "bind_joint_served_quantizer"): (
         1, AMBIGUOUS, "a format override against the served quantizer binding"),
-    ("prismaquant/joint_cost_quantum.py", "run_layer_quantum_core"): (
-        2, AMBIGUOUS, "the Stage A slice handed in against the one the record binds "
-        "(ambiguous, #1147 report); the probe identity the rows carry against the one "
-        "validated, within one run (integrity, #1183)"),
-    ("prismaquant/joint_cost_quantum.py", "run_layer_quantum_core._record_joint_operator"): (
-        1, INTEGRITY, "the operator measured is the render the cache holds, within one run"),
-    ("prismaquant/joint_cost_quantum.py", "run_layer_quantum_core.commit_streamed_units"): (
-        1, AMBIGUOUS, "the source execution backend changed during one measurement"),
-    ("prismaquant/joint_cost_quantum.py", "main"): (
-        1, STRUCTURE, "a path and its digest are supplied together"),
-    ("prismaquant/joint_forward_resume.py", "validate_forward_state"): (
-        1, INTEGRITY, "the stored session digest reproduces from the stored bind identity"),
-    ("prismaquant/joint_forward_resume.py", "build_forward_recovery"): (
-        1, INTEGRITY, "a local export manifest changed after it was written"),
-    ("prismaquant/joint_campaign_ledger.py", "require_quantum_identity"): (
-        1, INTEGRITY, "the quantum record's canonical identity reproduces its own body"),
-    ("prismaquant/joint_campaign_ledger.py", "require_quantum_campaign"): (
-        2, AMBIGUOUS, "the unit roster "
-        "the record measured (wall); the Stage A slice binding (ambiguous, #1147 report)"),
-    ("prismaquant/joint_layer_quanta.py", "covered_slices"): (
-        1, WALL, "Stage A proofs from mixed runs cover no one chain"),
-    ("prismaquant/joint_layer_quanta.py", "check_checkpoint_incoming_readset"): (
-        1, AMBIGUOUS, "the authenticated incoming readset and its quantum record bind "
-        "the same Stage A slice, as in bind_quantum_executable; the existing slice "
-        "binding remains a refusal in both modes (#1147), not a running-code seal"),
-    ("prismaquant/joint_layer_quanta.py", "bind_quantum_boundary_readset"): (
-        2, AMBIGUOUS, "the readset wire against its digest (integrity); the Stage A slice "
-        "binding (ambiguous, #1147 report)"),
-    ("prismaquant/joint_layer_quanta.py", "check_head_slice_binding"): (
-        2, AMBIGUOUS, "a head slice's prepared and production-pickle bindings, one "
-        "executable's internal agreement"),
-    ("prismaquant/joint_layer_quanta.py", "build_quantum_executable_manifest"): (
-        2, AMBIGUOUS, "prepared inputs against the render prerequisite and the campaign, one "
-        "executable's internal agreement"),
-    ("prismaquant/joint_layer_quanta.py", "build_quantum_executable_manifest._take"): (
-        1, INTEGRITY, "two entries for one offset disagree on bytes"),
-    ("prismaquant/joint_layer_quanta.py", "bind_quantum_executable"): (
-        2, AMBIGUOUS, "the executable wire against its digest (integrity); the Stage A slice "
-        "binding (ambiguous, #1147 report)"),
     ("prismaquant/joint_projection_backend.py", "normalize_projection_backend"): (
         1, INTEGRITY, "the kernel binary against its packaged qualification"),
     ("prismaquant/joint_projection_contract.py", "validate_projection_backend_identity"): (
@@ -247,55 +139,6 @@ ALLOWLIST = {
     ("prismaquant/joint_projection_backend.py", "prewarm_projection_backend"): (
         3, INTEGRITY, "the compiled source, flags and loaded binary against the "
         "qualification's bytes"),
-    ("prismaquant/joint_quanta_join.py", "_check_record"): (
-        1, INTEGRITY, "a receipt's identity must refer to its authenticated quantum record"),
-    ("prismaquant/joint_quanta_join.py", "_read_status"): (
-        1, INTEGRITY, "a status receipt belongs to its quantum"),
-    ("prismaquant/joint_quanta_join.py", "_load_cost_payload"): (
-        2, INTEGRITY, "a payload answers for its own record and Stage A slice (retargeted "
-        "receipt)"),
-    ("prismaquant/joint_quanta_join.py", "_preserve_allocation_payload"): (
-        1, WALL, "quanta joined into one table share their probe and measurement shape"),
-    ("prismaquant/readset_coverage.py", "_read_verified"): (
-        1, INTEGRITY, "a row's read manifest against the digest its readset seals"),
-    ("prismaquant/stage_a_chain_resume.py", "load_chain_state"): (
-        2, INTEGRITY, "chain state bytes against the pinned digest and its own seal"),
-    ("prismaquant/stage_a_chain_resume.py", "read_chain_state"): (
-        1, INTEGRITY, "chain state bytes reproduce their own seal (a split join's reader)"),
-    ("prismaquant/stage_a_chain_resume.py", "resume_records"): (
-        1, INTEGRITY, "a resume record reproduces its own seal"),
-    ("prismaquant/stage_a_chain_resume.py", "plan_chain_resume"): (
-        1, INTEGRITY, "the tail checkpoint the chain state names is on disk and sealed"),
-    ("prismaquant/stage_a_chain_seed.py", "load_seed_spec"): (
-        1, INTEGRITY, "seed spec bytes against the pinned digest"),
-    ("prismaquant/stage_a_chain_seed.py", "_sealed_checkpoint"): (
-        2, INTEGRITY, "checkpoint bytes against the pinned digest and its own seal"),
-    ("prismaquant/stage_a_chain_seed.py", "plan_chain_seed"): (
-        1, WALL, "the bind identity digest covers calibration and probes; the checkpoint "
-        "records nothing finer"),
-    ("prismaquant/stage_a_chain_seed.py", "compare_seed_plane"): (
-        1, STRUCTURE, "the seed rolled a whole plane at the compare boundary"),
-    ("prismaquant/stage_a_chain_seed.py", "checkpoint_plane_distance"): (
-        1, WALL, "two checkpoints compared as arms of one run share a bind identity"),
-    ("prismaquant/stage_a_chain_split.py", "read_partial"): (
-        2, INTEGRITY, "a partial's manifest reproduces its own bytes and seal; its pack "
-        "against the size and digest its row names"),
-    ("tools/dispatch_joint_quanta.py", "_admit_dispatch_pilots"): (
-        2, INTEGRITY, "pilot counters and independently reviewed source-contract bytes against "
-        "their operator-bound digests (#1293); source/regime/shape admission is explicitly overridable"),
-    ("tools/dispatch_joint_quanta.py", "_verify_pilot_result"): (
-        2, INTEGRITY, "native counters bytes reproduce their published digest and length; "
-        "counters and the original quantum record name the same producer identity"),
-    ("tools/dispatch_joint_quanta.py", "_executable_prepared_input"): (
-        5, AMBIGUOUS, "the manifest wire against its digest (integrity); the prepared "
-        "payload, its render prerequisite, the bound prepared contract and the Stage A "
-        "slice bindings, one executable's internal agreement (ambiguous, #1147 report)"),
-    ("tools/dispatch_joint_quanta.py", "quantum_argv"): (
-        1, INTEGRITY, "slice bytes against the digest"),
-    ("tools/dispatch_joint_quanta.py", "check_stage_a_proofs"): (
-        1, AMBIGUOUS, "a record's Stage A slice against the proof for its layer"),
-    ("tools/dispatch_joint_quanta.py", "_read_bound_slice"): (
-        1, INTEGRITY, "slice bytes against the digest"),
     # Opt-in #1986 namespace ownership only; no general source/calibration gate.
     ("tools/pact_campaign_namespace.py", "prepare_namespace_requests"): (
         2, INTEGRITY, "the explicit original roster and container-content input bindings "
@@ -311,95 +154,17 @@ ALLOWLIST = {
         1, INTEGRITY, "the image archive bytes reproduce the explicitly declared content digest"),
     ("prismaquant/pact_campaign_container.py", "main"): (
         1, INTEGRITY, "the inspected Docker image content reproduces its declared content digest"),
-    ("tools/regenerate_joint_quanta.py", "_load_json"): (
-        1, INTEGRITY, "bytes against the pinned digest"),
-    ("tools/regenerate_joint_quanta.py", "_prior_slice_manifest"): (
-        1, INTEGRITY, "manifest bytes against the digest the prior record stored"),
-    ("tools/regenerate_joint_quanta.py", "_check_authorized_metadata_diff"): (
-        1, INTEGRITY, "the relocated manifest's digest must hash its newly produced slice bytes"),
-    ("tools/regenerate_joint_quanta.py", "_load_production_cache"): (
-        1, INTEGRITY, "production cache bytes against the pinned digest"),
-    ("tools/regenerate_joint_quanta.py", "main"): (
-        1, STRUCTURE, "a path and its digest are supplied together"),
-    ("prismaquant/joint_cost_stage_a.py", "run_original_diagnostic_capture"): (
-        3, STRUCTURE, "the independently issued original-diagnostic admission tuple "
-        "binds the current producer-package digest, live full-model identity and "
-        "resolved source-dispatch selectors. These source/authority refusals stay "
-        "in both modes; they are not resumable-run seals or CUDA qualification"),
     ("prismaquant/stage_inputs.py", "bound"): (
         1, INTEGRITY, "an artifact's bytes against the digest it was bound under"),
-    ("prismaquant/joint_statistics_replay.py", "seed_source_identity_cache"): (
-        2, INTEGRITY, "the existing or copied cache file's bytes against that file's own checksum"),
-    ("prismaquant/joint_eval_panel.py", "load_eval_draw"): (
-        1, INTEGRITY, "loaded int64 token bytes against the draw artifact's own token digest"),
     # Moved unchanged from the former projection module, which this lint never
     # scanned, when stage_inputs.py joined the campaign path (PQ #1555).
     ("prismaquant/stage_inputs.py", "require_source_identity"): (
         1, STRUCTURE, "a producer source identity record carries exactly the four "
         "declared keys; a shape check, not a seal"),
-    ("tools/dispatch_joint_quanta.py", "_dispatch"): (
-        1, INTEGRITY, "a reused PB result belongs to the exact quantum request bytes recorded at its submission"),
-    ("tools/dispatch_joint_quanta.py", "_container_wrap"): (
-        1, RESOURCE, "the container's host and device envelope against the plan's own bound "
-        "resource policy, both running values"),
-    ("tools/dispatch_joint_quanta.py", "_stage_manifest_binding"): (
-        1, AMBIGUOUS, "a Stage A data manifest's plan and prepared digests against the "
-        "campaign's: the read set was built for a plan (ambiguous, #1147 report)"),
-    ("prismaquant/joint_adjoint_band.py", "_json_file"): (
-        1, INTEGRITY, "file bytes against their bound digest"),
-    ("prismaquant/stage_a_checkpoint_files.py", "read_sealed_checkpoint"): (
-        1, INTEGRITY, "a checkpoint record reproduces its own seal"),
-    ("prismaquant/joint_adjoint_band.py", "own_boundary_entry"): (
-        1, STRUCTURE, "an entry's recorded session, slot and coordinates are the ones "
-        "its path names"),
-    ("prismaquant/joint_adjoint_band.py", "capsule_recovery"): (
-        1, AMBIGUOUS, "the forward-recovery capsule's plan, prepared and read-manifest "
-        "digests against the sealed request's (ambiguous, #1147 report)"),
-    ("prismaquant/joint_adjoint_band.py", "build_band_receipt"): (
-        3, AMBIGUOUS, "the reconstructed run identity hashes to the session's (integrity); "
-        "the supplied bind identity, unit roster and campaign scope against the capsule's "
-        "(ambiguous, #1147 report)"),
-    ("prismaquant/joint_adjoint_band.py", "stage_a_argv"): (
-        1, STRUCTURE, "a forward-recovery path and its digest are supplied together"),
-    ("prismaquant/joint_adjoint_band.py", "sealed_chain_state"): (
-        1, AMBIGUOUS, "the chain state's plan, prepared and read-manifest digests against "
-        "the sealed request's (ambiguous, #1147 report)"),
-    ("prismaquant/joint_adjoint_band.py", "band_from_request"): (
-        1, INTEGRITY, "the sealed request's bytes against the supplied digest"),
-    ("prismaquant/joint_cost_read_schedule.py", "_read_pinned_cost_manifest"): (
-        1, INTEGRITY, "manifest bytes against their digest"),
-    ("prismaquant/joint_cost_read_schedule.py", "load_joint_cost_read_schedule"): (
-        2, AMBIGUOUS, "the read schedule's plan and prepared bindings against the running "
-        "ones; reached only by the joint cost run --cost-read-manifest, which no "
-        "dispatcher passes (ambiguous, #1147 report)"),
-    ("prismaquant/joint_cost_read_schedule.py", "_bind_runtime"): (
-        1, WALL, "the schedule's window partition digest against the partition the running "
-        "budget derives: the windows the schedule reads"),
-    ("prismaquant/joint_quantum_handoff.py", "load_quantum_handoff"): (
-        3, INTEGRITY, "handoff bytes against their digest; the record reproduces its own "
-        "seal; each entry names the handoff's session (structure)"),
-    ("prismaquant/joint_quantum_handoff.py", "load_handoff_inputs.staged"): (
-        1, INTEGRITY, "a staged entry's bytes against their recorded digest and size"),
-    ("prismaquant/joint_quantum_handoff.py", "band_serial_manifest_bytes"): (
-        1, INTEGRITY, "the manifest wire against its digest"),
-    ("prismaquant/joint_quantum_handoff.py", "require_band_serial_readset"): (
-        1, INTEGRITY, "the readset wire against the data manifest digest"),
     ("prismaquant/joint_served_activation.py", "_policy_bytes"): (
         1, INTEGRITY, "policy input bytes against their bound digest"),
     ("prismaquant/joint_served_activation.py", "verify_policy"): (
         1, INTEGRITY, "the policy's inputs did not change while it was derived"),
-    ("prismaquant/joint_stageb_resources.py", "derive_policy"): (
-        1, STRUCTURE, "the policy's original preparation names the policy's original plan"),
-    ("prismaquant/joint_stageb_resources.py", "verify_policy"): (
-        2, INTEGRITY, "the policy reproduces its own derivation; its inputs did not change "
-        "while it was derived"),
-    ("prismaquant/joint_stageb_resources.py", "require_plan_resources"): (
-        2, STRUCTURE, "an extension plan differs from its original only through a resource "
-        "proof; both plans are named in the proof"),
-    ("prismaquant/joint_stageb_resources.py", "enforce_device_policy"): (
-        1, STRUCTURE, "without a head slice, the plan's max_gpu_bytes against its own bound "
-        "policy: one plan's internal agreement. The head slice's sealed limit is a "
-        "seal_check"),
 }
 
 _NAMES = re.compile(r"sha256|identity|digest|max_\w*bytes|gpu_bytes|^limits?$|ceiling",
@@ -647,7 +412,7 @@ def load_run(record, running):
         raise RuntimeError("the run binds another plan")
 '''
 
-INSIDE = "        _require_hex(quantum_sha256, \"--quantum-sha256\")\n"
+INSIDE = '        directory = Path(self.config["directory"]) / str(session["generation"])\n'
 NEW_SEAL_IN_AN_ALLOWED_FUNCTION = INSIDE + (
     "        if record_prepared_identity != running_identity:\n"
     "            raise RuntimeError(\"the record binds another prepared payload\")\n")
@@ -655,7 +420,7 @@ NEW_SEAL_IN_AN_ALLOWED_FUNCTION = INSIDE + (
 
 @pytest.mark.parametrize("allowed", [False, True], ids=["new-function", "allowlisted-function"])
 def test_a_new_seal_fails_the_lint(allowed, sources, check_campaign):
-    path = "prismaquant/joint_cost_quantum.py"
+    path = "prismaquant/streamed_boundary_artifacts.py"
     if allowed:
         assert INSIDE in sources[path]
         sources[path] = sources[path].replace(INSIDE, NEW_SEAL_IN_AN_ALLOWED_FUNCTION, 1)
@@ -664,7 +429,7 @@ def test_a_new_seal_fails_the_lint(allowed, sources, check_campaign):
     problems = check_campaign(sources)
     assert len(problems) == 1
     assert "seal_check" in problems[0]
-    assert ("verify_quantum_identity: 3" if allowed else "load_run: 1") in problems[0]
+    assert ("StreamedBoundaryArtifacts.inspect_published_session: 4" if allowed else "load_run: 1") in problems[0]
 
 
 NEW_SEAL_FORMS = {
@@ -692,7 +457,7 @@ def load_ceiling(declared, boundary_storage):
 @pytest.mark.parametrize("form", sorted(NEW_SEAL_FORMS))
 def test_the_lint_sees_each_seal_form(form, sources, check_campaign):
     """The forms the Stage B device limit showed: a call, a loop field, a ceiling."""
-    path = "prismaquant/joint_stageb_resources.py"
+    path = "prismaquant/streamed_boundary_artifacts.py"
     sources[path] += NEW_SEAL_FORMS[form]
     problems = check_campaign(sources)
     assert len(problems) == 1
@@ -702,7 +467,7 @@ def test_the_lint_sees_each_seal_form(form, sources, check_campaign):
 
 
 def test_the_lint_ignores_a_comparison_with_a_literal(sources, check_campaign):
-    path = "prismaquant/joint_stageb_resources.py"
+    path = "prismaquant/streamed_boundary_artifacts.py"
     sources[path] += '''
 
 def load_schema(policy):
@@ -712,28 +477,14 @@ def load_schema(policy):
 
 
 def test_converting_a_site_requires_lowering_its_entry(sources, check_campaign):
-    path = "tools/regenerate_joint_quanta.py"
+    path = "prismaquant/streamed_boundary_artifacts.py"
     source = sources[path]
-    line = "    if bool(args.catalog_extension) != bool(args.catalog_extension_sha256):"
+    line = '        if canonical_json_sha256(identity, where="exact boundary source") != session["run_identity_sha256"]:'
     assert line in source
-    sources[path] = source.replace(line, "    if False:", 1)
+    sources[path] = source.replace(line, "        if False:", 1)
     problems = check_campaign(sources)
-    assert problems == [f"{path} main: the allowlist names 1 site(s), 0 remain; "
+    assert problems == [f"{path} StreamedBoundaryArtifacts.inspect_published_session: the allowlist names 3 site(s), 2 remain; "
                         "lower the entry"]
-
-
-def test_incoming_readset_classification_allows_only_its_existing_slice_check(sources, check_campaign):
-    path = "prismaquant/joint_layer_quanta.py"
-    existing = (
-        '    if annotations.get("slice_sha256") != record["adjoint"].get("slice_sha256"):\n')
-    assert existing in sources[path]
-    extra = ("    if running_plan_sha256 != recorded_plan_sha256:\n"
-             "        raise ValueError('new run seal')\n")
-    sources[path] = sources[path].replace(existing, extra + existing, 1)
-    problems = check_campaign(sources)
-    assert len(problems) == 1
-    assert ("check_checkpoint_incoming_readset: 2 identity check site(s), 1 allowed"
-            in problems[0])
 
 
 @pytest.mark.parametrize("path,scope,existing,indent,allowed", [
@@ -743,10 +494,7 @@ def test_incoming_readset_classification_allows_only_its_existing_slice_check(so
     ('prismaquant/streamed_boundary_artifacts.py', "StreamedBoundaryArtifacts.rebind",
      '        session, directory = self.inspect_published_session(session, identity=identity)\n',
      "        ", 0),
-    ("prismaquant/joint_cost_stage_a.py", "run_original_diagnostic_capture",
-     '    if prepared_context["implementation_sha256"] != _aura_source_sha256():\n',
-     "    ", 3),
-], ids=["published-session", "rebind", "original-diagnostic-capture"])
+], ids=["published-session", "rebind"])
 def test_original_classifications_do_not_admit_another_run_seal(
         path, scope, existing, indent, allowed, sources, check_campaign):
     """Exact classification counts leave no room for a new run-identity refusal."""

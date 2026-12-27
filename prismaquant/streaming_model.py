@@ -1792,9 +1792,8 @@ def _build_streaming_context(model_path: str, *,
     selection this context computes from its skeleton must equal it before
     any head tensor is read; a difference refuses, naming both sides.
 
-    ``planned_source_window_bytes`` is the source window the sealed plan's
-    memory rule admits, when the plan budgets one after the head phase
-    (Stage B's ``retained_operator_windows``, PQ #1134). It only bounds the
+    ``planned_source_window_bytes`` is the optional source window a caller
+    budgets after the head phase (PQ #1134). It only bounds the
     prefetch note: see :func:`_prefetch_widening_note`.
 
     ``source_scope`` names an out-of-body source the profile declares

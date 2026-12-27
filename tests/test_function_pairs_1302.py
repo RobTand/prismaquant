@@ -186,22 +186,6 @@ def test_packed_expert_parent_for_projection(module_name, profile_index, project
         _PROFILES[profile_index], projection))
 
 
-# --- control-metadata directories (joint_layer_quanta, joint_stage_b_head) -----
-
-_ROOTS = [("/out", None), ("/out/", None), ("/out", "/meta"), ("/out", "/meta/"),
-          ("relative", None), (None, None), ("/out", "meta"), ("/out", "/a/../b"),
-          ("/out", "/")]
-
-
-@pytest.mark.parametrize("ref", [
-    "prismaquant.joint_layer_quanta.bound_readset_directory",
-    "prismaquant.joint_stage_b_head.head_slice_directory",
-])
-@pytest.mark.parametrize("index", range(len(_ROOTS)))
-def test_control_directory(ref, index):
-    site = _site(ref)
-    output_root, metadata_root = _ROOTS[index]
-    GOLDEN.call(lambda: site(output_root, metadata_root=metadata_root))
 
 
 # --- first tensor of a forward call (owner perturbed_x_cache; the
@@ -290,8 +274,6 @@ def test_gold_provenance(monkeypatch, runner, case):
 # --- dropping a file's client page cache (benches -> io_spans) -----------------
 
 @pytest.mark.parametrize("ref", [
-    "tools.render_window_bench._drop_pages",
-    "tools.staged_exact_read_bench.drop_client_cache",
     "tools.staged_read_stream_ab.drop_client_cache",
 ])
 def test_drop_page_cache(tmp_path, ref):

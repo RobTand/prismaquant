@@ -31,7 +31,6 @@ from prismaquant.perturbed_x_cache import calibration_data_hash
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 
 import dispatch_capture_chain as chain_dispatch  # noqa: E402
-import dispatch_stage_a_split as split_dispatch  # noqa: E402
 from native_dispatch_fixture import FakeNative  # noqa: E402
 from tests.dag_fixtures.capture_layer_chain import _Chain, _boundary_policy  # noqa: E402
 from tests.dag_fixtures.glm_mtp_capture import (  # noqa: E402, F401
@@ -48,7 +47,13 @@ from tests.dag_fixtures.native_source_resident_intake_audit import (  # noqa: E4
     _setup as intake_setup, owned_root, source_checkpoints,
 )
 from tests.dag_fixtures.production_weight_cache import _TinyChain  # noqa: E402
-from tests.dag_fixtures.stage_a_chain_resume import _offline_tier_policy  # noqa: E402, F401  (autouse fixture)
+@pytest.fixture(autouse=True)
+def _offline_tier_policy():
+    """Run with no staged-tier policy, as the runtime tests do (PQ #845)."""
+    from prismaquant.staged_tier_policy import deactivate_staged_tier_policy_for_tests
+    deactivate_staged_tier_policy_for_tests()
+    yield
+    deactivate_staged_tier_policy_for_tests()
 
 GB = 10**9
 WORKERS = pytest.mark.parametrize("workers", [1, 2, 7])
@@ -101,14 +106,14 @@ def threaded_map(workers):
 
 @WORKERS
 def test_the_ordered_map_is_the_serial_loop(engine, workers):
-    from prismaquant.stage_a_chain_split import map_in_order
+    from prismaquant.chain_range_split import map_in_order
     engine(workers)
     assert map_in_order(lambda value: value * value, range(17)) == [value * value for value in range(17)]
     assert map_in_order(str, []) == []
 
 
 def test_the_ordered_map_reads_reversed_completions_in_order_and_raises_the_first_refusal(engine):
-    from prismaquant.stage_a_chain_split import map_in_order
+    from prismaquant.chain_range_split import map_in_order
     engine(4)
     done = [threading.Event() for _ in range(5)]
     done[4].set()
@@ -128,7 +133,7 @@ def test_the_ordered_map_reads_reversed_completions_in_order_and_raises_the_firs
 
 
 def test_the_ordered_map_runs_on_the_one_pool_and_inside_it(engine, monkeypatch):
-    from prismaquant.stage_a_chain_split import map_in_order
+    from prismaquant.chain_range_split import map_in_order
     value = engine(1)
     monkeypatch.setattr(io_engine, "ordered_io_windows", lambda *args: pytest.fail("the map made its own pool"))
     assert map_in_order(lambda outer: map_in_order(lambda inner: (outer, inner), range(2)), range(3)) == [
@@ -139,7 +144,7 @@ def test_the_ordered_map_runs_on_the_one_pool_and_inside_it(engine, monkeypatch)
 @pytest.mark.parametrize("fault", ["enumerate", "submit"])
 def test_partial_map_drains_accepted_writes(engine, monkeypatch, tmp_path, fault):
     import concurrent.futures as futures
-    from prismaquant.stage_a_chain_split import map_in_order
+    from prismaquant.chain_range_split import map_in_order
 
     pool, started, draining = engine(1), threading.Event(), threading.Event()
     wait = futures.wait
@@ -191,152 +196,6 @@ def _reverse_starts(monkeypatch, module, name, count):
 
     monkeypatch.setattr(module, name, call)
     return order
-
-
-def test_a_chain_split_joins_to_one_checkpoint_at_any_width_and_order(tmp_path, monkeypatch, engine):
-    from tests.dag_fixtures import stage_a_chain_split as split
-    from prismaquant import stage_a_chain_split as owner
-    from prismaquant.joint_adjoint_checkpoints import adjoint_space, checkpoint_directory
-
-    root = tmp_path / "run"
-    split._run(root, monkeypatch)
-    want_files, want_members = split._checkpoint_files(root, 2), split._members(root, 2)
-    root.rename(tmp_path / "baseline")
-    engine(1)
-    _prep, _receipts, record = split._split_round(root, monkeypatch, regime={}, ranges=THREE_RANGES)
-    space, target = adjoint_space(root), checkpoint_directory(adjoint_space(root), 2)
-    assert split._checkpoint_files(root, 2) == want_files and split._members(root, 2) == want_members
-    want = _tree(target)
-
-    def join():
-        target.rename(tmp_path / f"joined-{len(list(tmp_path.iterdir()))}")
-        return owner.join_split_checkpoint(space, 2, n_probes=split.N_PROBES, n_batches=split.N_BATCHES)
-
-    for width in (2, 3, 8):
-        engine(width)
-        assert join() == record and _tree(target) == want
-    engine(3)
-    with monkeypatch.context() as patch:
-        started = _reverse_starts(patch, owner, "read_partial", 3)
-        assert join() == record and _tree(target) == want
-        assert len(started) == 3
-
-    # Damage in two partials: the first range's refusal, although the last range fails first.
-    target.rename(tmp_path / "joined-last")
-    packs = [owner.partial_directory(space, 2, *samples) / "entries" / "shared-states.pack"
-             for samples in THREE_RANGES]
-    kept = [pack.read_bytes() for pack in packs]
-    for pack in (packs[1], packs[2]):
-        raw = bytearray(pack.read_bytes())
-        raw[0] ^= 1
-        pack.write_bytes(raw)
-    with monkeypatch.context() as patch:
-        _reverse_starts(patch, owner, "read_partial", 3)
-        with pytest.raises(owner.ChainSplitRefused, match="samples-000002-000004"):
-            owner.join_split_checkpoint(space, 2, n_probes=split.N_PROBES, n_batches=split.N_BATCHES)
-    assert not target.exists()
-    for pack, raw in zip(packs, kept):
-        pack.write_bytes(raw)
-
-    # A missing range refuses before any partial is read; an unsealed one too.
-    hidden = owner.partial_directory(space, 2, 2, 4)
-    hidden.rename(tmp_path / "hidden")
-    monkeypatch.setattr(owner, "read_partial", lambda *a, **k: pytest.fail("a gap was read past"))
-    with pytest.raises(owner.ChainSplitRefused, match="gap at 2"):
-        owner.join_split_checkpoint(space, 2, n_probes=split.N_PROBES, n_batches=split.N_BATCHES)
-    (tmp_path / "hidden").rename(hidden)
-    (hidden / "checkpoint.json").unlink()
-    with pytest.raises(owner.ChainSplitRefused, match="is not sealed"):
-        owner.join_split_checkpoint(space, 2, n_probes=split.N_PROBES, n_batches=split.N_BATCHES)
-
-
-def test_a_chain_split_publishes_the_pack_bytes_that_it_verified(tmp_path, monkeypatch, engine):
-    """The pack's path gets other, self-consistent bytes the moment its check returns."""
-    from tests.dag_fixtures import stage_a_chain_split as split
-    from prismaquant import joint_adjoint_checkpoints as checkpoints, stage_a_chain_split as owner
-    root = tmp_path / "run"
-    engine(3)
-    split._split_round(root, monkeypatch, regime={}, ranges=THREE_RANGES)
-    space = checkpoints.adjoint_space(root)
-    want = split._members(root, 2)
-    checkpoints.checkpoint_directory(space, 2).rename(tmp_path / "joined")
-    verify = owner.read_partial
-
-    def swapped(directory, **options):
-        record = verify(directory, **options)
-        pack, body, index = Path(record["shared_state_entries"][0]["path"]), bytearray(), []
-        for name, member in checkpoints.unpack_shared_states(pack.read_bytes()):
-            other = bytes(member[:-1]) + bytes([member[-1] ^ 1])
-            index.append({"name": name, "offset": len(body), "bytes": len(other),
-                          "sha256": hashlib.sha256(other).hexdigest()})
-            body += other
-        encoded = checkpoints._shared_state_pack_index(index)
-        pack.write_bytes(bytes(body) + encoded + checkpoints._shared_state_pack_trailer(len(encoded)))
-        return record
-
-    monkeypatch.setattr(owner, "read_partial", swapped)
-    owner.join_split_checkpoint(space, 2, n_probes=split.N_PROBES, n_batches=split.N_BATCHES)
-    assert want and split._members(root, 2) == want
-
-
-def test_a_round_names_the_first_pin_that_changed(tmp_path):
-    changed = tmp_path / "spec"
-    changed.write_bytes(b"changed")
-    pins = {key: {"path": str(path), "sha256": "1" * 64} for key, path in (
-        ("spec", changed), ("prefetch_override", tmp_path / "missing"), ("base_template", changed))}
-    (tmp_path / split_dispatch.ROUND_NAME).write_text(json.dumps(
-        {"schema": split_dispatch.ROUND_SCHEMA, "pins": pins, "rows": []}))
-    with pytest.raises(split_dispatch.SplitDispatchRefused, match="spec changed since the round was sealed"):
-        split_dispatch.load_round(tmp_path)
-
-
-def test_a_forward_split_joins_to_one_chain_state_at_any_width_and_order(tmp_path, monkeypatch, engine):
-    from tests.dag_fixtures import stage_a_forward_split as split
-    from prismaquant import stage_a_forward_split as owner
-    from prismaquant.joint_adjoint_checkpoints import adjoint_space, checkpoint_directory
-    from prismaquant.stage_a_chain_resume import chain_state_path
-
-    root = tmp_path / "run"
-    baseline = split._single_owner(root, monkeypatch)
-    root.rename(tmp_path / "baseline")
-    engine(1)
-    _prep, _receipts, joined = split._forward_round(root, monkeypatch, ranges=THREE_RANGES)
-    space = adjoint_space(root)
-    state, target = chain_state_path(space), checkpoint_directory(space, joined["boundary"])
-    want = state.read_bytes(), _tree(target)
-    assert split._forward_entries(root) == baseline["forward_entries"]
-
-    def undo(tag):
-        state.rename(tmp_path / f"state-{tag}")
-        target.rename(tmp_path / f"tail-{tag}")
-
-    for width in (2, 3, 8):
-        undo(width)
-        engine(width)
-        assert owner.join_forward_split(space) == joined
-        assert (state.read_bytes(), _tree(target)) == want
-    undo("reversed")
-    engine(3)
-    with monkeypatch.context() as patch:
-        _reverse_starts(patch, owner, "_checked_fragment", 3)
-        assert owner.join_forward_split(space) == joined
-    assert (state.read_bytes(), _tree(target)) == want
-
-    # An entry file of the second range changes its size, and the third range's record is gone.
-    undo("damage")
-    document = json.loads(owner.fragment_path(space, 2, 4).read_text())
-    damaged = Path(document["boundary_entries"]["1"][0]["path"])
-    raw = damaged.read_bytes()
-    damaged.write_bytes(raw + b"x")
-    owner.fragment_path(space, 4, 5).rename(tmp_path / "fragment")
-    with monkeypatch.context() as patch:
-        _reverse_starts(patch, owner, "_checked_fragment", 3)
-        with pytest.raises(owner.ForwardSplitRefused, match="not the size its record names"):
-            owner.join_forward_split(space)
-    damaged.write_bytes(raw)
-    with pytest.raises(owner.ForwardSplitRefused, match="range 4:5 wrote no entry records"):
-        owner.join_forward_split(space)
-    assert not state.exists() and not target.exists()
 
 
 # -- the pipelined capture chain ------------------------------------------------------
@@ -547,7 +406,7 @@ def _owner_telemetry(fixture, *layers):
 
 def test_a_pipelined_reader_reads_through_the_serial_readers_storage_path(tmp_path, monkeypatch):
     """The same budget, readiness check, windows and telemetry (F-03)."""
-    from prismaquant import joint_forward_resume
+    from prismaquant import streamed_boundary_artifacts as joint_forward_resume
     awaited, await_inputs = [], joint_forward_resume.await_forward_inputs
     monkeypatch.setattr(joint_forward_resume, "await_forward_inputs",
                         lambda references: awaited.append(len(references)) or await_inputs(references))
@@ -698,7 +557,7 @@ def test_a_join_refuses_a_foreign_path_before_it_publishes_or_retires(tmp_path):
 
 @pytest.mark.parametrize("n_batches, window", [(1, 1), (5, 2), (8, 4), (9, 4), (3, 8)])
 def test_boundary_ranges_tile_the_draw_in_whole_windows(n_batches, window):
-    from prismaquant.stage_a_chain_split import check_ranges, require_whole_plane
+    from prismaquant.chain_range_split import check_ranges, require_whole_plane
     ranges = chain.boundary_ranges({"n_batches": n_batches, "boundary_storage": {"prefetch_batches": window}})
     check_ranges(ranges, n_batches=n_batches, group_size=window, where="the boundary's")
     require_whole_plane(ranges, n_batches=n_batches)
@@ -786,41 +645,6 @@ def test_a_killed_attempt_blocks_its_range_until_retirement(tmp_path, monkeypatc
     chain.require_owner_complete(fixture.prep, 0, 1)
 
 
-def test_ready_rows_names_every_row_of_a_level_once(tmp_path, monkeypatch):
-    rows = [{"name": name, "kind": kind, **({"boundary": mark} if mark else {})} for name, kind, mark in (
-        ("prep", "prep", None), ("q0", "quantum", None), ("q1", "quantum", None),
-        ("join-004", "join", 4), ("band-004", "band", 4), ("join-002", "join", 2), ("band-002", "band", 2),
-        ("band-set", "band-set", None))]
-    document, states = {"rows": rows, "labels": ["q0", "q1"]}, {}
-    monkeypatch.setattr(split_dispatch, "native_result", lambda _round, name: {
-        "status": "succeeded", "payload_exit": 0, "query_error": None, **states[name]})
-    (tmp_path / "submissions").mkdir()
-
-    def end(name, **fault):
-        states[name] = fault
-        split_dispatch.submission_path(tmp_path, name).write_text("{}")
-
-    def ready():
-        return split_dispatch.ready_rows(tmp_path, document)
-
-    assert ready() == ["prep"]
-    end("prep")
-    assert ready() == ["q0", "q1"]
-    end("q0")
-    # A row that did not end well holds its readers back, in each of the ways that ``native_ending`` refuses.
-    for fault in (dict(status="running", payload_exit=None), dict(payload_exit=3), dict(payload_exit=None),
-                  dict(query_error="the broker did not answer")):
-        end("q1", **fault)
-        assert ready() == []
-        with pytest.raises(split_dispatch.SplitDispatchRefused, match="downstream reuse refused"):
-            split_dispatch.native_ending(tmp_path, "q1")
-    end("q1")
-    assert ready() == ["join-004", "join-002"]
-    end("join-004")
-    end("join-002", status="failed", payload_exit=1)
-    assert ready() == ["band-004"]
-
-
 # -- the GLM sequence ranges ----------------------------------------------------------
 
 class _Source:
@@ -851,7 +675,7 @@ def _routed_runner():
 
 
 def _routes(sequence, layer, module, args, kwargs):
-    from prismaquant.stage_a_chain_seed import tensor_payload_sha256
+    from prismaquant.joint_checkpoint_records import tensor_payload_sha256
     return [tensor_payload_sha256(value) for value in (*args, *kwargs.values())]
 
 
@@ -912,7 +736,7 @@ def test_routed_sequences_refuse_repeated_ranges_and_final_states_and_take_any_i
 
 def test_a_final_hidden_join_holds_each_record_to_one_layer_and_its_file(tmp_path):
     from prismaquant import glm_mtp_capture as capture, perturbed_x_cache
-    from prismaquant.joint_adjoint_checkpoints import exact_entry_record
+    from prismaquant.joint_checkpoint_records import exact_entry_record
     session = {"generation": "g", "run_identity_sha256": "a" * 64}
 
     def part(index, *, layer=8, **change):

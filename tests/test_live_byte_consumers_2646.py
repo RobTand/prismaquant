@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from prismaquant import allocator, digests
-from tools import build_glm_derivative_image, capture_glm_routed_layers, capture_glm_routing_replay
+from tools import build_glm_derivative_image, capture_glm_routed_layers
 from tools import glm_mtp_capture, materialize_wikitext_corpus
 
 FIXTURE = json.loads(r'''{"archive_member":"config.json","bytes_hex":["","636166c3a90a","00ff0a610062","610a","61"],"json_cases":[{"entries":[["b",1],["a",["caf\u00e9",true,null]]],"name":"ordered-unicode"},{"entries":[[1,"x"],["a",2]],"name":"mixed-keys"},{"entries":[["x","NaN"]],"name":"nonfinite","nan_keys":["x"]},{"entries":[["x","\ud800"]],"name":"surrogate"}],"texts":["","caf\u00e9","\ud800","a\nb\n"]}''')
@@ -22,7 +22,6 @@ SITES = {
     7: (build_glm_derivative_image, 'main', 'keyword', 'hub_kernels_sha256', 'read'),
     8: (build_glm_derivative_image, 'main', 'assign', 'layer_sha256', 'added_layer'),
     9: (capture_glm_routed_layers, 'main.publish', 'field', 'sha256', 'raw'),
-    10: (capture_glm_routing_replay, 'main', 'field', 'boundary.sha256', 'raw'),
     11: (glm_mtp_capture, 'projection_phase', 'field', 'projection.sha256', 'raw'),
     13: (materialize_wikitext_corpus, 'main', 'field', 'sha256', 'raw'),
 }

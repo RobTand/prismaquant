@@ -310,18 +310,6 @@ def test_read_stream_without_a_sink_is_unchanged(tmp_path):
 # --------------------------------------------------------------------------
 
 
-def _counters(tmp_path, sampler, *, io_spans=None):
-    from prismaquant.joint_cost_quantum import ChunkFrontier, QuantumCounters
-    chunks = [{"name": "layer-001-chunk-000", "start_bytes": 0, "end_bytes": 100},
-              {"name": "layer-001-chunk-001", "start_bytes": 100, "end_bytes": 200}]
-    windows = [{"window_index": 0, "names": ["a"], "statistics_bytes": 1,
-                "render_file_upper_bound_bytes": 100, "candidate_count": 1}]
-    frontier = ChunkFrontier(chunks=chunks, windows=windows)
-    return QuantumCounters(quantum_id="layer-001", identity_sha256="1" * 64,
-                           chunks=chunks, frontier=frontier, sampler=sampler,
-                           io_spans=io_spans)
-
-
 class _FakeSampler:
     def __init__(self, times, samples):
         self.times, self.samples, self.interval_s = times, samples, 1.0
@@ -335,76 +323,9 @@ class _FakeSampler:
                 "gpu_power_w_p95": 0.0, "gpu_power_w_max": 0.0}
 
 
-def test_counters_carry_the_exposed_wait_block_per_phase(tmp_path):
-    now = time.time()
-    times = [now - 20 + t for t in range(0, 40)]
-    samples = [12.0 if t < now - 5 else 100.0 for t in times]
-    counters = _counters(tmp_path, _FakeSampler(times, samples))
-    counters.gpu_work_started_unix = now - 15.0  # 12 W samples before this
-    counters.open()
-    counters.enter_phase()
-    counters.exposed_wait.add("window-wait", now - 12.0, now - 10.0)
-    counters.exposed_wait.take("window-load", now - 12.0, now - 10.0, {
-        "bytes": 1000, "work_before_s": 1.0, "load_bytes_per_s": 100.0,
-        "first_fill": False})
-    block = counters.finish(units_done=1, units_total=1)
-    wait = block["exposed_wait"]
-    assert wait["schema"] == "prismaquant.exposed_wait.v1"
-    assert "layer-001-chunk-000" in wait["phases"]
-    assert wait["total"]["wait_s"] == pytest.approx(2.0)
-    assert wait["total"]["idle_band_s"] == pytest.approx(2.0, abs=1.01)
-    assert wait["idle_ceiling_w"] == 12.0
-    assert wait["baseline"]["n"] == 5
-    assert wait["bound"]["takes"] == 1
-    text = json.dumps(block)
-    assert "gpu_utilization" not in text and "utilization_percent" not in text
-
-
-def test_counters_read_spans_as_wait_kinds(tmp_path):
-    from prismaquant.joint_quantum_row import (CHECKPOINT_LOAD_PHASE)
-    clock = iter((0.0, 0.125))
-    wall = iter((10.0, 10.125))
-    spans = io_spans.IoSpanLog(scope="layer-001",
-                              clock=lambda: next(clock), wall=lambda: next(wall))
-    counters = _counters(tmp_path, _FakeSampler([], []), io_spans=spans)
-    counters.open()
-    counters.enter_phase()
-    with counters.io.span(CHECKPOINT_LOAD_PHASE):
-        pass
-    block = counters.finish(units_done=1, units_total=1)
-    # The load precedes every chunk phase (the frontier has not advanced), so
-    # the row total carries it and ``outside_phases_s`` names the remainder.
-    total = block["exposed_wait"]["total"]
-    kinds = total["by_kind"]
-    assert kinds[CHECKPOINT_LOAD_PHASE]["count"] == 1
-    assert kinds[CHECKPOINT_LOAD_PHASE]["wait_s"] == 0.125
-    assert total["wait_s"] == 0.125
-    assert total["outside_phases_s"] == 0.125
-    assert block["io_spans"][0]["wall_s"] == 0.125
-
-
 # --------------------------------------------------------------------------
 # The spill's waits reach the sink with their counters unchanged
 # --------------------------------------------------------------------------
-
-
-def test_spill_wait_lands_in_its_counter_and_the_sink():
-    from prismaquant.joint_replay_spill import StageBReplaySpill
-
-    spill = object.__new__(StageBReplaySpill)
-    spill.telemetry = {"reader_wait_s": 0.0, "hook_wait_s": 0.0}
-    seen = []
-    spill.wait_sink = lambda kind, start, end: seen.append((kind, start, end))
-    started = time.time() - 0.5
-    spill._note_wait("spill-reader", started)
-    spill._note_wait("spill-hook", started)
-    assert [kind for kind, _, _ in seen] == ["spill-reader", "spill-hook"]
-    assert all(end - start >= 0.5 for _, start, end in seen)
-    assert spill.telemetry["reader_wait_s"] >= 0.5
-    assert spill.telemetry["hook_wait_s"] >= 0.5
-    spill.wait_sink = None
-    spill._note_wait("spill-hook", started)  # no sink: the counter still counts
-    assert len(seen) == 2
 
 
 # --------------------------------------------------------------------------

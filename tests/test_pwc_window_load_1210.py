@@ -414,42 +414,6 @@ class _Progress:
         self.phases.append(name)
 
 
-def test_the_window_readiness_covers_every_exact_declared_span(
-        tmp_path, monkeypatch):
-    from prismaquant.joint_cost_quantum import prepare_retained_window_read
-
-    _cache, paths, _expected, resolver, _total = _strict_window(
-        tmp_path, monkeypatch)
-    record = {"executable_readset": {"prepared_input": {"windows": [{
-        "window_index": 3,
-        "entries": [{"path": str(path), "offset": 0, "bytes": path.stat().st_size}
-                    for path in paths.values()]}]}}}
-    progress = _Progress()
-    assert prepare_retained_window_read(3, record=record, progress=progress) == "ready"
-    for path in paths.values():
-        entry = resolver.staged_range(path, 0, path.stat().st_size)
-        assert entry['_resolver'] is resolver and entry['declared_path'] == str(path)
-    assert progress.phases
-
-
-def test_the_window_readiness_refuses_one_undeclared_entry(
-        tmp_path, monkeypatch):
-    """Declared siblings cannot grant authority to a foreign span."""
-    from prismaquant.joint_cost_quantum import prepare_retained_window_read
-
-    _cache, paths, _expected, resolver, _total = _strict_window(
-        tmp_path, monkeypatch)
-    record = {"executable_readset": {"prepared_input": {"windows": [{
-        "window_index": 0,
-        "entries": [{"path": str(path), "offset": 0, "bytes": path.stat().st_size}
-                    for path in paths.values()]}]}}}
-    assert prepare_retained_window_read(0, record=record, progress=_Progress()) == "ready"
-    entry = record['executable_readset']['prepared_input']['windows'][0]['entries'][-1]
-    entry['path'] = str(tmp_path / 'never-declared.pt')
-    assert prepare_retained_window_read(0, record=record, progress=_Progress()) == 'unready-undeclared'
-    assert resolver._windows == 0 and resolver.report()['bytes_from_pool'] == 0
-
-
 def test_an_active_group_refusal_is_not_hidden_by_single_entry_reads(tmp_path, monkeypatch, workers):
     from prismaquant import staged_lease
     cache, paths, _expected, resolver, total = _strict_window(tmp_path, monkeypatch)

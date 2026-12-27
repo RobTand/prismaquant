@@ -8,7 +8,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from tools import check_readset_coverage as coverage
 from tools import publish_artifact as publish
 
 
@@ -38,11 +37,3 @@ def test_publish_scan_and_replay_keep_whole_and_block_digests(tmp_path, monkeypa
         assert publish._scan_file(fd, 0).sha256 == hashlib.sha256(b"").hexdigest()
     finally:
         os.close(fd)
-
-
-def test_readset_loader_keeps_its_pin_and_refusal(tmp_path):
-    path = tmp_path / "r.json"
-    path.write_bytes(b'{"a": "\\u00e9"}')
-    assert coverage._load_json(str(path), hashlib.sha256(path.read_bytes()).hexdigest()) == {"a": "é"}
-    with pytest.raises(ValueError, match=f"does not hash to {'0' * 64}"):
-        coverage._load_json(str(path), "0" * 64)

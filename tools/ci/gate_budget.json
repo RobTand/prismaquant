@@ -1,11 +1,348 @@
 {
+  "calibration_attempts": [
+    {
+      "attempt": 1,
+      "run": 41275735452
+    },
+    {
+      "attempt": 1,
+      "run": 41277228478
+    },
+    {
+      "attempt": 1,
+      "run": 41278311643
+    },
+    {
+      "attempt": 1,
+      "run": 41278869921
+    },
+    {
+      "attempt": 2,
+      "run": 41278869921
+    },
+    {
+      "attempt": 2,
+      "run": 41280260494
+    },
+    {
+      "attempt": 1,
+      "run": 41281908452
+    },
+    {
+      "attempt": 1,
+      "run": 41282567022
+    },
+    {
+      "attempt": 1,
+      "run": 41284744088
+    },
+    {
+      "attempt": 1,
+      "run": 41285636094
+    },
+    {
+      "attempt": 2,
+      "run": 41285636094
+    },
+    {
+      "attempt": 1,
+      "run": 41287142037
+    },
+    {
+      "attempt": 1,
+      "run": 41292593909
+    },
+    {
+      "attempt": 1,
+      "run": 41293449843
+    }
+  ],
+  "cost_owner_issue": 3200,
+  "enforced": true,
+  "evidence": {
+    "tests/test_bit_exact_cost_pricing.py::test_registry_act_bits_declaration_matches_activation_callable": {
+      "artifact": "gate-final-1/effective/9/junit.xml",
+      "attempt": 1,
+      "run": 41287142037,
+      "runner": "ubuntu-24.04",
+      "seconds": 23.174
+    },
+    "tests/test_col_weights_render_identity.py::test_col_weights_is_bit_identical_for_non_weighted_formats[MXFP4]": {
+      "artifact": "gate-final-1/effective/11/junit.xml",
+      "attempt": 1,
+      "run": 41281908452,
+      "runner": "ubuntu-24.04",
+      "seconds": 21.054
+    },
+    "tests/test_exact_mckp.py::test_identity_with_the_unbounded_runtime_solver_on_a_glm53_prefix[20-edge-0.5]": {
+      "artifact": "BuildBuddy invocation 7c9e81dc-bc28-44d0-9909-55d5b9e08adb: slowest shard, executor seconds",
+      "attempt": 1,
+      "run": 49045055394,
+      "runner": "bazel-amd64",
+      "seconds": 23.1
+    },
+    "tests/test_incremental_measure_quant_cost.py::TestIncrementalMeasureQuantCost::test_batched_cost_matches_unbatched_for_grouped_linears": {
+      "artifact": "gate-final-2/effective/10/junit.xml",
+      "attempt": 2,
+      "run": 41280260494,
+      "runner": "ubuntu-24.04",
+      "seconds": 20.279
+    },
+    "tests/test_m4_frontier_expert_selection.py::test_force_format_renders_all_packed_experts_without_assignment": {
+      "artifact": "gate-final-1/effective/7/junit.xml",
+      "attempt": 1,
+      "run": 41278869921,
+      "runner": "ubuntu-24.04",
+      "seconds": 25.118
+    },
+    "tests/test_measure_quant_cost_packed_experts.py::test_packed_experts_measure_output_mse_from_expert_activation_cache": {
+      "artifact": "gate-final-1/effective/7/junit.xml",
+      "attempt": 1,
+      "run": 41277228478,
+      "runner": "ubuntu-24.04",
+      "seconds": 22.847
+    },
+    "tests/test_native_followup_intake_audit.py::test_real_producer_rows_pass_pipeline_and_offline_stock_intake": {
+      "artifact": "gate-final-2/effective/8/junit.xml",
+      "attempt": 2,
+      "run": 41280260494,
+      "runner": "ubuntu-24.04",
+      "seconds": 23.425
+    },
+    "tests/test_native_receipt_table_routed.py::test_a_glm_288_owner_prices_two_ranks_end_to_end": {
+      "artifact": "gate-final-1/effective/5/junit.xml",
+      "attempt": 1,
+      "run": 41282567022,
+      "runner": "ubuntu-24.04",
+      "seconds": 29.552
+    },
+    "tests/test_native_receipt_table_routed.py::test_the_cli_refuses_a_forged_or_changed_rank_report": {
+      "artifact": "gate-final-1/effective/5/junit.xml",
+      "attempt": 1,
+      "run": 41284744088,
+      "runner": "ubuntu-24.04",
+      "seconds": 29.846
+    },
+    "tests/test_native_receipt_table_routed.py::test_the_glm_cost_model_reaches_the_cli_and_expands_to_its_864_members": {
+      "artifact": "gate-final-1/effective/5/junit.xml",
+      "attempt": 1,
+      "run": 41278869921,
+      "runner": "ubuntu-24.04",
+      "seconds": 31.721
+    },
+    "tests/test_native_render_levers_explicit.py::test_every_live_call_site_names_the_recipe": {
+      "artifact": "BuildBuddy invocation a26d6523-3a8c-46a1-93bb-c9bdc428fe42: slowest shard, executor seconds",
+      "attempt": 1,
+      "run": 48300484356,
+      "runner": "bazel-amd64",
+      "seconds": 16.6
+    },
+    "tests/test_packed_append_streaming_and_pair_identity.py::test_streaming_append_records_per_layer_section": {
+      "artifact": "BuildBuddy invocation ef173593-d9e8-48a7-8ed3-9f1fc4371bfa: slowest shard, executor seconds",
+      "attempt": 1,
+      "run": 48300484356,
+      "runner": "bazel-amd64",
+      "seconds": 21.1
+    },
+    "tests/test_packed_expert_cross_domain_gate.py::test_default_path_keeps_in_domain_holdout": {
+      "artifact": "gate-final-1/effective/7/junit.xml",
+      "attempt": 1,
+      "run": 41287142037,
+      "runner": "ubuntu-24.04",
+      "seconds": 20.608
+    },
+    "tests/test_packed_grouped_qdq_audit.py::test_grouped_activation_rows_match_expert_reference[32-NVFP4]": {
+      "artifact": "BuildBuddy invocation a26d6523-3a8c-46a1-93bb-c9bdc428fe42: slowest shard, executor seconds",
+      "attempt": 1,
+      "run": 48300484356,
+      "runner": "bazel-amd64",
+      "seconds": 25.6
+    },
+    "tests/test_packed_grouped_qdq_audit.py::test_real_hf_row_local_qdq_keeps_grouped_boundary[batched_mm-qwen3_moe]": {
+      "artifact": "gate-final-2/effective/6/junit.xml",
+      "attempt": 2,
+      "run": 41285636094,
+      "runner": "ubuntu-24.04",
+      "seconds": 22.779
+    },
+    "tests/test_packed_qdq_dispatch_r9_audit.py::test_grouped_dispatch_refuses_missing_or_repeated_qdq[copied_gate_up_proj-batched_mm-qwen3_moe]": {
+      "artifact": "gate-final-1/effective/5/junit.xml",
+      "attempt": 1,
+      "run": 41284744088,
+      "runner": "ubuntu-24.04",
+      "seconds": 21.332
+    },
+    "tests/test_packed_score_storage_identity_audit.py::test_packed_retained_weight_cost_prices_stored_candidate[fresh-batched-fp32]": {
+      "artifact": "BuildBuddy invocation 496cdc39-dcd2-42fb-9227-66ae798ac3b0: slowest shard, executor seconds",
+      "attempt": 1,
+      "run": 48973452846,
+      "runner": "bazel-amd64",
+      "seconds": 15.7
+    },
+    "tests/test_perturbed_x_cache.py::test_perturbed_cache_captures_then_quantizes_for_forward": {
+      "artifact": "gate-final-1/effective/15/junit.xml",
+      "attempt": 1,
+      "run": 41278311643,
+      "runner": "ubuntu-24.04",
+      "seconds": 27.784
+    },
+    "tests/test_pipeline_prepriced_additivity_tail_audit.py::test_external_prepriced_input_is_not_rewritten_by_later_report[measure]": {
+      "artifact": "gate-final-1/effective/11/junit.xml",
+      "attempt": 1,
+      "run": 41282567022,
+      "runner": "ubuntu-24.04",
+      "seconds": 42.822
+    },
+    "tests/test_pipeline_prepriced_additivity_tail_audit.py::test_run_owned_cost_keeps_existing_additivity_provenance_stamp": {
+      "artifact": "gate-final-1/effective/5/junit.xml",
+      "attempt": 1,
+      "run": 41277228478,
+      "runner": "ubuntu-24.04",
+      "seconds": 25.974
+    },
+    "tests/test_production_cache_render_identity.py::test_resume_refuses_different_hooked_enumeration": {
+      "artifact": "gate-final-2/effective/4/junit.xml",
+      "attempt": 2,
+      "run": 41285636094,
+      "runner": "ubuntu-24.04",
+      "seconds": 20.229
+    },
+    "tests/test_production_weight_cache.py::test_render_score_clips_nvfp4_but_not_dynamic_mxfp8": {
+      "artifact": "gate-final-1/effective/7/junit.xml",
+      "attempt": 1,
+      "run": 41277228478,
+      "runner": "ubuntu-24.04",
+      "seconds": 21.205
+    },
+    "tests/test_resident_packed_stripe_scope_audit.py::test_resident_format_menu_include_selects_one_packed_projection[False]": {
+      "artifact": "gate-final-1/effective/11/junit.xml",
+      "attempt": 1,
+      "run": 41287142037,
+      "runner": "ubuntu-24.04",
+      "seconds": 21.335
+    },
+    "tests/test_run_pipeline_additivity_identity_audit.py::test_additivity_does_not_reuse_old_frontier_in_surrogate_run[surrogate]": {
+      "artifact": "gate-final-1/effective/3/junit.xml",
+      "attempt": 1,
+      "run": 41285636094,
+      "runner": "ubuntu-24.04",
+      "seconds": 30.407
+    },
+    "tests/test_run_pipeline_additivity_identity_audit.py::test_additivity_remeasures_old_single_assignment[False]": {
+      "artifact": "BuildBuddy invocation 57ce6e7e-05ea-4e82-8cdf-687b4cdf6d3a: slowest shard, executor seconds",
+      "attempt": 1,
+      "run": 48727483137,
+      "runner": "bazel-amd64",
+      "seconds": 42.2
+    },
+    "tests/test_run_pipeline_additivity_identity_audit.py::test_additivity_remeasures_old_single_assignment[True]": {
+      "artifact": "gate-final-1/effective/3/junit.xml",
+      "attempt": 1,
+      "run": 41285636094,
+      "runner": "ubuntu-24.04",
+      "seconds": 30.405
+    },
+    "tests/test_run_pipeline_additivity_identity_audit.py::test_bound_assignment_and_draw_reuses_measurement[aura_additivity_kl.json]": {
+      "artifact": "gate-final-1/effective/3/junit.xml",
+      "attempt": 1,
+      "run": 41284744088,
+      "runner": "ubuntu-24.04",
+      "seconds": 29.569
+    },
+    "tests/test_run_pipeline_additivity_identity_audit.py::test_bound_assignment_and_draw_reuses_measurement[validated_frontier_kl.json]": {
+      "artifact": "gate-final-1/effective/3/junit.xml",
+      "attempt": 1,
+      "run": 41285636094,
+      "runner": "ubuntu-24.04",
+      "seconds": 20.421
+    },
+    "tests/test_run_pipeline_frontier_identity_audit.py::test_inplace_point_reuse_binds_current_assignment[flat-base-solver-seconds]": {
+      "artifact": "BuildBuddy invocation a26d6523-3a8c-46a1-93bb-c9bdc428fe42: slowest shard, executor seconds",
+      "attempt": 1,
+      "run": 48300484356,
+      "runner": "bazel-amd64",
+      "seconds": 12.8
+    },
+    "tests/test_run_pipeline_frontier_identity_audit.py::test_inplace_point_reuse_binds_current_assignment[flat-rewritten-metadata]": {
+      "artifact": "BuildBuddy invocation a26d6523-3a8c-46a1-93bb-c9bdc428fe42: slowest shard, executor seconds",
+      "attempt": 1,
+      "run": 48300484356,
+      "runner": "bazel-amd64",
+      "seconds": 12.8
+    },
+    "tests/test_run_pipeline_frontier_identity_audit.py::test_inplace_point_reuse_binds_current_assignment[flat-unchanged]": {
+      "artifact": "BuildBuddy invocation a26d6523-3a8c-46a1-93bb-c9bdc428fe42: slowest shard, executor seconds",
+      "attempt": 1,
+      "run": 48300484356,
+      "runner": "bazel-amd64",
+      "seconds": 12.8
+    },
+    "tests/test_select_validated_frontier.py::test_tail_veto_cli_explicit_eta_beats_auto": {
+      "artifact": "gate-final-2/effective/6/junit.xml",
+      "attempt": 2,
+      "run": 41278869921,
+      "runner": "ubuntu-24.04",
+      "seconds": 20.165
+    },
+    "tests/test_served_activation_contract.py::test_stock_nvfp4_hook_keeps_its_screen_default_and_opt_in": {
+      "artifact": "BuildBuddy invocation 70918ea5-a1d5-4645-b838-6e079b090fd4: slowest shard, executor seconds",
+      "attempt": 1,
+      "run": 49045055394,
+      "runner": "bazel-amd64",
+      "seconds": 15.8
+    },
+    "tests/test_streamed_cost_checkpoints.py::test_production_anchor_resolves_raw_named_expert_activation_cache": {
+      "artifact": "gate-final-2/effective/8/junit.xml",
+      "attempt": 2,
+      "run": 41280260494,
+      "runner": "ubuntu-24.04",
+      "seconds": 23.358
+    },
+    "tests/test_striped_render_row_identity.py::test_the_reservoir_is_actually_selecting": {
+      "artifact": "BuildBuddy invocation 98330cd5-35ec-4ce6-84ce-b2fc5fac19a0: slowest shard, executor seconds",
+      "attempt": 1,
+      "run": 49045055394,
+      "runner": "bazel-amd64",
+      "seconds": 12.0
+    }
+  },
+  "file_evidence": {
+    "tests/test_duplication_baseline.py": {
+      "artifact": "BuildBuddy invocation 550cf2ff-cecf-4aff-8d52-a23cae04f7e1: executor seconds summed across shards",
+      "attempt": 1,
+      "run": 48300484356,
+      "runner": "bazel-amd64",
+      "seconds": 39.6
+    }
+  },
+  "file_seconds": {
+    "tests/test_duplication_baseline.py": 80
+  },
+  "hosted_runs": [
+    41275735452,
+    41277228478,
+    41278311643,
+    41278869921,
+    41280260494,
+    41281908452,
+    41282567022,
+    41284744088,
+    41285636094,
+    41287142037,
+    41292593909,
+    41293449843,
+    48300484356,
+    48727483137,
+    48973452846,
+    49045055394
+  ],
+  "schema": "prismaquant.gate_budget.v1",
   "seconds": 20,
   "slow": {
     "tests/test_bit_exact_cost_pricing.py::test_registry_act_bits_declaration_matches_activation_callable": 47,
     "tests/test_col_weights_render_identity.py::test_col_weights_is_bit_identical_for_non_weighted_formats[MXFP4]": 43,
     "tests/test_exact_mckp.py::test_identity_with_the_unbounded_runtime_solver_on_a_glm53_prefix[20-edge-0.5]": 47,
     "tests/test_incremental_measure_quant_cost.py::TestIncrementalMeasureQuantCost::test_batched_cost_matches_unbatched_for_grouped_linears": 41,
-    "tests/test_joint_cost_quantum_runtime.py::test_comparison_tool_on_a_synthetic_pair": 42,
     "tests/test_m4_frontier_expert_selection.py::test_force_format_renders_all_packed_experts_without_assignment": 51,
     "tests/test_measure_quant_cost_packed_experts.py::test_packed_experts_measure_output_mse_from_expert_activation_cache": 46,
     "tests/test_native_followup_intake_audit.py::test_real_producer_rows_pass_pipeline_and_offline_stock_intake": 47,
@@ -35,376 +372,7 @@
     "tests/test_run_pipeline_frontier_identity_audit.py::test_inplace_point_reuse_binds_current_assignment[flat-unchanged]": 26,
     "tests/test_select_validated_frontier.py::test_tail_veto_cli_explicit_eta_beats_auto": 41,
     "tests/test_served_activation_contract.py::test_stock_nvfp4_hook_keeps_its_screen_default_and_opt_in": 32,
-    "tests/test_stage_a_chain_regime.py::test_batch_eight_is_as_close_to_float64_as_batch_one": 44,
-    "tests/test_stage_b_fp8_source_strict_reads_1219.py::test_stage_b_fp8_profile_survives_a_native_dsv4_import": 73,
-    "tests/test_stageb_one_pass_spill.py::test_row_local_qdq_admission_admits_the_nvfp4_activation_paths[dynamic-rtn]": 48,
     "tests/test_streamed_cost_checkpoints.py::test_production_anchor_resolves_raw_named_expert_activation_cache": 47,
     "tests/test_striped_render_row_identity.py::test_the_reservoir_is_actually_selecting": 24
-  },
-  "evidence": {
-    "tests/test_bit_exact_cost_pricing.py::test_registry_act_bits_declaration_matches_activation_callable": {
-      "seconds": 23.174,
-      "run": 41287142037,
-      "attempt": 1,
-      "runner": "ubuntu-24.04",
-      "artifact": "gate-final-1/effective/9/junit.xml"
-    },
-    "tests/test_col_weights_render_identity.py::test_col_weights_is_bit_identical_for_non_weighted_formats[MXFP4]": {
-      "seconds": 21.054,
-      "run": 41281908452,
-      "attempt": 1,
-      "runner": "ubuntu-24.04",
-      "artifact": "gate-final-1/effective/11/junit.xml"
-    },
-    "tests/test_exact_mckp.py::test_identity_with_the_unbounded_runtime_solver_on_a_glm53_prefix[20-edge-0.5]": {
-      "seconds": 23.1,
-      "run": 49045055394,
-      "attempt": 1,
-      "runner": "bazel-amd64",
-      "artifact": "BuildBuddy invocation 7c9e81dc-bc28-44d0-9909-55d5b9e08adb: slowest shard, executor seconds"
-    },
-    "tests/test_incremental_measure_quant_cost.py::TestIncrementalMeasureQuantCost::test_batched_cost_matches_unbatched_for_grouped_linears": {
-      "seconds": 20.279,
-      "run": 41280260494,
-      "attempt": 2,
-      "runner": "ubuntu-24.04",
-      "artifact": "gate-final-2/effective/10/junit.xml"
-    },
-    "tests/test_joint_cost_quantum_runtime.py::test_comparison_tool_on_a_synthetic_pair": {
-      "seconds": 20.92,
-      "run": 41281908452,
-      "attempt": 1,
-      "runner": "ubuntu-24.04",
-      "artifact": "gate-final-1/effective/7/junit.xml"
-    },
-    "tests/test_m4_frontier_expert_selection.py::test_force_format_renders_all_packed_experts_without_assignment": {
-      "seconds": 25.118,
-      "run": 41278869921,
-      "attempt": 1,
-      "runner": "ubuntu-24.04",
-      "artifact": "gate-final-1/effective/7/junit.xml"
-    },
-    "tests/test_measure_quant_cost_packed_experts.py::test_packed_experts_measure_output_mse_from_expert_activation_cache": {
-      "seconds": 22.847,
-      "run": 41277228478,
-      "attempt": 1,
-      "runner": "ubuntu-24.04",
-      "artifact": "gate-final-1/effective/7/junit.xml"
-    },
-    "tests/test_native_followup_intake_audit.py::test_real_producer_rows_pass_pipeline_and_offline_stock_intake": {
-      "seconds": 23.425,
-      "run": 41280260494,
-      "attempt": 2,
-      "runner": "ubuntu-24.04",
-      "artifact": "gate-final-2/effective/8/junit.xml"
-    },
-    "tests/test_native_receipt_table_routed.py::test_a_glm_288_owner_prices_two_ranks_end_to_end": {
-      "seconds": 29.552,
-      "run": 41282567022,
-      "attempt": 1,
-      "runner": "ubuntu-24.04",
-      "artifact": "gate-final-1/effective/5/junit.xml"
-    },
-    "tests/test_native_receipt_table_routed.py::test_the_cli_refuses_a_forged_or_changed_rank_report": {
-      "seconds": 29.846,
-      "run": 41284744088,
-      "attempt": 1,
-      "runner": "ubuntu-24.04",
-      "artifact": "gate-final-1/effective/5/junit.xml"
-    },
-    "tests/test_native_receipt_table_routed.py::test_the_glm_cost_model_reaches_the_cli_and_expands_to_its_864_members": {
-      "seconds": 31.721,
-      "run": 41278869921,
-      "attempt": 1,
-      "runner": "ubuntu-24.04",
-      "artifact": "gate-final-1/effective/5/junit.xml"
-    },
-    "tests/test_native_render_levers_explicit.py::test_every_live_call_site_names_the_recipe": {
-      "seconds": 16.6,
-      "run": 48300484356,
-      "attempt": 1,
-      "runner": "bazel-amd64",
-      "artifact": "BuildBuddy invocation a26d6523-3a8c-46a1-93bb-c9bdc428fe42: slowest shard, executor seconds"
-    },
-    "tests/test_packed_append_streaming_and_pair_identity.py::test_streaming_append_records_per_layer_section": {
-      "seconds": 21.1,
-      "run": 48300484356,
-      "attempt": 1,
-      "runner": "bazel-amd64",
-      "artifact": "BuildBuddy invocation ef173593-d9e8-48a7-8ed3-9f1fc4371bfa: slowest shard, executor seconds"
-    },
-    "tests/test_packed_expert_cross_domain_gate.py::test_default_path_keeps_in_domain_holdout": {
-      "seconds": 20.608,
-      "run": 41287142037,
-      "attempt": 1,
-      "runner": "ubuntu-24.04",
-      "artifact": "gate-final-1/effective/7/junit.xml"
-    },
-    "tests/test_packed_grouped_qdq_audit.py::test_grouped_activation_rows_match_expert_reference[32-NVFP4]": {
-      "seconds": 25.6,
-      "run": 48300484356,
-      "attempt": 1,
-      "runner": "bazel-amd64",
-      "artifact": "BuildBuddy invocation a26d6523-3a8c-46a1-93bb-c9bdc428fe42: slowest shard, executor seconds"
-    },
-    "tests/test_packed_grouped_qdq_audit.py::test_real_hf_row_local_qdq_keeps_grouped_boundary[batched_mm-qwen3_moe]": {
-      "seconds": 22.779,
-      "run": 41285636094,
-      "attempt": 2,
-      "runner": "ubuntu-24.04",
-      "artifact": "gate-final-2/effective/6/junit.xml"
-    },
-    "tests/test_packed_qdq_dispatch_r9_audit.py::test_grouped_dispatch_refuses_missing_or_repeated_qdq[copied_gate_up_proj-batched_mm-qwen3_moe]": {
-      "seconds": 21.332,
-      "run": 41284744088,
-      "attempt": 1,
-      "runner": "ubuntu-24.04",
-      "artifact": "gate-final-1/effective/5/junit.xml"
-    },
-    "tests/test_packed_score_storage_identity_audit.py::test_packed_retained_weight_cost_prices_stored_candidate[fresh-batched-fp32]": {
-      "seconds": 15.7,
-      "run": 48973452846,
-      "attempt": 1,
-      "runner": "bazel-amd64",
-      "artifact": "BuildBuddy invocation 496cdc39-dcd2-42fb-9227-66ae798ac3b0: slowest shard, executor seconds"
-    },
-    "tests/test_perturbed_x_cache.py::test_perturbed_cache_captures_then_quantizes_for_forward": {
-      "seconds": 27.784,
-      "run": 41278311643,
-      "attempt": 1,
-      "runner": "ubuntu-24.04",
-      "artifact": "gate-final-1/effective/15/junit.xml"
-    },
-    "tests/test_pipeline_prepriced_additivity_tail_audit.py::test_external_prepriced_input_is_not_rewritten_by_later_report[measure]": {
-      "seconds": 42.822,
-      "run": 41282567022,
-      "attempt": 1,
-      "runner": "ubuntu-24.04",
-      "artifact": "gate-final-1/effective/11/junit.xml"
-    },
-    "tests/test_pipeline_prepriced_additivity_tail_audit.py::test_run_owned_cost_keeps_existing_additivity_provenance_stamp": {
-      "seconds": 25.974,
-      "run": 41277228478,
-      "attempt": 1,
-      "runner": "ubuntu-24.04",
-      "artifact": "gate-final-1/effective/5/junit.xml"
-    },
-    "tests/test_production_cache_render_identity.py::test_resume_refuses_different_hooked_enumeration": {
-      "seconds": 20.229,
-      "run": 41285636094,
-      "attempt": 2,
-      "runner": "ubuntu-24.04",
-      "artifact": "gate-final-2/effective/4/junit.xml"
-    },
-    "tests/test_production_weight_cache.py::test_render_score_clips_nvfp4_but_not_dynamic_mxfp8": {
-      "seconds": 21.205,
-      "run": 41277228478,
-      "attempt": 1,
-      "runner": "ubuntu-24.04",
-      "artifact": "gate-final-1/effective/7/junit.xml"
-    },
-    "tests/test_resident_packed_stripe_scope_audit.py::test_resident_format_menu_include_selects_one_packed_projection[False]": {
-      "seconds": 21.335,
-      "run": 41287142037,
-      "attempt": 1,
-      "runner": "ubuntu-24.04",
-      "artifact": "gate-final-1/effective/11/junit.xml"
-    },
-    "tests/test_run_pipeline_additivity_identity_audit.py::test_additivity_does_not_reuse_old_frontier_in_surrogate_run[surrogate]": {
-      "seconds": 30.407,
-      "run": 41285636094,
-      "attempt": 1,
-      "runner": "ubuntu-24.04",
-      "artifact": "gate-final-1/effective/3/junit.xml"
-    },
-    "tests/test_run_pipeline_additivity_identity_audit.py::test_additivity_remeasures_old_single_assignment[False]": {
-      "seconds": 42.2,
-      "run": 48727483137,
-      "attempt": 1,
-      "runner": "bazel-amd64",
-      "artifact": "BuildBuddy invocation 57ce6e7e-05ea-4e82-8cdf-687b4cdf6d3a: slowest shard, executor seconds"
-    },
-    "tests/test_run_pipeline_additivity_identity_audit.py::test_additivity_remeasures_old_single_assignment[True]": {
-      "seconds": 30.405,
-      "run": 41285636094,
-      "attempt": 1,
-      "runner": "ubuntu-24.04",
-      "artifact": "gate-final-1/effective/3/junit.xml"
-    },
-    "tests/test_run_pipeline_additivity_identity_audit.py::test_bound_assignment_and_draw_reuses_measurement[aura_additivity_kl.json]": {
-      "seconds": 29.569,
-      "run": 41284744088,
-      "attempt": 1,
-      "runner": "ubuntu-24.04",
-      "artifact": "gate-final-1/effective/3/junit.xml"
-    },
-    "tests/test_run_pipeline_additivity_identity_audit.py::test_bound_assignment_and_draw_reuses_measurement[validated_frontier_kl.json]": {
-      "seconds": 20.421,
-      "run": 41285636094,
-      "attempt": 1,
-      "runner": "ubuntu-24.04",
-      "artifact": "gate-final-1/effective/3/junit.xml"
-    },
-    "tests/test_run_pipeline_frontier_identity_audit.py::test_inplace_point_reuse_binds_current_assignment[flat-base-solver-seconds]": {
-      "seconds": 12.8,
-      "run": 48300484356,
-      "attempt": 1,
-      "runner": "bazel-amd64",
-      "artifact": "BuildBuddy invocation a26d6523-3a8c-46a1-93bb-c9bdc428fe42: slowest shard, executor seconds"
-    },
-    "tests/test_run_pipeline_frontier_identity_audit.py::test_inplace_point_reuse_binds_current_assignment[flat-rewritten-metadata]": {
-      "seconds": 12.8,
-      "run": 48300484356,
-      "attempt": 1,
-      "runner": "bazel-amd64",
-      "artifact": "BuildBuddy invocation a26d6523-3a8c-46a1-93bb-c9bdc428fe42: slowest shard, executor seconds"
-    },
-    "tests/test_run_pipeline_frontier_identity_audit.py::test_inplace_point_reuse_binds_current_assignment[flat-unchanged]": {
-      "seconds": 12.8,
-      "run": 48300484356,
-      "attempt": 1,
-      "runner": "bazel-amd64",
-      "artifact": "BuildBuddy invocation a26d6523-3a8c-46a1-93bb-c9bdc428fe42: slowest shard, executor seconds"
-    },
-    "tests/test_select_validated_frontier.py::test_tail_veto_cli_explicit_eta_beats_auto": {
-      "seconds": 20.165,
-      "run": 41278869921,
-      "attempt": 2,
-      "runner": "ubuntu-24.04",
-      "artifact": "gate-final-2/effective/6/junit.xml"
-    },
-    "tests/test_served_activation_contract.py::test_stock_nvfp4_hook_keeps_its_screen_default_and_opt_in": {
-      "seconds": 15.8,
-      "run": 49045055394,
-      "attempt": 1,
-      "runner": "bazel-amd64",
-      "artifact": "BuildBuddy invocation 70918ea5-a1d5-4645-b838-6e079b090fd4: slowest shard, executor seconds"
-    },
-    "tests/test_stage_a_chain_regime.py::test_batch_eight_is_as_close_to_float64_as_batch_one": {
-      "seconds": 21.592,
-      "run": 41287142037,
-      "attempt": 1,
-      "runner": "ubuntu-24.04",
-      "artifact": "gate-final-1/effective/9/junit.xml"
-    },
-    "tests/test_stage_b_fp8_source_strict_reads_1219.py::test_stage_b_fp8_profile_survives_a_native_dsv4_import": {
-      "seconds": 36.245,
-      "run": 41285636094,
-      "attempt": 2,
-      "runner": "ubuntu-24.04",
-      "artifact": "gate-final-2/effective/2/junit.xml"
-    },
-    "tests/test_stageb_one_pass_spill.py::test_row_local_qdq_admission_admits_the_nvfp4_activation_paths[dynamic-rtn]": {
-      "seconds": 23.517,
-      "run": 41275735452,
-      "attempt": 1,
-      "runner": "ubuntu-24.04",
-      "artifact": "gate-final-1/effective/11/junit.xml"
-    },
-    "tests/test_streamed_cost_checkpoints.py::test_production_anchor_resolves_raw_named_expert_activation_cache": {
-      "seconds": 23.358,
-      "run": 41280260494,
-      "attempt": 2,
-      "runner": "ubuntu-24.04",
-      "artifact": "gate-final-2/effective/8/junit.xml"
-    },
-    "tests/test_striped_render_row_identity.py::test_the_reservoir_is_actually_selecting": {
-      "seconds": 12.0,
-      "run": 49045055394,
-      "attempt": 1,
-      "runner": "bazel-amd64",
-      "artifact": "BuildBuddy invocation 98330cd5-35ec-4ce6-84ce-b2fc5fac19a0: slowest shard, executor seconds"
-    }
-  },
-  "hosted_runs": [
-    41275735452,
-    41277228478,
-    41278311643,
-    41278869921,
-    41280260494,
-    41281908452,
-    41282567022,
-    41284744088,
-    41285636094,
-    41287142037,
-    41292593909,
-    41293449843,
-    48300484356,
-    48727483137,
-    48973452846,
-    49045055394
-  ],
-  "schema": "prismaquant.gate_budget.v1",
-  "enforced": true,
-  "cost_owner_issue": 3200,
-  "file_seconds": {
-    "tests/test_duplication_baseline.py": 80
-  },
-  "file_evidence": {
-    "tests/test_duplication_baseline.py": {
-      "seconds": 39.6,
-      "run": 48300484356,
-      "attempt": 1,
-      "runner": "bazel-amd64",
-      "artifact": "BuildBuddy invocation 550cf2ff-cecf-4aff-8d52-a23cae04f7e1: executor seconds summed across shards"
-    }
-  },
-  "calibration_attempts": [
-    {
-      "run": 41275735452,
-      "attempt": 1
-    },
-    {
-      "run": 41277228478,
-      "attempt": 1
-    },
-    {
-      "run": 41278311643,
-      "attempt": 1
-    },
-    {
-      "run": 41278869921,
-      "attempt": 1
-    },
-    {
-      "run": 41278869921,
-      "attempt": 2
-    },
-    {
-      "run": 41280260494,
-      "attempt": 2
-    },
-    {
-      "run": 41281908452,
-      "attempt": 1
-    },
-    {
-      "run": 41282567022,
-      "attempt": 1
-    },
-    {
-      "run": 41284744088,
-      "attempt": 1
-    },
-    {
-      "run": 41285636094,
-      "attempt": 1
-    },
-    {
-      "run": 41285636094,
-      "attempt": 2
-    },
-    {
-      "run": 41287142037,
-      "attempt": 1
-    },
-    {
-      "run": 41292593909,
-      "attempt": 1
-    },
-    {
-      "run": 41293449843,
-      "attempt": 1
-    }
-  ]
+  }
 }

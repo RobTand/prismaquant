@@ -19,10 +19,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 
-from test_dispatch_joint_quanta import _COTANGENT, _SPILL  # noqa: E402
 
-COT_ROOT = "/home/rob/pb-scratch/cot"
-SPILL_ROOT = "/home/rob/pb-scratch/spill"
 CACHES = ("HF_HOME", "TRITON_CACHE_DIR", "TORCHINDUCTOR_CACHE_DIR",
           "XDG_CACHE_HOME", "PRISMAQUANT_TMPDIR")
 
@@ -49,40 +46,6 @@ def _docker_env(declared, environ):
 
 def _scratch(names, root, ceiling):
     return {names[0]: root, names[1]: str(ceiling)}
-
-
-@pytest.mark.parametrize("names,root", [(_COTANGENT, COT_ROOT), (_SPILL, SPILL_ROOT)],
-                         ids=["cotangent", "spill"])
-def test_declared_scratch_binds_every_unset_cache_under_its_root(names, root):
-    environ = _scratch(names, root, 1 << 30)
-    env = _docker_env(_spec(roots=(root,)), environ)
-    base = f"{root}/container-cache"
-    assert {name: env[name] for name in CACHES} == {
-        "HF_HOME": f"{base}/hf", "TRITON_CACHE_DIR": f"{base}/triton",
-        "TORCHINDUCTOR_CACHE_DIR": f"{base}/inductor",
-        "XDG_CACHE_HOME": f"{base}/xdg", "PRISMAQUANT_TMPDIR": f"{base}/tmp"}
-
-
-def test_with_both_kinds_the_cotangent_root_holds_the_caches():
-    environ = {**_scratch(_COTANGENT, COT_ROOT, 1 << 30),
-               **_scratch(_SPILL, SPILL_ROOT, 2 << 30)}
-    env = _docker_env(_spec(roots=(COT_ROOT, SPILL_ROOT)), environ)
-    assert all(env[name].startswith(f"{COT_ROOT}/container-cache/") for name in CACHES)
-
-
-def test_a_spec_value_wins_over_the_default_and_is_reported():
-    runner = _runner()
-    environ = _scratch(_SPILL, SPILL_ROOT, 1 << 30)
-    declared = _spec({"HF_HOME": "/tmp/pq-hf",
-                      "TRITON_CACHE_DIR": "/mnt/shared/triton"}, roots=(SPILL_ROOT,))
-    env = _docker_env(declared, environ)
-    assert env["HF_HOME"] == "/tmp/pq-hf"
-    assert env["TRITON_CACHE_DIR"] == "/mnt/shared/triton"
-    assert env["XDG_CACHE_HOME"] == f"{SPILL_ROOT}/container-cache/xdg"
-    _defaults, pinned = runner.container_cache_environment(
-        declared, runner.stage_b_spill_environment(declared, environ))
-    # /mnt/shared is a writable mount, so only the /tmp pin is the overlay.
-    assert pinned == ["HF_HOME"]
 
 
 @pytest.mark.parametrize("value,overlay", [

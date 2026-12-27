@@ -487,11 +487,7 @@ def compute_aura_cost_streamed(
     joint_activation: bool = False,
     joint_projection_backend=None,
     boundary_storage=None,
-    operator_windows=None,
-    retained_operator_windows=None,
-    device_envelope_bytes=None,
     prepared_render_identities=None,
-    cost_read_schedule=None,
     progress_base: int = 0,
     profile=None,
     sequence_attribution: Mapping[str, object] | None = None,
@@ -523,63 +519,6 @@ def compute_aura_cost_streamed(
     Supply ``head_weight_delta = Wq - W`` to score a plain Linear head in joint
     AURA. The result gives ``head_signed_weight_per_probe`` at the source head.
     """
-    from prismaquant.joint_statistics_replay import (
-        normalize_operator_windows, operator_window_guard, resident_candidates,
-        check_operator_allocation, preflight_joint_operator_admission,
-        observe_and_project_windows, observe_and_project_retained_windows,
-        statistics_arithmetic_identity,
-    )
-    operator_windows = normalize_operator_windows(operator_windows)
-    from .joint_retained_window_plan import (
-        OBSERVED_BASELINE_KEY, normalize_retained_execution, RetainedWindowBudget)
-    if retained_operator_windows is not None:
-        retained_operator_windows = normalize_retained_execution(retained_operator_windows,
-            operator_windows=operator_windows,
-            boundary_storage=None if boundary_storage is None else boundary_storage.config)
-    retained_budget = (None if retained_operator_windows is None else
-                       RetainedWindowBudget.from_dict(retained_operator_windows['budget']))
-    operator_guard = None
-    operator_window_receipts = []
-    if operator_windows is not None:
-        if not joint_activation or production_cache is None or anchor_renderer is not None:
-            raise ValueError('joint operator windows require joint AURA with a materialized PWC')
-        if any(module.training for module in runner.model.modules()):
-            raise ValueError('joint operator replay requires an eval source')
-        operator_guard = operator_window_guard(runner.device, device_bytes=device_envelope_bytes)
-    if retained_budget is not None:
-        if checkpoint_dir is None:
-            raise ValueError('retained COST requires existing durable unit checkpoints')
-        if production_cache._window_resident_storages():
-            raise RuntimeError('retained COST starts with a nonempty PWC resident owner')
-        # This is a COST lifetime, not a change to the serialized PREPARE
-        # policy or its source/render qualification evidence.
-        production_cache.enable_lru(retained_budget.retained_render_cap_bytes)
-        if operator_guard is not None:
-            retained_budget.require_physical_guard(operator_guard)
-
-    def retained_source_phase(stage, layer, actual_auxiliary_bytes):
-        if retained_budget is None:
-            return
-        snapshot = runner.context.source_residency_snapshot(range(runner.num_layers), include_head=True)
-        if any(owner.get('state') in ('pending', 'failed') for owner in snapshot['owners']):
-            raise RuntimeError('retained COST source phase has an unsettled or failed source owner')
-        source_bytes = snapshot['unique_storage_bytes']
-        source_cap = retained_operator_windows['source_reserve_bytes']
-        if source_bytes > source_cap:
-            raise RuntimeError('actual source/head owners exceed the sealed retained COST source cap')
-        if operator_guard is not None:
-            observed = check_operator_allocation(operator_guard, f'before_retained_{stage}:{layer}', reserve_bytes=0)
-            retained_budget.require_observed_baseline(
-                observed_bytes=observed[OBSERVED_BASELINE_KEY],
-                source_bytes=source_bytes, actual_auxiliary_bytes=actual_auxiliary_bytes,
-                label=f'before_retained_{stage}:{layer}')
-            auxiliary_growth = max(0, retained_budget.auxiliary_reserve_bytes - actual_auxiliary_bytes)
-            future = retained_budget.boundary_reserve_bytes + auxiliary_growth
-            if stage == 'source_loading':
-                future += source_cap - source_bytes + retained_operator_windows['source_loading_reserve_bytes']
-            else:
-                future += retained_budget.workspace_reserve_bytes
-            check_operator_allocation(operator_guard, f'admit_retained_{stage}:{layer}', reserve_bytes=future)
     if type(probe_microbatch) is not int or probe_microbatch < 0:
         raise ValueError("probe_microbatch must be a nonnegative integer")
     if calib_ids.ndim != 2 or min(calib_ids.shape) < 1:
@@ -615,10 +554,6 @@ def compute_aura_cost_streamed(
             sequence_attribution = {"candidates": "all"}
     attribution_config = normalize_sequence_attribution(sequence_attribution)
     if attribution_config is not None:
-        if operator_windows is not None or retained_budget is not None:
-            raise ValueError(
-                "sequence attribution requires the streamed dense joint path; "
-                "the operator-window replay retains no captured rows to re-read")
         if not joint_activation:
             raise ValueError("sequence attribution requires joint_activation")
     batch_rows = min(probe_microbatch or len(calib_ids), len(calib_ids))
@@ -842,8 +777,6 @@ def compute_aura_cost_streamed(
     if sequence_blocks and attribution_keys is not None and attribution_keys != {
             (name, fmt) for name, formats in render_formats.items() for fmt in formats}:
         raise ValueError("per-sequence pricing requires signed blocks for every measured candidate")
-    if operator_windows is not None and any(not render_formats[name] for name in names):
-        raise ValueError('joint operator windows require a measured candidate for every target')
     joint_probe_identity = None
     joint_run_identity = None
     attribution_components: dict[tuple[str, str], list[dict]] = {}
@@ -851,31 +784,14 @@ def compute_aura_cost_streamed(
     joint_source_tensors: dict[str, dict] = {}
     joint_cache_renders: dict[str, dict[str, dict]] = {}
     joint_prefetch_stats: list[dict] = []
-    preflight_retained_windows = None
     if joint_activation:
         from prismaquant.joint_projection_backend import prewarm_projection_backend
         joint_projection_backend = prewarm_projection_backend(joint_projection_backend, device=runner.device)
-        # Combined operator/loader/delta admission reads declared bytes only --
-        # the roster, each matrix's geometry, the PWC candidate file sizes and
-        # the sealed budget -- so it is answerable now, before the first
-        # boundary capture, for every layer at once. It used to run inside the
-        # reverse loop, where an inadmissible plan cost a whole capture before
-        # it refused (#743). The per-layer call still re-derives its own plan
-        # and is compared with what was admitted here through ``sealed_windows``.
-        if operator_windows is not None:
-            preflight_retained_windows = preflight_joint_operator_admission(
-                {layer: [name for name in layer_names if render_formats[name]]
-                 for layer, layer_names in names_by_layer.items()},
-                linears, render_formats, production_cache,
-                policy=operator_windows, retained_budget=retained_budget,
-                source_bytes=(None if retained_budget is None
-                              else retained_operator_windows['source_reserve_bytes']))
         from prismaquant.streamed_model_identity import validate_streamed_model_identity
-        from prismaquant.joint_aura import SignedJointProjectionLease, JointOperatorStatisticsLease, activation_identity, arithmetic_identity, make_joint_probe_identity, prefetch_joint_cache, source_execution_identity, sequence_attribution_run_identity
+        from prismaquant.joint_aura import SignedJointProjectionLease, activation_identity, arithmetic_identity, make_joint_probe_identity, prefetch_joint_cache, source_execution_identity, sequence_attribution_run_identity
         from prismaquant.joint_aura_rows import joint_identity_sha256, validate_joint_aura_entry, sequence_attribution_sidecar
         from prismaquant.production_weight_cache import _cb_cache_tensor_identity
 
-        arithmetic = statistics_arithmetic_identity if operator_windows is not None else arithmetic_identity
         joint_probe_identity = make_joint_probe_identity(
             calibration_ids=calib_ids,
             source_model=validate_streamed_model_identity(model_identity, where="joint AURA"),
@@ -883,13 +799,8 @@ def compute_aura_cost_streamed(
             token_scope=token_scope, temperature=temperature,
             producer_source_sha256=aura_provenance.producer_package_sha256(),
             source_execution=source_execution_identity(runner.model),
-            arithmetic=arithmetic(runner.dtype, joint_projection_backend, aggregation=aggregation),
+            arithmetic=arithmetic_identity(runner.dtype, joint_projection_backend, aggregation=aggregation),
         )
-        if operator_windows is not None:
-            joint_probe_identity['arithmetic']['operator_windows'] = operator_windows
-            joint_probe_identity['arithmetic']['gradient_diagnostics'] = 'sum_output_operators_fp32_before_norm'
-            if execution_partition is not None:
-                execution_partition['gradient_diagnostics'] = 'sum_output_operators_fp32_before_norm'
         if probe_layout is not None:
             joint_probe_identity["noise_layout"] = probe_layout
             # RNG row coordinates are partition independent; the source
@@ -935,28 +846,16 @@ def compute_aura_cost_streamed(
                 joint_cache_renders.setdefault(name, {})[fmt] = dict(value)
         elif production_cache is not None:
             for layer_names in names_by_layer.values():
-                if operator_windows is not None:
-                    keys = [(name, fmt) for name in layer_names for fmt in render_formats[name]]
-                    for name in layer_names:
-                        joint_cache_renders[name] = {}
-                    with resident_candidates(production_cache, keys, operator_windows,
-                                             guard=operator_guard) as windows:
-                        for quantum, receipt in windows:
-                            for name, fmt in quantum:
-                                joint_cache_renders[name][fmt] = _cb_cache_tensor_identity(
-                                    production_cache.get_resident(name, fmt))
-                            joint_prefetch_stats.append(dict(receipt))
-                else:
-                    joint_prefetch_stats.append(prefetch_joint_cache(
-                        production_cache, layer_names, render_formats,
-                        max_resident_bytes=max(0, int((_free_gib() - min_free_gib) * 1024**3)),
-                    ))
-                    for name in layer_names:
-                        joint_cache_renders[name] = {
-                            fmt: _cb_cache_tensor_identity(production_cache.get(name, fmt))
-                            for fmt in render_formats[name]
-                        }
-                    production_cache.compact_for_pickle()
+                joint_prefetch_stats.append(prefetch_joint_cache(
+                    production_cache, layer_names, render_formats,
+                    max_resident_bytes=max(0, int((_free_gib() - min_free_gib) * 1024**3)),
+                ))
+                for name in layer_names:
+                    joint_cache_renders[name] = {
+                        fmt: _cb_cache_tensor_identity(production_cache.get(name, fmt))
+                        for fmt in render_formats[name]
+                    }
+                production_cache.compact_for_pickle()
         joint_run_identity = {
             "schema": "prismaquant.joint_aura.run.v2",
             "probe_identity": joint_probe_identity,
@@ -1076,12 +975,8 @@ def compute_aura_cost_streamed(
     g_trace, col_energy = measurements.g_trace, measurements.col_energy
     weight_mse_diagnostic = measurements.weight_mse_diagnostic
     source_weight_identity = measurements.source_weight_identity
-    pilot_panel = (checkpoint_identity_extra or {}).get('joint_eval') if joint_activation else None
-    if pilot_panel is not None and operator_windows is None:
-        raise ValueError('joint diagnostic panel requires observer-backed operator windows')
-    from .joint_eval_observation import new_observation_counts, observe_probe, stamp_observations
-    observation_counts = new_observation_counts(names, n_probes) if pilot_panel is not None else None
-    measurements.observation_counts = observation_counts
+    if joint_activation and (checkpoint_identity_extra or {}).get('joint_eval') is not None:
+        raise ValueError('joint diagnostic panel requires observer-backed operator windows (retired)')
     price = None
     if joint_activation:
         required_attribution = (None if attribution_config is None else RequiredAttribution(
@@ -1133,7 +1028,6 @@ def compute_aura_cost_streamed(
             "streamed_boundary_release",
             "streamed_microbatch",
             "streamed_boundary_storage",
-            "retained_operator_windows",
         } & set(extra)
         if reserved:
             raise ValueError(
@@ -1141,8 +1035,6 @@ def compute_aura_cost_streamed(
                 f"AURA identity fields: {sorted(reserved)}"
             )
         extra["streaming"] = True
-        if retained_operator_windows is not None:
-            extra['retained_operator_windows'] = retained_operator_windows
         if execution_partition is not None:
             extra["streamed_microbatch"] = execution_partition
         if boundary_storage is not None:
@@ -1196,15 +1088,6 @@ def compute_aura_cost_streamed(
         completed_checkpoint_units = checkpoint_journal.resume_units(
             measurements if price is None else price)
 
-    if cost_read_schedule is not None:
-        if retained_budget is None or prepared_render_identities is None:
-            raise RuntimeError('COST read schedule requires retained replay and prepared tensor identities')
-        cost_read_schedule.bind_runtime(
-            target_names_by_layer={layer: [name for name in names_by_layer.get(layer, [])
-                                         if render_formats[name]]
-                                   for layer in range(runner.num_layers)},
-            validated_completed_units=completed_checkpoint_units)
-
     def completed_sidecar(name, fmt, components):
         key = (name, fmt)
         per_probe = attribution_components.pop(key, None)
@@ -1233,9 +1116,6 @@ def compute_aura_cost_streamed(
             price.prepare_rows(targets, sidecar=completed_sidecar)
         if checkpoint_journal is not None:
             checkpoint_journal.publish_group(measurements if price is None else price, targets)
-            if cost_read_schedule is not None:
-                cost_read_schedule.enter_phase(cost_read_schedule.current_phase,
-                                                len(completed_checkpoint_units))
 
     def _finish_streamed_payload() -> dict:
         payload = _assemble_streamed_aura_payload(
@@ -1269,18 +1149,12 @@ def compute_aura_cost_streamed(
             for rows in payload["costs"].values():
                 for row in rows.values():
                     row["source_binding"] = source_binding
-        if cost_read_schedule is not None:
-            payload['provenance']['cost_read_schedule'] = cost_read_schedule.identity
-        if retained_budget is not None:
-            payload['provenance']['retained_operator_windows'] = retained_operator_windows
         if execution_partition is not None:
             payload["provenance"]["streamed_microbatch"] = execution_partition
         if joint_activation:
             if set(joint_rows) != set(names):
                 raise RuntimeError("joint AURA incomplete unit coverage")
             payload["costs"] = joint_rows
-            if observation_counts is not None:
-                stamp_observations(payload, observation_counts, pilot_panel)
             payload["provenance"].update({
                 "cost_mode": "aura", "joint_activation": True,
                 "cost_currency": "joint_aura_predicted_dloss",
@@ -1289,10 +1163,7 @@ def compute_aura_cost_streamed(
                 "probe_identity": joint_probe_identity,
                 "probe_identity_sha256": joint_identity_sha256(joint_probe_identity),
                 "joint_prefetch": joint_prefetch_stats,
-                **({'joint_operator_windows': operator_window_receipts,
-                    'joint_operator_memory': operator_guard.snapshot() if operator_guard is not None else None}
-                   if operator_windows is not None else {}),
-                "measurement_status": "diagnostic_pilot" if pilot_panel is not None else "research",
+                "measurement_status": "research",
                 "uncertainty_scope": "probe_sampling_conditional_on_fixed_calibration",
             })
         if anchor_renderer is not None:
@@ -1420,11 +1291,6 @@ def compute_aura_cost_streamed(
             run_progress.enter(phase_hint)
         run_progress.flush(force=True)
 
-    def capture_source_phase(stage, layer, actual_auxiliary_bytes):
-        if cost_read_schedule is not None and stage == 'source_loading':
-            cost_read_schedule.enter_phase(f'cost_capture_{layer:03d}', len(completed_checkpoint_units))
-        retained_source_phase(stage, layer, actual_auxiliary_bytes)
-
     _log(f"boundary capture: calib {tuple(calib_ids.shape)} in "
          f"{len(row_offsets)} partition(s) across {runner.num_layers} layers ...")
     capture_started = time.time()
@@ -1432,11 +1298,9 @@ def compute_aura_cost_streamed(
     if boundary_storage is not None:
         boundary_storage.watch_auxiliary(batches, [])
     if boundary_storage is not None and boundary_storage.config.get("capture_order") == "layer_major":
-        retained_source_phase('source_loading', -1, 0)
         batches = runner.capture_layer_major_boundaries(
             [calib_ids[offset:offset + batch_rows] for offset in row_offsets],
-            storage=boundary_storage,
-            **({'source_phase': capture_source_phase} if retained_budget is not None else {}))
+            storage=boundary_storage)
         retries = runner.layer_major_prefetch_retries
         if retries:
             _log(f"layer-major capture re-read {len(retries)} layer(s) whose speculative "
@@ -1479,12 +1343,7 @@ def compute_aura_cost_streamed(
     if boundary_storage is not None:
         boundary_storage.watch_auxiliary(batches, cotangents)
         boundary_storage.check_auxiliary(batches, cotangents=cotangents)
-    if cost_read_schedule is not None:
-        cost_read_schedule.enter_phase('cost_tail', len(completed_checkpoint_units))
     _report_units()
-    if retained_budget is not None:
-        retained_source_phase('tail', runner.num_layers,
-            boundary_storage.actual_auxiliary_bytes(batches, cotangents=cotangents))
     if head is not None:
         head_signed = torch.zeros(n_probes, device=device, dtype=score_dtype)
     with prefetched_boundary_batches(boundary_storage, batches, runner.num_layers) as tail_batches:
@@ -1543,16 +1402,10 @@ def compute_aura_cost_streamed(
     reverse_started = time.time()
     reverse_layers_done = 0
     for layer in reversed(range(runner.num_layers)):
-        if cost_read_schedule is not None:
-            cost_read_schedule.enter_phase(f'cost_reverse_{layer:03d}_source', len(completed_checkpoint_units))
         _report_units()
-        if retained_budget is not None:
-            retained_source_phase('source_loading', layer,
-                boundary_storage.actual_auxiliary_bytes(batches, cotangents=cotangents))
         runner.context.install(
             layer,
             require_prefetched=runner.require_prefetched_residency,
-            **({'prefetch_following': False} if operator_windows is not None else {}),
         )
         _refresh_packed_layer_views(layer)
         _require_installed_render_sources(layer)
@@ -1562,22 +1415,7 @@ def compute_aura_cost_streamed(
         # while the current layer performs its expensive anchor render and
         # adjoint probes.  Without this call, every layer after the retained
         # tail window falls through ensure_loaded()'s synchronous cold path.
-        if operator_windows is None:
-            runner.schedule_reverse_prefetch(layer)
-        else:
-            # The operator reservation covers exactly the explicit lookahead.
-            # Adaptive cache top-up can otherwise enqueue additional owners.
-            successors = range(max(0, layer-runner.prefetch_lookahead), layer)
-            for successor in reversed(successors):
-                runner.context.schedule_prefetch(successor)
-            settle = getattr(runner.context, 'settle_prefetched_layers', None)
-            if callable(settle):
-                settle(successors)
-            elif torch.device(runner.device).type == 'cuda':
-                raise RuntimeError('joint operator replay requires source prefetch settlement')
-        if retained_budget is not None:
-            retained_source_phase('reverse', layer,
-                boundary_storage.actual_auxiliary_bytes(batches, cotangents=cotangents))
+        runner.schedule_reverse_prefetch(layer)
         pending = [
             name for name in names_by_layer.get(layer, [])
             if name not in completed_checkpoint_units
@@ -1585,18 +1423,15 @@ def compute_aura_cost_streamed(
         d_weights: dict[tuple[str, str], torch.Tensor] = {}
         parameter_members = {}
         parameters = {}
-        measured = {}
         try:
             for name in pending:
                 parameter = _source_parameter(linears[name])
-                parameter.requires_grad_(operator_windows is None)
+                parameter.requires_grad_(True)
                 parameters[id(parameter)] = parameter
                 parameter_members.setdefault(id(parameter), []).append(name)
                 g_trace[name] = 0.0
             with torch.no_grad():
-                if operator_windows is not None:
-                    pass
-                elif anchor_renderer is not None and pending:
+                if anchor_renderer is not None and pending:
                     render_layer = getattr(
                         anchor_renderer, "render_layer", None
                     )
@@ -1802,311 +1637,204 @@ def compute_aura_cost_streamed(
                 if callable(compact):
                     compact()
 
-            if operator_windows is not None:
-                for name in pending:
+            # Project each fully accumulated parameter gradient from its
+            # post-accumulate hook, then clear ``param.grad`` immediately.
+            # A routed layer can otherwise retain another complete 12-GiB
+            # BF16 parameter plane on top of its source weights and dW menu.
+            # Each reduction below is per parameter, so performing it when
+            # that parameter's AccumulateGrad node completes is numerically
+            # identical to the old post-backward qname loop.
+            harvested: set[str] = set()
+            accumulated_gradients: dict[str, torch.Tensor] = {}
+
+            def _consume_streamed_gradient(name, gradient):
+                if probe_microbatch:
+                    with torch.no_grad():
+                        if name in accumulated_gradients:
+                            accumulated_gradients[name].add_(gradient)
+                        else:
+                            accumulated_gradients[name] = gradient.to(torch.float32, copy=True)
+                else:
+                    _harvest_streamed_gradient(name, gradient)
+
+
+            def _harvest_streamed_gradient(
+                name: str, gradient: torch.Tensor
+            ) -> None:
+                if name in harvested:
+                    raise RuntimeError(
+                        "streamed AURA harvested a parameter twice in one "
+                        f"probe: {name}"
+                    )
+                with torch.no_grad():
+                    gradient_fp32 = gradient.float()
+                    g_trace[name] += float(
+                        (gradient_fp32 * gradient_fp32).sum().item()
+                    )
+                    if collect_col_energy:
+                        energy = (
+                            gradient_fp32 * gradient_fp32
+                        ).sum(dim=0)
+                        previous = col_energy.get(name)
+                        col_energy[name] = (
+                            energy if previous is None else previous + energy
+                        )
                     for fmt in render_formats[name]:
                         key = (name, fmt)
-                        dw_src[key] = 'rendered'
-                        s2[key] = s4[key] = 0.0
-                        x2_probe[key] = []
+                        if key not in d_weights:
+                            continue
+                        if joint_activation:
+                            # Output hooks retain all signed local components;
+                            # this parameter hook owns diagnostics only.
+                            continue
+                        projection = float(
+                            (
+                                gradient_fp32
+                                * d_weights[key].float()
+                            ).sum().item()
+                        )
+                        value = projection ** 2
+                        s2[key] += value
+                        s4[key] += value * value
+                        x2_probe[key].append(value)
+                harvested.add(name)
 
-                def replay_backward(*, final, lease, probe=None):
-                    active_probe = probe_index if probe is None else probe
+            def _make_streamed_gradient_hook(member_names):
+                def _hook(parameter: torch.Tensor) -> None:
+                    gradient = parameter.grad
+                    if gradient is None:
+                        return
+                    for name in member_names:
+                        if name not in harvested:
+                            _consume_streamed_gradient(name, _source_gradient(linears[name], gradient))
+                    parameter.grad = None
+
+                return _hook
+
+            hook_handles = []
+            joint_lease = None
+            # Completed layers still propagate cotangents to pending earlier
+            # layers, but have no target device or projections to lease.
+            if joint_activation and pending:
+                cache_owner = production_cache if production_cache is not None else getattr(anchor_renderer, "cache", None)
+                joint_lease = SignedJointProjectionLease(
+                    {name: linears[name] for name in pending},
+                    {name: {fmt: fr.get_format(fmt) for fmt in render_formats[name]} for name in pending},
+                    d_weights, activation_max_abs=joint_activation_maxima(cache_owner),
+                    projection_backend=joint_projection_backend,
+                    attribution=attribution_config is not None,
+                    attribution_keys=attribution_keys,
+                )
+            try:
+                if joint_lease is not None:
+                    joint_lease.__enter__()
+                for parameter_id, parameter in parameters.items():
+                    hook_handles.append(
+                        parameter.register_post_accumulate_grad_hook(
+                            _make_streamed_gradient_hook(parameter_members[parameter_id])
+                        )
+                    )
+                for probe_index in range(n_probes):
+                    harvested.clear()
+                    accumulated_gradients.clear()
+                    if joint_lease is not None:
+                        joint_lease.begin_probe()
                     with prefetched_boundary_batches(boundary_storage, batches, layer,
-                            grad_outs[active_probe]) as reverse_batches:
+                            grad_outs[probe_index]) as reverse_batches:
                         for batch_index, batch, boundary_cpu, incoming_cpu in reverse_batches:
-                            owner = cotangents[active_probe][batch_index]
-                            replay_owner = None
+                            if joint_lease is not None and joint_lease.attribution_enabled:
+                                joint_lease.note_block(
+                                    batch_index,
+                                    first_sequence=row_offsets[batch_index],
+                                    sequences=len(batch.input_ids))
                             try:
-                                if not final:
-                                    replay_owner = owner.fork_for_replay(
-                                        max_resident_bytes=operator_windows['max_replay_cotangent_bytes'])
-                                    owner = replay_owner
-                                if boundary_storage is not None:
-                                    boundary_storage.check_auxiliary(batches, cotangents=cotangents,
-                                        extra=() if final else owner.resident_tensors())
-                                if operator_guard is not None:
-                                    check_operator_allocation(operator_guard, 'before_joint_window_backward', reserve_bytes=(
-                                        operator_windows['workspace_reserve_bytes'] +
-                                        (0 if lease is None else lease.statistics_capacity_bytes - lease.resident_statistics_bytes)))
-                                if _free_gib() < min_free_gib:
-                                    raise RuntimeError('joint window replay crossed free UMA floor')
-                                cpu_rng = torch.get_rng_state()
-                                cuda_rng = (torch.cuda.get_rng_state(device)
-                                            if torch.device(device).type == 'cuda' else None)
+                                available_gib = _free_gib()
+                                if available_gib < min_free_gib:
+                                    raise RuntimeError(
+                                        f"free UMA {available_gib:.1f} < floor "
+                                        f"{min_free_gib:.1f}; abort before streamed "
+                                        f"layer {layer} probe {probe_index + 1}"
+                                    )
                                 incoming_grad = incoming_cpu.to(device)
-                                x_in = boundary_cpu.to(device=device, dtype=dtype).detach().requires_grad_(True)
+                                x_in = boundary_cpu.to(
+                                    device=device, dtype=dtype
+                                ).detach().requires_grad_(True)
                                 isolated = profile.isolated_layer_pass_state(
-                                    batch.shared_pass_state, runner.layers[layer])
-                                isolated = owner.graft(isolated)
-                                out = runner.isolated_layer(batch, layer, x_in, pass_state=isolated)
-                                roots, root_grads = owner.produced_roots()
-                                torch.autograd.backward([out, *roots], [incoming_grad, *root_grads])
-                                owner.harvest()
-                                if not final:
-                                    from prismaquant.streamed_boundary_artifacts import _state_storage_bytes
-                                    if _state_storage_bytes(owner.resident_tensors()) > operator_windows['max_replay_cotangent_bytes']:
-                                        raise RuntimeError('joint replay cotangents exceed their resident budget')
-                                    if boundary_storage is not None:
-                                        boundary_storage.check_auxiliary(batches, cotangents=cotangents,
-                                            extra=owner.resident_tensors())
-                                if not torch.equal(cpu_rng, torch.get_rng_state()) or (
-                                        cuda_rng is not None and not torch.equal(cuda_rng, torch.cuda.get_rng_state(device))):
-                                    raise RuntimeError('joint operator replay source consumed Torch RNG')
+                                    batch.shared_pass_state, runner.layers[layer]
+                                )
+                                isolated = cotangents[probe_index][batch_index].graft(isolated)
+                                out = runner.isolated_layer(
+                                    batch, layer, x_in, pass_state=isolated
+                                )
+                                roots, root_grads = cotangents[probe_index][batch_index].produced_roots()
+                                if roots:
+                                    torch.autograd.backward(
+                                        [out, *roots],
+                                        [incoming_grad, *root_grads],
+                                    )
+                                else:
+                                    out.backward(incoming_grad)
+                                cotangents[probe_index][batch_index].harvest()
                                 if x_in.grad is None:
-                                    raise RuntimeError('joint operator replay produced no input cotangent')
-                                if final:
-                                    grad_outs[active_probe][batch_index] = (x_in.grad.detach().to('cpu')
-                                        if boundary_storage is None else boundary_storage.write(x_in.grad,
-                                            batch_index=batch_index, boundary_index=layer, probe_index=active_probe,
-                                            previous=grad_outs[active_probe][batch_index]))
-                                    if boundary_storage is not None:
-                                        boundary_storage.check_auxiliary(batches, cotangents=cotangents)
+                                    raise RuntimeError(
+                                        f"streamed AURA layer {layer} produced no input "
+                                        "cotangent"
+                                    )
+                                # Replace this probe's consumed incoming cotangent now.
+                                # The former next_grad_outs list retained all 32 incoming
+                                # CPU tensors while growing a second complete outgoing
+                                # plane. In-place rollover bounds the CPU plane to 32
+                                # tensors plus the one result currently being copied.
+                                grad_outs[probe_index][batch_index] = (x_in.grad.detach().to("cpu")
+                                    if boundary_storage is None else boundary_storage.write(x_in.grad,
+                                        batch_index=batch_index, boundary_index=layer, probe_index=probe_index,
+                                        previous=grad_outs[probe_index][batch_index]))
+                                if boundary_storage is not None:
+                                    boundary_storage.check_auxiliary(batches, cotangents=cotangents)
+                                for parameter_id, parameter in parameters.items():
+                                    gradient = parameter.grad
+                                    if gradient is not None:
+                                        # Defensive straggler path for a backend that did
+                                        # not invoke the post-accumulate hook. It performs
+                                        # the identical reduction and still frees the
+                                        # gradient before the next probe.
+                                        for name in parameter_members[parameter_id]:
+                                            if name not in harvested:
+                                                _consume_streamed_gradient(name, _source_gradient(linears[name], gradient))
+                                        parameter.grad = None
+                                del (out, x_in, incoming_grad, isolated, roots, root_grads)
                             finally:
                                 boundary_cpu = incoming_cpu = None
                                 out = x_in = incoming_grad = isolated = roots = root_grads = None
-                                replay_owner = owner = None
-
-                measured = {name: linears[name] for name in (
-                    names_by_layer.get(layer, []) if retained_budget is not None else pending)
-                    if render_formats[name]}
-                source_seal = {name: JointOperatorStatisticsLease._source_fingerprint(module.weight)
-                               for name, module in measured.items()}
-                def consume_window_probe(probe_index, terms, diagnostics, receipt):
-                    operator_window_receipts.append(dict(layer=layer, probe_index=probe_index, **receipt))
-                    price.consume_probe(probe_index, terms, diagnostics)
-                if retained_budget is not None and measured:
-                    observe_and_project_retained_windows(
-                        measured, {name: {fmt: fr.get_format(fmt) for fmt in render_formats[name]}
-                                   for name in measured}, production_cache, operator_windows,
-                        retained_budget=retained_budget, n_probes=n_probes,
-                        source_bytes=retained_operator_windows['source_reserve_bytes'],
-                        backward=lambda *, probe_index, final, lease: replay_backward(
-                            final=final, lease=lease, probe=probe_index),
-                        record_operator=_record_joint_operator,
-                        consume_probe=consume_window_probe,
-                        collect_col_energy=collect_col_energy, backend=joint_projection_backend,
-                        guard=operator_guard, source_fingerprints=source_seal,
-                        completed_names=set(measured) & completed_checkpoint_units,
-                        sealed_windows=(cost_read_schedule.windows_for_layer(layer)
-                                        if cost_read_schedule is not None else
-                                        (preflight_retained_windows or {}).get(layer)),
-                        before_window=(None if cost_read_schedule is None else
-                            lambda index, names: cost_read_schedule.enter_phase(
-                                f'cost_reverse_{layer:03d}_window_{index:03d}', len(completed_checkpoint_units))),
-                        after_window=lambda index, names: commit_streamed_units(names))
-                else:
-                    for probe_index in range(n_probes):
-                        if not measured:
-                            replay_backward(final=True, lease=None)
+                    for name in list(accumulated_gradients):
+                        _harvest_streamed_gradient(name, accumulated_gradients.pop(name))
+                    for name in pending:
+                        if name in harvested:
                             continue
-                        terms, diagnostics, receipt = observe_and_project_windows(
-                            measured, {name: {fmt: fr.get_format(fmt) for fmt in render_formats[name]}
-                                       for name in measured}, production_cache, operator_windows,
-                            backward=replay_backward, record_operator=_record_joint_operator,
-                            collect_col_energy=collect_col_energy, backend=joint_projection_backend,
-                            guard=operator_guard, source_fingerprints=source_seal)
-                        consume_window_probe(probe_index, terms, diagnostics, receipt)
-            else:
-                # Project each fully accumulated parameter gradient from its
-                # post-accumulate hook, then clear ``param.grad`` immediately.
-                # A routed layer can otherwise retain another complete 12-GiB
-                # BF16 parameter plane on top of its source weights and dW menu.
-                # Each reduction below is per parameter, so performing it when
-                # that parameter's AccumulateGrad node completes is numerically
-                # identical to the old post-backward qname loop.
-                harvested: set[str] = set()
-                accumulated_gradients: dict[str, torch.Tensor] = {}
-
-                def _consume_streamed_gradient(name, gradient):
-                    if probe_microbatch:
-                        with torch.no_grad():
-                            if name in accumulated_gradients:
-                                accumulated_gradients[name].add_(gradient)
-                            else:
-                                accumulated_gradients[name] = gradient.to(torch.float32, copy=True)
-                    else:
-                        _harvest_streamed_gradient(name, gradient)
-
-
-                def _harvest_streamed_gradient(
-                    name: str, gradient: torch.Tensor
-                ) -> None:
-                    if name in harvested:
-                        raise RuntimeError(
-                            "streamed AURA harvested a parameter twice in one "
-                            f"probe: {name}"
-                        )
-                    with torch.no_grad():
-                        gradient_fp32 = gradient.float()
-                        g_trace[name] += float(
-                            (gradient_fp32 * gradient_fp32).sum().item()
-                        )
-                        if collect_col_energy:
-                            energy = (
-                                gradient_fp32 * gradient_fp32
-                            ).sum(dim=0)
-                            previous = col_energy.get(name)
-                            col_energy[name] = (
-                                energy if previous is None else previous + energy
-                            )
+                        # A routed expert not selected by this probe has an
+                        # exact zero projection. Record the sample explicitly
+                        # so route-sparse and never-routed experts retain the
+                        # same K-probe rows as the legacy post-backward loop.
                         for fmt in render_formats[name]:
                             key = (name, fmt)
-                            if key not in d_weights:
-                                continue
-                            if joint_activation:
-                                # Output hooks retain all signed local components;
-                                # this parameter hook owns diagnostics only.
-                                continue
-                            projection = float(
-                                (
-                                    gradient_fp32
-                                    * d_weights[key].float()
-                                ).sum().item()
-                            )
-                            value = projection ** 2
-                            s2[key] += value
-                            s4[key] += value * value
-                            x2_probe[key].append(value)
-                    harvested.add(name)
-
-                def _make_streamed_gradient_hook(member_names):
-                    def _hook(parameter: torch.Tensor) -> None:
-                        gradient = parameter.grad
-                        if gradient is None:
-                            return
-                        for name in member_names:
-                            if name not in harvested:
-                                _consume_streamed_gradient(name, _source_gradient(linears[name], gradient))
-                        parameter.grad = None
-
-                    return _hook
-
-                hook_handles = []
-                joint_lease = None
-                # Completed layers still propagate cotangents to pending earlier
-                # layers, but have no target device or projections to lease.
-                if joint_activation and pending:
-                    cache_owner = production_cache if production_cache is not None else getattr(anchor_renderer, "cache", None)
-                    joint_lease = SignedJointProjectionLease(
-                        {name: linears[name] for name in pending},
-                        {name: {fmt: fr.get_format(fmt) for fmt in render_formats[name]} for name in pending},
-                        d_weights, activation_max_abs=joint_activation_maxima(cache_owner),
-                        projection_backend=joint_projection_backend,
-                        attribution=attribution_config is not None,
-                        attribution_keys=attribution_keys,
-                    )
-                try:
+                            if key in d_weights and not joint_activation:
+                                x2_probe[key].append(0.0)
                     if joint_lease is not None:
-                        joint_lease.__enter__()
-                    for parameter_id, parameter in parameters.items():
-                        hook_handles.append(
-                            parameter.register_post_accumulate_grad_hook(
-                                _make_streamed_gradient_hook(parameter_members[parameter_id])
-                            )
-                        )
-                    for probe_index in range(n_probes):
-                        harvested.clear()
-                        accumulated_gradients.clear()
-                        if joint_lease is not None:
-                            joint_lease.begin_probe()
-                        with prefetched_boundary_batches(boundary_storage, batches, layer,
-                                grad_outs[probe_index]) as reverse_batches:
-                            for batch_index, batch, boundary_cpu, incoming_cpu in reverse_batches:
-                                if joint_lease is not None and joint_lease.attribution_enabled:
-                                    joint_lease.note_block(
-                                        batch_index,
-                                        first_sequence=row_offsets[batch_index],
-                                        sequences=len(batch.input_ids))
-                                try:
-                                    available_gib = _free_gib()
-                                    if available_gib < min_free_gib:
-                                        raise RuntimeError(
-                                            f"free UMA {available_gib:.1f} < floor "
-                                            f"{min_free_gib:.1f}; abort before streamed "
-                                            f"layer {layer} probe {probe_index + 1}"
-                                        )
-                                    incoming_grad = incoming_cpu.to(device)
-                                    x_in = boundary_cpu.to(
-                                        device=device, dtype=dtype
-                                    ).detach().requires_grad_(True)
-                                    isolated = profile.isolated_layer_pass_state(
-                                        batch.shared_pass_state, runner.layers[layer]
-                                    )
-                                    isolated = cotangents[probe_index][batch_index].graft(isolated)
-                                    out = runner.isolated_layer(
-                                        batch, layer, x_in, pass_state=isolated
-                                    )
-                                    roots, root_grads = cotangents[probe_index][batch_index].produced_roots()
-                                    if roots:
-                                        torch.autograd.backward(
-                                            [out, *roots],
-                                            [incoming_grad, *root_grads],
-                                        )
-                                    else:
-                                        out.backward(incoming_grad)
-                                    cotangents[probe_index][batch_index].harvest()
-                                    if x_in.grad is None:
-                                        raise RuntimeError(
-                                            f"streamed AURA layer {layer} produced no input "
-                                            "cotangent"
-                                        )
-                                    # Replace this probe's consumed incoming cotangent now.
-                                    # The former next_grad_outs list retained all 32 incoming
-                                    # CPU tensors while growing a second complete outgoing
-                                    # plane. In-place rollover bounds the CPU plane to 32
-                                    # tensors plus the one result currently being copied.
-                                    grad_outs[probe_index][batch_index] = (x_in.grad.detach().to("cpu")
-                                        if boundary_storage is None else boundary_storage.write(x_in.grad,
-                                            batch_index=batch_index, boundary_index=layer, probe_index=probe_index,
-                                            previous=grad_outs[probe_index][batch_index]))
-                                    if boundary_storage is not None:
-                                        boundary_storage.check_auxiliary(batches, cotangents=cotangents)
-                                    for parameter_id, parameter in parameters.items():
-                                        gradient = parameter.grad
-                                        if gradient is not None:
-                                            # Defensive straggler path for a backend that did
-                                            # not invoke the post-accumulate hook. It performs
-                                            # the identical reduction and still frees the
-                                            # gradient before the next probe.
-                                            for name in parameter_members[parameter_id]:
-                                                if name not in harvested:
-                                                    _consume_streamed_gradient(name, _source_gradient(linears[name], gradient))
-                                            parameter.grad = None
-                                    del (out, x_in, incoming_grad, isolated, roots, root_grads)
-                                finally:
-                                    boundary_cpu = incoming_cpu = None
-                                    out = x_in = incoming_grad = isolated = roots = root_grads = None
-                        for name in list(accumulated_gradients):
-                            _harvest_streamed_gradient(name, accumulated_gradients.pop(name))
-                        for name in pending:
-                            if name in harvested:
-                                continue
-                            # A routed expert not selected by this probe has an
-                            # exact zero projection. Record the sample explicitly
-                            # so route-sparse and never-routed experts retain the
-                            # same K-probe rows as the legacy post-backward loop.
-                            for fmt in render_formats[name]:
-                                key = (name, fmt)
-                                if key in d_weights and not joint_activation:
-                                    x2_probe[key].append(0.0)
-                        if joint_lease is not None:
-                            terms = joint_lease.finish_probe()
-                            if attribution_config is not None:
-                                captured = joint_lease.finish_attribution()
-                                attribution_blocks = captured["blocks"]
-                                for key, per_block in captured["components"].items():
-                                    attribution_components.setdefault(key, []).append(per_block)
-                            price.consume_probe(probe_index, terms, {}, sequence_components=(
-                                captured["components"] if sequence_blocks else None))
-                finally:
-                    accumulated_gradients.clear()
-                    if joint_lease is not None:
-                        joint_lease.__exit__(None, None, None)
-                        joint_lease = None
-                    for handle in hook_handles:
-                        handle.remove()
-
+                        terms = joint_lease.finish_probe()
+                        if attribution_config is not None:
+                            captured = joint_lease.finish_attribution()
+                            attribution_blocks = captured["blocks"]
+                            for key, per_block in captured["components"].items():
+                                attribution_components.setdefault(key, []).append(per_block)
+                        price.consume_probe(probe_index, terms, {}, sequence_components=(
+                            captured["components"] if sequence_blocks else None))
+            finally:
+                accumulated_gradients.clear()
+                if joint_lease is not None:
+                    joint_lease.__exit__(None, None, None)
+                    joint_lease = None
+                for handle in hook_handles:
+                    handle.remove()
             commit_streamed_units(pending)
 
             # This layer's input boundary will not be read again in the reverse
@@ -2139,7 +1867,6 @@ def compute_aura_cost_streamed(
             d_weights.clear()
             result = delta = weight = None
             del d_weights
-            measured.clear()
             parameters.clear()
             parameter = None
             runner.context.unload(layer)

@@ -25,8 +25,61 @@ from torch.multiprocessing.reductions import StorageWeakRef
 
 from experiments.glm_original_graph_source import (
     AuthenticatedSourceInputs, checked_json, derive_source_roster)
-from experiments.joint_operator_windows_profile import tensor_identity, write_json, sha
-from experiments.joint_allocator_turnover_profile import profile_phase, physical_snapshot
+def _file_sha(path):
+    with Path(path).open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _write_profile_json(path, value):
+    from prismaquant.cost_stage_checkpoint import atomic_write_bytes
+    atomic_write_bytes(Path(path), (json.dumps(value, sort_keys=True, indent=2,
+                                               allow_nan=False) + "\n").encode())
+
+
+def tensor_identity(value):
+    value = value.detach().to("cpu").contiguous()
+    return dict(shape=list(value.shape), dtype=str(value.dtype),
+                sha256=hashlib.sha256(value.view(torch.uint8).numpy().tobytes()).hexdigest())
+
+
+def physical_snapshot(device):
+    fields = {}
+    for line in Path("/proc/self/smaps_rollup").read_text().splitlines():
+        parts = line.split()
+        if len(parts) == 3 and parts[2] == "kB":
+            fields[parts[0].removesuffix(":")] = int(parts[1]) * 1024
+    result = dict(time_unix=time.time(), smaps_bytes=fields, process_io=Path("/proc/self/io").read_text())
+    scope = Path("/sys/fs/cgroup")
+    for name in ("memory.current", "memory.peak", "memory.max"):
+        path = scope / name
+        if path.is_file():
+            value = path.read_text().strip()
+            result[name] = value if value == "max" else int(value)
+    path = scope / "memory.stat"
+    if path.is_file():
+        result["memory.stat"] = {key: int(value) for key, value in
+                                 (line.split() for line in path.read_text().splitlines())}
+    if device.type == "cuda":
+        result.update(cuda_allocated_bytes=torch.cuda.memory_allocated(device),
+            cuda_reserved_bytes=torch.cuda.memory_reserved(device),
+            cuda_peak_allocated_bytes=torch.cuda.max_memory_allocated(device),
+            cuda_peak_reserved_bytes=torch.cuda.max_memory_reserved(device))
+    return result
+
+
+def profile_phase(out, name, body):
+    path = out / f"{name}.trace.json"
+    profiler = torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU,
+                                                 torch.profiler.ProfilerActivity.CUDA],
+                                      record_shapes=False, profile_memory=False)
+    try:
+        with profiler:
+            with torch.profiler.record_function(name):
+                value = body()
+    finally:
+        profiler.export_chrome_trace(str(path))
+    return value, dict(path=str(path), sha256=_file_sha(path), bytes=path.stat().st_size,
+                       record_shapes=False, profile_memory=False)
 from experiments.workspace_netdata import NetdataWriter, sample_netdata
 
 GIB = 1024**3
@@ -371,7 +424,7 @@ class GraphObserver:
                 raise RuntimeError('corrected source execution changed during a prefix layer')
         self.result['progress'] = dict(phase='prefix_layer_completed', layer=layer,
             backward_calls=len(self.result['backwards']), time_unix=time.time())
-        write_json(self.out/'progress.json', self.result)
+        _write_profile_json(self.out/'progress.json', self.result)
         if layer == (0 if self.diagnostic else 4):
             actual = [(r['layer'], r['original_row'], r['seed'], r['arm']) for r in self.result['backwards']]
             if actual != self.expected_schedule():
@@ -470,7 +523,7 @@ def preflight(plan, source, *, diagnostic=False):
     profile = Glm5NextProfile()
     source.bind_roster(derive_source_roster(source.root, index, profile, last_layer=1 if diagnostic else 5))
     path = plan['calibration_input']['path']
-    if sha(path) != plan['calibration_input']['sha256']:
+    if _file_sha(path) != plan['calibration_input']['sha256']:
         raise ValueError('sealed calibration input content differs')
     from safetensors.torch import load_file
     values = load_file(path)
@@ -533,7 +586,7 @@ def main(argv=None):
         raise
     finally:
         result['source_final'] = source.report()
-        write_json(args.out/'result.json', result)
+        _write_profile_json(args.out/'result.json', result)
 
 
 def run_native(args, plan, source, profile, tokens, shards, result):
@@ -546,7 +599,7 @@ def run_native(args, plan, source, profile, tokens, shards, result):
     from prismaquant.glm_source_derivative import CORRECTED_MODELING_SHA256, bind_source_derivative
     expected_source = (plan['image']['modeling_file_sha256'] if args.source_derivative is None else
                        CORRECTED_MODELING_SHA256)
-    if sha(modeling_glm5_next.__file__) != expected_source:
+    if _file_sha(modeling_glm5_next.__file__) != expected_source:
         raise RuntimeError('native original model code differs from pinned qualified image')
     result['runtime_modeling_sha256'] = expected_source
     result['runtime_image_content_sha256'] = os.environ.get('PRISMAQUANT_CONTAINER_CONTENT_SHA256')
@@ -599,11 +652,11 @@ def run_native(args, plan, source, profile, tokens, shards, result):
             raise RuntimeError('original graph GPU subset admission exceeded')
     try:
         result['progress'] = dict(phase='authenticating_original_payloads', time_unix=time.time())
-        write_json(args.out/'progress.json', result)
+        _write_profile_json(args.out/'progress.json', result)
         source.authenticate_payloads()
         result['source_authentication'] = source.report()['authenticated']
         result['progress'] = dict(phase='source_authenticated_loading_model', time_unix=time.time())
-        write_json(args.out/'progress.json', result)
+        _write_profile_json(args.out/'progress.json', result)
         with source.reader_binding(all_indexed_shards=shards), ExitStack() as cleanup:
             cleanup.callback(cleanup_source)
             check('before_original_fixed_source', reserve_bytes=48*GIB)
@@ -634,7 +687,7 @@ def run_native(args, plan, source, profile, tokens, shards, result):
                     result['metadata'] = metadata_gate(runner, tokens, storage)
             result['progress'] = dict(phase='starting_layer0_diagnostic' if args.diagnostic_layer0 else
                 'metadata_complete_starting_prefix', time_unix=time.time())
-            write_json(args.out/'progress.json', result)
+            _write_profile_json(args.out/'progress.json', result)
             def settle(layer):
                 with runner.context._inflight_lock:
                     future = runner.context._inflight.get(layer+1)

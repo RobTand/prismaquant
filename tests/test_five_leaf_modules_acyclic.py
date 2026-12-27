@@ -10,7 +10,6 @@ ROOT = Path(__file__).resolve().parents[1]
 INCOMING = (
     (ROOT / "prismaquant/production_weight_cache.py", ROOT / "prismaquant/measure_quant_cost.py"),
     (ROOT / "prismaquant/production_weight_cache.py", ROOT / "prismaquant/decision_units.py"),
-    (ROOT / "prismaquant/perturbed_x_cache.py", ROOT / "prismaquant/joint_replay_spill.py"),
 )
 OUTGOING = (ROOT / "prismaquant/joint_aura_rows.py", ROOT / "prismaquant/rung_allowability.py")
 

@@ -10,11 +10,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from prismaquant import io_spans, joint_stage_b_head as aura
 from prismaquant.cost_stage_checkpoint import publish_new_bytes
 from prismaquant.digests import JsonProfile
-from tools import dispatch_stage_a_split as split
-from tools import profile_stage_b_head as head
 from tools import reselect_mtp_fixed as reselect
 
 EDGE = {"text": "caf\u00e9 \u2603 \U0001f600", "ints": {10: "ten", 2: "two"}, "nan": float("nan"),
@@ -57,24 +54,6 @@ def spy(monkeypatch):
 
     monkeypatch.setattr(JsonProfile, "text", text)
     return calls
-
-
-def _stage_a(monkeypatch, report):
-    monkeypatch.setattr(split, "load_round", lambda round_dir: {})
-    monkeypatch.setattr(split, "compare_digests", lambda document, baseline: report)
-    return split.main(["compare", "--round-dir", "r", "--baseline", "b"])
-
-
-def test_stage_a_report_bytes_and_refusal(monkeypatch, capsysbinary):
-    assert _stage_a(monkeypatch, {**EDGE, "mismatches": 0}) == 0
-    assert capsysbinary.readouterr().out == STAGE_A
-    assert _stage_a(monkeypatch, {**EDGE, "mismatches": 3}) == 4
-    assert json.loads(capsysbinary.readouterr().out)["mismatches"] == 3
-    for value, text in BAD:
-        with pytest.raises(TypeError) as bad:
-            _stage_a(monkeypatch, {"mismatches": 0, "bad": value})
-        assert str(bad.value) == text and bad.value.__cause__ is None
-        assert capsysbinary.readouterr().out == b""
 
 
 def _reselect(tmp_path, monkeypatch, rung="caf\u00e9 \u2603"):
@@ -137,43 +116,6 @@ def test_reselect_summary_bytes_and_refusal(tmp_path, monkeypatch, capsysbinary)
     assert capsysbinary.readouterr().out == b""
 
 
-def _head(tmp_path, monkeypatch, result):
-    quantum = tmp_path / "q.json"
-    raw = json.dumps({"layer": 3, "campaign": {"prepared_path": "p", "prepared_sha256": "s"}}).encode()
-    quantum.write_bytes(raw)
-
-    def seq(*values):
-        items = iter(values)
-        return lambda *a, **k: next(items)
-
-    monkeypatch.setattr(io_spans, "read_proc_io", seq({"read": 10}, {"read": 25}))
-    monkeypatch.setattr(io_spans, "read_proc_status", lambda: {"VmHWM": 5120})
-    monkeypatch.setattr(aura, "read_joint_stage_plan", lambda *a, **k: {})
-    monkeypatch.setattr(head, "mount_ops", seq({"_bytes": 5, "READ": 2}, {"_bytes": 9, "READ": 7}))
-    monkeypatch.setattr(head, "slice_intake", lambda *a, **k: result)
-    monkeypatch.setattr(head, "time", SimpleNamespace(monotonic=seq(1.0, 3.5), process_time=seq(0.5, 1.0)))
-    monkeypatch.setattr(head.os, "getloadavg", seq((0.5, 0.25, 0.125), (1.0, 0.5, 0.25)))
-    monkeypatch.setattr(head.os, "uname", lambda: SimpleNamespace(nodename="h\u00f6st"))
-    return ["--mode", "slice", "--quantum", str(quantum), "--quantum-sha256",
-                 hashlib.sha256(raw).hexdigest(), "--plan", "plan.json", "--plan-sha256", "p" * 8,
-                 "--scratch", str(tmp_path / "scratch")]
-
-
-def test_head_profile_line_bytes_and_refusal(tmp_path, monkeypatch, capsysbinary):
-    argv = _head(tmp_path, monkeypatch, RESULT)
-    prints = []
-    monkeypatch.setattr(head, "print", lambda *a, **k: prints.append(k) or print(*a, **k), raising=False)
-    assert head.main(argv) == 0
-    assert capsysbinary.readouterr().out == HEAD
-    assert prints == [{"flush": True}]
-    for value, text in BAD:
-        argv = _head(tmp_path, monkeypatch, {"bad": value})
-        with pytest.raises(TypeError) as bad:
-            head.main(argv)
-        assert str(bad.value) == text and bad.value.__cause__ is None
-        assert capsysbinary.readouterr().out == b""
-
-
 def test_reselect_publication_refusal(tmp_path, monkeypatch, capsysbinary):
     output = _reselect(tmp_path, monkeypatch)
     select = reselect.select_mtp_rungs
@@ -195,17 +137,9 @@ def test_reselect_publication_refusal(tmp_path, monkeypatch, capsysbinary):
 
 
 def test_stage_reports_profile_calls(tmp_path, monkeypatch, spy):
-    report = {**EDGE, "mismatches": 0}
-    _stage_a(monkeypatch, report)
     other = tmp_path / "r"
     other.mkdir()
     _reselect(other, monkeypatch)
     reselect.main()
-    third = tmp_path / "h"
-    third.mkdir()
-    head.main(_head(third, monkeypatch, RESULT))
     summary = {**json.loads(RESELECT), "E": EDGE["nan"]}
-    profile = {**json.loads(HEAD.split(b" ", 1)[1]), "edge": EDGE,
-               "loadavg_before": (0.5, 0.25, 0.125), "loadavg_after": (1.0, 0.5, 0.25)}
-    assert spy == [("direct-ascii-indent2-lax", report), ("direct-ascii-spaced-lax", summary),
-                   ("direct-ascii-spaced-lax", profile)]
+    assert spy == [("direct-ascii-spaced-lax", summary)]

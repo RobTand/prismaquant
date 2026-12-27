@@ -116,7 +116,7 @@ entries must still agree exactly with the active final manifest.
 The explicit CPU metadata command is:
 
 ```text
-python -m prismaquant.stage_a_selected_row_diagnostic --prepare-original-session \
+python -m prismaquant.stage_a_diagnostic_context --prepare-original-session \
   --base-plan PATH --base-plan-sha256 SHA \
   --static-authority PATH --static-authority-sha256 SHA \
   --data-manifest-sha256 SHA --allowed-tiers ssd

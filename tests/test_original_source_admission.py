@@ -20,8 +20,8 @@ from prismaquant.digests import canonical_json_sha256
 from prismaquant.joint_aura import source_execution_identity
 from prismaquant.staged_lease import LeaseRefused
 from native_original_fixtures import _stage_manifest
-from prismaquant.joint_adjoint_checkpoints import adjoint_space, boundary_entry_directory
-from prismaquant.stage_a_selected_row_diagnostic import prepare_original_diagnostic_session
+from prismaquant.joint_checkpoint_records import adjoint_space, boundary_entry_directory
+from prismaquant.stage_a_diagnostic_context import prepare_original_diagnostic_session
 from test_capture_original_material import _bound, material, _forget_state  # noqa: F401
 from test_original_source_identity import original_runner  # noqa: F401
 from test_original_streaming_bootstrap_2010 import original_model  # noqa: F401

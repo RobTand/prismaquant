@@ -51,7 +51,7 @@ def main(argv=None):
     from prismaquant.streamed_model_identity import validate_cached_streamed_model_identity
     from prismaquant.glm_routing_capture import capture_streamed_glm_routes
     from prismaquant.joint_aura import source_execution_identity
-    from prismaquant.joint_cost_quantum import build_quantum_source_runner
+    from prismaquant.cost_streaming import build_streamed_source_runner as build_quantum_source_runner
     from prismaquant.matmul_arithmetic import pin_matmul_arithmetic
     from prismaquant.memory_management import enforce_device_envelope
     from prismaquant.native_moe_panel import routed_boundary_inputs
@@ -210,15 +210,15 @@ def _capture_original(args):
     from prismaquant.dev_mode import dev_mode_enabled
     from prismaquant.digests import DIRECT_ASCII_SPACED_STRICT, bytes_sha256hex
     from prismaquant.glm_routing_capture import capture_streamed_glm_routes
-    from prismaquant.joint_adjoint_checkpoints import adjoint_space, boundary_entry_directory
+    from prismaquant.joint_checkpoint_records import adjoint_space, boundary_entry_directory
     from prismaquant.joint_aura import source_execution_identity
-    from prismaquant.joint_cost_quantum import build_quantum_source_runner
+    from prismaquant.cost_streaming import build_streamed_source_runner as build_quantum_source_runner
     from prismaquant.memory_management import CaptureMemoryGuard, enforce_device_envelope
     from prismaquant.native_moe_panel import routed_boundary_inputs, FIRST_SEQUENCE_ORIGINAL_SCHEMA
     from prismaquant.joint_run_progress import log_progress
     from prismaquant.source_generation import (_control, _resources, observe_original_source_execution,
         original_source_runtime, validate_original_source_runtime)
-    from prismaquant.stage_a_selected_row_diagnostic import load_original_diagnostic_issued_context
+    from prismaquant.stage_a_diagnostic_context import load_original_diagnostic_issued_context
     from prismaquant.source_generation import require_original_source_authority
     from prismaquant.calibration_capture_cache import CaptureSourceAuthentication
 

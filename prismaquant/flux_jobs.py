@@ -323,8 +323,7 @@ def job_unit_name(job_id):
     return f'shell-f{encoded}:sys.service'
 
 
-#: The Stage B spill declaration of a row: its root with its byte ceiling, and the scratch tier list beside them.
-_SPILL_ENV = ('PRISMAQUANT_STAGE_B_SPILL_ROOT', 'PRISMAQUANT_STAGE_B_SPILL_MAX_BYTES')
+#: The declared scratch tier list forwarded to a row (checked for form only).
 _SCRATCH_TIERS_ENV = 'PRISMAQUANT_SCRATCH_TIERS'
 _TIER_KEYS = frozenset(('path', 'bytes_per_second', 'max_bytes', 'rdma', 'hca'))
 
@@ -344,31 +343,32 @@ def _scratch_tier(tier, several):
             and isinstance(hca, str) and hca.isprintable() and hca == hca.strip() != '')
 
 
-def _spill_environment(supplied):
-    """The Stage B spill settings of a row, checked for form only: the campaign launcher checks their binds.
-
-    A root comes with its ceiling, and the tier list comes with both. Flux expands ``$`` and ``{{`` in a value,
-    so a value with either would not reach the job as it was checked.
-    """
+def _scratch_tiers_environment(supplied):
+    """The declared scratch-tier setting of a row, checked for form only."""
     from .contract_checks import strict_json_loads
-    spill = {key: supplied[key] for key in (*_SPILL_ENV, _SCRATCH_TIERS_ENV) if key in supplied}
+    if _SCRATCH_TIERS_ENV not in supplied:
+        return {}
+    raw = supplied[_SCRATCH_TIERS_ENV]
     try:
-        tiers = strict_json_loads(spill.get(_SCRATCH_TIERS_ENV, '[]'), duplicate=ValueError, constant=ValueError)
-        ok = not spill or (
-            all(value.isprintable() and '$' not in value and '{{' not in value for value in spill.values())
-            and _canonical_root(spill[_SPILL_ENV[0]]) and re.fullmatch('[1-9][0-9]*', spill[_SPILL_ENV[1]])
+        tiers = strict_json_loads(raw, duplicate=ValueError, constant=ValueError)
+        ok = (
+            isinstance(raw, str)
+            and raw.isprintable()
+            and '$' not in raw
+            and '{{' not in raw
             and isinstance(tiers, list)
-            and all(isinstance(tier, dict) and _scratch_tier(tier, len(tiers) > 1) for tier in tiers))
-    except (ValueError, TypeError, KeyError, AttributeError):
+            and all(isinstance(tier, dict) and _scratch_tier(tier, len(tiers) > 1) for tier in tiers)
+        )
+    except (KeyError, TypeError, ValueError):
         ok = False
     if not ok:
-        raise ValueError('malformed Stage B spill environment setting')
-    return spill
+        raise ValueError('malformed scratch tiers environment setting')
+    return {_SCRATCH_TIERS_ENV: raw}
 
 
 def _environment(record_dir, supplied):
     supplied = {} if supplied is None else supplied
-    spill = _spill_environment(supplied)
+    spill = _scratch_tiers_environment(supplied)
     environment = {'PATH': '/usr/bin:/bin', 'HOME': '/home/rob',
                    'OUT': str(record_dir), 'FLUX_F58_FORCE_ASCII': '1',
                    'PYTHONDONTWRITEBYTECODE': '1', **dict.fromkeys(_THREADS, '1')}
@@ -861,7 +861,7 @@ def verify_current_job(*, job_id, record_dir, source):
     if job_id_number(saved.job_id) != job_id_number(job_id) or source != launch['source']:
         raise ValueError('current native job/source differs from saved submission')
     xdg = {'XDG_RUNTIME_DIR': '/run/user/1000'} if '--env=XDG_RUNTIME_DIR=/run/user/1000' in launch['native_argv'] else {}
-    settings = xdg | _spill_environment(os.environ)  # the worker's own spill settings must be the saved ones
+    settings = xdg | _scratch_tiers_environment(os.environ)  # the worker's own scratch tiers must be the saved ones
     resources = FluxResources(**launch['resources'])
     validate_launch(saved, argv=launch['argv'], source=source, resources=resources,
                     afterok=launch['afterok'], environment=settings, staged_input=launch.get('staged_input'))

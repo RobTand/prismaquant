@@ -6,7 +6,6 @@ from pathlib import Path
 
 import pytest
 
-from prismaquant import joint_quanta_join as join
 from prismaquant import stage_inputs as inputs
 
 BUFFERS = [b"", b"\xc3\xa9\x00\xe9\x9b\xaa\r\n", bytes(range(256))]
@@ -183,55 +182,6 @@ def test_bound_shape_is_refused_before_stat_or_read(monkeypatch, invalid):
     assert refused.value.__cause__ is None
 
 
-@pytest.mark.parametrize("raw", BUFFERS)
-@pytest.mark.parametrize("bound", [False, True])
-def test_join_returns_the_same_single_read_buffer_and_full_digest(
-    tmp_path, monkeypatch, raw, bound
-):
-    path = tmp_path / "owned.bin"
-    expected = hashlib.sha256(raw).hexdigest()
-    reads = []
-
-    def read(self):
-        reads.append(self)
-        return raw
-
-    monkeypatch.setattr(Path, "read_bytes", read)
-    result, actual = join._read_checked(path, expected if bound else None, where="unit")
-    assert result is raw
-    assert actual == expected
-    assert len(actual) == 64
-    assert reads == [path]
-
-
-def test_join_digest_refusal_keeps_the_exact_message(tmp_path, monkeypatch):
-    path = tmp_path / "owned.bin"
-    raw = b"owned"
-    actual = hashlib.sha256(raw).hexdigest()
-    expected = "f" * 64
-    monkeypatch.setattr(Path, "read_bytes", lambda _self: raw)
-    with pytest.raises(join.JoinRefused) as refused:
-        join._read_checked(path, expected, where="unit")
-    assert str(refused.value) == (
-        f"unit: digest mismatch at {path}: expected {expected}, got {actual}")
-    assert refused.value.__cause__ is None
-
-
-@pytest.mark.parametrize("kind", [FileNotFoundError, PermissionError])
-def test_join_read_refusal_keeps_the_message_and_native_cause(tmp_path, monkeypatch, kind):
-    path = tmp_path / "owned.bin"
-    cause = kind("owned read denied")
-
-    def read(_self):
-        raise cause
-
-    monkeypatch.setattr(Path, "read_bytes", read)
-    with pytest.raises(join.JoinRefused) as refused:
-        join._read_checked(path, None, where="unit")
-    assert str(refused.value) == f"unit: unreadable file at {path}: owned read denied"
-    assert refused.value.__cause__ is cause
-
-
 def test_bound_routes_only_the_acquired_bytes_before_comparison_and_memo(
     tmp_path, monkeypatch
 ):
@@ -277,30 +227,6 @@ def test_bound_routes_only_the_acquired_bytes_before_comparison_and_memo(
     assert events == ["fence"]
 
 
-def test_join_routes_the_same_single_read_bytes_once(tmp_path, monkeypatch):
-    path = tmp_path / "owned.bin"
-    raw = b"owned\x00\xff"
-    expected = hashlib.sha256(raw).hexdigest()
-    events = []
-
-    def read(observed_path):
-        assert observed_path == path
-        events.append("read")
-        return raw
-
-    def owner(data):
-        assert data is raw
-        events.append("owner")
-        return expected
-
-    monkeypatch.setattr(join, "bytes_sha256hex", owner)
-    monkeypatch.setattr(Path, "read_bytes", read)
-    result, actual = join._read_checked(path, expected, where="unit")
-    assert result is raw
-    assert actual == expected
-    assert events == ["read", "owner"]
-
-
 def test_explicit_bound_applies_to_cached_bytes(tmp_path):
     raw = b"owned bytes"
     path = tmp_path / "owned.bin"
@@ -324,34 +250,6 @@ def test_bounded_symlink_matches_unbounded_path_behavior(tmp_path, warm_memo):
         assert inputs.read_bound(bound, "unit") == raw
     assert inputs.read_bound(bound, "unit", max_bytes=len(raw)) == raw
     with pytest.raises(inputs.BoundReadLimitExceeded):
-        inputs.read_bound(bound, "unit", max_bytes=len(raw) - 1)
-
-def test_explicit_bound_reaches_the_staged_reader_without_pool_stat(tmp_path, monkeypatch):
-    raw = b"staged bytes"
-    path = tmp_path / "absent.bin"
-    calls = []
-
-    def staged(observed, digest, label, *, max_bytes):
-        calls.append((observed, digest, label, max_bytes))
-        return raw
-
-    monkeypatch.setattr(inputs, "BOUND_READER", staged)
-    bound = record(path, raw)
-    assert inputs.read_bound(bound, "unit", max_bytes=len(raw)) is raw
-    assert calls == [(path, bound["sha256"], "unit", len(raw))]
-    with pytest.raises(ValueError, match="bound"):
-        inputs.read_bound(bound, "unit", max_bytes=len(raw) - 1)
-    from prismaquant import stage_b_prep_io, staged_lease
-
-    class Resolver:
-        def staged_read(self, _path, *, expected_sha256):
-            return {"bytes": len(raw), "sha256": expected_sha256}
-
-    reads = stage_b_prep_io.StagedPreparationReads(Resolver(), manifest_sha256="a" * 64)
-    stage_b_prep_io._install_bound_reader(reads)
-    monkeypatch.setattr(staged_lease, "acquire_entry_window",
-                        lambda *_args: pytest.fail("an oversized staged entry must refuse before the pin"))
-    with pytest.raises(ValueError, match="staged input exceeds its read bound"):
         inputs.read_bound(bound, "unit", max_bytes=len(raw) - 1)
 
 

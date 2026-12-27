@@ -63,14 +63,11 @@ def files(tmp_path_factory):
 FILE_SITES = [
     ("prismaquant.anchored_cost._sha256_file", False, {}),
     ('prismaquant.streamed_model_identity._file_sha256', False, {}),
-    ("prismaquant.joint_adjoint_band._sha256_file", True, {}),
     ("prismaquant.joint_projection_backend._sha", True, {}),
-    ("prismaquant.joint_quanta_join._sha_file", False, {"where": "w"}),
     ("prismaquant.digests.file_sha256hex", False, {}),
     ("prismaquant.digests.file_sha256hex", True, {}),
     ("prismaquant.production_cache_stripes._sha256", False, {}),
     ("prismaquant.digests.file_sha256hex", True, {"block_size": 1024 * 1024}),
-    ("prismaquant.stage_a_chain_split._file_sha256", True, {}),
     ("prismaquant.digests.file_sha256hex", True, {}),
     ("prismaquant.digests.file_sha256hex", True, {}),
     ("prismaquant.digests.file_sha256hex", True, {}),
@@ -115,8 +112,6 @@ def test_shipcard_successors_match_the_original_file_recipe(files, name):
 
 BYTES_SITES = [
     "prismaquant.emu_forward_kl._sha256",
-    "tools.assemble_t4_overlay.sha",
-    "tools.build_t4_overlay_catalog.sha",
     "prismaquant.digests.bytes_sha256hex",
 ]
 _BYTES_INPUTS = {

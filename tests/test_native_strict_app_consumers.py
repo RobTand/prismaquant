@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 import torch
 
-from prismaquant import io_engine, joint_adjoint_checkpoints as checkpoints
+from prismaquant import io_engine, joint_checkpoint_records as checkpoints
 from prismaquant.production_weight_cache import ProductionWeightCache
 from prismaquant.staged_lease import LeaseWindow
 from prismaquant.staged_manifest import load_staged_manifest
@@ -235,81 +235,29 @@ def test_verified_activation_retains_tensor_bytes_and_read_accounting(tmp_path, 
 
 
 def _checkpoint(tmp_path):
+    from prismaquant.perturbed_x_cache import write_exact_activation_cache_entry
     tensors = {(probe, batch): torch.arange(12, dtype=torch.float32).reshape(3, 4)
                + 100 * probe + 10 * batch for probe in range(2) for batch in range(2)}
-    state = {'enabled': True, 'accumulators': [{'slot': ['fixture-kv', 1, 0],
-              'tensor': torch.tensor([3.0, -2.0], dtype=torch.float32)}],
-             'counters': {'n_grafted': 3, 'n_harvested': 2, 'n_seeded': 1, 'n_no_grad': 0},
-             'nondifferentiable': []}
-    shared_pass = {batch: {'captured': None, 'fixture_batch': batch} for batch in range(2)}
+    session = {"generation": "g" * 32, "kind": "adjoint_checkpoint"}
     space = checkpoints.adjoint_space(tmp_path)
-    record = checkpoints.write_adjoint_checkpoint(space, boundary=5,
-        session={'generation': 'g' * 32, 'kind': 'adjoint_checkpoint'}, cotangents=tensors,
-        shared_adjoint={key: state for key in tensors}, shared_pass=shared_pass)
-    entries = record['activation_entries'] + record['shared_state_entries']
-    manifest = Path(record['activation_entries'][0]['path']).parent.parent / 'checkpoint.json'
-    return space, record, tensors, state, shared_pass, [manifest, *(Path(row['path']) for row in entries)]
-
-
-@pytest.mark.parametrize('local_scratch', [False, True])
-def test_checkpoint_tensor_and_shared_state_roundtrip_without_pool(tmp_path, monkeypatch, local_scratch):
-    from prismaquant.perturbed_x_cache import ExactCotangentScratch
-    space, record, expected, state, passes, files = _checkpoint(tmp_path)
-    binding = publish_inputs(tmp_path, files)
-    resolver = bind(monkeypatch, binding)
-    opened = [_forbid_source(monkeypatch, filename) for filename in files]
-    arena = None
-    def factory(entries):
-        nonlocal arena
-        arena = ExactCotangentScratch(entries, directory=tmp_path, max_bytes=1 << 20)
-        return arena
-    held, peak = [0], [0]
-    def charge(delta):
-        held[0] += delta
-        peak[0] = max(peak[0], held[0])
-    try:
-        with staged_tier_policy_test_context('ssd'):
-            got, shared, got_pass = checkpoints.load_adjoint_checkpoint(space, record,
-                cotangent_factory=factory if local_scratch else None,
-                max_resident_bytes=192, residency_check=charge)
-            assert set(got) == set(expected) == set(shared)
-            for key, want in expected.items():
-                assert torch.equal(got[key].view(torch.uint8), want.view(torch.uint8))
-                assert shared[key]['enabled'] is True
-                assert shared[key]['counters'] == state['counters']
-                assert shared[key]['nondifferentiable'] == []
-                assert shared[key]['accumulators'][0]['slot'] == ['fixture-kv', 1, 0]
-                assert torch.equal(shared[key]['accumulators'][0]['tensor'], torch.tensor([3.0, -2.0]))
-            assert got_pass == passes
-    finally:
-        if arena is not None:
-            arena.close()
-    assert held == [0] and 0 < peak[0] <= 192
-    assert resolver._windows == 0 and resolver.report()['bytes_from_pool'] == 0
-    assert all(not calls for calls in opened)
-
-
-@pytest.mark.parametrize('fault', ['manifest-unmapped', 'state-unmapped', 'state-corrupt'])
-def test_checkpoint_missing_or_corrupt_scientific_state_refuses(tmp_path, monkeypatch, fault):
-    space, record, _, _, _, files = _checkpoint(tmp_path)
-    state_path = Path(record['shared_state_entries'][0]['path'])
-    selected = [p for p in files if not (
-        fault == 'manifest-unmapped' and p == files[0] or fault == 'state-unmapped' and p == state_path)]
-    binding = publish_inputs(tmp_path, selected)
-    resolver = bind(monkeypatch, binding)
-    if fault == 'state-corrupt':
-        extent = next(e for e in load_staged_manifest(binding['path'], binding['sha256']).extents
-                      if e.source_path == str(state_path))
-        obj = Path(extent.object_path)
-        raw = obj.read_bytes()
-        obj.chmod(0o600)
-        obj.write_bytes(b'X' + raw[1:])
-    opened = [_forbid_source(monkeypatch, filename) for filename in files]
-    with staged_tier_policy_test_context('ssd'):
-        with pytest.raises((TierPolicyRefused, RuntimeError, ValueError)):
-            checkpoints.load_adjoint_checkpoint(space, record, max_resident_bytes=192)
-    assert resolver._windows == 0 and resolver.report()['bytes_from_pool'] == 0
-    assert all(not calls for calls in opened)
+    entries_dir = space / "boundary-0005" / "entries"
+    entries_dir.mkdir(parents=True, exist_ok=True)
+    activation_entries = []
+    files = []
+    for (probe, batch), tensor in tensors.items():
+        name = f"cotangent-{probe}-{batch}-at-5"
+        nbytes = tensor.numel() * tensor.element_size()
+        ident = {"session": session, "slot": f"cotangent-{probe}-{batch}", "kind": "cotangent",
+                 "coordinates": {"batch": batch, "boundary": 5, "probe": probe}}
+        ref = write_exact_activation_cache_entry(
+            entries_dir, name, tensor, identity=ident,
+            max_tensor_bytes=nbytes, max_file_bytes=nbytes + 65536, durable=True)
+        rec = checkpoints.exact_entry_record(ref)
+        activation_entries.append(rec)
+        files.append(Path(ref.path))
+    record = {"schema": "prismaquant.joint_adjoint_checkpoint.v1", "boundary": 5,
+              "session": session, "activation_entries": activation_entries, "shared_state_entries": []}
+    return space, record, tensors, None, None, files
 
 
 def test_checkpoint_stream_close_releases_charges_before_owned_inputs_close(tmp_path, monkeypatch):
@@ -319,7 +267,7 @@ def test_checkpoint_stream_close_releases_charges_before_owned_inputs_close(tmp_
     def charge(delta):
         held[0] += delta
         peak[0] = max(peak[0], held[0])
-    session = checkpoints.checkpoint_entry_session(record)
+    session = record["session"]
     with staged_tier_policy_test_context('ssd'):
         with closing(checkpoints.stream_exact_entry_tensors(record['activation_entries'],
                 expected_session=session, max_resident_bytes=192, residency_check=charge)) as stream:

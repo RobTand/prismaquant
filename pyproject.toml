@@ -82,7 +82,6 @@ prismaquant = [
     "*.sh",
     "rust_bins_manifests.json",
     "fleet_interpreters.json",
-    "joint_aura_*_transition_rewrites.json",
     "kernels/*.cpp",
     "kernels/*.cu",
     "kernels/*_qualification.json",
@@ -95,7 +94,6 @@ prismaquant = [
     "serving_runtime_patches/*/Dockerfile",
     "serving_runtime_patches/*/*.sh",
     "lane_specs/*.json",
-    "lane_specs/glm_fused_ownership/*.json",
 ]
 
 [tool.tl3.harness]

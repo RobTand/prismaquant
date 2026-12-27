@@ -239,9 +239,7 @@ def _no_staged_tier_policy_carried_between_tests():
             deactivate(policy)
 
 
-#: ``prismaquant.joint_statistics_replay.ACTIVATION_SCALE_ENV``, written out so this
-#: file does not import the joint lease; ``tests/test_conftest_reach.py`` pins
-#: that the two agree.
+#: Activation-scale env flag reset between tests (matches ``perturbed_x_cache``).
 ACTIVATION_SCALE_ENV = "PRISMAQUANT_PROD_ACT_SCALES"
 
 

@@ -468,7 +468,7 @@ class StreamedCausalLM:
         self.context.shutdown()
 
     def capture_layer_major_boundaries(self, input_batches, *, storage, source_phase=None,
-                                       forward_recovery=None, batch_offset=0):
+                                       batch_offset=0):
         """Capture exact baseline boundaries through the existing layer visitor.
 
         ``batch_offset`` is the global index of ``input_batches[0]``: a
@@ -483,11 +483,11 @@ class StreamedCausalLM:
             for input_ids in input_batches:
                 forward_batch(input_ids)
         return self.visit_layer_batches(input_batches, visit, boundary_storage=storage,
-                                        source_phase=source_phase, forward_recovery=forward_recovery,
+                                        source_phase=source_phase,
                                         batch_offset=batch_offset)
 
     def visit_layer_batches(self, input_batches, visitor, *, output_consumer=None,
-                            boundary_storage=None, source_phase=None, forward_recovery=None,
+                            boundary_storage=None, source_phase=None,
                             batch_offset=0, start=None, stop_layer=None,
                             boundary_consumer=None, tail_visitor=None):
         """Visit one resident source layer over the original ordered batches.
@@ -528,23 +528,13 @@ class StreamedCausalLM:
             raise ValueError("tail visitor needs exclusive use of the final in-memory boundary")
         bounded = stop != self.num_layers or start is not None
         if start is not None:
-            from .joint_forward_resume import require_stateless_profile
-            require_stateless_profile(self)
+            _require_stateless_profile(self)
         frontier = None if start is None else iter(start.hidden_batches())
         if type(batch_offset) is not int or batch_offset < 0:
             raise ValueError("a layer visitor's batch offset is a nonnegative integer")
-        if batch_offset and (not exact or forward_recovery is not None):
-            # Only exact entries carry a global batch coordinate, and a
-            # forward-recovery capsule lends the whole run's partitions.
-            raise ValueError("a batch offset needs exact boundaries and no forward recovery")
-        if forward_recovery is not None:
-            from .joint_forward_resume import require_stateless_profile
-            require_stateless_profile(self)
-            if not exact or len(input_batches) != forward_recovery.n_batches:
-                raise RuntimeError("forward recovery changed the calibration partition count")
-            start_layer = forward_recovery.frontier
-            if not 0 < start_layer <= self.num_layers:
-                raise RuntimeError("forward recovery frontier is outside this model")
+        if batch_offset and not exact:
+            # Only exact entries carry a global batch coordinate.
+            raise ValueError("a batch offset needs exact boundaries")
         if source_phase is not None and (not exact or not callable(source_phase)):
             raise ValueError('source phase admission requires exact boundaries and a callable observer')
         if exact:
@@ -622,15 +612,8 @@ class StreamedCausalLM:
                         batches.append(batch)
                         states.append([ids, None, pass_state])
                         check_state()
-                        if forward_recovery is None:
-                            batch.activations_cpu.append(boundary_storage.write(hidden,
-                                batch_index=batch_offset + batch_index, boundary_index=0))
-                        else:
-                            refs = forward_recovery.batch_references(batch_index)
-                            if any(ref.shape != tuple(hidden.shape) or ref.dtype != str(hidden.dtype)
-                                   for ref in refs):
-                                raise RuntimeError("forward recovery boundary tensor geometry differs")
-                            batch.activations_cpu.extend(refs)
+                        batch.activations_cpu.append(boundary_storage.write(hidden,
+                            batch_index=batch_offset + batch_index, boundary_index=0))
                         del hidden, pass_state
                     else:
                         if frontier is not None:
@@ -652,8 +635,6 @@ class StreamedCausalLM:
                 if exact:
                     if start_layer < self.num_layers:
                         report_source_phase('source_loading', start_layer)
-                    elif forward_recovery is not None:
-                        report_source_phase('capture_forward', self.num_layers - 1)
                     for depth in range(start_layer, min(self.num_layers,
                             start_layer + max(1, self.prefetch_lookahead))):
                         speculate(depth)
@@ -856,3 +837,35 @@ def build_streamed_causal_lm(
         (context if runner is None else runner).shutdown()
         raise
     return runner
+
+
+def _require_stateless_profile(runner):
+    from .model_profiles.base import ModelProfile
+    for name in ("new_forward_pass_state", "capture_forward_pass_state", "isolated_layer_pass_state"):
+        if getattr(type(runner.profile), name) is not getattr(ModelProfile, name):
+            raise RuntimeError("bounded layer-chain traversal requires inherited stateless profile hooks")
+
+
+def build_streamed_source_runner(config, *, offload_folder,
+                                 sealed_head_tensors=None, source_authentication=None):
+    """Build a streamed BF16 source runner from an execution config."""
+    from .model_profiles import detect_profile
+    from .stage_inputs import source_prefetch as _source_prefetch
+
+    device = torch.device("cuda")
+    if getattr(source_authentication, "is_qualified_original_material", False):
+        source_authentication.require_material_device(device)
+        from .layer_streaming import _source_profile
+
+        profile = _source_profile(config["model"], source_authentication)
+    else:
+        profile = detect_profile(config["model"])
+
+    return build_streamed_causal_lm(
+        config["model"], device=device, dtype=torch.bfloat16,
+        offload_folder=str(offload_folder), profile=profile,
+        attn_implementation="eager", source_authentication=source_authentication,
+        source_derivative=config["execution"].get("source_derivative"),
+        **({"sealed_head_tensors": sealed_head_tensors}
+           if sealed_head_tensors is not None else {}),
+        **_source_prefetch(config))

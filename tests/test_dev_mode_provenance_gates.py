@@ -19,8 +19,6 @@ if str(ROOT / "tools") not in sys.path:
 from container_inspection_fixture import inspection
 from prismaquant import dev_mode
 from prismaquant.digests import DIRECT_UTF8_STRICT, file_sha256hex
-from prismaquant.joint_head_walk_quanta import PREPARED_SCHEMA
-from prismaquant.joint_stage_b_head import verify_stage_preparation
 from prismaquant.stage_inputs import read_bound
 from streamed_cost_checkpoints_fixtures import _dense_runner, _DenseTinyLM
 from test_streamed_cost_checkpoints import _anchored_streamed_aura
@@ -29,51 +27,6 @@ DEV_ENV = dev_mode.DEV_MODE_ENV
 
 
 # prepared-record digest comparisons in the run path
-
-def _prepared_completion(tmp_path):
-    prepared = tmp_path / "prepared.json"
-    prepared.write_text(json.dumps({
-        "schema": PREPARED_SCHEMA, "status": "complete",
-        "plan_sha256": "a" * 64, "implementation_sha256": "b" * 64}))
-    binding = {"path": str(prepared), "sha256": file_sha256hex(prepared)}
-    return json.loads(read_bound(binding, "prepared completion"))
-
-
-def test_prepared_digest_mismatch_still_refuses_without_dev_mode(tmp_path):
-    completion = _prepared_completion(tmp_path)
-    with pytest.raises(ValueError, match="prepared plan_sha256"):
-        verify_stage_preparation(completion, plan_sha256="c" * 64,
-                                 implementation_sha256="b" * 64,
-                                 reader_identity=None, projection_backend=None)
-    with pytest.raises(ValueError, match="prepared implementation_sha256"):
-        verify_stage_preparation(completion, plan_sha256="a" * 64,
-                                 implementation_sha256="d" * 64,
-                                 reader_identity=None, projection_backend=None)
-
-
-def test_prepared_digest_mismatch_is_recorded_under_dev_mode(tmp_path, monkeypatch, capsys):
-    completion = _prepared_completion(tmp_path)
-    monkeypatch.setenv(DEV_ENV, "1")
-    verify_stage_preparation(completion, plan_sha256="c" * 64,
-                             implementation_sha256="d" * 64,
-                             reader_identity=None,
-                             projection_backend=None)
-    assert completion["plan_sha256"] == "a" * 64
-    out = capsys.readouterr().out
-    # The loud warning names BOTH digests, for both digest bindings.
-    for stored, running in (("a" * 64, "c" * 64), ("b" * 64, "d" * 64)):
-        assert stored in out and running in out
-    assert "DEV-MODE" in out
-
-
-def test_prepared_non_digest_fields_still_wall_under_dev_mode(tmp_path, monkeypatch):
-    completion = _prepared_completion(tmp_path)
-    monkeypatch.setenv(DEV_ENV, "1")
-    with pytest.raises(ValueError, match="prepared reader_identity"):
-        verify_stage_preparation(completion, plan_sha256="a" * 64,
-                                 implementation_sha256="b" * 64,
-                                 reader_identity={"reader": "other"},
-                                 projection_backend=None)
 
 
 # ----------------------------------------------------------------- gate 3: a

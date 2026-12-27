@@ -83,7 +83,7 @@ def mtp_source(request, tmp_path, tmp_path_factory, monkeypatch, _narrow_source_
 
 def _published_mtp_capture(env, monkeypatch):
     """Both capture phases and the projection, through ``tools/glm_mtp_capture``."""
-    from prismaquant import joint_cost_quantum
+    from prismaquant import cost_streaming as joint_cost_quantum
     from tools import glm_mtp_capture as cli
 
     reference = _runner(env, name="offload-reference")
@@ -113,7 +113,7 @@ def _published_mtp_capture(env, monkeypatch):
     prepared_path = env.root / "prepared.json"
     prepared_path.write_text(json.dumps(prepared))
     monkeypatch.setattr(
-        joint_cost_quantum, "build_quantum_source_runner",
+        joint_cost_quantum, "build_streamed_source_runner",
         lambda config, *, offload_folder, source_authentication: _runner(
             env, source_authentication=source_authentication, name="offload-cli"))
     bound = ["--plan", str(plan_path), "--plan-sha256", _sha(plan_path)]

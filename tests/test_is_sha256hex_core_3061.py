@@ -7,10 +7,10 @@ import re
 import pytest
 
 from prismaquant import (
-    calibration_data, joint_catalog_extension, joint_layer_quanta, shipcard_slots,
+    calibration_data, shipcard_slots,
     streamed_model_identity, streaming_production_cache)
 
-MODULES = (shipcard_slots, joint_layer_quanta, joint_catalog_extension,
+MODULES = (shipcard_slots,
            streamed_model_identity, calibration_data, streaming_production_cache)
 # A quoted bare pattern; the 40-or-64 commit and ``@sha256:`` image patterns stay.
 BARE = re.compile(r"""["']\^?\[0-9a-f\]\{64\}\$?["']|[!=]= 64\b|_is_sha256_hex|_SHA256\b""")
@@ -30,12 +30,3 @@ def test_vision_calibration_refuses_a_malformed_pin_as_value_error(tmp_path, val
 
 class _Digest(str):
     pass
-
-
-@pytest.mark.parametrize("value", [None, "A" * 64, "a" * 63, "a" * 64 + "\n", _Digest("a" * 64)])
-def test_quanta_entry_keeps_its_exact_str_refusal(value):
-    exact = {"path": "p", "sha256": value, "file_bytes": 1}
-    with pytest.raises(ValueError, match="carries no entry digest"):
-        joint_layer_quanta._manifest_entry_from_exact(exact, where="w")
-    assert joint_layer_quanta._manifest_entry_from_exact(
-        {**exact, "sha256": "a" * 64}, where="w")["sha256"] == "a" * 64

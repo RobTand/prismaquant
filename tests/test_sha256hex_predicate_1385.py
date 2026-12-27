@@ -14,14 +14,9 @@ from __future__ import annotations
 import pytest
 
 from prismaquant.digests import is_sha256hex
-from prismaquant.joint_cost_read_schedule import _sha as schedule_sha
 from prismaquant.measured_runtime_prices import (
     RuntimePriceError,
     _sha as prices_sha,
-)
-from prismaquant.stage_a_chain_seed import (
-    ChainSeedRefused,
-    _pinned,
 )
 
 
@@ -45,20 +40,7 @@ def test_owner_golden_table(value, want):
     assert is_sha256hex(value) is want
 
 
-def test_schedule_refusal():
-    with pytest.raises(Exception, match="must be a lowercase SHA-256 digest"):
-        schedule_sha("xyz", "w")
-    assert schedule_sha("0" * 64, "w") == "0" * 64
-
-
 def test_prices_refusal():
     with pytest.raises(RuntimePriceError, match="expected lowercase SHA-256"):
         prices_sha("xyz", "w")
     assert prices_sha("0" * 64, "w") == "0" * 64
-
-
-def test_pinned_refusal():
-    with pytest.raises(ChainSeedRefused, match="is not a"):
-        _pinned({"path": "p", "sha256": "xyz"}, "w")
-    assert _pinned({"path": "p", "sha256": "0" * 64}, "w") == {
-        "path": "p", "sha256": "0" * 64}

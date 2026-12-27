@@ -22,7 +22,6 @@ from pathlib import Path
 
 import pytest
 
-from tools import chain_roll_bench
 
 
 def _safetensors_bytes(entries: dict, payload: bytes = b"\x00" * 32) -> bytes:
@@ -76,50 +75,6 @@ class TestValidateHeaderRoutesThroughOwner:
             ValueError, match=r"is too short to be a safetensors file",
         ):
             _safetensors_header(shard)
-
-
-class TestChainRollSpansRoutesThroughOwner:
-    """chain_roll_bench's manifest spans keep their arithmetic and gain the
-    owner's refusals; well-formed output is unchanged."""
-
-    def _fixture(self, tmp_path, *, corrupt_shard_b=False):
-        raw_a = _safetensors_bytes({"__metadata__": {}, **_DTYPE_HEAD})
-        raw_b = (struct.pack("<Q", 1 << 40) + b"junk" if corrupt_shard_b else
-                 _safetensors_bytes({"__metadata__": {}, "w2": {
-                     "dtype": "F32", "shape": [1], "data_offsets": [0, 4]}},
-                     payload=b"\x00" * 8))
-        shard_a = tmp_path / "model-00001-of-00002.safetensors"
-        shard_b = tmp_path / "model-00002-of-00002.safetensors"
-        shard_a.write_bytes(raw_a)
-        shard_b.write_bytes(raw_b)
-        (tmp_path / "model.safetensors.index.json").write_text(json.dumps({
-            "weight_map": {"w0": shard_a.name, "w1": shard_a.name,
-                           "w2": shard_b.name},
-        }))
-        return shard_a, shard_b, len(raw_a) - 32, len(raw_b) - 8
-
-    def test_spans_are_header_plus_tensor_ranges_merged(self, tmp_path):
-        shard_a, shard_b, base_a, base_b = self._fixture(tmp_path)
-        entries = chain_roll_bench._safetensors_spans(
-            tmp_path, ["w0", "w1", "w2"])
-        # Shard A: header [0, base_a) merges with w0 [base_a, base_a+8);
-        # w1 sits [base_a+16, base_a+20) across a gap, so it stays its own
-        # span.  Shard B: header and w2 are adjacent and merge.
-        assert entries == [
-            {"path": str(shard_a), "offset": 0, "bytes": base_a + 8,
-             "sha256": None},
-            {"path": str(shard_a), "offset": base_a + 16, "bytes": 4,
-             "sha256": None},
-            {"path": str(shard_b), "offset": 0, "bytes": base_b + 4,
-             "sha256": None},
-        ]
-
-    def test_corrupt_shard_prefix_is_owner_refusal(self, tmp_path):
-        self._fixture(tmp_path, corrupt_shard_b=True)
-        with pytest.raises(
-            ValueError, match=r"has an invalid safetensors header length",
-        ):
-            chain_roll_bench._safetensors_spans(tmp_path, ["w0", "w2"])
 
 
 class TestQnameGrammarBehavior:

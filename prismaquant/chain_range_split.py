@@ -107,8 +107,7 @@ def even_ranges(n_batches: int, group_size: int, quanta: int) -> list[list[int]]
 
     The partition planner (``plan_boundary_partition_ranges``) cuts the run's
     read windows; each window range is then its samples, the last one stopping
-    at the last sample. The chain split and the forward split
-    (``stage_a_forward_split``) both cut their quanta here.
+    at the last sample.
     """
     groups = -(-int(n_batches) // int(group_size))
     if not 1 <= int(quanta) <= groups:

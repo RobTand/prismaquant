@@ -7,16 +7,11 @@
     "hashlib:prismaquant/container_runtime_identity.py::prismaquant_source_sha256",
     "hashlib:prismaquant/export_gguf.py::export_gguf",
     "hashlib:prismaquant/kernels/joint_projection_reduce.py::_source_digest",
-    "hashlib:prismaquant/kernels/kda_chunk.py::_code_sha256",
-    "hashlib:prismaquant/kernels/kda_chunk.py::probe_digest",
-    "hashlib:prismaquant/kernels/kda_chunk.py::source_sha256",
     "hashlib:prismaquant/perturbed_x_cache.py::_read_exact_entry",
     "hashlib:prismaquant/perturbed_x_cache.py::_seed_from",
     "hashlib:prismaquant/perturbed_x_cache.py::calibration_data_hash",
     "hashlib:prismaquant/production_weight_cache.py::_cb_cache_tensor_identity",
     "hashlib:prismaquant/production_weight_cache.py::_source_weight_value_identity",
-    "hashlib:tools/bench_fence_rehash.py::_busy_consumer",
-    "hashlib:tools/bench_fence_rehash.py::_read_digest",
     "hashlib:tools/build_diverse_calibration.py::_json_digest",
     "hashlib:tools/build_diverse_calibration.py::_sha256_text",
     "hashlib:tools/duplication_inventory.py::_shingles",
@@ -29,7 +24,6 @@
     "sorted-json:prismaquant/container_runtime_identity.py::write_or_verify_identity",
     "sorted-json:prismaquant/io_spans.py::IoSpanLog.close",
     "sorted-json:prismaquant/io_spans.py::ReadRateReporter._emit",
-    "sorted-json:prismaquant/stage_b_pass_profile.py::PassProfileSession.__exit__",
     "sorted-json:tools/build_diverse_calibration.py::_json_digest",
     "sorted-json:tools/duplication_inventory.py::main"
   ],
@@ -43,8 +37,7 @@
       "tools/serve_fingerprint.py"
     ],
     "_classify": [
-      "prismaquant/full_engine_resource_report.py",
-      "tools/chain_roll_bench.py"
+      "prismaquant/full_engine_resource_report.py"
     ],
     "_cmd_show": [
       "prismaquant/shipcard_cli.py",
@@ -63,8 +56,7 @@
       "prismaquant/production_weight_cache.py"
     ],
     "_fail": [
-      "prismaquant/schemas.py",
-      "tools/regenerate_joint_quanta.py"
+      "prismaquant/schemas.py"
     ],
     "_finite": [
       "prismaquant/anchored_shape.py",
@@ -97,28 +89,21 @@
       "prismaquant/schemas.py"
     ],
     "_load": [
-      "tools/band_serial_handoff_live_pair.py",
-      "tools/kl_ab.py",
-      "tools/stage_b_preparation_submission.py"
+      "tools/kl_ab.py"
     ],
     "_load_costs": [
       "prismaquant/validate_assignments_kl.py",
       "tools/build_sensitivity_ablation_assignments.py"
     ],
     "_load_json": [
-      "prismaquant/joint_quanta_join.py",
-      "prismaquant/select_validated_frontier.py",
-      "tools/check_readset_coverage.py",
-      "tools/dispatch_joint_quanta.py",
-      "tools/regenerate_joint_quanta.py"
+      "prismaquant/select_validated_frontier.py"
     ],
     "_load_llm": [
       "tools/measure_vllm_full_kl.py",
       "tools/measure_vllm_wikitext_ppl.py"
     ],
     "_load_unit": [
-      "prismaquant/cost_stage_checkpoint.py",
-      "tools/compare_joint_layer_gate.py"
+      "prismaquant/cost_stage_checkpoint.py"
     ],
     "_log": [
       "prismaquant/aura_cost.py",
@@ -126,7 +111,6 @@
       "prismaquant/glm53_stock_harvest.py"
     ],
     "_manifest": [
-      "tools/band_serial_handoff_live_pair.py",
       "tools/kl_ab.py"
     ],
     "_optional_int": [
@@ -142,29 +126,18 @@
       "prismaquant/quality_prefill_contract.py",
       "tools/smoke_graph_memory.py"
     ],
-    "_pin": [
-      "tools/build_stagea_seed_package.py",
-      "tools/dispatch_stage_a_split.py"
-    ],
+    "_pin": [],
     "_pinned": [
-      "prismaquant/stage_a_chain_seed.py",
       "prismaquant/transient_charge_boundary.py"
     ],
-    "_plan_block": [
-      "prismaquant/joint_layer_quanta.py",
-      "tools/dispatch_joint_quanta.py"
-    ],
+    "_plan_block": [],
     "_provenance": [
       "tools/measure_vllm_full_kl.py",
       "tools/measure_vllm_wikitext_ppl.py"
     ],
-    "_py_spy": [
-      "tools/render_window_bench.py",
-      "tools/unit_journal_bench.py"
-    ],
+    "_py_spy": [],
     "_quantile": [
-      "prismaquant/kl_measurement.py",
-      "prismaquant/stage_a_chain_seed.py"
+      "prismaquant/kl_measurement.py"
     ],
     "_reject_duplicate_members": [
       "prismaquant/container_runtime_identity.py",
@@ -184,7 +157,6 @@
       "prismaquant/gguf_iq_formats.py"
     ],
     "_runtime_identity": [
-      "prismaquant/glm_kda_capture_kernel.py",
       "prismaquant/joint_projection_backend.py"
     ],
     "_safe_inv": [
@@ -192,19 +164,11 @@
       "prismaquant/gguf_iq_formats.py"
     ],
     "_seal": [
-      "prismaquant/joint_catalog_extension.py",
-      "prismaquant/joint_stage_b_head.py",
-      "prismaquant/quality_prefill_contract.py",
-      "prismaquant/stage_a_chain_resume.py"
+      "prismaquant/quality_prefill_contract.py"
     ],
-    "_sha": [
-      "prismaquant/joint_cost_read_schedule.py",
-      "tools/band_serial_handoff_live_pair.py",
-      "tools/dispatch_stage_a_split.py"
-    ],
+    "_sha": [],
     "_sha256": [
       "prismaquant/prepriced_cost.py",
-      "tools/derive_retained_window_budget.py",
       "tools/kl_ab.py"
     ],
     "_shape_of": [
@@ -221,27 +185,19 @@
     ],
     "_summary": [
       "prismaquant/boundary_control.py",
-      "prismaquant/stage_b_workspace_profile.py",
-      "prismaquant/union_production_cache.py",
-      "tools/unit_journal_bench.py"
+      "prismaquant/union_production_cache.py"
     ],
     "_tensor_bytes": [
       "prismaquant/artifact_collection_legacy.py",
       "tools/exl3_grouped_down_replay.py"
     ],
     "_write_json": [
-      "tools/dispatch_stage_a_split.py",
       "tools/tp_decode_feasibility.py"
     ],
     "bound_json": [
-      "prismaquant/glm_source_derivative.py",
-      "tools/check_t4_overlay_prepare.py",
-      "tools/rebind_t4_qualified_results.py"
+      "prismaquant/glm_source_derivative.py"
     ],
-    "build": [
-      "tools/build_stagea_seed_package.py",
-      "tools/build_stagea_split_package.py"
-    ],
+    "build": [],
     "canonical_json_bytes": [
       "prismaquant/digests.py",
       "prismaquant/quality_prefill_contract.py",
@@ -249,25 +205,13 @@
       "tools/full_kl_teacher_payload.py"
     ],
     "canonical_sha256": [
-      "prismaquant/joint_layer_quanta.py",
       "prismaquant/quality_prefill_contract.py",
       "tools/dsv4_wikitext_inputs.py",
       "tools/full_kl_teacher_payload.py"
     ],
-    "cmd_analyze": [
-      "tools/chain_roll_bench.py",
-      "tools/render_window_bench.py"
-    ],
-    "cmd_child": [
-      "tools/chain_roll_bench.py",
-      "tools/render_window_bench.py",
-      "tools/unit_journal_bench.py"
-    ],
-    "cmd_host": [
-      "tools/chain_roll_bench.py",
-      "tools/render_window_bench.py",
-      "tools/unit_journal_bench.py"
-    ],
+    "cmd_analyze": [],
+    "cmd_child": [],
+    "cmd_host": [],
     "compare": [
       "prismaquant/boundary_control.py",
       "tools/cost_layer0_identity_gate.py",
@@ -275,11 +219,9 @@
       "tools/kl_ab.py"
     ],
     "derive_policy": [
-      "prismaquant/joint_served_activation.py",
-      "prismaquant/joint_stageb_resources.py"
+      "prismaquant/joint_served_activation.py"
     ],
     "drop_client_cache": [
-      "tools/staged_exact_read_bench.py",
       "tools/staged_read_stream_ab.py"
     ],
     "file_sha256": [
@@ -291,44 +233,29 @@
       "tools/serve_fingerprint.py"
     ],
     "load_manifest": [
-      "prismaquant/readset_coverage.py",
       "tools/serve_fingerprint.py"
     ],
     "load_record": [
-      "prismaquant/artifact_collection.py",
-      "tools/profile_stage_b_head.py"
+      "prismaquant/artifact_collection.py"
     ],
-    "load_round": [
-      "tools/build_stagea_split_package.py",
-      "tools/dispatch_stage_a_split.py"
-    ],
+    "load_round": [],
     "measure_assignment_kl": [
       "prismaquant/gguf_kl_evaluator.py",
       "prismaquant/kl_measurement.py"
     ],
-    "prepare": [
-      "tools/band_serial_handoff_live_pair.py",
-      "tools/prepare_extended_joint_quanta.py"
-    ],
+    "prepare": [],
     "read_safetensors_header": [
       "prismaquant/source_read_plan.py",
       "tools/tp2_budget_plan.py"
     ],
-    "stage_a_argv": [
-      "prismaquant/joint_adjoint_band.py",
-      "tools/dispatch_joint_quanta.py"
-    ],
+    "stage_a_argv": [],
     "stage_multimodal": [
       "prismaquant/build_rtn_cache.py",
       "prismaquant/sensitivity_probe.py"
     ],
     "verify_policy": [
-      "prismaquant/joint_served_activation.py",
-      "prismaquant/joint_stageb_resources.py"
+      "prismaquant/joint_served_activation.py"
     ],
-    "verify_quanta_coverage": [
-      "prismaquant/joint_head_walk_quanta.py",
-      "prismaquant/joint_layer_quanta.py"
-    ]
+    "verify_quanta_coverage": []
   }
 }

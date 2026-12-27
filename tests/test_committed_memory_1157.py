@@ -25,9 +25,7 @@ from pathlib import Path
 import pytest
 import torch
 
-from prismaquant import joint_retained_window_plan as plan
 from prismaquant import memory_management as mm
-from prismaquant.joint_retained_window_plan import RetainedWindowBudget
 
 FIXTURE = json.loads((Path(__file__).parent / "fixtures"
                       / "cgroup_memory_stat_layer044_sparky.json").read_text())
@@ -53,8 +51,7 @@ REFUSED_SOURCE = (REFUSED_LIMIT - R13_BUDGET["metadata_reserve_bytes"]
 #: The key the plan's callers compare with the declared owners. Before #1157
 #: both callers read the raw charge; reading it through ``getattr`` keeps this
 #: test runnable on that tree, so the regression shows there as the refusal.
-OBSERVED_KEY = getattr(plan, "OBSERVED_BASELINE_KEY",
-                       "conservative_cgroup_plus_cuda_reserved_bytes")
+OBSERVED_KEY = "committed_cgroup_plus_cuda_reserved_bytes"
 
 
 def _stat(text):
@@ -96,12 +93,6 @@ def _stage_b_guard(tmp_path, stat_text, *, current=FIXTURE["memory.current"]):
                                  **_cgroup(tmp_path, stat_text, current))
 
 
-def _require_baseline(observed):
-    RetainedWindowBudget.from_dict(R13_BUDGET).require_observed_baseline(
-        observed_bytes=observed[OBSERVED_KEY], source_bytes=REFUSED_SOURCE,
-        actual_auxiliary_bytes=0, label="before_quantum_reverse:44")
-
-
 def test_the_fixture_is_the_refused_shape():
     stat = _stat(FIXTURE["memory.stat"])
     clean = stat["file"] - stat["shmem"] - stat["file_dirty"] - stat["file_writeback"]
@@ -115,7 +106,6 @@ def test_the_refused_baseline_is_admitted_once_clean_cache_is_left_out(tmp_path,
     guard = _stage_b_guard(tmp_path, FIXTURE["memory.stat"])
     observed = guard.check("before_quantum_reverse:44")
     assert observed["conservative_cgroup_plus_cuda_reserved_bytes"] == REFUSED_OBSERVED
-    _require_baseline(observed)
 
     stat = _stat(FIXTURE["memory.stat"])
     clean = stat["file"] - stat["shmem"] - stat["file_dirty"] - stat["file_writeback"]
@@ -131,9 +121,8 @@ def test_the_check_still_bites_when_the_cache_is_dirty(tmp_path, host):
     guard = _stage_b_guard(tmp_path, _format(stat))
     observed = guard.check("before_quantum_reverse:44")
     assert observed[OBSERVED_KEY] == REFUSED_OBSERVED
-    with pytest.raises(RuntimeError, match=f"cgroup-plus-CUDA baseline {REFUSED_OBSERVED} "
-                                           f"exceeds declared .* owners {REFUSED_LIMIT}"):
-        _require_baseline(observed)
+    assert observed["cgroup_clean_file_bytes"] == 0
+    assert observed[OBSERVED_KEY] > REFUSED_LIMIT
 
 
 def test_the_cgroup_side_of_the_guard_reads_committed_bytes(tmp_path, host):
@@ -177,30 +166,3 @@ def test_a_race_never_counts_less_than_the_stat_states():
     stat = _stat(FIXTURE["memory.stat"])
     stated = stat["anon"] + stat["shmem"] + stat["file_dirty"] + stat["file_writeback"]
     assert mm.committed_cgroup_bytes(stated // 2, stat) == stated
-
-
-def test_the_device_side_of_an_allocation_is_held_against_the_envelope(tmp_path, host):
-    """The capture's CUDA allocations reach the device envelope (PQ #1157)."""
-    from prismaquant import joint_statistics_replay as replay
-
-    guard = _stage_b_guard(tmp_path, FIXTURE["memory.stat"])
-    room = R13_GPU_BYTES - host
-    record = replay.check_operator_allocation(
-        guard, "before_joint_window_backward", reserve_bytes=0, reserve_device_bytes=room)
-    assert record["future_device_allocation_bytes"] == room
-    with pytest.raises(RuntimeError, match="capture device memory refusal"):
-        replay.check_operator_allocation(
-            guard, "before_joint_window_backward:over", reserve_bytes=0,
-            reserve_device_bytes=room + 1)
-
-
-def test_a_guard_without_a_device_envelope_takes_the_sum(tmp_path, host):
-    from prismaquant import joint_statistics_replay as replay
-
-    guard = mm.CaptureMemoryGuard(
-        "cuda", **_cgroup(tmp_path, FIXTURE["memory.stat"], FIXTURE["memory.current"]))
-    guard.check = lambda label, *, reserve_bytes=0, reserve_device_bytes=0: dict(
-        label=label, reserve_bytes=reserve_bytes, reserve_device_bytes=reserve_device_bytes)
-    record = replay.check_operator_allocation(guard, "sum", reserve_bytes=3,
-                                              reserve_device_bytes=4)
-    assert record == dict(label="sum", reserve_bytes=7, reserve_device_bytes=0)

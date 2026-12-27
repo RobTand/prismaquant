@@ -91,35 +91,6 @@ def staged_input_environment(spec: dict, environ) -> "tuple[dict, list[dict]]":
     return env, []
 
 
-COTANGENT_SCRATCH_ENV = ("PRISMAQUANT_STAGE_B_COTANGENT_ROOT",
-                         "PRISMAQUANT_STAGE_B_COTANGENT_MAX_BYTES")
-
-#: The Stage B one-pass replay spill (PQ #994); the names
-#: ``prismaquant.joint_replay_spill.SPILL_ENV`` reads.
-STAGE_B_SPILL_ENV = ("PRISMAQUANT_STAGE_B_SPILL_ROOT",
-                     "PRISMAQUANT_STAGE_B_SPILL_MAX_BYTES")
-
-
-def cotangent_scratch_environment(spec: dict, environ) -> dict:
-    """Forward only an explicitly sealed, identity-mounted local workspace."""
-    return _bounded_local_environment(spec, environ, COTANGENT_SCRATCH_ENV,
-                                      "cotangent scratch")
-
-
-def stage_b_spill_environment(spec: dict, environ) -> dict:
-    """Forward the Stage B replay spill through a writable identity bind.
-
-    Declared exactly like the cotangent scratch. The root must also not be
-    under ``/mnt/shared``: the spill is local-NVMe scratch, never NFS and
-    never the ZFS pool behind it. The process refuses any other non-local
-    filesystem when it opens the scratch.
-    """
-    forwarded = _bounded_local_environment(spec, environ, STAGE_B_SPILL_ENV,
-                                           "Stage B spill")
-    root = forwarded.get(STAGE_B_SPILL_ENV[0])
-    if root is not None and PurePosixPath("/mnt/shared") in PurePosixPath(root).parents:
-        raise RuntimeError("Stage B spill root must not be under /mnt/shared")
-    return forwarded
 
 
 #: Every bounded-local scratch kind a campaign container may write on the
@@ -155,46 +126,8 @@ def container_cache_scratch_environment(spec: dict, environ) -> dict:
 
 
 LOCAL_SCRATCH_KINDS = (
-    (COTANGENT_SCRATCH_ENV, cotangent_scratch_environment),
-    (STAGE_B_SPILL_ENV, stage_b_spill_environment),
     (CONTAINER_CACHE_SCRATCH_ENV, container_cache_scratch_environment),
 )
-
-
-def stage_b_spill_tiers_environment(spec: dict, environ) -> dict:
-    """Forward the scratch tier list that a declared Stage B spill reads.
-
-    Each RDMA tier needs a canonical root, a positive byte limit and a writable
-    identity bind without nested mounts or symlinks. Keep it separate from the
-    checkout, other scratch roots and sources of read-only mounts. An RDMA tier
-    can sit below a read-only shared bind. The opener checks its transport.
-    PACT stages check their own tiers in ``validate_pact_mounts``.
-    """
-    declared, tiers = spec.get("env", {}), environ.get(SCRATCH_TIERS_ENV)
-    if (not (environ.get(STAGE_B_SPILL_ENV[0]) or declared.get(STAGE_B_SPILL_ENV[0]))
-            or tiers is None and SCRATCH_TIERS_ENV not in declared):
-        return {}
-    if tiers is None or declared.get(SCRATCH_TIERS_ENV, tiers) != tiers:
-        raise RuntimeError("Stage B scratch tiers spec disagrees with the sealed launch")
-    try:
-        homes = [(tier["path"], tier["max_bytes"]) for tier in json.loads(tiers) if tier.get("rdma")]
-    except (ValueError, TypeError, KeyError, AttributeError) as exc:
-        raise RuntimeError("Stage B scratch tiers must be a JSON list of objects, and an rdma tier declares "
-                           "path and max_bytes") from exc
-    apart = [Path(__file__).resolve().parents[1],
-             *(Path(environ[names[0]]) for names, _ in LOCAL_SCRATCH_KINDS if canonical_absolute(environ.get(names[0])))]
-    inputs = [place for mount in spec["container"].get("mounts", []) if mount.get("readonly")
-              for place in (Path(mount["source"]), Path(mount["source"]).resolve())]
-    for path, max_bytes in homes:
-        # The rule of a bounded scratch root. A tier has no variable of its own, so the spec env is empty here.
-        sealed = {"root": str(path), "bound": str(max_bytes) if type(max_bytes) is int else ""}
-        _bounded_local_environment({**spec, "env": {}}, sealed, tuple(sealed), "Stage B rdma tier")
-        refuse_path_symlinks(path)
-        if (any(mount_paths_overlap(Path(path), place) for place in apart)
-                or any(place.is_relative_to(path) for place in inputs)):
-            raise RuntimeError("Stage B rdma tier overlaps the checkout, other scratch or the "
-                               "source of a read-only mount")
-    return {SCRATCH_TIERS_ENV: tiers}
 
 
 def local_scratch_environment(spec: dict, environ) -> dict:
@@ -218,7 +151,7 @@ def local_scratch_environment(spec: dict, environ) -> dict:
         raise RuntimeError(
             "two bounded-local scratch kinds name the same root; each needs "
             "its own root so each ceiling bounds its own bytes")
-    return {**forwarded, **stage_b_spill_tiers_environment(spec, environ)}
+    return forwarded
 
 
 def local_scratch_request_environment(spec: dict) -> dict:
@@ -284,7 +217,7 @@ def container_cache_environment(spec: dict, scratch: dict) -> "tuple[dict, list[
 
     An explicit compilation-cache pair instead selects its own charged root.
     Four cache variables must stay there; TMPDIR must explicitly name another
-    charged workspace. This declaration reserves bytes, not a filesystem quota
+    writable mount. This declaration reserves bytes, not a filesystem quota
     or durable cleanup. Without it, the legacy defaults below are unchanged.
     """
 
@@ -300,17 +233,12 @@ def container_cache_environment(spec: dict, scratch: dict) -> "tuple[dict, list[
             if name == "PRISMAQUANT_TMPDIR":
                 value = canonical_absolute(declared.get(name))
                 if value is None:
-                    raise RuntimeError("TMPDIR needs an explicit separate charged workspace")
-                workspaces = [PurePosixPath(scratch[names[0]])
-                              for names, _ in LOCAL_SCRATCH_KINDS
-                              if names != CONTAINER_CACHE_SCRATCH_ENV
-                              and scratch.get(names[0])]
+                    raise RuntimeError("TMPDIR needs an explicit separate writable mount")
                 path = PurePosixPath(value)
                 if (not _on_writable_mount(spec, value)
                         or path == cache or cache in path.parents
-                        or not any(path == root or root in path.parents
-                                   for root in workspaces)):
-                    raise RuntimeError("TMPDIR needs an explicit separate charged workspace")
+                        or path in cache.parents):
+                    raise RuntimeError("TMPDIR needs an explicit separate writable mount")
             else:
                 value = canonical_absolute(declared.get(name, str(cache / subdir)))
                 if value is None:
@@ -580,7 +508,6 @@ _TRANSIENT_RM = ("state removing", 'state "removing"', "is removing", "being rem
 #: Admission, staging and scratch settings. GPU attachment checks the device masks separately.
 AMBIENT_SETTINGS = ("FLUX_JOB_ID", "OUT", "TMPDIR", "PACT_CONTAINER_RECORD_DIR",
                     "FLUX_JOB_NNODES", "FLUX_TASK_RANK", "FLUX_TASK_LOCAL_ID", "FLUX_JOB_SIZE", *STAGED_ENV,
-                    *COTANGENT_SCRATCH_ENV, *STAGE_B_SPILL_ENV,
                     *CONTAINER_CACHE_SCRATCH_ENV, SCRATCH_TIERS_ENV)
 _CID = re.compile(r"[0-9a-f]{64}")
 

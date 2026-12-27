@@ -11,11 +11,9 @@ import pytest
 import torch
 
 from prismaquant import glm_source_derivative as derivative
-from prismaquant import glm_capture_compatibility as compatibility
 from prismaquant.joint_aura import source_execution_identity
 from prismaquant.model_profiles.glm5_next import Glm5NextProfile
 from prismaquant.model_profiles.default import DefaultProfile
-from prismaquant.recorded_cas_receipt import cas_receipt_self_check
 
 EVIDENCE = Path(__file__).resolve().parents[1] / 'experiments/measurements/glm-derivative-contract-20260908'
 DRIVER = Path(__file__).resolve().parents[1] / 'tools/build_glm_derivative_image.py'
@@ -123,25 +121,6 @@ def test_callable_auth_compares_source_metadata_flags_constants_and_nested_code(
         derivative._require_code(function, expected, 'fixture')
 
 
-@pytest.mark.parametrize('entry', ['identity', 'bind_none', 'capture_consumer'])
-def test_corrected_module_cannot_silently_use_original_identity(tmp_path, monkeypatch, entry):
-    name = 'transformers.models.glm5_next.modeling_glm5_next'
-    module = ModuleType(name)
-    path = tmp_path/'modeling.py'
-    path.write_bytes(b'corrected source fixture')
-    module.__file__ = str(path)
-    monkeypatch.setitem(sys.modules, name, module)
-    monkeypatch.setattr(derivative, 'CORRECTED_MODELING_SHA256', derivative.file_sha256hex(path))
-    model = type('GlmFixture', (torch.nn.Module,), {'__module__': name})()
-    with pytest.raises(ValueError, match='explicit derivative binding'):
-        if entry == 'identity':
-            source_execution_identity(model)
-        elif entry == 'bind_none':
-            derivative.bind_source_derivative(model, Glm5NextProfile(), None)
-        else:
-            compatibility.require_capture_compatibility(None, capture={}, model=model)
-
-
 def test_binding_is_model_local_and_enters_v2_identity(observed):
     model, policy, current = observed
     value = derivative.bind_source_derivative(model, Glm5NextProfile(), policy)
@@ -204,71 +183,6 @@ def test_real_image_build_preserves_config_layers_and_source():
     assert len(build['changed_payload_files']) == 1
 
 
-def test_recorded_receipt_binds_canonical_body_payload_and_source():
-    # The receipt's shape and digests are checked offline, from the receipt alone.
-    audit = json.loads((EVIDENCE/'image-build-audit.json').read_text())
-    output = (EVIDENCE/'image-build-output.log').read_bytes()
-    compatibility._verify_cas_receipt(audit['receipt'], audit['source_snapshot'], output)
-    forged = copy.deepcopy(audit['receipt'])
-    forged['result']['bytes'] += 1
-    with pytest.raises(ValueError, match='body digest'):
-        compatibility._verify_cas_receipt(forged, audit['source_snapshot'], output)
-    other = copy.deepcopy(audit['source_snapshot'])
-    other['input']['sha256'] = '0'*64
-    with pytest.raises(ValueError, match='source snapshot input'):
-        compatibility._verify_cas_receipt(audit['receipt'], other, output)
-
-
-def test_recorded_receipt_refusals_are_decided_in_order():
-    from prismaquant import recorded_cas_receipt as receipt
-    audit = json.loads((EVIDENCE/'image-build-audit.json').read_text())['receipt']
-    assert receipt.cas_receipt_self_check(audit) is None
-    shape = {key: value for key, value in audit.items() if key != 'schema'}
-    assert receipt.cas_receipt_self_check(shape) == 'cas-receipt-shape'
-    assert receipt.cas_receipt_self_check([]) == 'cas-receipt-shape'
-    body = copy.deepcopy(audit)
-    body['action_manifest_sha256'] = '0'*64
-    assert receipt.cas_receipt_self_check(body) == 'cas-receipt-digest'
-    producer = copy.deepcopy(audit)
-    producer['producer']['action_key'] = '0'*64
-    producer['receipt_sha256'] = receipt._receipt_digest({k: v for k, v in producer.items() if k != 'receipt_sha256'})
-    assert receipt.cas_receipt_self_check(producer) == 'worker-attestation-digest'
-
-
-def test_reviewed_producer_completion_is_python_repr_not_json():
-    actual_shape = "{'path': '/mnt/shared/capture.json', 'sha256': '"+'a'*64+"'}"
-    assert compatibility._completion_literal(actual_shape) == dict(path='/mnt/shared/capture.json', sha256='a'*64)
-
-
-@pytest.mark.parametrize('value', ["dict(path='x', sha256='y')", "{'path': __import__('os'), 'sha256': 'a'}",
-                                  "{'path':'x','path':'y'}", "{'path':'x','sha256':'a','extra':'b'}", 'x'*4097])
-def test_completion_parser_does_not_execute_or_accept_unreviewed_repr(value):
-    with pytest.raises((ValueError, SyntaxError)):
-        compatibility._completion_literal(value)
-
-
-def test_corrected_capture_consumer_requires_receipt(observed):
-    model, policy, _ = observed
-    derivative.bind_source_derivative(model, Glm5NextProfile(), policy)
-    with pytest.raises(ValueError, match='completed original-capture compatibility receipt'):
-        compatibility.require_capture_compatibility(None, capture={}, model=model)
-
-
-def test_original_consumer_rejects_unrequested_compatibility_receipt():
-    with pytest.raises(ValueError, match='explicitly corrected consumer'):
-        compatibility.require_capture_compatibility({'path': 'unused', 'sha256': 'a'*64},
-                                                     capture={}, model=torch.nn.Linear(2, 2))
-
-
-def test_incomplete_capture_refuses_before_any_producer_proof(tmp_path, monkeypatch):
-    from prismaquant import calibration_capture_cache as cache
-    capture = write_bound(tmp_path/'capture.json', {'schema': cache.SCHEMA, 'status': 'running'})
-    value = dict(schema=compatibility.SCHEMA, version=derivative.VERSION, capture=capture,
-                 derivative_identity_sha256=compatibility._digest({}), producer={}, forward_equivalence={})
-    with pytest.raises(RuntimeError, match='not a complete canonical calibration capture'):
-        compatibility._verify(value, capture=capture, derivative={})
-
-
 def native_schedule_fixture():
     result = dict(backwards=[], replay_diagnostics=[], primary_outputs=[])
     for layer in (0, 3, 4):
@@ -286,35 +200,6 @@ def native_schedule_fixture():
                         output_matches_primary=True, backward_completed=True, output=dict(nonfinite=0),
                         leaf_gradient=dict(nonfinite=0, finite_nonzero=1)))
     return result
-
-
-def test_native_receipt_consumption_rechecks_complete_schedule_and_equal_arms():
-    compatibility._verify_native_schedule(native_schedule_fixture(), diagnostic=False)
-
-
-@pytest.mark.parametrize('mutation', ['duplicate', 'omit', 'diagnostic_schedule', 'cotangent', 'stimulus',
-                                    'route', 'output', 'nonfinite', 'allzero', 'incomplete', 'primary'])
-def test_native_receipt_refuses_partial_or_changed_measured_evidence(mutation):
-    result = native_schedule_fixture()
-    if mutation == 'duplicate':
-        result['backwards'][-1] = result['backwards'][0]
-    elif mutation == 'omit':
-        result['backwards'].pop()
-    elif mutation == 'diagnostic_schedule':
-        result['replay_diagnostics'][-1]['seed'] = 7000
-    elif mutation in ('cotangent', 'stimulus', 'output'):
-        result['backwards'][1][mutation] = dict(sha256='changed')
-    elif mutation == 'route':
-        result['backwards'][1]['activity'] = dict(router='different-route')
-    elif mutation in ('nonfinite', 'allzero'):
-        result['replay_diagnostics'][0]['leaf_gradient'][
-            'nonfinite' if mutation == 'nonfinite' else 'finite_nonzero'] = 1 if mutation == 'nonfinite' else 0
-    elif mutation == 'incomplete':
-        result['replay_diagnostics'][0]['backward_completed'] = False
-    else:
-        result['primary_outputs'][0]['original_row'] = 511
-    with pytest.raises(ValueError):
-        compatibility._verify_native_schedule(result, diagnostic=False)
 
 
 def test_streamed_builder_checks_binding_and_shuts_down_on_refusal(monkeypatch):
@@ -363,16 +248,3 @@ def test_streamed_builder_retires_context_when_runner_construction_fails(monkeyp
 def _recorded_receipt():
     root = Path(__file__).resolve().parents[1]
     return json.loads((root / "docs/measurements/artifacts/pq183-lfm-bound-2026-09-05/run09-cas-receipt.json").read_bytes())
-
-def test_real_recorded_receipt_and_a_one_bit_digest_change():
-    receipt = _recorded_receipt()
-    assert cas_receipt_self_check(receipt) is None
-    damaged = copy.deepcopy(receipt)
-    digest = damaged["receipt_sha256"]
-    damaged["receipt_sha256"] = f"{int(digest[0], 16) ^ 1:x}" + digest[1:]
-    assert cas_receipt_self_check(damaged) == "cas-receipt-digest"
-
-def test_recorded_receipt_refuses_nonfinite_result():
-    receipt = _recorded_receipt()
-    receipt["result"] = {"metric": float("nan")}
-    assert cas_receipt_self_check(receipt) == "cas-receipt-digest"
