@@ -35,7 +35,10 @@ SIDECAR_NAME_BY_COMPRESSION = MappingProxyType({
 })
 ALIGN_4K, ALIGN_128, PAD_TENSOR_PREFIX = 4096, 128, "__exl3_pad__."
 EMBED_GROUP_DIM, PLE_MAX_DIM, NGRAM_FORMAT_VERSION = 256, 256, "1"
-FP16_NORMAL_MIN, FP16_MAX = 2.0 ** -14, 65504.0
+MUL1_RING_FORMAT, MUL1_RING_KIND_EMBED = "mul1_ring", "embed"
+# pact_embedding.EMBEDDING_OWNERS, restated here so pqx_spec keeps its import surface; test_mul1_ring_embed pins them equal.
+EMBEDDING_LOOKUP_OWNERS = ("model.embed_tokens", "model.language_model.embed_tokens", "embed")
+FP16_SUBNORMAL_MIN, FP16_NORMAL_MIN, FP16_MAX = 2.0 ** -24, 2.0 ** -14, 65504.0
 COMPAT_STRICT, COMPAT_EXTENDED = "exllamav3-1.7-strict", "extended"
 VALID_COMPAT_PROFILES = frozenset({COMPAT_STRICT, COMPAT_EXTENDED})
 TRELLIS_SUFFIX, EXT_TRELLIS_SUFFIX, LEGACY_EXT_TRELLIS_SUFFIX = ".trellis", ".ext.trellis", ".trellis_ext"
@@ -258,6 +261,22 @@ def pqx_embedding_bytes(vocab_size, hidden_size, *, mode="resident", bits=None):
     t, s = (vocab_size, g * (1 + TILE * bits)), (g, EMBED_GROUP_DIM)
     size = 2 * (math.prod(t) + math.prod(s))
     return EmbeddingBytes(size, size, t, s, 2 * math.prod(t), 2 * math.prod(s))
+
+
+def embedding_scopes(cfg):
+    text = cfg.get("text_config")
+    return (cfg, text) if isinstance(text, dict) else (cfg,)
+
+
+def ring_embedding_shapes(leaf, meta, v, h):
+    """The two physical planes of an explicit mul1_ring embedding."""
+    logical = meta.get("logical_shape", [v, h])
+    _wire_ok(logical == [v, h] and all(type(d) is int for d in logical) and h % EMBED_GROUP_DIM == 0,
+             f"{leaf} mul1_ring logical_shape")
+    _wire_ok(meta.get("ring_kind", MUL1_RING_KIND_EMBED) == MUL1_RING_KIND_EMBED
+             and meta.get("codebook", CODEBOOK) == CODEBOOK, f"{leaf} ring_kind or codebook")
+    price = pqx_embedding_bytes(v, h, mode="trellis", bits=meta.get("bits_per_weight"))
+    return {"trellis": ("I16", list(price.trellis_shape)), "signs": ("F16", list(price.signs_shape))}
 
 
 @dataclass(frozen=True)
@@ -555,7 +574,7 @@ def derive_required_must_understand(tensor_storage, *, rotation_defaults=None, t
         tokens.add("pad_tensors")
     for leaf, meta in tensor_storage.items():
         fmt = meta.get("quant_format")
-        if fmt in (None, "fp16", "bf16"):
+        if fmt in (None, "fp16", "bf16", MUL1_RING_FORMAT):
             continue
         if fmt in _NATIVE:
             default = _rotation(DEFAULT_NATIVE_ROTATION, defaults.get("native", {}))
@@ -688,8 +707,11 @@ def _leaf_shapes(leaf, meta, spec, shards, markers, errors, defaults):
         if spec["kind"] != "ple" or sidecar != _SIDECAR:
             errors.append(f"{leaf}: {spec['kind']} table in {sidecar}")
         return _ple_shapes(leaf, spec, shards[sidecar])
-    if fmt is None and spec.get("kind") == "embed_tokens":
+    if fmt in (None, MUL1_RING_FORMAT) and spec.get("kind") == "embed_tokens":
         v, h = spec["vocab_size"], spec["hidden_size"]
+        if fmt == MUL1_RING_FORMAT:
+            _wire_ok(entries.keys() == {"trellis", "signs"}, f"{leaf} mul1_ring tensor set")
+            return ring_embedding_shapes(leaf, meta, v, h)
         if "trellis" not in entries:
             return {"weight": (None, [v, h])}
         bits = (entries["trellis"]["shape"][1] // -(-h // EMBED_GROUP_DIM) - 1) // TILE
@@ -949,8 +971,11 @@ def validate_strict_exllamav3_1_7(cfg, qcfg, shard_headers, marker_bytes_map, ar
         default_rot, default_key = _trellis_rotation_default(defaults)
         if default_rot != DEFAULT_EXL3_ROTATION:
             errors.append(f"non-default rotation_defaults.{default_key}")
-        if arch_info.get("has_separate_lm_head") and any(
-                scope.get("tie_word_embeddings") is not False for scope in (cfg, cfg.get("text_config", cfg))):
+        ring = any(expected[name].get("kind") == "embed_tokens" and
+                   (meta.get("quant_format") == MUL1_RING_FORMAT or name + TRELLIS_SUFFIX in meta["stored_tensors"])
+                   for name, meta in resolved_storage.items())
+        if (ring or arch_info.get("has_separate_lm_head")) and any(
+                scope.get("tie_word_embeddings") is not False for scope in embedding_scopes(cfg)):
             errors.append("tie_word_embeddings must be false")
         for group in arch_info.get("fused_groups", ()):
             _wire_ok(len({resolved_storage[leaf].get("quant_format") for leaf in group}) == 1, "fused codebook")

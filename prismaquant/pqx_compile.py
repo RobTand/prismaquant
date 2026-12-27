@@ -1,6 +1,6 @@
 """Compile a PQX pool into a released checkpoint: PQX safetensors 1.0.
 
-``compile_pqx_checkpoint`` and ``compile_pqx_release`` write a ``pqx-1.0`` release of URTQ1, native FP8 and BF16 leaves.
+``compile_pqx_checkpoint`` and ``compile_pqx_release`` write URTQ1, native FP8, BF16 and mul1_ring embeddings in PQX 1.0.
 ``compile_checkpoint`` writes a legacy mul1 release with exllamav3 1.7.4 ``compile_model``. Its ``model_stc=True`` mode has
 no dropped-tensor guard, so each emitted tensor is checked here against the source and pool inventory. Each shard has a
 4096 B aligned header and tiered tensor order from one ``pq-io-rs`` ``write_concat`` pass. The emitted headers give
@@ -50,6 +50,7 @@ from .pqx_release_compiler import (  # noqa: F401 -- shared leaf module
     _STRIPPED_CFG_KEYS,
     _TORCH_DTYPE,
     _WEIGHT_SUFFIXES,
+    _check_ring_source,
     _check_surviving_scales,
     _checked_source_keys,
     _fsync_dir,
@@ -880,21 +881,18 @@ def _key_format(key):
     return format_exl3_name(key.rate)
 
 
-
-
-
-
 def compile_pqx_checkpoint(source_dir, pool, allocation, output_dir, *, private, sidecar_compression="zstd",
-                           shard_size_mb=4096):
+                           shard_size_mb=4096, ring_backend=None, workers=1):
     """Compile a selected PQX allocation over a source checkpoint into a ``pqx-1.0`` release.
 
     ``allocation`` maps each selected leaf to ``{"format", "cache_key"?, "size"?, "sha256"?}``. A trellis leaf (URTQ1
     or the mul1/RTQ1 comparison control) streams from its winning pool entry, the Stage 1b fold included, and pins each plane
-    to the pool's own digests; a native leaf (``BF16``, ``FP8_E4M3``, ``FP8_E4M3_BLOCK``)
+    to the pool's own digests. A native leaf or a ``MUL1_RING_K1`` through ``MUL1_RING_K8`` embedding (optional integer seed)
     encodes deterministically from the source weight and pins every emitted plane. Every other source tensor
     passes through as a plain owner, and non-weight source files are copied as assets."""
     from safetensors import safe_open
-    from .pqx_spec import NATIVE_LEAF_FORMATS
+    from .mul1_ring_encode import encode_mul1_ring_embedding, is_mul1_ring_format_name, parse_mul1_ring_format_name
+    from .pqx_spec import EMBEDDING_LOOKUP_OWNERS, NATIVE_LEAF_FORMATS, pqx_embedding_bytes
     from .pqx_native_encode import encode_native_pqx_leaf
 
     source_dir, output_dir = Path(source_dir), Path(output_dir)
@@ -921,14 +919,32 @@ def compile_pqx_checkpoint(source_dir, pool, allocation, output_dir, *, private,
             if weight_key not in source:
                 raise ValueError(f"{leaf}: no source weight")
             shape, bias = source[weight_key].shape, source.get(bias_key)
+            if len(shape) != 2:
+                raise ValueError(f"{leaf}: expected a 2D weight")
             params = shape[0] * shape[1]
             consumed |= {weight_key, bias_key}
             fmt = entry["format"]
-            if fmt in NATIVE_LEAF_FORMATS:  # P1-7: BF16 is always encoded as bfloat16, whatever the source type.
+            ring = is_mul1_ring_format_name(fmt)
+            if ring or fmt in NATIVE_LEAF_FORMATS:
                 if "cache_key" in entry:
                     raise ValueError(f"{leaf}: native leaf {fmt} takes no pool cache_key")
-                desc, tensors = encode_native_pqx_leaf(fmt, load(weight_key), bias=load(bias_key) if bias else None)
-                leaves[leaf] = PqxLeaf(desc, _stage_planes(Path(tmp, str(i)), tensors), {k: plane_sha256(t) for k, t in tensors.items()}, params)
+                if ring:
+                    if extra := entry.keys() - {"format", "seed"}:
+                        raise ValueError(f"{leaf}: unexpected mul1_ring keys {sorted(extra)}")
+                    if leaf not in EMBEDDING_LOOKUP_OWNERS or bias is not None:
+                        raise ValueError(f"{leaf}: mul1_ring requires an embedding owner without bias")
+                    _check_ring_source(config, source)
+                    k = parse_mul1_ring_format_name(fmt)
+                    desc, tensors = encode_mul1_ring_embedding(
+                        load(weight_key), k, seed=entry.get("seed", 0), backend=ring_backend, workers=workers)
+                else:
+                    desc, tensors = encode_native_pqx_leaf(fmt, load(weight_key), bias=load(bias_key) if bias else None)
+                planes = _stage_planes(Path(tmp, str(i)), tensors)
+                if ring:
+                    price = pqx_embedding_bytes(*shape, mode="trellis", bits=k)
+                    if not sum(p.end - p.begin for p in planes.values()) == price.disk_bytes == price.resident_bytes:
+                        raise ValueError(f"{leaf}: mul1_ring plane bytes differ from the embedding price")
+                leaves[leaf] = PqxLeaf(desc, planes, {s: plane_sha256(t) for s, t in tensors.items()}, params)
                 continue
             if "cache_key" not in entry:
                 raise ValueError(f"{leaf}: {fmt} needs a pool entry or supported native format")

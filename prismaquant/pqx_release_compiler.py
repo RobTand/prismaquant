@@ -16,13 +16,14 @@ from .io_engine import ordered_thread_map
 from .pqx_checkpoint import OPEN_FLAGS as _OPEN, fsync_dir as _fsync_dir, read_checkpoint_headers
 from .pqx_pool import hash_safetensors_fd
 from .pqx_spec import (ALIGN_4K, ALIGN_128, CODEBOOK, EXTENDED_FORMAT, MAX_SAFETENSORS_HEADER_BYTES,
-                       MUL1_MULTIPLIER, SIDECAR_CONFIG_NAMES, SIDECAR_NAME_BY_COMPRESSION,
-                       TORCH_TO_WIRE_DTYPE, compact_leaf_storage, compress_pqx_sidecar, is_ring_sidecar,
+                       MUL1_MULTIPLIER, MUL1_RING_FORMAT, SIDECAR_CONFIG_NAMES, SIDECAR_NAME_BY_COMPRESSION,
+                       TORCH_TO_WIRE_DTYPE, compact_leaf_storage, compress_pqx_sidecar, embedding_scopes, is_ring_sidecar,
                        owning_leaf, require_sidecar_compression, unit_allows_half_bits, validate_trellis_leaf_name)
 from .safetensors_header import read_descriptor_header
 
 SIDECAR, INDEX, SUMS = "ngram_embedding.safetensors", "model.safetensors.index.json", "SHA256SUMS"
 _RING = re.compile(r"(.+)\.shard_(\d+)\.trellis")
+_HEAD = re.compile(r"(?!.*(?:^|\.)mtp\.)(?:head|(?:.+\.)?lm_head)\.")
 _PACKED_EXPERT = re.compile(
     r"(.+\.experts)\.(gate_up|gate|up|down)_proj(?:_(?:scale|scale_inv|blocks|amax|outer_scale_denominator))?")
 _TORCH_DTYPE = {wire: name for name, wire in TORCH_TO_WIRE_DTYPE.items()}
@@ -535,6 +536,14 @@ def _write_planes(destination, planes, pins):
     return written
 
 
+def _check_ring_source(config, source=None):
+    for scope in embedding_scopes(config):
+        if any(scope.get(key, False) is not False for key in ("tie_word_embeddings", "tie_embedding")):
+            raise ValueError("mul1_ring refuses tied embeddings (tie_word_embeddings or tie_embedding)")
+        if source is not None and scope.get("tie_word_embeddings") is not False and not any(_HEAD.match(k) for k in source):
+            raise ValueError("mul1_ring requires tie_word_embeddings=false or a separate lm_head.weight")
+
+
 def compile_pqx_release(output_dir, leaves, *, config, private, passthrough=None, sidecar_compression="zstd",
                         shard_size_mb=4096, assets=None, asset_sha256=None, tokens=(), sections=None, files=None, authenticate=None, late=(),
                         workers=None, _write_planes_fn=None):
@@ -552,7 +561,7 @@ def compile_pqx_release(output_dir, leaves, *, config, private, passthrough=None
     byte ranges and reads the shard back, in bounded blocks. ``late`` names plain tensors that take a pin in this way too. ``sections`` lists the groups of tensor names of consecutive shards: a shard has
     tensors of one section and never splits a group. By default one section has every owner. The bytes do not depend on ``workers``."""
     import torch
-    from .urtq_spec import (DESCRIPTOR_FIELDS, PQX_SUMMARY, QUANT_FORMAT, derive_pqx_tokens,
+    from .urtq_spec import (DESCRIPTOR_FIELDS, PQX_SUMMARY, derive_pqx_tokens,
                             summary_codebook, tensor_owner, validate_pqx_1_0)
 
     output_dir, passthrough, files = Path(output_dir), dict(passthrough or {}), dict(files or {})
@@ -583,9 +592,14 @@ def compile_pqx_release(output_dir, leaves, *, config, private, passthrough=None
     storage = {leaf: copy.deepcopy(entry.descriptor) for leaf, entry in leaves.items()}
     storage |= {owner: dict(quant_format=formats.pop()) for owner, formats in plain.items()}
     # Refuse before any write; the scan of the written release below covers every published surface again.
-    refuse_provenance({"config": _strip_provenance(config), "descriptors": storage,
+    cfg = _strip_provenance(config)
+    if any(meta["quant_format"] == MUL1_RING_FORMAT for meta in storage.values()):
+        _check_ring_source(config, planes.keys() | passthrough.keys())
+        for scope in embedding_scopes(cfg):
+            scope["tie_word_embeddings"] = False
+            scope.pop("tie_embedding", None)
+    refuse_provenance({"config": cfg, "descriptors": storage,
                        "tensor names": sorted([*planes, *passthrough, *(k for table in files.values() for k in table)])}, private)
-    codecs = {e.descriptor["quant_format"] for e in leaves.values()} & {QUANT_FORMAT, "rtq1", "mul1"}
     planes |= passthrough
     with TemporaryDirectory(dir=output_dir.parent, prefix=f".{output_dir.name}-") as tmp:
         release = Path(tmp, "release")
@@ -618,10 +632,10 @@ def compile_pqx_release(output_dir, leaves, *, config, private, passthrough=None
         weight_map = {k: name for name, group in zip(names, groups) for k in group}
         shards, markers, _, _ = read_checkpoint_headers(release)
         storage = compact_leaf_storage(storage)
-        derived, _ = derive_pqx_tokens(storage, shards, markers)
+        derived, codecs = derive_pqx_tokens(storage, shards, markers)
         summary = dict(PQX_SUMMARY, bits=8 * payload / sum(e.params for e in leaves.values()),
                        codebook=summary_codebook(codecs), must_understand=sorted({*derived, *tokens}))
-        cfg = _strip_provenance(config) | {"quantization_config": summary}
+        cfg["quantization_config"] = summary
         qcfg = summary | storage
         if validate_pqx_1_0(cfg, qcfg, shards, markers) != derived:
             raise RuntimeError("pqx-1.0 must_understand is not stable")
