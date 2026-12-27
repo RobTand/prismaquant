@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import threading
 from types import SimpleNamespace
 
@@ -2326,7 +2327,7 @@ def test_pool_deltas_uses_chunked_render_bit_exact_on_head(monkeypatch):
     gen = torch.Generator().manual_seed(20261227)
     k_tiles, n_tiles = 4, 7
     k, n = k_tiles * U.TILE, n_tiles * U.TILE
-    source = torch.randn((n, k), generator=gen, dtype=torch.float32)
+    source = torch.randn((n, k), generator=gen).bfloat16()
     source_orig = source.clone()
 
     got = {}
@@ -2341,7 +2342,7 @@ def test_pool_deltas_uses_chunked_render_bit_exact_on_head(monkeypatch):
         got[f"head|{name}.ext.trellis"] = trellis
         got[f"head|{name}.su"] = su
         got[f"head|{name}.sv"] = sv
-        expected[name] = U.render_urtq1(trellis, su, sv, rate) - source_orig
+        expected[name] = U.render_urtq1(trellis, su, sv, rate) - source_orig.float()
         rows[name] = {"admitted": True, "rate": rate}
         file_map["head", name] = "head.safetensors"
 
@@ -2366,7 +2367,8 @@ def test_pool_deltas_uses_chunked_render_bit_exact_on_head(monkeypatch):
     deltas = object.__new__(W.PoolDeltas)
     deltas.t = {"vocab_size": n, "hidden_size": k}
     deltas.device = "cpu"
-    deltas.common = SimpleNamespace(Reader=SimpleNamespace(fp32=lambda reader, spec, dev: reader.raw("head.weight").to(dev)))
+    deltas.common = deltas.experts = None
+    deltas.span, deltas.finite = [-1], {}
     deltas.now = -1
     deltas.kept = {}
     deltas.files = files
@@ -2394,8 +2396,402 @@ def test_pool_deltas_read_drops_page_cache(tmp_path, monkeypatch):
     deltas.pool = SimpleNamespace(root=tmp_path)
     deltas.t = {"vocab_size": 16, "hidden_size": 16}
     deltas.common = SimpleNamespace(read_tensors=lambda p, sha: {"k": "v"})
-    deltas.source = SimpleNamespace(rows={"head.weight"}, raw=lambda k: f"raw:{k}")
+    deltas.source = SimpleNamespace(rows={"head.weight"}, direct=lambda k: f"direct:{k}")
+    deltas.device, deltas.copies, deltas.experts = "cpu", None, None
 
     got, raw = deltas.read("layer_39.safetensors", "deadbeef", ["head"])
-    assert got == {"k": "v"} and raw == {"head.weight": "raw:head.weight"}
+    assert got == {"k": "v"} and raw == {"head.weight": "direct:head.weight"}
     assert dropped == [pool_file]
+
+
+@pytest.mark.parametrize("unified,host,device,stores,files", [
+    (True, 64, 26, (6, 2, 3), 8),  # The live reverse part of a Spark.
+    (True, 86, 17, (4, 2, 2), 3),  # The live forward part: the device limit leaves no room for more.
+    (True, 40, 30, (7, 1, 3), 3),
+    (False, 24, 24, (6, 1, 3), 3),
+    (False, 16, 12, (4, 1, 2), 3),
+    (False, 12, 12, (4, 1, 2), 3),
+    (False, 10, 9, (2, 1, 1), 3),
+    (False, 1, 1, (1, 1, 1), 3),
+    (False, 512, 128, (16, 8, 8), 8)])
+def test_b2_stores_fit_the_host_and_the_device(unified, host, device, stores, files):
+    spec = dict(budget=D.booking(unified, host * GIB, device * GIB))
+    assert (K._b2_store_budgets(spec), K._b2_files_ahead(spec)) == (stores, files)
+    ram, ahead, pending = stores
+    if device >= 8:
+        assert ram + pending <= device / 2 and ahead <= host / 8  # The stores never take the memory of the sweep itself.
+
+
+E2M1 = (0., .5, 1., 1.5, 2., 3., 4., 6., 0., -.5, -1., -1.5, -2., -3., -4., -6.)
+
+
+def mxfp4(weight, scale):
+    """The FP32 value of each E2M1 code, low nibble first, times its UE8M0 power of two. FP64 products, so nothing rounds before the last cast."""
+    import torch
+    raw, s = weight.view(torch.uint8).long(), scale.view(torch.uint8).double()
+    factor = torch.where(s == 255, math.nan, 2. ** (s - 127)).repeat_interleave(32, -1)
+    return (torch.tensor(E2M1, dtype=torch.float64)[torch.stack((raw & 15, raw >> 4), -1).flatten(-2)] * factor).float()
+
+
+def test_bf16_holds_each_finite_mxfp4_product():
+    """The sweep decodes an expert to BF16. For all 256 bytes and all 256 scales, its FP32 value has the bits of the direct FP32 decode."""
+    import torch
+    weight, scale = torch.arange(256, dtype=torch.uint8).repeat(256, 1), torch.arange(256, dtype=torch.uint8)[:, None].repeat(1, 16)
+    want = mxfp4(weight, scale)
+    got, finite = want.bfloat16().float(), want.isfinite()
+    assert torch.equal(finite, got.isfinite()) and finite[:253].all() and not finite[255].any()
+    assert torch.equal(got[finite].view(torch.int32), want[finite].view(torch.int32))
+
+
+@pytest.fixture
+def b2_numerics(tmp_path, monkeypatch):
+    """Two layers with four routed experts and two dense leaves of one FP8 tensor. The pool files are on disk. ``common`` has the interface of the
+    pinned numerics that the worker uses. ``reads`` and ``files`` list each source tensor and each pool file that was read."""
+    import torch
+    from prismaquant import urtq_spec as U
+    gen, H, I, E = torch.Generator().manual_seed(6597), 64, 32, 4
+    w = SimpleNamespace(reads=[], files=[], threads=set(), source={}, want={}, hook=lambda path: None, t={}, dense=[], E=E)
+    source, lock = w.source, threading.Lock()
+    pool, index, rates = tmp_path / "b2pool", {}, dict(a=1.5, b=3)
+    pool.mkdir()
+
+    def leaves(t, l, experts=None):
+        out = {f"layers.{l}.attn.wo_a.g{g}": (f"layers.{l}.attn.wo_a", 32 * g, (32, H), "owner") for g in (0, 1)}
+        return out | {(x := f"layers.{l}.ffn.experts.{e}.{k}"): (x, 0, (H, I) if k == "w2" else (I, H), "owner") for e in (range(E) if experts is None else experts) for k in ("w1", "w3", "w2")}
+
+    def decode(stem):
+        v, s = source[stem + ".weight"], source[stem + ".scale"]
+        if v.dtype == torch.int8:
+            return mxfp4(v, s)
+        return v.float() * (2. ** (s.view(torch.uint8).double() - 127)).float().repeat_interleave(32, 0).repeat_interleave(32, 1)
+
+    for l in (0, 1):
+        rows, at, planes = {}, {}, {}
+        for leaf, (stem, first, (n, k), _) in leaves(None, l).items():
+            if ".experts." in leaf:
+                source[stem + ".weight"] = torch.randint(-128, 128, (n, k // 2), dtype=torch.int8, generator=gen)
+                source[stem + ".scale"] = torch.randint(118, 124, (n, k // 32), dtype=torch.uint8, generator=gen).view(torch.float8_e8m0fnu)
+            elif not first:
+                source[stem + ".weight"] = (torch.randn((64, k), generator=gen)).to(torch.float8_e4m3fn)
+                source[stem + ".scale"] = torch.randint(118, 124, (2, k // 32), dtype=torch.uint8, generator=gen).view(torch.float8_e8m0fnu)
+                w.dense += [f"{stem}.g0", f"{stem}.g1"]
+            file = f"L{l}-e{leaf.split('.')[4]}-{'w2' if leaf.endswith('w2') else 'w13'}" if ".experts." in leaf else f"L{l}-dense"
+            rows[leaf] = dict(a=dict(admitted=True, rate=1.5), b=dict(admitted=True, rate=3), c=dict(admitted=False, rate=2))
+            for name, rate in rates.items():
+                at[leaf, name] = file
+                p = dict(su=(torch.rand(k, generator=gen) + .5).half(), sv=(torch.rand(n, generator=gen) + .5).half())
+                p["ext.trellis"] = torch.randint(-32768, 32768, (k // 16, n // 16, U.urtq_rate(rate).words), dtype=torch.int16, generator=gen)
+                planes.setdefault(file, {}).update({f"{leaf}|{name}.{x}": v for x, v in p.items()})
+                w.want[leaf, name] = U.render_urtq1(p["ext.trellis"], p["su"], p["sv"], rate), stem, slice(first, first + n)
+        for file, tensors in planes.items():
+            torch.save(tensors, pool / file)
+        index[l] = rows, at, {file: D.file_sha(pool / file) for file in planes}
+
+    def expected(leaf):
+        return {name: render - decode(stem)[rows] for (x, name), (render, stem, rows) in w.want.items() if x == leaf}
+
+    class Reader:
+        def __init__(self, model, rows):
+            self.model, self.rows = model, rows
+
+        def check(self, key, buf):
+            return buf
+
+        def direct(self, key):
+            with lock:
+                w.reads.append(key)
+            return self.check(key, source[key].reshape(-1).view(torch.uint8).clone()).view(source[key].dtype).reshape(source[key].shape)
+
+        raw = direct
+
+    def read_tensors(path, sha):
+        with lock:
+            w.files.append(path.name), w.threads.add(threading.current_thread())
+        w.hook(path)
+        raw = path.read_bytes()
+        assert hashlib.sha256(raw).hexdigest() == sha
+        return torch.load(io.BytesIO(raw))
+
+    class Sweep:
+        """The expert stream of the pinned sweep: one read of each tensor, a BF16 decode, and nothing for an expert without a token."""
+
+        def __init__(self, a, cfg, rows, digests, device, tokenizer=None):
+            self.reader, self.dtype = Reader(a.model_dir, rows), torch.bfloat16
+
+        def expert_stream(self, l, wanted):
+            for e in range(E):
+                raw = {f"{k}{s}": self.reader.direct(f"layers.{l}.ffn.experts.{e}.{k}{s}") for k in ("w1", "w3", "w2") for s in (".weight", ".scale")}
+                if e in wanted:
+                    v = {k: mxfp4(raw[k + ".weight"], raw[k + ".scale"]).bfloat16() for k in ("w1", "w3", "w2")}
+                    yield e, torch.cat((v["w1"], v["w3"])), v["w2"]
+
+    w.model, w.expected, w.index = tmp_path / "b2model", expected, index
+    w.common = SimpleNamespace(MODEL=w.model, Reader=Reader, leaves=leaves, read_tensors=read_tensors, dequantize_mxfp4_source=mxfp4,
+                               _decode_e8m0=lambda s: torch.where(s.view(torch.uint8) == 255, math.nan, 2. ** (s.view(torch.uint8).double() - 127)).float())
+    w.sweep, w.pool = SimpleNamespace(Sweep=Sweep), SimpleNamespace(root=pool, layer=index.__getitem__)
+    monkeypatch.setitem(sys.modules, "dsv41_common", w.common)
+
+    def pin_source():
+        """The digest list of the source as it is now. A later change of the source is a changed file."""
+        ref = put(tmp_path / "b2_source_tensors.json", dict(tensors={k: hashlib.sha256(v.reshape(-1).view(torch.uint8).numpy().tobytes()).hexdigest() for k, v in source.items()}))
+        return dict(source_tensors_sha256=ref["sha256"], runtime=dict(source_tensors=ref["path"]), budget=D.booking(True, 40 * GIB, 30 * GIB))
+
+    def start(taught=True, span=(1, 0)):
+        spec, experts = pin_source(), {}
+        request = put(tmp_path / "b2_request.json", spec)["path"]
+        with monkeypatch.context() as patch:
+            patch.setattr(D, "open_pool", lambda spec: (None, w.pool))
+            deltas = K.PoolDeltas(Path(request), Reader(w.model, source), w.t, "cpu", list(span), experts if taught else None)
+        return deltas, K._b2_sweep(w.common, Sweep, spec, experts)(SimpleNamespace(model_dir=w.model), {}, source, {}, "cpu"), experts
+
+    w.start, w.pin_source = start, pin_source
+    return w
+
+
+def b2_leaves(l, e):
+    return [f"layers.{l}.ffn.experts.{e}.{k}" for k in ("w1", "w3", "w2")]
+
+
+@pytest.mark.parametrize("taught", [True, False])
+def test_b2_deltas_take_the_expert_of_the_sweep_bit_for_bit(b2_numerics, taught):
+    """Each delta equals the render minus an independent decode of the source. With the experts of the sweep, each source tensor is read once."""
+    import torch
+    w = b2_numerics
+    deltas, sweep, experts = w.start(taught)
+    for l in (1, 0):
+        for e, _gate_up, _down in sweep.expert_stream(l, {0, 1, 3}):
+            assert sorted(experts) == sorted(b2_leaves(l, e))
+            for _tile in range(2):  # An expert with many tokens asks again in its next tile.
+                for leaf in b2_leaves(l, e):
+                    got, want = deltas(leaf), w.expected(leaf)
+                    assert got.keys() == want.keys() and all(torch.equal(got[f].view(torch.int32), want[f].view(torch.int32)) for f in want)
+        assert not experts
+        for leaf in [x for x in w.dense if x.startswith(f"layers.{l}.")] * 2:
+            got, want = deltas(leaf), w.expected(leaf)
+            assert got.keys() == want.keys() and all(torch.equal(got[f].view(torch.int32), want[f].view(torch.int32)) for f in want)
+        menu, files = deltas.cells(l)
+        assert files == w.index[l][2] and all(v == ["a", "b"] for v in menu.values())  # Also the files of expert 2, which had no token.
+    assert sorted(w.files) == sorted(f for l in (0, 1) for f in w.index[l][2])
+    assert {k: w.reads.count(k) for k in w.source} == {k: 1 if taught or ".experts." not in k else 2 for k in w.source}
+    if taught:
+        with pytest.raises(ValueError, match="does not hold this expert now"):
+            deltas.original(b2_leaves(1, 0)[0], {})
+
+
+@pytest.mark.parametrize("key", ["layers.1.ffn.experts.1.w3.weight", "layers.1.ffn.experts.2.w2.scale", "layers.1.attn.wo_a.weight"])
+def test_b2_refuses_changed_source_bytes(b2_numerics, key):
+    """One flipped bit of an expert that the sweep reads, also of an expert without a token, or of a dense leaf stops the part."""
+    import torch
+    w = b2_numerics
+    deltas, sweep, experts = w.start()
+    changed = w.source[key].clone()
+    changed.view(torch.uint8)[0, 0] ^= 1
+    w.source[key] = changed
+    with pytest.raises(ValueError, match=f"{key}: not the bytes of the pinned source"):
+        for e, *_ in sweep.expert_stream(1, {0, 1}):
+            [deltas(leaf) for leaf in b2_leaves(1, e)]
+        deltas("layers.1.attn.wo_a.g0")
+    deltas.close()
+    assert not experts and not any(t.is_alive() for t in w.threads)
+
+
+def test_b2_sweep_checks_only_the_tensors_that_the_digest_list_has(b2_numerics):
+    """The sweep also reads the gates and the norms. The digest list does not name them, and no delta uses them."""
+    import torch
+    w = b2_numerics
+    _, sweep, _ = w.start()
+    w.source["layers.1.ffn.gate.weight"] = torch.ones(4, 4).bfloat16()
+    assert torch.equal(sweep.reader.raw("layers.1.ffn.gate.weight"), torch.ones(4, 4).bfloat16())
+    w.source["layers.1.ffn.experts.9.w1.weight"] = torch.ones(4, 4, dtype=torch.int8)
+    with pytest.raises(ValueError, match="not the bytes of the pinned source"):
+        sweep.reader.raw("layers.1.ffn.experts.9.w1.weight")
+
+
+@pytest.mark.parametrize("taught,leaf", [(False, "layers.1.ffn.experts.1.w3"), (False, "layers.1.attn.wo_a.g1"), (True, "layers.1.ffn.experts.1.w3")])
+def test_b2_names_a_nonfinite_source_at_the_end_of_the_layer(b2_numerics, taught, leaf):
+    """No leaf waits for the device. The layer gives no cells if one source had a nonfinite element, and the error names that leaf."""
+    import torch
+    w = b2_numerics
+    scale = w.source[(leaf if ".experts." in leaf else leaf[:-3]) + ".scale"].view(torch.uint8)
+    scale[-1, 0] = 255  # UE8M0 NaN. The committed digest is that of these bytes.
+    deltas, _, experts = w.start(taught)
+    if taught:
+        experts[leaf] = mxfp4(w.source[leaf + ".weight"], w.source[leaf + ".scale"]).bfloat16()
+    assert all(not v.isfinite().all() for v in deltas(leaf).values())
+    with pytest.raises(ValueError, match=f"nonfinite FP32 source of . leaves: .*{leaf}"):
+        deltas.cells(1)
+    deltas.close()
+
+
+def test_b2_refuses_a_source_of_another_shape_at_once(b2_numerics):
+    import torch
+    deltas, _, experts = b2_numerics.start()
+    experts["layers.1.ffn.experts.1.w3"] = torch.ones(16, 64).bfloat16()
+    with pytest.raises(ValueError, match="source shape layers.1.ffn.experts.1.w3"):
+        deltas("layers.1.ffn.experts.1.w3")
+    scale = torch.full((1, 2), 127, dtype=torch.uint8).view(torch.float8_e8m0fnu)
+    for rows, match in ((32, "source shape"), (64, "FP8 grid")):  # Too few rows for the second group, and a grid of other blocks.
+        with pytest.raises(ValueError, match=match):
+            deltas.original("layers.1.attn.wo_a.g1", {"layers.1.attn.wo_a.weight": torch.ones(rows, 64).to(torch.float8_e4m3fn), "layers.1.attn.wo_a.scale": scale})
+    deltas.close()
+
+
+def test_b2_reads_the_next_layer_during_the_dense_leaves(b2_numerics):
+    """The first dense leaf of layer 1 starts the files of layer 0 and waits for none. A stop then ends every reader."""
+    w = b2_numerics
+    started, release, below = threading.Event(), threading.Event(), []
+
+    def hook(path):
+        if path.name.startswith("L0"):
+            below.append(path.name), started.set()
+            assert release.wait(60)
+    w.hook = hook
+    deltas, sweep, experts = w.start()
+    for e, *_ in sweep.expert_stream(1, {0}):
+        [deltas(leaf) for leaf in b2_leaves(1, e)]
+    assert 0 not in deltas.layers
+    deltas("layers.1.attn.wo_a.g0")  # Returns while no read of layer 0 can finish.
+    assert started.wait(60) and deltas.now == 1 and not deltas.layers[0].verified
+    deltas("layers.1.attn.wo_a.g1")
+    assert deltas.cells(1)[1] == w.index[1][2]  # The layer above is complete, whatever the readers of layer 0 do.
+    release.set()
+    deltas.close()
+    assert 0 < len(below) <= deltas.ahead < len(w.index[0][2])  # The reads in flight are bounded, and no other one started after the stop.
+    assert not any(t.is_alive() for t in w.threads) and not deltas.kept and not any(f.held for f in deltas.layers.values())
+
+
+def test_b2_verifies_a_layer_that_no_token_reached(b2_numerics):
+    w = b2_numerics
+    deltas, *_ = w.start()
+    assert [deltas.cells(l)[1] for l in (1, 0)] == [w.index[1][2], w.index[0][2]]
+    file = deltas.pool.root / "L0-e2-w2"
+    file.write_bytes(file.read_bytes()[:-1])
+    deltas, *_ = w.start()
+    deltas("layers.1.attn.wo_a.g0")
+    with pytest.raises(AssertionError):  # The changed file was read ahead. Its failure arrives with its layer.
+        deltas.cells(0)
+    deltas.close()
+    assert not any(t.is_alive() for t in w.threads)
+
+
+@pytest.mark.parametrize("code,falls_back", [("EINVAL", True), ("EOPNOTSUPP", True), ("EIO", False)])
+def test_b2_reads_a_source_through_the_page_cache_only_without_o_direct(b2_numerics, monkeypatch, code, falls_back):
+    import errno
+    import torch
+    w, dropped, key = b2_numerics, [], "layers.1.attn.wo_a.weight"
+    deltas, *_ = w.start()
+
+    def refuse(_key):
+        raise OSError(getattr(errno, code), code)
+    deltas.source.direct, deltas.source.rows = refuse, {key: dict(file="shard")}
+    monkeypatch.setattr(K, "_drop_page_cache", dropped.append)
+    if falls_back:
+        assert torch.equal(deltas.stored(key).view(torch.uint8), w.source[key].view(torch.uint8)) and dropped == [w.model / "shard"]
+        w.source[key] = w.source[key].roll(1, 1)
+        with pytest.raises(ValueError, match="not the bytes of the pinned source"):
+            deltas.stored(key)
+    else:
+        with pytest.raises(OSError, match="EIO"):
+            deltas.stored(key)
+        assert not dropped
+
+
+def test_b2_upload_waits_for_each_pinned_slab(monkeypatch):
+    """A copy without blocking runs here only when its event is waited for, as a slow device does. So a slab that is filled again too early, or a
+    return before the last byte, changes the result."""
+    import torch
+    gen = torch.Generator().manual_seed(1)
+    tensors = {"x.ext.trellis": torch.randint(-32768, 32768, (4, 7, 24), dtype=torch.int16, generator=gen), "x.su": torch.rand(33, generator=gen).half(),
+               "x.urtq1": torch.tensor(7, dtype=torch.int32), "y.weight": torch.randint(0, 255, (5, 201), dtype=torch.uint8, generator=gen), "y.sv": torch.rand(3, 9, generator=gen).bfloat16()}
+    assert K._upload(tensors, "cpu", None) is tensors  # A host without CUDA.
+    queued, pinned, recorded, streams, empty, copy = [], [], [], [], torch.empty, torch.Tensor.copy_
+
+    class Event:
+        def __init__(self, blocking):
+            assert blocking  # The reader threads share the few cores of the job, so none may spin.
+
+        def record(self, stream):
+            assert stream == "copies" == streams[-1]
+            self.upto = len(queued)
+
+        def synchronize(self):
+            for dst, src in queued[:self.upto]:
+                copy(dst, src)
+            del queued[:self.upto]
+
+    @contextmanager
+    def stream(which):
+        streams.append(which)
+        yield
+        streams.append(None)
+
+    def fake_empty(*size, pin_memory=False, device=None, **kw):
+        out = empty(*size, **kw).fill_(0xA5)
+        pinned.append(out.numel()) if pin_memory else None
+        assert pin_memory or device == "cuda:0" and streams[-1] == "copies"  # The memory belongs to the stream that writes it.
+        return out
+    with monkeypatch.context() as patch:
+        patch.setattr(K, "SLAB", 1000)
+        patch.setattr(torch, "empty", fake_empty)
+        patch.setattr(torch.Tensor, "copy_", lambda dst, src, non_blocking=False: queued.append((dst, src)) if non_blocking else copy(dst, src))
+        patch.setattr(torch.Tensor, "record_stream", lambda self, s: recorded.append((self.untyped_storage().data_ptr(), s)), raising=False)
+        for name, value in dict(Event=Event, stream=stream, default_stream=lambda device: f"default {device}").items():
+            patch.setattr(torch.cuda, name, value)
+        got = K._upload(tensors, "cuda:0", "copies")
+    assert not queued and pinned == [1000] and streams[-1] is None
+    assert got.keys() == tensors.keys() and all(got[k].dtype == v.dtype and torch.equal(got[k], v) for k, v in tensors.items())
+    assert recorded == [(got["x.su"].untyped_storage().data_ptr(), "default cuda:0")]  # The sweep reads the tensors on its default stream.
+
+
+@pytest.mark.parametrize("failure", [None, "read", "score"])
+def test_b2_reverse_part_restores_the_numerics_and_ends_its_readers(world, fit, b2_numerics, monkeypatch, failure):
+    """The whole ``b2`` call: the scores of the part, one read of each tensor, and nothing left of the handoff after success or failure."""
+    w, spec, out, seen = b2_numerics, fit.spec, world.tmp / "part", {}
+    out.mkdir()
+    pinned = w.pin_source()
+    spec["pins"]["source_tensors_sha256"] = pinned["source_tensors_sha256"]
+    spec["runtime"]["source_tensors"] = pinned["runtime"]["source_tensors"]
+    spec.update(part=dict(name="p", rows=[0, 2], layers=[0, 2]), state=dict(sha256=A, dir="/nvme/test"), budget=D.booking(True, 64 * GIB, 26 * GIB))
+    w.model, w.common.MODEL = fit.model, fit.model
+    identity_sha = D.digest(fit.identity)
+    put(world.root / "GENERATION.json", dict(world.gen, identity=fit.identity, identity_sha256=identity_sha))
+    w.pool.sha256, w.pool.bound, w.pool.guard = A, dict.fromkeys(D.EVIDENCE["bound"], A), GUARD
+    facts = D.b2_facts(spec, None, w.pool, identity_sha, A)
+    spec["decision"] = put(world.tmp / "release.json", dict(schema="prismaquant.pqx_release_decision.v1", plans=dict(tp1=A), evidence=facts))
+    scorer, base = SimpleNamespace(PoolDeltas=K.PoolDeltas, RenderB2=K.RenderB2), w.sweep.Sweep
+    monkeypatch.setitem(sys.modules, "dsv41_b2", scorer)
+
+    def main(argv):
+        value = lambda flag: argv[argv.index(flag) + 1]
+        seen.update(stores=[value(f"--{k}-gib") for k in ("ram", "ahead", "pending")], layers=value("--reverse-layers"))
+        sweep = w.sweep.Sweep(SimpleNamespace(model_dir=fit.model), {}, w.source, {}, "cpu")
+        deltas = seen["deltas"] = scorer.PoolDeltas(Path(value("--pool")), sweep.reader, w.t, "cpu")
+        if failure == "read":
+            w.source["layers.0.ffn.experts.3.w1.weight"] = w.source["layers.0.ffn.experts.3.w1.weight"].roll(1, 1)
+        for l in (1, 0):
+            for e, *_ in sweep.expert_stream(l, {0, 1}):
+                [deltas(leaf) for leaf in b2_leaves(l, e)]
+                if failure == "score" and l == 0:
+                    raise RuntimeError("the device failed")
+            [deltas(leaf) for leaf in w.dense if leaf.startswith(f"layers.{l}.")]
+            deltas.cells(l)
+        put(out / "sweep_x.json", dict(identity=dict(draw=w.sweep.draw_identity(fit.draw, (0, 2))), peaks=dict(cuda_reserved=0, rss=1), loop_s=1, tokens=8))
+
+    w.common.draw_identity = w.sweep.draw_identity = original = object()
+    w.sweep.main = main
+    monkeypatch.setattr(K, "_attach", lambda spec: (w.common, w.sweep))
+    monkeypatch.setattr(K, "gpu_memory", lambda *args: sample(10))
+    monkeypatch.setattr(K.RenderB2, "made", {})
+    monkeypatch.setattr(D, "open_pool", lambda spec: (None, w.pool))
+    run = lambda: K.b2(spec, out, SimpleNamespace(span=lambda name: nullcontext()), device="cpu", request=Path(put(world.tmp / "request.json", spec)["path"]))
+    if failure is None:
+        run()
+        assert D.read(out / "part.json")["state"] == dict(sha256=None, dir="/nvme/test")
+        assert sorted(w.reads) == sorted(w.source) and sorted(w.files) == sorted(f for l in (0, 1) for f in w.index[l][2])
+    else:
+        with pytest.raises((ValueError, RuntimeError), match=dict(read="not the bytes of the pinned source", score="the device failed")[failure]):
+            run()
+    deltas = seen["deltas"]
+    assert seen["stores"] == ["6", "2", "3"] and seen["layers"] == "0:2" and deltas.span == [1, 0]
+    assert deltas.experts == {} and not deltas.kept and not any(f.held for f in deltas.layers.values()) and not any(t.is_alive() for t in w.threads)
+    assert (w.sweep.Sweep, scorer.PoolDeltas, w.common.draw_identity, w.sweep.draw_identity) == (base, K.PoolDeltas, original, original)
