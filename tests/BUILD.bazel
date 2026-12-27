@@ -3340,6 +3340,24 @@ pq_py_library(
     ],
 )
 
+pq_py_test(
+    name = "test_pqx_joint_embed_ple_rd",
+    path = "tests/test_pqx_joint_embed_ple_rd.py",
+    library = ":test_pqx_joint_embed_ple_rd_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:prismaquant/pact_campaign_container",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_runtime_measure",
+        "//:tools/pact_runtime_prices",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
 pq_py_library(
     name = "test_streamed_cost_checkpoints_lib",
     srcs = [
@@ -15994,6 +16012,7 @@ pq_py_test(
         "//:prismaquant/pqx_checkpoint_stage.py",
         "//:prismaquant/pqx_compile.py",
         "//:prismaquant/pqx_crossterm_damping.py",
+        "//:prismaquant/pqx_embed_ple_pricing.py",
         "//:prismaquant/pqx_export.py",
         "//:prismaquant/pqx_qad.py",
         "//:prismaquant/pqx_release_compiler.py",
@@ -25466,6 +25485,36 @@ pq_py_library(
         "//:prismaquant/memory_management",
         "//:prismaquant/production_weight_cache",
         "@pq_pip//pytest",
+        "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
+    name = "test_pqx_joint_embed_ple_rd_lib",
+    srcs = [
+        "test_pqx_joint_embed_ple_rd.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/digests",
+        "//:prismaquant/mul1_ring_encode",
+        "//:prismaquant/pact_campaign_io",
+        "//:prismaquant/pact_campaign_mixed",
+        "//:prismaquant/pact_campaign_prices",
+        "//:prismaquant/pact_embedding",
+        "//:prismaquant/pact_v2_binder",
+        "//:prismaquant/pqx_compile",
+        "//:prismaquant/pqx_embed_ple_pricing",
+        "//:prismaquant/pqx_native_encode",
+        "//:prismaquant/pqx_schedule",
+        "//:prismaquant/pqx_spec",
+        "//:prismaquant/pqx_tiered_solve",
+        "//:prismaquant/pqx_topology",
+        "//:prismaquant/urtq_spec",
+        ":pqx_dsv41_fixtures",
+        ":pqx_release_fixtures",
+        "@pq_pip//pytest",
+        "@pq_pip//safetensors",
         "@pq_pip//torch",
     ],
 )

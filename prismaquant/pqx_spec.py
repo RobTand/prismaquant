@@ -36,6 +36,11 @@ SIDECAR_NAME_BY_COMPRESSION = MappingProxyType({
 ALIGN_4K, ALIGN_128, PAD_TENSOR_PREFIX = 4096, 128, "__exl3_pad__."
 EMBED_GROUP_DIM, PLE_MAX_DIM, NGRAM_FORMAT_VERSION = 256, 256, "1"
 MUL1_RING_FORMAT, MUL1_RING_KIND_EMBED = "mul1_ring", "embed"
+MUL1_RING_STREAMED_SUFFIX = "_STREAMED"
+LOOKUP_STRUCTURES = ("embed_tokens", "ple")
+HOST_BF16_FORMAT = "BF16_HOST"
+UMA_HOST_REFUSAL = "BF16_HOST frees 0 B on unified memory, where the GPU and host share one pool"
+UNDECLARED_HOST_REFUSAL = "BF16_HOST needs a declared discrete GPU (unified_memory: false)"
 # pact_embedding.EMBEDDING_OWNERS, restated here so pqx_spec keeps its import surface; test_mul1_ring_embed pins them equal.
 EMBEDDING_LOOKUP_OWNERS = ("model.embed_tokens", "model.language_model.embed_tokens", "embed")
 FP16_SUBNORMAL_MIN, FP16_NORMAL_MIN, FP16_MAX = 2.0 ** -24, 2.0 ** -14, 65504.0
@@ -74,6 +79,42 @@ _MOE_LEAF_PROJ_ALIAS = {"gate_proj": "gate", "w1": "gate", "up_proj": "up", "w3"
                         "down_proj": "down", "w2": "down"}
 _ANY_EXPERT_LEAF_RE = re.compile(r"((?:.*\.)?experts)\.([0-9]+)\.(.*)")
 _ROUTED_NAME_RE = re.compile(r"(?:^|\.)\d+\.(?:gate|up|down|w1|w2|w3)(?:_proj)?$")
+
+def check_mul1_ring_rate(k):
+    if type(k) is not int or k not in STRICT_INT_RATES:
+        raise ValueError("mul1_ring K must be an integer in [1, 8]")
+
+
+def format_mul1_ring_name(k: int, *, streamed=False) -> str:
+    check_mul1_ring_rate(k)
+    _wire_ok(type(streamed) is bool, "mul1_ring streamed")
+    return f"MUL1_RING_K{k}" + (MUL1_RING_STREAMED_SUFFIX if streamed else "")
+
+
+def is_mul1_ring_format_name(name: object) -> bool:
+    return isinstance(name, str) and re.fullmatch(r"MUL1_RING_K[1-8]", name) is not None
+
+
+def parse_mul1_ring_format_name(name: str) -> int:
+    if not is_mul1_ring_format_name(name):
+        raise ValueError(f"invalid mul1_ring format {name!r}")
+    return int(name[-1])
+
+
+def is_mul1_ring_streamed_format_name(name: object) -> bool:
+    return (isinstance(name, str) and name.endswith(MUL1_RING_STREAMED_SUFFIX)
+            and is_mul1_ring_format_name(name.removesuffix(MUL1_RING_STREAMED_SUFFIX)))
+
+
+def is_mul1_ring_ple_format_name(name: object) -> bool:
+    return is_mul1_ring_format_name(name) or is_mul1_ring_streamed_format_name(name)
+
+
+def parse_mul1_ring_ple_format_name(name: str) -> tuple[int, bool]:
+    if not is_mul1_ring_ple_format_name(name):
+        raise ValueError(f"invalid mul1_ring PLE format {name!r}")
+    return parse_mul1_ring_format_name(name.removesuffix(MUL1_RING_STREAMED_SUFFIX)), name.endswith(MUL1_RING_STREAMED_SUFFIX)
+
 
 def is_ring_sidecar(name) -> bool:
     """A ring table file: the PLE sidecar or ``ngram_embedding-<table>.safetensors``. Never in the model index."""
@@ -293,6 +334,45 @@ def pqx_ngram_bytes(rows, dim, bits, *, streamed=True):
     words = 1 + dim * bits // TILE
     size = rows * words * 2
     return NgramBytes(words, words * 2, size, 0 if streamed else size)
+
+
+def check_lookup_format(structure, fmt, unified_memory, *, tied=False, require=_wire_ok):
+    """One format policy for menu construction, pricing, binding and replay."""
+    require(type(unified_memory) is bool or unified_memory is None, "unified_memory must be boolean or absent")
+    require(type(tied) is bool, "tie_word_embeddings must be boolean")
+    if fmt == HOST_BF16_FORMAT:
+        require(unified_memory is False, UMA_HOST_REFUSAL if unified_memory is True else UNDECLARED_HOST_REFUSAL)
+    elif fmt != "BF16":
+        embed = structure == "embed_tokens"
+        require(is_mul1_ring_format_name(fmt) if embed else is_mul1_ring_ple_format_name(fmt),
+                f"unsupported {structure} format {fmt!r}")
+        require(not tied, "mul1_ring requires tie_word_embeddings=false")
+
+
+def pqx_lookup_bytes(name, unit, fmt, unified_memory, *, require=_wire_ok):
+    """Price the whole table. A vocabulary shard uses the same layout with fewer rows."""
+    rows, dim = unit["out_features"], unit["in_features"]
+    _wire_dims(rows, dim)
+    kind, axis = unit["structure"], unit.get("tp_axis", "replicated")
+    require(kind in LOOKUP_STRUCTURES and not unit.get("has_bias", False) and not unit.get("bias_bytes"),
+            f"{name}: expected a lookup without bias")
+    check_lookup_format(kind, fmt, unified_memory, tied=unit.get("tied", False), require=require)
+    streamed = unit.get("streamed", False)
+    require(type(streamed) is bool, f"{name}: invalid streamed flag")
+    host = fmt == HOST_BF16_FORMAT
+    if kind == "embed_tokens":
+        require(name in EMBEDDING_LOOKUP_OWNERS and not streamed, f"{name}: invalid embed_tokens owner or streaming")
+        require(axis in ("column", "replicated"), f"{name}: invalid embed_tokens tp_axis")
+        if is_mul1_ring_format_name(fmt):
+            require(dim % EMBED_GROUP_DIM == 0, f"{name}: embed_tokens requires H % 256 == 0")
+            return pqx_embedding_bytes(rows, dim, mode="trellis", bits=parse_mul1_ring_format_name(fmt))
+    else:
+        require(axis == "replicated", f"{name}: ple must be replicated")
+        require(dim <= PLE_MAX_DIM and dim % TILE == 0, f"{name}: invalid PLE dimension")
+        if is_mul1_ring_ple_format_name(fmt):
+            k, offload = parse_mul1_ring_ple_format_name(fmt)
+            return pqx_ngram_bytes(rows, dim, k, streamed=streamed or offload)
+    return pqx_embedding_bytes(rows, dim, mode="streamed" if host or streamed else "resident")
 
 
 @dataclass(frozen=True)
@@ -1021,15 +1101,23 @@ _TABLE_FIELDS = {"raw": ({"disk_bytes"}, set()), "embedding": ({"vocab_size", "h
                  "ngram": ({"rows", "dim", "bits"}, {"streamed"})}
 
 
-def pqx_owner_ranks(entry, degree, where, *, require=_wire_ok):
-    """The declared owner ranks of a unit or table, or None. Refuse bools, repeats and ranks outside the degree."""
-    require(type(degree) is int and degree > 0 and not {"rank", "ranks"} <= entry.keys(), f"{where} degree or owners")
+def pqx_declared_ranks(entry, where, *, require=_wire_ok):
+    """Check an owner declaration before the schedule supplies its degree."""
+    require(not {"rank", "ranks"} <= entry.keys(), f"{where} degree or owners")
     if "rank" not in entry and "ranks" not in entry:
         return None
     ranks = [entry["rank"]] if "rank" in entry else entry["ranks"]
-    require(isinstance(ranks, (list, tuple)) and ranks and all(type(r) is int and 0 <= r < degree for r in ranks)
+    require(isinstance(ranks, (list, tuple)) and ranks and all(type(r) is int and r >= 0 for r in ranks)
             and len(set(ranks)) == len(ranks), f"{where} owner ranks")
     return tuple(ranks)
+
+
+def pqx_owner_ranks(entry, degree, where, *, require=_wire_ok):
+    """The declared owner ranks of a unit or table, or None. Refuse ranks outside the degree."""
+    require(type(degree) is int and degree > 0, f"{where} degree or owners")
+    ranks = pqx_declared_ranks(entry, where, require=require)
+    require(ranks is None or max(ranks) < degree, f"{where} owner ranks")
+    return ranks
 
 
 def pqx_stage_owners(partition, count=None, head=None, *, require=_wire_ok):
@@ -1051,12 +1139,17 @@ def pqx_stage_owners(partition, count=None, head=None, *, require=_wire_ok):
 
 
 def pqx_check_partition(partition, units, degree, *, require=_wire_ok):
-    """Each unit has one rank: the stage of its decoder layer, or the head stage for a unit outside each layer."""
+    """Place the input on stage zero, each layer on its stage and a global PLE on its declared stage."""
     stages, owner, head = pqx_stage_owners(partition, require=require)
     require(len(stages) == degree, "partition degree")
     for name, unit in units.items():
         layer = re.search(r"(?:^|\.)layers\.(\d+)\.", name)
         stage = head if layer is None else owner.get(int(layer[1]))
+        if unit.get("structure") == "embed_tokens":
+            stage = 0
+        elif unit.get("structure") == "ple" and layer is None:
+            stage = unit.get("rank")
+            require(type(stage) is int and 0 <= stage < degree, f"{name} partition rank")
         require(stage is not None and "ranks" not in unit and type(unit.get("rank")) is int and unit["rank"] == stage,
                 f"{name} partition rank")
 
@@ -1089,6 +1182,19 @@ def _pqx_fixed_table(entry, slot, degree, unified_memory, require):
         require(args.get("streamed", not local) is (not local), f"ngram streaming for {tier}")
         table = pqx_ngram_bytes(**{**args, "streamed": not local})
     return table.disk_bytes, table.resident_bytes if local else 0, owners or ()
+
+
+def check_lookup_ownership(units, fixed, *, require=_wire_ok):
+    """A scheduled lookup cannot also contribute to the fixed payload."""
+    tables = fixed.get("tables", ())
+    tensors = {table.get("tensor") for table in tables}
+    for name, unit in units.items():
+        if unit.get("structure") == "embed_tokens":
+            require("embedding" not in fixed and not any(t.get("kind") == "embedding" for t in tables)
+                    and f"{name}.weight" not in tensors, f"{name}: duplicate fixed embedding")
+        elif unit.get("structure") == "ple":
+            require("ngram" not in fixed and tensors.isdisjoint((name, f"{name}.weight")),
+                    f"{name}: duplicate fixed PLE")
 
 
 def pqx_fixed_bytes(spec, *, require=_wire_ok):

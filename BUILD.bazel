@@ -3619,6 +3619,20 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/pqx_embed_ple_pricing",
+    srcs = [
+        "prismaquant/pqx_embed_ple_pricing.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/contract_checks",
+        ":prismaquant/mul1_ring_encode",
+        ":prismaquant/pqx_spec",
+        "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
     name = "prismaquant/shipcard",
     srcs = [
         "prismaquant/shipcard.py",
@@ -9713,6 +9727,7 @@ pq_py_library(
         ":prismaquant/pact_v2_binder",
         ":prismaquant/pact_v2_block",
         ":prismaquant/pqx_runtime",
+        ":prismaquant/pqx_spec",
     ],
 )
 

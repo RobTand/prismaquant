@@ -69,6 +69,10 @@ TEST_INPUTS = {
         deps = ["@vllm_pqx_src//:vllm_pqx"],
         reason = "PQX contract lane test validating exported DeepSeek-V4.1 releases through the pinned vllm-pqx reader.",
     ),
+    "//tests:test_pqx_joint_embed_ple_rd": struct(
+        deps = ["@vllm_pqx_src//:vllm_pqx"],
+        reason = "The joint solver test reads compiled embeddings and checks the pinned runtime shard layout.",
+    ),
     "//tests:test_pqx_tiered_solve": struct(
         deps = ["@vllm_pqx_src//:vllm_pqx"],
         reason = "PQX contract lane test: a release arm is priced with the pinned vllm-pqx runtime contract.",
