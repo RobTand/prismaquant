@@ -941,16 +941,35 @@ def test_stage1_pqx_escapes_only_the_flipped_row_candidate(stage1_case, put):  #
     spec = shard["inputs"]
     shard["cache"]["path"] = str(root / shard["cache"]["path"])
     shard["sensitivity"]["path"] = str(root / shard["sensitivity"]["path"])
-    join_stage1(spec | dict(shards=[put("complete", shard)]), base, base / "joined")
+    complete = put("complete", shard)
+    join_stage1(spec | dict(shards=[complete]), base, base / "joined")
     table = campaign_json((base / "joined/catalog.json").read_bytes())["catalog"]
     assert table.keys() == {A4} and table[A4][name]["sha256"] == cells[A4]["wire_sha256"]
-    for fmt, key, error in ((A4, "cache_size", "B2 cache pin"), ("FP8_E4M3", "wire_sha256", "native B2")):
-        cost = read_pin(root, ref)
-        cost["per_unit"][name][fmt][key] = 1
-        changed = dict(shard, sensitivity=put("changed-" + key, cost))
+
+    def refuse(request, error):
         with pytest.raises(ValueError, match=error):
-            join_stage1(spec | dict(shards=[put("bad-" + key, changed)]), base, base / "refused")
+            join_stage1(request, base, base / "refused")
         assert not (base / "refused").exists()
+
+    for fmt, key, value in ((A4, "cache_size", 1), (A4, "cache_key", cells[A4]["cache_key"] | dict(seed=0)),
+                            ("FP8_E4M3", "wire_sha256", 1), ("FP8_E4M3", "render", "cache")):
+        cost = read_pin(root, ref)
+        cost["per_unit"][name][fmt][key] = value
+        changed = dict(shard, sensitivity=put("changed-" + key, cost))
+        refuse(spec | dict(shards=[put("bad-" + key, changed)]),
+               "B2 cache pin differs from catalog" if fmt == A4 else "invalid native B2 observation")
+
+    # The same wire with an explicit shape has a different producer record.
+    cache = read_pin(base, shard["cache"])
+    cache["catalog"][A4][name]["shape"] = cells[A4]["shape"]
+    other = dict(shard, cache=put("shaped-cache", cache))
+    refuse(spec | dict(shards=[put("unpinned", other)]), "different PQX producer pin")
+
+    producer = read_pin(base, spec["wire_shard"]) | cache
+    other["inputs"] = dict(spec, wire_shard=put("shaped-producer", producer))
+    shaped = put("shaped", other)
+    join_stage1(spec | dict(shards=[shaped]), base, base / "shaped-join")
+    refuse(spec | dict(shards=[complete, shaped], unit_formats={name: list(cells)}), "conflicting Stage 1 wire")
 
 
 def storage(tensors):

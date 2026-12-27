@@ -15541,9 +15541,14 @@ A routed projection receives zero B2 and zero gradient sequences only when its e
 Each live routed stack must match that trace. A tap for an absent expert or a missing nonzero cotangent for any other owner refuses pricing.
 Read the relative shard pins in `bundle.json` and resolve their paths from the bundle directory.
 Pass the resulting flat list to `join-stage1`.
-`join-stage1` verifies each physical wire and requires every planned B2 candidate
-to match the ordered source wire digests before it emits the shared catalog. Stage 2 measures the
-configured prompt shapes with matched CUDA event draws on each rank. Each
+`join-stage1` verifies each physical wire before it writes the shared catalog.
+For PQX, each shard's wire record must match the pinned producer record.
+The join rejects conflicting records for the same unit and format across shards.
+Each wire-backed B2 row must match the catalog key, size and digest in `cache_key`, `cache_size` and `wire_sha256`.
+Native PQX rows have no wire or catalog entry. They require `render == "stock_quantizer"` and `wire_sha256 is None`.
+For other lanes, B2 rows must match the ordered source wire digests.
+
+Stage 2 measures the configured prompt shapes with matched CUDA event draws on each rank. Each
 edge subtracts the cut left prefix and primed isolated right operator from their
 joined span. The span includes intervening stock work, as in the Wave 2C receipt.
 The whole forward and the isolated sweep have separate draws. Stage 4
