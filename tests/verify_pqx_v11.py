@@ -30,12 +30,54 @@ def test_runtime_pins(tmp_path, monkeypatch):
         mp.setitem(rc.URTQ1_RUNTIME_CONTRACT_V2, "abi_version", 1)
         with pytest.raises(ValueError, match="ABI 2"):
             runtime.contract_v2()
+        with pytest.raises(ValueError, match="ABI 2"):
+            runtime.census(torch.nn.Module(), rc=rc)
     copy = shutil.copytree(Path(rc.__file__).parent, tmp_path / "reader")
     monkeypatch.setattr(rc, "__file__", str(copy / "runtime_contract.py"))
     assert runtime.identity_v2() == runtime.PIN_V2
     (copy / "spec.py").write_text("")
     with pytest.raises(ValueError, match="package"):
         runtime.contract_v2()
+
+
+@pytest.mark.parametrize("check", [runtime.census, runtime.resident_bytes_by_device, runtime.require_activation_precision_contract])
+def test_census_requires_explicit_reader(check):
+    args = () if check is runtime.require_activation_precision_contract else (torch.nn.Module(),)
+    with pytest.raises(ValueError, match=runtime.PIN["commit"]):
+        check(*args)
+    with pytest.raises(ValueError, match="loaded reader"):
+        check(*args, rc=object())
+
+
+@pytest.mark.parametrize("rate", wire.QUARTER_RATES)
+def test_live_census_with_lookups(rate):
+    reader = runtime.contract_v2()
+    units = {"embed": dict(structure="embed_tokens", in_features=256, out_features=64),
+             "table": dict(structure="ple", in_features=48, out_features=4),
+             Q: dict(structure="dense", in_features=32, out_features=16)}
+    assignment = {"embed": "MUL1_RING_K4", "table": "MUL1_RING_K4", Q: wire.format_urtq_name(rate, allow_v11=True)}
+    disk, (expected,) = validate_pqx_assignment(assignment, units, {}, True, 1, runtime="vllm-pqx", **POLICY)
+    root = torch.nn.Module()
+    root.register_buffer("embed", torch.zeros(64, 65, dtype=torch.int16))
+    root.register_buffer("signs", torch.ones(256, dtype=torch.float16))
+    root.register_buffer("table", torch.zeros(4, 13, dtype=torch.int16))
+    root.proj = torch.nn.Module()
+    root.proj.register_buffer("trellis", torch.zeros(2, 1, int(16 * rate), dtype=torch.int16))
+    root.proj.register_buffer("su", torch.ones(32, dtype=torch.float16))
+    root.proj.register_buffer("sv", torch.ones(16, dtype=torch.float16))
+    root.register_buffer("alias", root.proj.su[:8])
+    root.proj._pqx_routes = (("urtq1", "native"),)
+    resident, routes = runtime.census(root, device="cpu", rc=reader)
+    assert disk == expected + 4 and resident == expected
+    assert runtime.resident_bytes_by_device(root, rc=reader) == {"cpu": expected}
+    assert runtime.census(root, device="meta", rc=reader) == (0, routes)
+    assert routes == {"urtq1": {"native": 1, "fallback": 0, "plain": 0}}
+    runtime.require_census(resident, routes, expected, urtq_selected=True)
+    with pytest.raises(ValueError, match="resident delta 1 B"):
+        runtime.require_census(resident, routes, expected - 1, urtq_selected=True)
+    activation = runtime.require_activation_precision_contract(rc=reader)
+    assert activation["capability_token"] == "per_leaf_activation_precision_v2"
+    assert activation["census_api"] == "vllm_pqx.ops.urtq1_activation_census"
 
 
 @pytest.mark.parametrize("rate", wire.RATES_V11)

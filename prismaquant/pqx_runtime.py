@@ -114,9 +114,17 @@ def urtq_leaf_resident_k4(in_features, out_features, k4, bias):
     return contract_v2().urtq1_leaf_bytes_k4(in_features, out_features, k4, bias_itemsize=bias)
 
 
-def require_activation_precision_contract():
+def _census_contract(rc):
+    """Use the verified reader that owns the live plugin, with PQX 1.0 as the default."""
+    from vllm_pqx import runtime_contract
+
+    _check_contract(rc is None or rc is runtime_contract, "census contract differs from the loaded reader")
+    return contract_v2() if hasattr(rc, "URTQ1_RUNTIME_CONTRACT_V2") else contract()
+
+
+def require_activation_precision_contract(*, rc=None):
     """Return the pinned per-leaf prefill activation capability table, failing closed on older readers."""
-    return contract().URTQ1_RUNTIME_CONTRACT["activation_precision"]
+    return _census_contract(rc).URTQ1_RUNTIME_CONTRACT["activation_precision"]
 
 
 def bias_itemsize(unit, *, rc=None):
@@ -149,7 +157,7 @@ def stacked_admitted(codecs):
     return contract().stacked_codec_set_admitted(tuple(codecs))
 
 
-def census(root, *, device=None):
+def census(root, *, device=None, rc=None):
     """``(resident bytes, route counts)`` of one rank's live module tree, read through the pinned plugin APIs.
 
     ``resident_tensors(root, recurse=True, device=device)`` returns one owning tensor per live storage; bytes are the
@@ -158,16 +166,16 @@ def census(root, *, device=None):
     is a separate scope and is not included."""
     from vllm_pqx import ops
 
-    contract()
+    _census_contract(rc)
     tensors = ops.resident_tensors(root, recurse=True, device=device)
     return sum(t.untyped_storage().nbytes() for t in tensors), ops.urtq1_route_census(root)
 
 
-def resident_bytes_by_device(root):
+def resident_bytes_by_device(root, *, rc=None):
     """Deduplicated live storage bytes partitioned by device string (e.g. ``cuda:0`` vs ``cpu``)."""
     from vllm_pqx import ops
 
-    contract()
+    _census_contract(rc)
     return ops.resident_bytes_by_device(root, recurse=True)
 
 
