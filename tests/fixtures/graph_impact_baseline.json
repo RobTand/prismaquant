@@ -1,11 +1,11 @@
 {
   "schema": "graph-impact.v1",
   "figures": {
-    "u_pct": 31.315622618014846,
-    "loc_u_pct": 33.621454644385075,
+    "u_pct": 27.0588135403739,
+    "loc_u_pct": 28.232153897660172,
     "median_selected_pct": 4.7,
-    "p90_selected_pct": 76.2,
-    "modules_over_half": 188,
+    "p90_selected_pct": 73.2,
+    "modules_over_half": 160,
     "conftest_source_modules": 0
   },
   "tolerances": {
@@ -18,7 +18,7 @@
   },
   "reach_budget": 258,
   "test_to_test": "strict",
-  "test_to_test_count": 535,
+  "test_to_test_count": 382,
   "test_to_test_strict_by": "2026-11-16",
   "analyzer_sha256": "a47dfb8679f174629f0c73d7f0a37e4cc0a7ee02d4e004fef90970fdddcf9aa3"
 }
