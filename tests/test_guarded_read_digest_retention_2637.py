@@ -81,14 +81,15 @@ MANIFEST_SOURCE_BLOBS = {
 # #6514: digests.py adds bytes_sha512digest; all guarded callers are unchanged.
 # #6492 renames the capture cache, updates activation docs and moves capture hashing to tensor_digests.
 # The guarded readers and seed functions are unchanged.
+# #6492: tensor_digests.py declares import numpy for Tensor.numpy() under Bazel; all guarded digest functions are unchanged.
 CURRENT_SOURCE_BLOBS = {'prismaquant/activation_cache_io.py': ('a953acf0c27eaf4a125e9a2d37b82162d1ebd9b5',
                                         '389f18ee607471274330f06f7a56fe2be1419c2782999aa26c504352ca8e992d'),
  'prismaquant/perturbed_x_cache.py': ('a4009a31b793dc46fd7874a3fb73bbc34bfe11f0',
                                       '61dccd42e7461e04f546ff433927a17e03f4155157bb4ca88962354cee93d9e4'),
  'prismaquant/digests.py': ('f642abfc9cf1f2dd69b02cd3f8b299cec2e89a4b',
                             '9ad83d2812eae80e3a7688e5cbd47ef14f618f4099f88ace903ad52422b4c7e5'),
- 'prismaquant/tensor_digests.py': ('2dfe55d54d7bb1b1b24baa6b08edc482b84923a5',
-                                   '630628c5818e1a5094b37fab5fdd789594f1702c674e6c24a072746890124a8f'),
+ 'prismaquant/tensor_digests.py': ('80f1db1c8bba6b07550a967f6d7449bc97d8ebc9',
+                                   'e5c5cac9841adb126fe366e951a70c6e639f250fc58ec97012ae139f5b3e7823'),
 }
 
 # The original producer test is archived, not runnable current coverage. Keep its
