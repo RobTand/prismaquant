@@ -15971,6 +15971,7 @@ flowchart LR
   plan["Model, schedule and calibration draw"] --> costs["Sampled campaign costs from Stage 1 B2 measurements"]
   plan --> prices["Stage 2 payload and per-rank prices"]
   costs --> solve["PACT v2 exact solver"]
+  plan --> lookup["Optional embedding and PLE prices"] --> solve
   prices --> solve
   solve --> replay["Replay frontier bytes"]
   replay --> compile["Compile PQX release"]
@@ -15978,6 +15979,92 @@ flowchart LR
   control["Matched uniform control"] --> serve
   serve --> gate["Check PQX receipt and assignment"]
 ```
+
+**Joint lookup allocation (#6582).** The optional offline module
+`prismaquant/pqx_embed_ple_pricing.py` prices each `embed_tokens` and
+`ple` table as one independent PACT block. Supply measured KL deltas
+or compute the second-order term in FP64 from the decoded BF16 rows.
+For row error d, the term is half the sum of p times dᵀ H d.
+H is a symmetric positive semidefinite Hessian (checked at relative
+tolerance `1e-8 * ||H||`) or a nonnegative diagonal Fisher matrix.
+The latter can vary by row. For both `embed_tokens` and `ple`, p is
+the expected row hits per scored target and H is the mean per-hit
+curvature, matching decoder B2 losses in nats per scored target under
+completion masking (`token_scope="completion"`). Do not force p to
+sum to one or an integer across completion-masked draws, multiple
+heads, or gated PLE tables. The additive surrogate drops cross-position
+cross-terms within a sequence window. Lossless `BF16` and `BF16_HOST`
+require an exact BF16 source weight when pricing without `measured_kl`.
+CPU ring pricing encodes only rows with positive hits (`p > 0`).
+
+The default resident menu has BF16 and ring rates 4, 6 and 8.
+Explicit ring rates range from 1 through 8. Tied embeddings keep only
+BF16 and refuse both `mul1_ring` and `BF16_HOST`, matching `vllm_pqx`.
+Count tied weights in the payload and placement budget. Exclude their
+bytes and parameters from bpp. `price_campaign` binds
+`quantizable_params` to the exact untied parameter count over all
+scheduled units. Only a declared discrete device (`unified_memory: false`)
+admits `BF16_HOST`. It has zero device bytes, zero KL change, and does
+not yet emit `host_resident_bytes_by_rank`. UMA and unknown memory types
+refuse it. NVMe/RDMA embedding streaming (`embed_mode=nvme/rdma`) stays
+on the fixed `tables` tier rather than the resident/host menu.
+Resident `embed_tokens` bytes include vLLM's 64-row vocabulary padding
+(`-(-V // 64) * 64 // tp`), while payload bytes remain unpadded;
+vocabulary shards replicate the signs. Each PLE row has one circular
+stream, one FP16 scale, wrapped 128-symbol circular warm-up, and no
+rotation. `price_multi_ple_sidecar` prices each table separately. A
+streamed ring uses the suffix `_STREAMED` and has zero device bytes.
+Account for head metadata separately. Remove scheduled tables from both
+the fixed `tables` list and `fixed_source_bytes`. The schedule and
+`price_campaign` refuse duplicate fixed lookup declarations, unnamed
+fixed tables alongside scheduled lookups, cross-alias fixed embeddings,
+and multiple `embed_tokens` units.
+
+`assemble_pqx_prices` reads these rows in `per_unit` (checking
+`guard.reasons` escapes and `pricing_basis`). For a tiered campaign the
+approved plan also pins `lookup_prices` with `per_unit`,
+`fit_ids_sha256` and `completion_mask_sha256`. These must match the
+lookup roster and the decoder pool draw. The pool still covers all
+decoder units. `pqx_tiered_solve` locks only the specified dense rates
+and routed tiers. `solve_pact_v2` selects the remaining rates together.
+Replay checks each arm and its lookup choices. Under `runtime="vllm-pqx"`,
+the pinned contract (`fbbbdd073ee7`) publishes
+`ring_embedding_scope: excluded_from_route_census` and no lookup route
+table yet (Qwen4 PLE currently serves K4/K8 only at TP1 and DeepSeek-V4.1
+Engram serves file-backed tables only; pass explicit K4/K8 menus when
+targeting Qwen4 PLE serving). Joint arms therefore stay `use: experiment`,
+lookup plans are constructed explicitly today (planner and `export-arm`
+integration are tracked follow-ups), and `export-arm`
+(`build_physical_owner_map`) fails closed on lookup plans. Pass selected
+resident embeddings and the exact priced `seed` through
+`compile_allocation_for_components` to `compile_pqx_checkpoint` (§6);
+the helper fails closed on `BF16_HOST`, PLE sidecar choices, or unseeded
+ring units. This path does not enable automatic export or serving.
+
+**CPU comparison, 2026-12-27.** Flux job `fAkcZFRf6ab` on
+`dl380g10` (commit `a2856d85d`) used zero GPUs. Run
+`python3 -B -m pytest -q -s tests/test_pqx_joint_embed_ple_rd.py::test_joint_frontier`
+inside the CPU job. The command, exact fractions and logs are in
+`/mnt/shared/flux-jobs/dsv41-urtq1-campaign-20261225/integration/pq-embed-ple-rd-6581-work/runs/coord51-prb-r1fix-pareto3-M1XJWyQj/`.
+The seeded fixture uses two layers (`64x256` dense `q_proj`, two routed
+experts per layer at 2 bits), 64-aligned synthetic tokens (`64x256`
+`embed_tokens`), unit Gaussian output variance and a 92,528 B weight
+cap. The two `64x64` PLE tables receive 1 and 1/8 hit per scored target.
+Both controls fix only the input embedding. All arms optimize the PLE
+and dense choices. Enumeration confirms each optimum and resident total.
+Replay reproduces the frontier bytes.
+
+| Input policy | PLE rates | KL surrogate (nats/token) | Resident B | Payload B |
+|---|---|---:|---:|---:|
+| Fixed BF16 | K4, K4 | 0.04734576170333231 | 92,528 | 89,264 |
+| Fixed K8 | BF16, BF16 | 0.044897100253865715 | 88,816 | 85,552 |
+| Joint UMA, K6 | K8, K6 | 0.02221073140603766 | 91,888 | 88,624 |
+| Joint discrete, BF16_HOST | BF16_HOST, BF16_HOST | 0.0000714124894438457 | 87,664 | 133,552 |
+
+At this cap the joint UMA loss fell 53.09% from BF16 and 50.53% from K8.
+The discrete policy reduced loss by 99.68% from joint UMA.
+These numbers measure the synthetic objective. They do not establish
+model quality, live device residency or host transfer speed.
 
 ## 5. Formats & render
 
@@ -19219,7 +19306,7 @@ backend that enforces the ABI checks of the C++ entry points;
 for `sm_120` and `sm_121a` only.
 
 **PQX tiers and solve.** `pact_campaign solve` with `lane: "pqx"` prices a campaign and
-solves its arms (`prismaquant/pqx_tiered_solve.py`). Its only cost input is a published
+solves its arms (`prismaquant/pqx_tiered_solve.py`). Its decoder costs come from a published
 encoder pool that a pinned decision record approves (`prismaquant/pqx_b2_pool.py`). The
 record names the plan document of each topology and the evidence: the checkpoint, the
 roster, the capture manifest, generation and identity, the encode jobs, the pool

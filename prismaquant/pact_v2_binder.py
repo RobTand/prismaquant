@@ -597,7 +597,7 @@ def _bind_pqx(schedule, caps, workload):
     def price(o):
         layer_buckets = _check_pqx_option(o, mixed_native_layers, units, roles, gated, degree, runtime=runtime, fused=fused,
                                            compat_profile=compat_profile, must_understand=must_understand,
-                                           max_buckets_per_layer=max_buckets)
+                                           max_buckets_per_layer=max_buckets, unified_memory=info.unified_memory)
         coverage.require(not (o.operators or o.sites or o.non_decoded_resident is not None)
                          and o.time_source in ("isolated", "measured_whole_tuple"), "unexpected PQX operator binding")
         in_group = set(o.assignment) in map(set, fused)

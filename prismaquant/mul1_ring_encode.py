@@ -1,7 +1,6 @@
-"""CPU encoder and reference decoder for PQX mul1_ring token embeddings."""
+"""CPU encoder and reference decoder for PQX mul1_ring token embeddings and PLE tables."""
 from functools import cache
 import math
-import re
 
 import numpy as np
 import torch
@@ -9,29 +8,10 @@ import torch
 from .io_engine import ordered_thread_map
 from .pqx_spec import (CODEBOOK as MUL1_RING_CODEBOOK, EMBED_GROUP_DIM, FP16_MAX, FP16_SUBNORMAL_MIN,
                        MUL1_MULTIPLIER, MUL1_RING_FORMAT, MUL1_RING_KIND_EMBED, STRICT_INT_RATES as MUL1_RING_RATES,
-                       TILE, pqx_embedding_bytes)
+                       TILE, check_mul1_ring_rate as _check_rate, format_mul1_ring_name, is_mul1_ring_format_name,
+                       parse_mul1_ring_format_name, pqx_embedding_bytes, pqx_ngram_bytes)
 
 CB_SCALE_FP16_BITS, CB_BIAS_FP16_BITS = 0x1EEE, 0xC931
-
-
-def _check_rate(k):
-    if type(k) is not int or k not in MUL1_RING_RATES:
-        raise ValueError("mul1_ring K must be an integer in [1, 8]")
-
-
-def format_mul1_ring_name(k: int) -> str:
-    _check_rate(k)
-    return f"MUL1_RING_K{k}"
-
-
-def is_mul1_ring_format_name(name: object) -> bool:
-    return isinstance(name, str) and re.fullmatch(r"MUL1_RING_K[1-8]", name) is not None
-
-
-def parse_mul1_ring_format_name(name: str) -> int:
-    if not is_mul1_ring_format_name(name):
-        raise ValueError(f"invalid mul1_ring format {name!r}")
-    return int(name[-1])
 
 
 @cache
@@ -114,7 +94,7 @@ def _viterbi(target, k):
     batch, dim = target.shape
     a, m = 1 << k, 1 << (16 - k)
     book = _book().numpy()
-    costs = np.empty((dim + 1, batch, m), np.float32)
+    costs = np.empty((max(dim, 128) + 1, batch, m), np.float32)
     work = np.empty((batch, 65536), np.float32)
     outgoing, incoming = work.reshape(batch, m, a), work.reshape(batch, a, m)
     high = np.arange(a) * m
@@ -144,18 +124,18 @@ def _viterbi(target, k):
             state = words[rows, loss.argmin(1)] >> k
         return symbols
 
-    warm = np.concatenate((target[:, -64:], target[:, :64]), axis=1)
+    warm = target[:, np.arange(-64, 64) % dim]
     return solve(target, solve(warm))
 
 
 def _encode_ring_groups(weight, signs, k, scale_iters, search):
     """Fit nonzero groups. Compare the actual FP32 reconstruction after each FP16 scale rounding."""
-    target = _walsh(weight / signs)
+    target = weight if signs is None else _walsh(weight / signs)
     scale = target.square().mean(1, keepdim=True).sqrt().clamp(min=FP16_SUBNORMAL_MIN).half()
     if not (scale <= FP16_MAX).all():
         raise ValueError("mul1_ring RMS exceeds FP16 scale range")
     best = weight.square().sum(1, keepdim=True)
-    packed = torch.zeros((len(weight), 1 + TILE * k), dtype=torch.int16, device="cpu")
+    packed = torch.zeros((len(weight), 1 + weight.size(1) * k // TILE), dtype=torch.int16, device="cpu")
     for _ in range(max(1, scale_iters)):
         symbols = torch.as_tensor(search((target / scale).float().numpy(), k), device="cpu")
         if symbols.shape != target.shape or symbols.dtype != torch.uint8 or (k < 8 and (symbols >= 1 << k).any()):
@@ -168,7 +148,10 @@ def _encode_ring_groups(weight, signs, k, scale_iters, search):
             if not torch.equal(scale, candidates[0]):
                 candidates.append(scale)
         for candidate in candidates:
-            error = (_walsh(cw * candidate) * signs - weight).square().sum(1, keepdim=True)
+            decoded = cw * candidate
+            if signs is not None:
+                decoded = _walsh(decoded) * signs
+            error = (decoded - weight).square().sum(1, keepdim=True)
             keep = (error < best).flatten()
             if keep.any():
                 bits = symbols[keep, :, None] >> torch.arange(k, device="cpu") & 1
@@ -181,6 +164,62 @@ def _encode_ring_groups(weight, signs, k, scale_iters, search):
     return packed
 
 
+def _encode_rows(weight, k, dim, signs, chunk_rows, scale_iters, backend, workers):
+    if (type(chunk_rows) is not int or chunk_rows <= 0 or type(scale_iters) is not int or scale_iters < 0
+            or type(workers) is not int or workers <= 0):
+        raise ValueError("invalid chunk_rows, scale_iters or workers")
+    v, h = weight.shape
+    ring_words = 1 + dim * k // TILE
+    width = h // dim * ring_words
+    trellis = torch.zeros((v, width), dtype=torch.int16, device="cpu")
+    # Limit the transition scratch to 512 KiB and the K=1 history to one group.
+    batch = 1 if k == 1 else 2
+    search = _viterbi if backend is None else backend
+
+    def encode_chunk(start):
+        end = min(start + chunk_rows, v)
+        w = weight[start:end].detach().reshape(-1, dim).double()
+        if not torch.isfinite(w).all():
+            raise ValueError("mul1_ring weight contains NaN or Inf")
+        out = torch.zeros((end - start, width), dtype=torch.int16, device="cpu")
+        rings = out.view(-1, ring_words)
+        active = w.any(1).nonzero().flatten()
+        for ids in active.split(batch):
+            if len(ids):
+                group_signs = None if signs is None else signs[ids % len(signs)]
+                rings[ids] = _encode_ring_groups(w[ids], group_signs, k, scale_iters, search)
+        return start, out
+
+    starts = range(0, v, chunk_rows)
+    chunks = (map(encode_chunk, starts) if workers == 1 or len(starts) <= 1
+              else ordered_thread_map(encode_chunk, starts, max_workers=workers))
+    for start, out in chunks:
+        trellis[start:start + len(out)] = out
+    return trellis
+
+
+def encode_mul1_ring_ple(weight, k, *, chunk_rows=256, scale_iters=2, backend=None, workers=1):
+    """Return the packed I16 table. Each unrotated row has its own scale and circular stream."""
+    if not (isinstance(weight, torch.Tensor) and weight.device.type == "cpu" and weight.ndim == 2
+            and weight.dtype in (torch.float16, torch.float32, torch.bfloat16, torch.float64)):
+        raise ValueError("expected a floating CPU PLE table [R, D]")
+    price = pqx_ngram_bytes(*weight.shape, k, streamed=False)
+    trellis = _encode_rows(weight, k, weight.size(1), None, chunk_rows, scale_iters, backend, workers)
+    if trellis.nbytes != price.disk_bytes:
+        raise ValueError("mul1_ring PLE byte mismatch")
+    return trellis
+
+
+def decode_mul1_ring_ple(trellis, k, dim, *, dtype=torch.bfloat16):
+    """Decode a PLE table without rotation or head bias. BF16 uses the FP16 intermediate."""
+    if not isinstance(trellis, torch.Tensor) or trellis.ndim != 2 or dtype not in (torch.float16, torch.float32, torch.bfloat16):
+        raise ValueError("invalid PLE trellis or output dtype")
+    pqx_ngram_bytes(len(trellis), dim, k)
+    out = torch.empty((len(trellis), dim), dtype=torch.half if dtype == torch.bfloat16 else dtype, device="cpu")
+    dequant_mul1_ring_rows(trellis, k, None, None, out, False)
+    return out.to(dtype)
+
+
 def encode_mul1_ring_embedding(weight, k, *, seed=0, chunk_rows=256, signs=None, scale_iters=2, backend=None,
                                workers=1):
     """Encode CPU [V, H]. An optional backend maps (normalized FP32 NumPy groups, K) to uint8 symbols."""
@@ -189,9 +228,8 @@ def encode_mul1_ring_embedding(weight, k, *, seed=0, chunk_rows=256, signs=None,
             or not weight.numel() or weight.size(1) % EMBED_GROUP_DIM
             or weight.dtype not in (torch.float16, torch.float32, torch.bfloat16, torch.float64)):
         raise ValueError("expected a floating CPU weight [V, H] with positive dimensions and H % 256 == 0")
-    if (type(chunk_rows) is not int or chunk_rows <= 0 or type(scale_iters) is not int or scale_iters < 0
-            or type(seed) is not int or type(workers) is not int or workers <= 0):
-        raise ValueError("invalid chunk_rows, scale_iters, seed or workers")
+    if type(seed) is not int:
+        raise ValueError("invalid seed")
     v, h = weight.shape
     price = pqx_embedding_bytes(v, h, mode="trellis", bits=k)
     if signs is None:
@@ -201,31 +239,7 @@ def encode_mul1_ring_embedding(weight, k, *, seed=0, chunk_rows=256, signs=None,
           or signs.dtype != torch.half or not (torch.isfinite(signs) & (signs != 0)).all()):
         raise ValueError("expected finite nonzero F16 signs [H // 256, 256]")
     signs = signs.detach().contiguous()
-    signs_f32 = signs.float()
-    trellis = torch.zeros(price.trellis_shape, dtype=torch.int16, device="cpu")
-    # Limit the transition scratch to 512 KiB and the K=1 history to one group.
-    batch = 1 if k == 1 else 2
-    search = _viterbi if backend is None else backend
-    width = price.trellis_shape[1]
-
-    def encode_chunk(start):
-        end = min(start + chunk_rows, v)
-        w = weight[start:end].detach().reshape(-1, EMBED_GROUP_DIM).double()
-        if not torch.isfinite(w).all():
-            raise ValueError("mul1_ring weight contains NaN or Inf")
-        out = torch.zeros((end - start, width), dtype=torch.int16, device="cpu")
-        rings = out.view(-1, 1 + TILE * k)
-        active = w.any(1).nonzero().flatten()
-        for ids in active.split(batch):
-            if len(ids):
-                rings[ids] = _encode_ring_groups(w[ids], signs_f32[ids % len(signs)], k, scale_iters, search)
-        return start, out
-
-    starts = range(0, v, chunk_rows)
-    chunks = (map(encode_chunk, starts) if workers == 1 or len(starts) <= 1
-              else ordered_thread_map(encode_chunk, starts, max_workers=workers))
-    for start, out in chunks:
-        trellis[start:start + len(out)] = out
+    trellis = _encode_rows(weight, k, EMBED_GROUP_DIM, signs.float(), chunk_rows, scale_iters, backend, workers)
     if trellis.nbytes + signs.nbytes != price.disk_bytes or price.disk_bytes != price.resident_bytes:
         raise ValueError("mul1_ring embedding byte mismatch")
     descriptor = dict(quant_format=MUL1_RING_FORMAT, ring_kind=MUL1_RING_KIND_EMBED, codebook=MUL1_RING_CODEBOOK,
