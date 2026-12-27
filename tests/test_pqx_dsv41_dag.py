@@ -2315,3 +2315,67 @@ def test_optional_dense_memory_bounds_rebalance_keeps_routed_encode_unchanged(wo
     assert (dense_req.host_limit_bytes, dense_req.vram_limit_bytes, dense_req.memory_gib) == (18 << 30, 18 << 30, 36)
     assert (expert_req.on("sparky").host_limit_bytes, expert_req.on("sparky").vram_limit_bytes, expert_req.on("sparky").memory_gib) == (16 << 30, 20 << 30, 36)
     assert (head_req.host_limit_bytes, head_req.vram_limit_bytes, head_req.memory_gib) == (20 << 30, 16 << 30, 36)
+
+
+def test_pool_deltas_uses_chunked_render_bit_exact_on_head(monkeypatch):
+    """PoolDeltas.__call__ decodes large leaves via _render_urtq1_chunked with bit-exact deltas
+    and without mutating source or decoding more than one chunk at a time."""
+    import torch
+    from prismaquant import pqx_dsv41_workers as W, urtq_spec as U
+
+    gen = torch.Generator().manual_seed(20261227)
+    k_tiles, n_tiles = 4, 7
+    k, n = k_tiles * U.TILE, n_tiles * U.TILE
+    source = torch.randn((n, k), generator=gen, dtype=torch.float32)
+    source_orig = source.clone()
+
+    got = {}
+    expected = {}
+    rows = {}
+    file_map = {}
+    for name, rate in (("URTQ1_KA5_M0000", 5), ("URTQ1_KA6_M0000", 6)):
+        words = U.urtq_rate(rate).words
+        trellis = torch.randint(-32768, 32768, (k_tiles, n_tiles, words), dtype=torch.int16, generator=gen)
+        su = (torch.rand(k, generator=gen) * 0.5 + 0.25).to(torch.float16)
+        sv = (torch.rand(n, generator=gen) * 0.5 + 0.25).to(torch.float16)
+        got[f"head|{name}.ext.trellis"] = trellis
+        got[f"head|{name}.su"] = su
+        got[f"head|{name}.sv"] = sv
+        expected[name] = U.render_urtq1(trellis, su, sv, rate) - source_orig
+        rows[name] = {"admitted": True, "rate": rate}
+        file_map["head", name] = "head.safetensors"
+
+    max_chunk_tiles = []
+    orig_render = U.render_urtq1
+    orig_chunked = W._render_urtq1_chunked
+
+    def spy_render(trellis, su, sv, rate):
+        max_chunk_tiles.append(int(trellis.shape[1]))
+        return orig_render(trellis, su, sv, rate)
+
+    monkeypatch.setattr(U, "render_urtq1", spy_render)
+    monkeypatch.setattr(W, "_render_urtq1_chunked", lambda t, su, sv, r, d: orig_chunked(t, su, sv, r, d, tile_chunk=3))
+
+    finished = []
+    files = SimpleNamespace(
+        rows={"head": rows},
+        file=file_map,
+        take=lambda f, leaf: (got, {"head.weight": source}),
+        finished=lambda f, leaf: finished.append((f, leaf)),
+    )
+    deltas = object.__new__(W.PoolDeltas)
+    deltas.t = {"vocab_size": n, "hidden_size": k}
+    deltas.device = "cpu"
+    deltas.common = SimpleNamespace(Reader=SimpleNamespace(fp32=lambda reader, spec, dev: reader.raw("head.weight").to(dev)))
+    deltas.now = -1
+    deltas.kept = {}
+    deltas.files = files
+
+    out = deltas("head")
+    assert set(out) == {"URTQ1_KA5_M0000", "URTQ1_KA6_M0000"}
+    assert max_chunk_tiles and max(max_chunk_tiles) <= 3
+    for name in expected:
+        assert torch.equal(out[name], expected[name])
+    assert torch.equal(source, source_orig)
+    assert finished == [("head.safetensors", "head")]
+    assert deltas("head") is out

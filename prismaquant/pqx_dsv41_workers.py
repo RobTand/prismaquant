@@ -1099,7 +1099,6 @@ class PoolDeltas:
         self.enter(-1 if leaf == "head" else int(leaf.split(".")[1]))
         if leaf in self.kept:
             return self.kept[leaf]
-        from .urtq_spec import render_urtq1
         out, used = {}, set()
         for name, row in self.files.rows[leaf].items():
             if row["admitted"]:
@@ -1108,7 +1107,7 @@ class PoolDeltas:
                 used.add(file)
                 if not out:
                     source = self.common.Reader.fp32(SimpleNamespace(raw=raw.__getitem__), self.leaf_spec(leaf), self.device)
-                out[name] = render_urtq1(*(got[f"{leaf}|{name}.{k}"].to(self.device) for k in ("ext.trellis", "su", "sv")), row["rate"]) - source
+                out[name] = _render_urtq1_chunked(*(got[f"{leaf}|{name}.{k}"] for k in ("ext.trellis", "su", "sv")), row["rate"], self.device).sub_(source)
         if ".experts." not in leaf:
             self.kept[leaf] = out
             [self.files.finished(f, leaf) for f in used]
