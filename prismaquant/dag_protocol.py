@@ -1,9 +1,9 @@
 """Campaign jobs. Only the backend can interpret a submission ID."""
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import InitVar, asdict, dataclass, field, replace
 from enum import StrEnum
-from typing import ClassVar, NewType, Protocol
+from typing import NewType, Protocol
 
 from .contract_checks import Contract
 from .dag_identity import DiskUsage, compute_node_key  # noqa: F401
@@ -82,8 +82,8 @@ class HostCapacity:
 
     @classmethod
     def from_dict(cls, fields):
-        return cls(**(fields | dict(exclusive_pools=tuple(fields.get("exclusive_pools", ())),
-                                    storage_tiers=tuple(StorageTier(**t) for t in fields.get("storage_tiers", ())))))
+        tiers = tuple(t if isinstance(t, StorageTier) else StorageTier(**t) for t in fields.get("storage_tiers", ()))
+        return cls(**(fields | dict(exclusive_pools=tuple(fields.get("exclusive_pools", ())), storage_tiers=tiers)))
 
     def __post_init__(self):
         for name in ("platform", "arch"):
@@ -152,8 +152,9 @@ class ResourceReq:
 
     host_limit_bytes: int | None = None
     vram_limit_bytes: int = 0
-    io_preload: bool = False
-    preload_tier: str | None = None
+    # Preserve the original asdict format for backend request digests.
+    io_preload: InitVar[bool] = False
+    preload_tier: InitVar[str | None] = None
 
     def on(self, host):
         """The request as it runs on ``host``."""
@@ -165,7 +166,9 @@ class ResourceReq:
             fields = fields | dict(eligible_hosts=tuple(hosts))
         return cls(**fields)
 
-    def __post_init__(self):
+    def __post_init__(self, io_preload, preload_tier):
+        object.__setattr__(self, "io_preload", io_preload)
+        object.__setattr__(self, "preload_tier", preload_tier)
         for name in ("cores", "memory_gib", "walltime_s", "ttl_s", "nodes"):
             check.integer(getattr(self, name), where=name, minimum=1)
         check.integer(self.gpus, where="gpus", minimum=0)
@@ -204,13 +207,6 @@ class ResourceReq:
             pool = str(self.exclusive) if isinstance(self.exclusive, LeasePool) else self.exclusive
             check.string(pool, where="exclusive")
             object.__setattr__(self, "exclusive", LeasePool(pool, self.nodes) if self.nodes > 1 else pool)
-
-
-@dataclass(frozen=True)
-class LegacyResourceReq(ResourceReq):
-    """Preserve the exact serialized request when a backend verifies an old attempt."""
-    io_preload: ClassVar[bool] = False
-    preload_tier: ClassVar[str | None] = None
 
 
 def placement_hosts_for(req: ResourceReq, capacities: Mapping[str, HostCapacity]) -> tuple[str, ...]:
@@ -275,6 +271,15 @@ class JobSpec:
     after_keys: tuple[str, ...] = ()
     attempt: int = 1
     operation: str | None = None
+
+    def to_dict(self):
+        """Only preload intents need the new fields on a shared ledger."""
+        doc = asdict(self)
+        if self.resource_req.io_preload:
+            doc["resource_req"]["io_preload"] = True
+            if self.resource_req.preload_tier is not None:
+                doc["resource_req"]["preload_tier"] = self.resource_req.preload_tier
+        return doc
 
     def __post_init__(self):
         if self.operation is not None:

@@ -14724,8 +14724,12 @@ The controller subtracts physical GPUs, cores and GiB of memory on each assigned
 It charges a legacy attempt without a host pin once, after it accounts for known assignments.
 It charges each new submission before it selects the next job. An exclusive GPU lease blocks all other compute on that host.
 Only a CPU job with `ResourceReq.io_preload=True` can share that lease. It cannot request a GPU, VRAM or a lease.
-In either admission order, the cores and booked memory of both jobs must fit. A CPU lease or an unknown owner blocks both.
-The controller restores these charges from durable intents. Older requests default to `io_preload=False`.
+In either admission order, both jobs must fit in the available cores and memory.
+The built-in Spark has ten cores. A B2 job uses all ten. A two-core preload can share a ten-core host
+only if the GPU job takes at most eight cores and leaves at least 2 GiB free.
+A CPU lease, an unknown owner or a reservation for waiting work blocks a preload.
+The controller restores these charges from durable intents. Ordinary intents omit `io_preload` and `preload_tier`
+so earlier controllers can read them. Only controllers that understand preloads can share a ledger with preload intents.
 With live host capacity, the controller sets no default `execution.max_concurrent` and no default per-placement slot limit.
 The GPUs, cores, memory and exclusive leases of each host then limit admission.
 A backend without host capacity, such as `--dry-run`, keeps eight jobs and one wire slot per eligible host.
@@ -14770,14 +14774,17 @@ and `FluxBackend.acquire_exclusive_lease` in `prismaquant/dag_flux_backend.py`.
 exclusive lease for a single-node job. The
 controller charges that amount, and the saved launch holds it. `HostCapacity.uma` states unified memory.
 The host booking includes the GPU envelope on UMA. A discrete GPU has a separate VRAM limit.
-`HostCapacity.storage_tiers` defaults to an empty tuple. Each tier declares `name`, `bandwidth_gbps`, `capacity_gib` and `shared`.
+`fleet_capacity` reads the optional `storage_tiers` from each host in the fleet inventory.
+The built-in hosts supply no measurements. Each tier declares `name`, `bandwidth_gbps`, `capacity_gib` and `shared`.
 `rank_cache_tiers` sorts by decreasing measured bandwidth, then by name. It excludes pinned host RAM on UMA.
 A discrete GPU can use pinned host RAM. A shared RDMA path such as `rdma_ram_arc` or `rdma_nvme_stage`
-can outrank `local_nvme` or `hdd_nfs`. Preloads prefer the host with the fastest declared shared path.
-With equal rates or no measurements, they prefer CPU-only hosts. The attempt records the chosen tier.
+can outrank `local_nvme` or `hdd_nfs`. Preloads prefer CPU-only hosts such as dl380g10.
+Within each host class they prefer the fastest declared shared path. The intent and dispatch event record the tier.
 `Node.colocate` names a parent whose host holds state on local storage. The child runs there before new work.
-While the child waits for a bound preload, another chain can start on a different host.
-The scheduler keeps the first host available for the child.
+The scheduler admits one local chain per host. It can start another chain there only after it accepts all local children.
+This includes a child that still waits for other inputs. Other hosts can start independent chains.
+`Node.any_after` requires acceptance of at least one listed node. The controller checks these edges for cycles.
+They affect readiness only. They supply no input pins or backend dependencies.
 
 **GPU admission.** Live Flux campaigns with GPU nodes require `execution.io_gate_path` and `execution.admission_path`.
 DSV4.1 requires both paths at plan time for all targets after capture. Relative paths start at the recipe directory.
@@ -14906,6 +14913,7 @@ flowchart TD
     U --> G[dsv41_b2_pilot]
     W --> L[One preload for each later cut in order]
     G --> L
+    Q[Any shard finishes cut i minus 2] -.->|For preload i from index 2| L
     L --> R
     W --> R
     G --> R[Remaining reverse cuts on the forward host]
@@ -14931,18 +14939,30 @@ This path needs no `paired_l2`. The decision checks the capture digest, generati
 `evidence.bound.manifest_sha256` identifies the earlier encoder. `evidence.b2.writer_sha256` must identify the current B2 code.
 Without the pin, the graph uses the plan and pool from its own capture and encode nodes.
 
+Each encode unit uses `cache_group=dsv41_source:L<layer>` with a two-digit layer number, or `dsv41_source:head`.
+The scheduler can send ready units of the same layer to several eligible GPUs in one tick.
 Each `dsv41_b2[preload-L<lo>_<hi>]` node reads the sealed pool once for all shards of that cut.
 The decision releases the first forward job and the top preload together. Only the top preload includes the head.
 The pilot requires the first reverse cut. Later preloads wait for the pilot and the preceding preload.
-After the pilot, a preload can overlap the preceding cut on another shard. To bound read-ahead, each preload
-also requires the first shard to finish the cut two positions earlier. The pilot covers the first such dependency.
+From index 2, preload `i` also waits for any shard to finish cut `i - 2`. The fastest shard limits read-ahead.
+If the first host stops after the pilot, another host can finish the remaining shards.
 Each reverse job requires its own preload receipt and uses `cache_group=dsv41_pool:L<lo>_<hi>`.
+The scheduler prefers a ready cut that matches a cut on another host. Each chain must still run on its forward host.
+Chains share a wave only when they reach the same cut together. Later shards reuse the receipt without another preload.
 
-The preload requests two cores and 2 GiB. It reads the pinned files in plan order and hashes tensor spans
-in blocks of at most 4 MiB. It verifies each marker, payload size and name-ordered tensor SHA-256.
+For two cuts to fit in the ZFS ARC, require `2 × cut_pool_bytes <= ARC_max`. Use the largest cut, including the head where applicable.
+Allow space for other readers and for shards on different cuts. Two 118 GB cuts exceed a 180 GiB ARC.
+At about 23.6 GB per layer, use at most three layers per cut on that ARC.
+Alternatively, stage the pool on dedicated NVMe outside the ARC. Verify the actual sizes.
+Neither a wave hit nor a receipt proves residency or a reduction in disk reads. Measure both on a live run.
+
+The preload requests two cores and 2 GiB. Its duration estimate is 240 seconds. It reads the files in plan order
+and hashes tensor spans in blocks of at most 4 MiB. It verifies each marker, payload size and name-ordered tensor SHA-256.
+On Linux it requests release of client cache pages with `POSIX_FADV_DONTNEED` after each 32 MiB window and at file end.
+The kernel treats this as advice. The worker still checks its cgroup peak. ZFS manages the server ARC separately.
 The controller checks `preload.json` (`dsv41.b2_preload.v1`) against the sealed unit records.
-The receipt binds the pool digest, cut, file count, payload bytes, tier and verification result.
-The tier names the declared shared path, or `shared_fs` when the host supplies no measurement.
+The receipt binds the pool digest, cut, file count, payload bytes and verification result.
+It excludes the selected host and tier so a retry on another host preserves the input digest of each reverse job.
 The receipt proves the reads. The OS can evict pages before use, so the GPU worker still verifies the bytes it reads.
 
 The controller passes its fleet, worker launcher and store to the graph builder. The worker dispatches each

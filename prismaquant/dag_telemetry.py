@@ -161,7 +161,7 @@ class DagTelemetryCollector:
     def dispatched(self, name, record, hosts, req, *, cache_group=None, wave_hit=None):
         self.emit("dispatched", once=True, node=name, key=record.node_key, attempt=record.attempt, hosts=list(hosts), gpus=req.gpus,
                   id=record.submission_id, estimated_duration_s=req.estimated_duration_s,
-                  cache_group=cache_group, wave_hit=wave_hit)
+                  cache_group=cache_group, wave_hit=wave_hit, preload_tier=req.preload_tier)
 
     def record_federated_events(self, events, node_by_key):
         for row in events:

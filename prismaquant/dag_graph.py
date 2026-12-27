@@ -27,6 +27,8 @@ class Node:
     #: A parent whose host holds state on local storage. The node runs there, before new work.
     colocate: str | None = None
     cache_group: str | None = None
+    #: Wait for one acceptance. These nodes supply no input pins.
+    any_after: tuple[str, ...] = ()
 
 
 def stage_of(name):
@@ -152,8 +154,6 @@ class BoundJob:
         if req.host_limit_bytes is not None:
             request["limits"] = dict(host_limit_bytes=req.host_limit_bytes, vram_limit_bytes=req.vram_limit_bytes,
                                      memory_gib=req.memory_gib)
-            if req.preload_tier:
-                request["spec"]["tier"] = req.preload_tier
         check.require(isinstance(request, dict) and request.get("name") == self.request["name"],
                       "host binding changed the node name")
         if codec.encoded(request) == codec.encoded(self.request):
@@ -238,14 +238,18 @@ class CampaignGraph:
         check.require((root is None) == (prepare is None) == (accept is None) == (store is None), "incomplete stage contract")
         self.root, self.prepare, self.accept, self.store = root, prepare, accept, store
         self.parents = {name: tuple(node.after) for name, node in nodes.items()}
+        order = TopologicalSorter()
         for name, parents in self.parents.items():
             check.string(name, where="node", pattern=re.compile(r"[\w.-]+(?:\[[\w.-]+\])?"))
-            check.require(len(set(parents)) == len(parents) and set(parents) <= nodes.keys(),
+            check.require(isinstance(nodes[name].any_after, tuple), f"{name} needs a tuple for any_after")
+            deps = (*parents, *nodes[name].any_after)
+            check.require(len(set(deps)) == len(deps) and set(deps) <= nodes.keys(),
                           f"{name} has duplicate or missing dependencies")
+            order.add(name, *deps)
             check.require(nodes[name].colocate in (None, *parents), f"{name} must run on the host of one of its parents")
             if nodes[name].cache_group is not None:
                 check.string(nodes[name].cache_group, where="cache_group")
-        self.nodes = {n: nodes[n] for n in TopologicalSorter(self.parents).static_order()}
+        self.nodes = {n: nodes[n] for n in order.static_order()}
 
     def bind(self, name, bound, accepted):
         node = self.nodes[name]

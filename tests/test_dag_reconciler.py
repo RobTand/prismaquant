@@ -1,5 +1,6 @@
 """Small controller fixtures. One worker, one CPU, under 128 MiB of fixture data."""
 
+from collections import namedtuple
 from contextlib import closing
 from dataclasses import asdict, replace
 from graphlib import CycleError
@@ -149,6 +150,26 @@ def test_identity_wires_only_dependencies_and_rejects_bad_graphs():
         CampaignGraph(nodes | {"first": replace(ONE, after=("last",))})
     with pytest.raises(ValueError, match="missing"):
         CampaignGraph({"last": nodes["last"]})
+
+
+def test_any_after_controls_readiness_without_changing_pins(tmp_path, ledger, backend):
+    gated = replace(ONE, any_after=("first", "second"))
+    nodes = dict(load=gated, first=ONE, second=ONE)
+    with pytest.raises(CycleError):
+        CampaignGraph(nodes | dict(first=replace(ONE, after=("load",))))
+    with pytest.raises(ValueError, match="missing"):
+        CampaignGraph(dict(load=gated, first=ONE))
+    graph = CampaignGraph(nodes)
+    run = dag.Reconciler(graph, backend, ledger, tmp_path)
+    start = run.reconcile()
+    assert set(start.records) == {"first", "second"}
+    backend.jobs[start.records["second"].submission_id] = DONE
+    begun = run.reconcile()
+    plain = CampaignGraph(dict(load=ONE)).bind("load", {}, {})
+    assert begun.records["load"].node_key == plain.spec.node_key
+    assert begun.bound["load"] == plain and backend.events[-1] == ("submit", plain.spec.node_key, ())
+    backend.jobs[start.records["first"].submission_id] = DONE
+    assert run.reconcile().records == begun.records
 
 
 def test_lost_ack_durable_before_call_and_restart(tmp_path, backend, monkeypatch):
@@ -609,6 +630,8 @@ def test_preloads_share_only_the_free_cores_and_booked_ram(tmp_path, ledger, bac
     first = dag.Reconciler(graph, backend, ledger, tmp_path).reconcile()
     assert list(first.records) == (["io", "gpu"] if preload_first else ["gpu", "io"])
     assert first.records["io"].lease is None and first.records["gpu"].lease.hosts == ("h",)
+    load = json.loads((tmp_path / "intents" / f"{first.records['io'].node_key}.1.json").read_bytes())["spec"]
+    assert load["resource_req"]["io_preload"] is True and "preload_tier" not in load["resource_req"]
     assert [s.resource_req.placement for s in backend.specs] == ["host:h", "host:h"]
     bound = first.bound["gpu"]
     assert json.loads((bound.root / "request-1.json").read_bytes())["limits"] == dict(
@@ -623,11 +646,13 @@ def test_gpu_lease_survives_recovery_and_only_shares_with_bounded_preloads(tmp_p
     first = dag.Reconciler(graph, fleet, ledger, tmp_path).reconcile()
     record = first.records["gpu"]
     path = tmp_path / "intents" / f"{record.node_key}.1.json"
-    old = json.loads(path.read_bytes())
-    for field in ("io_preload", "preload_tier"):
-        del old["spec"]["resource_req"][field]
-    path.write_text(json.dumps(old))
-    assert asdict(dag._spec(old["spec"]))["resource_req"] == old["spec"]["resource_req"] | {"eligible_hosts": ()}
+    spec = json.loads(path.read_bytes())["spec"]
+    fields = spec["resource_req"]
+    assert {"io_preload", "preload_tier"}.isdisjoint(fields)
+    original = namedtuple("ResourceReq", "cores memory_gib gpus walltime_s placement filesystem output_bytes exclusive "
+                          "ttl_s extra_bytes nodes eligible_hosts estimated_duration_s per_host host_limit_bytes vram_limit_bytes")
+    assert original(**fields).placement == "host:host_a"
+    assert asdict(dag._spec(spec))["resource_req"] == fields | {"eligible_hosts": ()}
     other = CampaignGraph(dict(
         compute=task(100), device=task(90, gpus=1), big=task(80, memory_gib=5, io_preload=True),
         wide=task(70, cores=5, io_preload=True), fits=task(60, cores=2, memory_gib=2, io_preload=True),
@@ -649,6 +674,21 @@ def test_preload_respects_cpu_and_external_leases(tmp_path, ledger, fleet, monke
     assert "io" in run.reconcile().records and fleet.specs[-1].resource_req.placement == "host:host_b"
 
 
+def test_waiting_pair_reserves_even_a_gpu_host_with_free_cores(tmp_path, ledger, fleet):
+    graph = CampaignGraph(dict(
+        gpu=task(300, placement="host:host_a", gpus=1, exclusive="gb10"),
+        pair=task(200, nodes=2, gpus=1, exclusive="gb10", cores=20),
+        io=task(100, placement="host:host_a", io_preload=True)))
+    run = dag.Reconciler(graph, fleet, ledger, tmp_path)
+    first = run.reconcile()
+    assert first.records.keys() == {"gpu"} and first.waiting.keys() == {"io", "pair"}
+    fleet.jobs[first.records["gpu"].submission_id] = DONE
+    pair = run.reconcile()
+    assert pair.records["pair"].lease.hosts == ("host_a", "host_b") and pair.waiting.keys() == {"io"}
+    fleet.jobs[pair.records["pair"].submission_id] = DONE
+    assert run.reconcile().hosts["io"] == ("host_a",)
+
+
 def test_measured_tiers_round_trip_and_choose_the_fastest_shared_worker(tmp_path, ledger, fleet):
     tiers = (StorageTier("hdd_nfs", 4, 800, True), StorageTier("local_nvme", 12, 500, False),
              StorageTier("host_pinned", 200, 20, False), StorageTier("rdma_ram_arc", 100, 180, True))
@@ -658,7 +698,8 @@ def test_measured_tiers_round_trip_and_choose_the_fastest_shared_worker(tmp_path
     assert [t.name for t in rank_cache_tiers(cap)] == ["rdma_ram_arc", "local_nvme", "hdd_nfs"]
     assert rank_cache_tiers(replace(cap, uma=False)) == (tiers[2], tiers[3], tiers[1], tiers[0])
     fleet.capacities["host_b"] = cap
-    fleet.capacities["cpu"] = replace(fleet.capacities["cpu"], storage_tiers=tiers[:2])
+    del fleet.capacities["cpu"]
+    fleet.capacities["host_a"] = replace(fleet.capacities["host_a"], storage_tiers=tiers[:2])
     graph = CampaignGraph(dict(load=task(io_preload=True, placement="cpu", host_limit_bytes=1 << 30)),
                           root=tmp_path / "objects", prepare=lambda *_: {}, accept=lambda *_: {},
                           store=SimpleNamespace(publish_request=publish_request))
@@ -666,8 +707,12 @@ def test_measured_tiers_round_trip_and_choose_the_fastest_shared_worker(tmp_path
     spec, = fleet.specs
     assert (spec.resource_req.placement, spec.resource_req.preload_tier) == ("host:host_b", "rdma_ram_arc")
     root = run.bound["load"].root
-    assert json.loads((root / "request-1.json").read_bytes())["spec"] == {"tier": "rdma_ram_arc"}
+    assert json.loads((root / "request-1.json").read_bytes())["spec"] == {}
     assert json.loads((root / "request.json").read_bytes())["spec"] == {}
+    events = [json.loads(line) for line in (tmp_path / "dag_telemetry.jsonl").read_text().splitlines()]
+    assert [e["preload_tier"] for e in events if e["event"] == "dispatched"] == ["rdma_ram_arc"]
+    saved = json.loads((tmp_path / "intents" / f"{spec.node_key}.1.json").read_bytes())["spec"]
+    assert saved["resource_req"]["io_preload"] and dag._spec(saved).resource_req.preload_tier == "rdma_ram_arc"
     fleet.capacities["host_b"] = replace(cap, storage_tiers=())
     assert dag.Reconciler(graph, fleet, ledger, tmp_path).reconcile().jobs["load"].state == JobState.RUNNING
 
@@ -725,6 +770,45 @@ def test_equal_ready_waves_start_together_with_graph_order_as_tie_break(tmp_path
     assert {r.lease.resource_id for r in first.records.values()} == {"host_a", "host_b"}
     fleet.jobs.update(dict.fromkeys(fleet.jobs, DONE))
     assert not run.reconcile().waiting
+
+
+def test_b2_prefers_the_active_cut_across_three_hosts(tmp_path, ledger, fleet):
+    fleet.capacities["host_c"] = replace(fleet.capacities["host_b"], host="host_c")
+    nodes = {}
+    for h, label, cost in (("a", "L35_40", 500), ("b", "L30_35", 600), ("c", "L35_40", 10)):
+        home = f"forward_{h}"
+        nodes[home] = task(gpus=1, placement=f"host:host_{h}")
+        nodes[f"cut_{h}"] = replace(task(cost, gpus=1, exclusive="gb10"), after=(home,), colocate=home,
+                                    cache_group=f"dsv41_pool:{label}")
+    run = dag.Reconciler(CampaignGraph(nodes), fleet, ledger, tmp_path)
+    start = run.reconcile()
+    fleet.jobs[start.records["forward_a"].submission_id] = DONE
+    assert run.reconcile().hosts["cut_a"] == ("host_a",)
+    for h in "bc":
+        fleet.jobs[start.records[f"forward_{h}"].submission_id] = DONE
+    run.max_concurrent = 2
+    next_wave = run.reconcile()
+    assert next_wave.hosts["cut_c"] == ("host_c",) and next_wave.waiting == {"cut_b": "concurrency limit"}
+    events = [json.loads(line) for line in (tmp_path / "dag_telemetry.jsonl").read_text().splitlines()]
+    assert [e["node"] for e in events if e.get("wave_hit")] == ["cut_c"]
+
+
+def test_one_local_chain_per_host_even_before_its_child_can_bind(tmp_path, ledger, fleet):
+    forward = task(100, placement="host:host_a")
+    drain = replace(ONE, after=("first", "gate"), colocate="first")
+    graph = CampaignGraph(dict(first=forward, gate=task(10, placement="host:cpu"), second=forward,
+                               drain=drain, drop=replace(ONE, after=("second",), colocate="second")))
+    run = dag.Reconciler(graph, fleet, ledger, tmp_path)
+    first = run.reconcile()
+    assert first.records.keys() == {"first", "gate"}
+    assert run.reconcile().records == first.records
+    fleet.jobs[first.records["first"].submission_id] = DONE
+    assert run.reconcile().records == first.records
+    fleet.jobs[first.records["gate"].submission_id] = DONE
+    drain = run.reconcile()
+    assert "second" not in drain.records and drain.hosts["drain"] == ("host_a",)
+    fleet.jobs[drain.records["drain"].submission_id] = DONE
+    assert run.reconcile().hosts["second"] == ("host_a",)
 
 
 def test_preload_keeps_local_state_until_drain_without_blocking_the_other_host(tmp_path, ledger, fleet):
