@@ -213,7 +213,7 @@ def mtp_source_scope(name, model_path):
 
     from .model_profiles.source_scope import SourceScope
 
-    text_config = AutoConfig.from_pretrained(str(model_path)).text_config
+    text_config = AutoConfig.from_pretrained(str(model_path), trust_remote_code=False).text_config
     index = mtp_layer_index(text_config)
     prefix = mtp_checkpoint_prefix(index)
 

@@ -884,8 +884,12 @@ def test_tokenizer_identity_covers_every_tokenizer_file_and_the_checkpoint(tmp_p
     from prismaquant import on_policy_sampling
 
     loaded_from = []
-    stub = SimpleNamespace(AutoTokenizer=SimpleNamespace(
-        from_pretrained=lambda d: loaded_from.append(Path(d)) or object()))
+    def _load_tok(d, *, trust_remote_code=True):
+        assert trust_remote_code is False
+        loaded_from.append(Path(d))
+        return object()
+
+    stub = SimpleNamespace(AutoTokenizer=SimpleNamespace(from_pretrained=_load_tok))
     monkeypatch.setitem(sys.modules, "transformers", stub)
     base = _model_dir(tmp_path, "a")
     plain = on_policy_sampling.HfTokenizer(base)
@@ -929,7 +933,11 @@ def test_tokenizer_side_loads_no_weights_and_records_the_generation_config(tmp_p
         def from_pretrained(*a, **k):
             raise AssertionError("weights were loaded")
 
-    stub = SimpleNamespace(AutoTokenizer=SimpleNamespace(from_pretrained=lambda d: object()), AutoModelForCausalLM=Boom)
+    def _tok(d, *, trust_remote_code=True):
+        assert trust_remote_code is False
+        return object()
+
+    stub = SimpleNamespace(AutoTokenizer=SimpleNamespace(from_pretrained=_tok), AutoModelForCausalLM=Boom)
     monkeypatch.setitem(sys.modules, "transformers", stub)
     side = on_policy_sampling.HfTokenizer(model_dir)
     assert side.generation_config == {"sha256": bytes_sha256hex(config), "extras": {"top_k": 20}}

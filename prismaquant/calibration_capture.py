@@ -34,7 +34,7 @@ def _calibration_tokens(model_path: str, n: int, seqlen: int, seed: int):
     from datasets import load_dataset
     from transformers import AutoTokenizer
 
-    tok = AutoTokenizer.from_pretrained(model_path)
+    tok = AutoTokenizer.from_pretrained(model_path, trust_remote_code=False)
     # Use the canonical repository: newer Hub URI validation rejects the
     # legacy namespace-free alias while resolving the dataset metadata.
     data = load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split="train")
@@ -834,7 +834,7 @@ def _main(argv, *, source_scope, waits) -> int:
     else:
         from transformers import AutoModelForCausalLM
         model = AutoModelForCausalLM.from_pretrained(
-            args.model, dtype=torch.bfloat16, device_map=device,
+            args.model, dtype=torch.bfloat16, device_map=device, trust_remote_code=False,
             attn_implementation=args.attention_implementation)
     model.eval()
     if saved_calibration is not None:

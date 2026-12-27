@@ -11,9 +11,14 @@ import sqlite3
 from statistics import median
 import sys
 import tempfile
-from threading import RLock
+from threading import Lock, RLock
 import time
 
+from . import artifact_store, dag_federated_protocol as wire
+from .dag_federated_contracts import (
+    CandidateCellRecord, VolunteerCellState, VolunteerEventKind as Event, VolunteerRoute,
+    commit_logical_cell_winner, handle_volunteer_event, release_logical_cell_winner_on_failure,
+)
 from .dag_federated_protocol import (
     HMAC, CanaryChallenge, CapabilityTier as Tier, LeaseGrant, WorkerProfile, WorkUnitSpec, check, codec, loads,
     WorkerRefused, check_ed25519_public_key, federated_number, worker_name,
@@ -29,8 +34,13 @@ from .dag_graph import Node
 from .digests import bytes_sha256hex
 from .mount_facts import descriptor_mount_id, find_mount
 from .staged_manifest import read_document
+from .urtq_names import parse_urtq_format_name
 
 SCHEMA = "prismaquant.federated_batch.v1"
+V2_SCHEMA = "prismaquant.federated_collection.v2"
+CAMPAIGNS = Path("/storage_pool/pq-campaigns")
+QUEUES = {wire.TrustClass.PUBLIC_VOLUNTEER: "pq-public", wire.TrustClass.TRUSTED_REMOTE_FLEET: "pq-remote"}
+FALLBACK = VolunteerRoute.ROUTE_TRUSTED_FLUX_FALLBACK
 POOL = "fed-pool"
 POOLS = ("federated", "federated-routed", "federated-full")
 LIFECYCLE = {"completed": "federated_unit_completed", "yield_count": "federated_yield",
@@ -38,13 +48,18 @@ LIFECYCLE = {"completed": "federated_unit_completed", "yield_count": "federated_
 
 
 def batch_resource_req(units, *, placement=None, walltime_s=600, ttl_s=600, exclusive=None,
-                       eligible_hosts=(), estimated_duration_s=None):
+                       eligible_hosts=(), estimated_duration_s=None, filesystem=None):
     units = tuple(units)
+    if units and isinstance(units[0], wire.WorkManifestV2):
+        return ResourceReq(placement=placement or "host:pq-public", walltime_s=walltime_s, ttl_s=ttl_s,
+                           output_bytes=sum(m.output_bytes for m in units), filesystem=str(filesystem or CAMPAIGNS),
+                           estimated_duration_s=estimated_duration_s)
     full = any(u.required_tier == Tier.TIER_A_FULL for u in units)
     # The controller rejects an architecture match on a host-only CPU. Use the explicit pool.
     if placement in (None, "federated"):
         placement = "federated-full" if full else "federated-routed"
     return ResourceReq(memory_gib=max(1, math.ceil(max(u.vram_estimate_gib for u in units))),
+                       output_bytes=sum(map(minimum_completion_bytes, units)), filesystem=str(filesystem or tempfile.gettempdir()),
                        placement=placement, walltime_s=walltime_s, ttl_s=ttl_s, exclusive=exclusive,
                        eligible_hosts=eligible_hosts, estimated_duration_s=estimated_duration_s)
 
@@ -78,7 +93,7 @@ def batch_argv(units, *, transferable=True, receipt_path=None):
 
 def _batch_request(spec):
     argv = _bounded(spec.argv)
-    check.require(len(argv) in (2, 5) and argv[0] == SCHEMA, "expected pull batch")
+    check.require(len(argv) in (2, 5) and argv[0] in (SCHEMA, V2_SCHEMA), "expected pull batch")
     if len(argv) == 2:
         return None, None
     path, digest, attempt = argv[2:]
@@ -100,6 +115,22 @@ def transaction(fn):
             if self.dirty:
                 self._flush()
             return result
+    return call
+
+
+def restart_transaction(fn):
+    """Retry delivery before the outer transaction. Never send uncommitted records."""
+    run = transaction(fn)
+
+    @wraps(fn)
+    def call(self, *args, **kwargs):
+        controller = getattr(self, "v2", self)
+        if controller and controller.pending_restart and controller.send:
+            with self.lock:
+                nested = self.db.in_transaction
+            if not nested:
+                controller.reconcile_outbound()
+        return run(self, *args, **kwargs)
     return call
 
 
@@ -153,11 +184,476 @@ def _worker_events(winners):
                    power_envelope_fraction=mean / envelope, units=len(rows), units_per_joule=len(rows) / energy if energy else None)
 
 
+def collection_node(manifest, *, after, queue=wire.TrustClass.PUBLIC_VOLUNTEER, filesystem=CAMPAIGNS):
+    """The parent request carries the manifest pin. Keep weight ranges out of argv."""
+    return Node((V2_SCHEMA, manifest.sha256), tuple(after),
+                batch_resource_req([manifest], placement="host:" + QUEUES[queue], filesystem=filesystem))
+
+
+class FederatedControllerV2:
+    """Lease authority for jobs admitted by the fleet DAG. Share its pull backend transaction."""
+
+    dirty = False
+    live = (wire.LeaseTransition.GRANT, wire.LeaseTransition.RENEW)
+
+    def __init__(self, backend, *, keys, workers, project_url, object_root=CAMPAIGNS, send=None, verify_queue=None,
+                 start_age_s=60, offer_s=900, max_generations=3, verify_depth=64, verify_age_s=600,
+                 campaign_registry=None):
+        self.db, self.lock, self.sql, self.one = backend.db, backend.lock, backend.sql, backend._one
+        self.clock, self.max_failures, self.ttl = backend.clock, backend.max_failures, math.ceil(backend.lease_s)
+        self.root = Path(object_root)
+        check.require(self.root.is_dir() and self.root.resolve() == self.root
+                      and self.root.parts[-2:] == CAMPAIGNS.parts[-2:], "invalid campaign object root")
+        self.keys = {wire.TrustClass(k): v for k, v in keys.items()}
+        check.require(wire.TrustClass.PUBLIC_VOLUNTEER not in self.keys or campaign_registry is not None,
+                      "public queue needs a registry")
+        self.public = {q: wire.ed25519_public_key(key) for q, key in self.keys.items()}
+        check.require(self.keys and self.keys.keys() <= QUEUES.keys()
+                      and len(set(self.public.values())) == len(self.keys), "distinct queue keys required")
+        self.workers = {}
+        for worker, public in workers:
+            check.require(worker.trust_class in self.keys and worker.worker_key_id == wire.worker_key_id_from_public_key(public)
+                          and worker.worker_key_id not in self.workers and public not in self.public.values(),
+                          "invalid queue worker key")
+            self.workers[worker.worker_key_id] = worker, public
+        self.project_url, self.send, self.delivery = project_url, send, Lock()
+        self.verify_queue = verify_queue
+        self.registry = campaign_registry
+        self.start_age = check.integer(start_age_s, where="start age", minimum=1)
+        self.offer_s = check.integer(offer_s, where="offer duration", minimum=1)
+        self.generations = check.integer(max_generations, where="offer generations", minimum=1)
+        self.depth = check.integer(verify_depth, where="verify depth", minimum=1)
+        self.age = check.integer(verify_age_s, where="verify age", minimum=1)
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS v2_cells(
+                id TEXT PRIMARY KEY, campaign TEXT, cell TEXT, queue TEXT, manifest TEXT, offer TEXT,
+                attempt TEXT, collected INTEGER, winner TEXT, failures INTEGER DEFAULT 0, route TEXT,
+                UNIQUE(campaign,cell));
+            CREATE INDEX IF NOT EXISTS v2_verify ON v2_cells(queue,collected) WHERE winner IS NULL;
+            CREATE TABLE IF NOT EXISTS v2_revoked(worker TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS v2_nonces(worker TEXT, nonce TEXT, PRIMARY KEY(worker,nonce));
+            CREATE TABLE IF NOT EXISTS v2_leases(
+                attempt TEXT, seq INTEGER, digest TEXT UNIQUE, record TEXT, PRIMARY KEY(attempt,seq));
+            CREATE TABLE IF NOT EXISTS v2_uploads(
+                token TEXT, rate TEXT, record_sha256 TEXT, path TEXT, PRIMARY KEY(token,rate));
+            CREATE TABLE IF NOT EXISTS v2_outbound(
+                seq INTEGER PRIMARY KEY AUTOINCREMENT, queue TEXT, kind TEXT, message TEXT);
+            CREATE INDEX IF NOT EXISTS v2_delivery ON v2_outbound(queue,seq);
+            CREATE TABLE IF NOT EXISTS v2_jobs(sid TEXT PRIMARY KEY, id TEXT);
+        """)
+        if "revoked_reason" not in {r["name"] for r in self.sql("PRAGMA table_info(v2_cells)")}:
+            self.sql("ALTER TABLE v2_cells ADD COLUMN revoked_reason TEXT")
+        self.pending_restart = dict(self.sql("SELECT queue,max(seq) FROM v2_outbound GROUP BY queue"))
+        if send:
+            self.reconcile_outbound()
+
+    def _emit(self, queue, kind, message):
+        self.sql("INSERT INTO v2_outbound(queue,kind,message) VALUES(?,?,?)",
+                 (queue, kind, codec.encoded(message).decode()))
+
+    def reconcile_outbound(self, send=None):
+        """Replay each queue in commit order. A failed send stops only that queue."""
+        send = send or self.send
+        with self.delivery:
+            with self.lock:
+                check.require(not self.db.in_transaction, "cannot send uncommitted records")
+                queues = [q for q, in self.sql("SELECT DISTINCT queue FROM v2_outbound")]
+            while queues:
+                queue = queues.pop(0)
+                with self.lock:
+                    row = self.one("SELECT * FROM v2_outbound WHERE queue=? ORDER BY seq LIMIT 1", queue)
+                if not row:
+                    continue
+                try:
+                    if not send or send(queue, row["seq"], row["kind"], loads(row["message"])) is not True:
+                        continue
+                except OSError:
+                    continue
+                with self.lock, self.db:
+                    self.sql("DELETE FROM v2_outbound WHERE seq=?", (row["seq"],))
+                    if row["seq"] == self.pending_restart.get(queue):
+                        del self.pending_restart[queue]
+                queues.append(queue)
+            with self.lock:
+                return not self.one("SELECT 1 FROM v2_outbound LIMIT 1")
+
+    def _ready(self, queue):
+        if queue in self.pending_restart:
+            raise BlockingIOError("reconcile pending outbound records first")
+
+    def _ack(self, queue, message):
+        self._emit(queue, "ack", dict(ack=[message.sha256]))
+
+    def _authorize(self, queue, manifest):
+        check.require(queue in self.keys and manifest.authentic(self.public[queue]), "wrong manifest signing key")
+        if queue == wire.TrustClass.PUBLIC_VOLUNTEER:
+            self.registry.authorize_work(manifest)
+
+    def _cell(self, digest):
+        row = self.one("SELECT * FROM v2_cells WHERE id=?", digest)
+        check.require(row and row["queue"] in self.keys, "unknown campaign cell or queue")
+        return row
+
+    @transaction
+    def offer(self, manifest, queue=wire.TrustClass.PUBLIC_VOLUNTEER, *, previous=None):
+        if previous is None:
+            self._ready(queue)
+        self._authorize(queue, manifest)
+        return self._issue(manifest, queue, previous)
+
+    def _issue(self, manifest, queue, previous):
+        now, name = int(self.clock()), wire.mint_boinc_offer_id()
+        offer = wire.BoincWorkOfferRef(self.project_url, "pq_" + name, "pq_" + name + "_0", name,
+            manifest.binding.campaign_id, manifest.cell_id, manifest.sha256, now, now + self.offer_s,
+            previous.offer_generation + 1 if previous else 1, previous.offer_id if previous else None).signed(self.keys[queue])
+        if previous:
+            changed = self.sql("""UPDATE v2_cells SET offer=? WHERE id=? AND offer=? AND attempt IS NULL
+                                AND winner IS NULL AND revoked_reason IS NULL AND route=?""", (offer.canonical_bytes().decode(), manifest.sha256,
+                                previous.canonical_bytes().decode(), VolunteerRoute.REQUEUE))
+            check.require(changed.rowcount, "offer already replaced")
+        else:
+            self.sql("""INSERT INTO v2_cells(id,campaign,cell,queue,manifest,offer,route) VALUES(?,?,?,?,?,?,?)""",
+                     (manifest.sha256, offer.campaign_id, offer.cell_id, queue, manifest.canonical_bytes().decode(),
+                      offer.canonical_bytes().decode(), VolunteerRoute.REQUEUE))
+        self._emit(queue, "offer", dict(offer=asdict(offer), manifest=asdict(manifest)))
+        return offer
+
+    def _save(self, lease):
+        self.sql("INSERT INTO v2_leases VALUES(?,?,?,?)",
+                 (lease.attempt_id, lease.transition_seq, lease.sha256, lease.canonical_bytes().decode()))
+        self._emit(lease.trust_class, "grant" if lease.transition in self.live else "cancel", asdict(lease))
+        return lease
+
+    def _head(self, attempt):
+        row = self.one("SELECT record FROM v2_leases WHERE attempt=? ORDER BY seq DESC LIMIT 1", attempt)
+        check.require(row, "unknown attempt")
+        return wire.LeaseTransitionRecord.parse(loads(row[0]))
+
+    def _require_worker(self, worker):
+        check.require(not self.one("SELECT 1 FROM v2_revoked WHERE worker=?", worker), "revoked worker")
+
+    @transaction
+    def start(self, request, consent, capability, *, from_relay=False):
+        """A direct worker signs the same offer challenge. Only BOINC leases retain the offer ID."""
+        check.require(type(request) is wire.SupervisorStartRequest and request.worker_key_id in self.workers,
+                      "unknown supervisor")
+        self._require_worker(request.worker_key_id)
+        row = self._cell(request.manifest_sha256)
+        queue = row["queue"]
+        self._ready(queue)
+        worker, public = self.workers[request.worker_key_id]
+        manifest, offer = wire.WorkManifestV2.parse(loads(row["manifest"])), wire.BoincWorkOfferRef.parse(loads(row["offer"]))
+        request.require_valid_start(offer, manifest, consent, capability, public, self.public[queue])
+        check.require(worker.trust_class == queue and manifest.operation in worker.qualified_ops, "wrong worker queue")
+        check.require(capability.encoding and capability.image_or_wheel_sha256 == manifest.software.image_or_wheel_sha256
+                      and manifest.k <= capability.shape_bounds[0] and manifest.n <= capability.shape_bounds[1]
+                      and set(manifest.computation.candidate_rate_menu) <= set(capability.rate_menu), "unsupported capability")
+        self._authorize(queue, manifest)
+        now = int(self.clock())
+        check.require(0 <= now - request.requested_utc_s <= self.start_age and consent.accepted_utc_s <= now,
+                      "stale or future start")
+        check.require(offer.offer_issued_utc_s <= now < offer.offer_expires_utc_s, "outside offer interval")
+        check.require(self.sql("INSERT OR IGNORE INTO v2_nonces VALUES(?,?)",
+                               (request.worker_key_id, request.nonce)).rowcount, "start nonce replay")
+        check.require(not row["attempt"] and not row["winner"] and row["revoked_reason"] is None
+                      and row["route"] != FALLBACK, "cell unavailable")
+        depth, oldest = self.one("""SELECT count(*),min(collected) FROM v2_cells
+                                  WHERE queue=? AND collected IS NOT NULL AND winner IS NULL""", queue)
+        if (depth >= self.depth or oldest is not None and now - oldest >= self.age
+                or self.verify_queue is not None and self.verify_queue.should_apply_lease_backpressure()):
+            raise BlockingIOError("verify_queue full")
+        direct = queue == wire.TrustClass.TRUSTED_REMOTE_FLEET
+        grant = wire.ControllerSignedLeaseGrant(offer.campaign_id, offer.cell_id, secrets.token_hex(16),
+            worker.worker_key_id, queue, manifest.sha256, None if direct else offer.offer_id, now, now + self.ttl,
+            secrets.token_hex(32), manifest.expected_rate_bytes_map,
+            binding_mode="DIRECT" if direct else "LATE_ON_SUPERVISOR_START").signed(self.keys[queue])
+        self.sql("UPDATE v2_cells SET attempt=? WHERE id=?", (grant.attempt_id, row["id"]))
+        self._save(grant)
+        if from_relay:
+            self._ack(queue, request)
+        return grant
+
+    def _advance(self, previous, action):
+        action = wire.LeaseTransition(action)
+        head, now = self._head(previous.attempt_id), int(self.clock())
+        check.require(head.sha256 == previous.sha256 and head.transition in self.live
+                      and action != wire.LeaseTransition.GRANT and now >= head.issued_utc_s, "invalid lease predecessor")
+        if action in (wire.LeaseTransition.RENEW, wire.LeaseTransition.EXPIRE):
+            check.require((now >= head.expires_utc_s) == (action == wire.LeaseTransition.EXPIRE), "invalid expiry")
+        return self._save(replace(head, transition=action, transition_seq=head.transition_seq + 1,
+                                  prev_lease_sha256_or_none=head.sha256, issued_utc_s=now,
+                                  expires_utc_s=now + self.ttl).signed(self.keys[head.trust_class]))
+
+    @transaction
+    def transition(self, previous, action):
+        row = self._cell(previous.manifest_sha256)
+        check.require(row["attempt"] == previous.attempt_id and row["collected"] is None, "inactive attempt")
+        if action == wire.LeaseTransition.RENEW:
+            self._require_worker(previous.worker_key_id)
+            self._ready(row["queue"])
+            self._authorize(row["queue"], wire.WorkManifestV2.parse(loads(row["manifest"])))
+        record = self._advance(previous, action)
+        if record.transition == wire.LeaseTransition.EXPIRE:
+            self._release(row, Event.POLL_FAILURE)
+        elif record.transition != wire.LeaseTransition.RENEW:
+            self.sql("UPDATE v2_cells SET attempt=NULL WHERE id=?", (row["id"],))
+            self._reoffer(row)
+        return record
+
+    def _reoffer(self, row, *, fallback=False):
+        queue, manifest = row["queue"], wire.WorkManifestV2.parse(loads(row["manifest"]))
+        previous = wire.BoincWorkOfferRef.parse(loads(row["offer"]))
+        try:
+            self._authorize(queue, manifest)
+        except PermissionError as exc:
+            self.sql("UPDATE v2_cells SET revoked_reason=?,attempt=NULL,route=? WHERE id=?",
+                     (str(exc), VolunteerRoute.REQUEUE, row["id"]))
+        else:
+            if not fallback and previous.offer_generation < self.generations:
+                self._issue(manifest, queue, previous)
+                return
+            self.sql("UPDATE v2_cells SET route=? WHERE id=?", (FALLBACK, row["id"]))
+        if queue == wire.TrustClass.PUBLIC_VOLUNTEER:
+            self._emit(queue, "offer_cancel", dict(kind="offer_cancel", offer_id=previous.offer_id,
+                                                   workunit_name=previous.boinc_wu_name))
+
+    def _active(self, lease, *, upload=False):
+        head = self._head(lease.attempt_id)
+        row = self._cell(lease.manifest_sha256)
+        valid = head.sha256 == lease.sha256 or (upload and self.one(
+            "SELECT 1 FROM v2_leases WHERE attempt=? AND digest=?", lease.attempt_id, lease.sha256))
+        check.require(valid and row["attempt"] == lease.attempt_id
+                      and head.transition in self.live and head.issued_utc_s <= self.clock() < head.expires_utc_s
+                      and row["collected"] is None, "stale lease")
+        return row
+
+    @transaction
+    def report(self, report):
+        check.require(type(report) in (wire.LeaseYieldReport, wire.LeaseFailureReportV2), "expected signed report")
+        lease = self._head(report.attempt_id)
+        self._active(lease)
+        report.require_for(lease, self.workers[lease.worker_key_id][1])
+        kind = Event.HOST_YIELD if type(report) is wire.LeaseYieldReport else Event.EXPLICIT_FAILURE
+        state = self.event(lease, kind)
+        self._ack(lease.trust_class, report)
+        return state
+
+    @staticmethod
+    def boinc_result(result):
+        return "ADVISORY_ONLY"
+
+    @staticmethod
+    def _state(row):
+        return VolunteerCellState(row["failures"], row["route"])
+
+    def _release(self, row, event):
+        state, limit = self._state(row), self.max_failures
+        if row["winner"]:
+            def release(cell, attempt, updated):
+                return self.sql("""UPDATE v2_cells SET winner=NULL,attempt=NULL,collected=NULL,failures=?,route=?
+                                 WHERE id=? AND winner=?""", (updated.non_yield_failure_count, updated.route,
+                                 cell, attempt)).rowcount
+            changed, updated = release_logical_cell_winner_on_failure(
+                row["id"], row["attempt"], state, event, max_non_yield_failures=limit, release_if_owner=release)
+            if not changed:
+                return state
+        else:
+            updated = handle_volunteer_event(state, event, max_non_yield_failures=limit)
+            self.sql("""UPDATE v2_cells SET attempt=NULL,collected=NULL,failures=?,route=?
+                      WHERE id=? AND attempt=? AND winner IS NULL""",
+                     (updated.non_yield_failure_count, updated.route, row["id"], row["attempt"]))
+        self._reoffer(row, fallback=updated.route == FALLBACK)
+        return self._state(self._cell(row["id"]))
+
+    @transaction
+    def event(self, lease, event):
+        """Only the controller calls this method. A stale attempt cannot release the next winner."""
+        row = self._cell(lease.manifest_sha256)
+        if row["attempt"] != lease.attempt_id:
+            return self._state(row)
+        self._advance(lease, wire.LeaseTransition.REVOKE)
+        return self._release(row, Event(event))
+
+    @transaction
+    def release_worker(self, worker_key_id):
+        """Reclaim only unfinished leases when the controller removes a worker."""
+        self.sql("INSERT OR IGNORE INTO v2_revoked VALUES(?)", (worker_key_id,))
+        for attempt, in self.sql("SELECT attempt FROM v2_cells WHERE attempt IS NOT NULL AND collected IS NULL").fetchall():
+            lease = self._head(attempt)
+            if lease.worker_key_id == worker_key_id:
+                self.event(lease, Event.RELEASE_FAILURE)
+
+    @transaction
+    def verified(self, digest, attempt, passed):
+        """Apply a scheduled verdict once. Reconciliation can read the same accepted pin again."""
+        row = self._cell(digest)
+        if row["attempt"] != attempt or row["winner"]:
+            return row["revoked_reason"]
+        if passed:
+            self.commit(digest, attempt, trusted_verification_passed=passed)
+        else:
+            self.event(self._head(attempt), Event.VERIFICATION_REJECTED)
+            return self._cell(digest)["revoked_reason"]
+
+    @transaction
+    def commit(self, digest, attempt_id, *, trusted_verification_passed, fallback=False):
+        row = self._cell(digest)
+        if row["winner"]:
+            return False
+        if fallback:
+            check.require(row["route"] == FALLBACK and not self.one(
+                "SELECT 1 FROM v2_leases WHERE attempt=?", attempt_id), "not a trusted fallback")
+            self._authorize(row["queue"], wire.WorkManifestV2.parse(loads(row["manifest"])))
+        else:
+            check.require(row["attempt"] == attempt_id and row["collected"] is not None, "no collected candidate")
+        return commit_logical_cell_winner(digest, attempt_id, trusted_verification_passed=trusted_verification_passed,
+            claim_if_unset=lambda cell, attempt: self.sql(
+                "UPDATE v2_cells SET winner=? WHERE id=? AND winner IS NULL", (attempt, cell)).rowcount)
+
+    @transaction
+    def _check_upload(self, lease, claim):
+        row = self._active(lease, upload=True)
+        check.require(type(claim) is wire.WorkerClaimEnvelope, "expected worker claim")
+        claim.require_for(lease, wire.WorkManifestV2.parse(loads(row["manifest"])), self.workers[lease.worker_key_id][1])
+        key = wire.upload_consumption_key(lease.upload_token_id, claim.upload.rate_label)
+        check.require(not self.one("SELECT 1 FROM v2_uploads WHERE token=? AND rate=?", *key), "upload token replay")
+        return key
+
+    def collect(self, lease, claim, chunks):
+        """Stream a rate to the campaign store outside SQLite. Only the scheduled verifier decodes it."""
+        self._check_upload(lease, claim)
+        root = self.root / lease.campaign_id / "objects"
+        check.require(root.resolve() == root, "linked campaign store")
+        upload = claim.upload
+        try:
+            publish_atomic(root, chunks, sha256=upload.wire_sha256, byte_count=upload.byte_size)
+        except ValueError as exc:
+            if str(exc) in ("artifact exceeds declared size", "artifact differs from declared size or SHA-256"):
+                self._reject_upload(lease, claim)
+            raise
+        records = [CandidateCellRecord(r.leaf_id, parse_urtq_format_name(upload.rate_label), lease.worker_key_id,
+                    r.wire_sha256, r.byte_size, str(root / upload.wire_sha256), r.guard_rejected) for r in upload.roles]
+        data = codec.encoded(dict(claim=asdict(claim), lease=asdict(lease), cells=list(map(asdict, records)),
+                                  worker_public_key=self.workers[lease.worker_key_id][1].hex()))
+        pin = publish_atomic(root, data)
+        self._consume(lease, claim, pin["sha256"], str(root / pin["path"]))
+        return records
+
+    @transaction
+    def _reject_upload(self, lease, claim):
+        self._check_upload(lease, claim)
+        self.event(self._head(lease.attempt_id), Event.COMMIT_FAILURE)
+
+    @transaction
+    def _consume(self, lease, claim, digest, path):
+        token, label = self._check_upload(lease, claim)
+        self.sql("INSERT INTO v2_uploads VALUES(?,?,?,?)", (token, label, digest, path))
+        self._ack(lease.trust_class, claim)
+        if self.one("SELECT count(*) FROM v2_uploads WHERE token=?", token)[0] == len(lease.expected_rate_bytes_map):
+            self.sql("UPDATE v2_cells SET collected=? WHERE id=?", (int(self.clock()), lease.manifest_sha256))
+
+    @transaction
+    def sweep(self, digest):
+        """Use controller time for both unstarted offers and abandoned attempts."""
+        row, now = self._cell(digest), int(self.clock())
+        if row["revoked_reason"] is not None or row["winner"] or row["route"] == FALLBACK or row["collected"] is not None:
+            return
+        if row["attempt"]:
+            lease = self._head(row["attempt"])
+            if now >= lease.expires_utc_s:
+                self.transition(lease, wire.LeaseTransition.EXPIRE)
+        else:
+            offer = wire.BoincWorkOfferRef.parse(loads(row["offer"]))
+            if now >= offer.offer_expires_utc_s:
+                self._reoffer(row)
+
+    @staticmethod
+    def _request(path, digest):
+        raw = read_document(path, 16 << 20)[0]
+        check.require(bytes_sha256hex(raw) == digest, "changed collection request")
+        request = loads(raw)["spec"]
+        return wire.WorkManifestV2.parse(request["manifest"]), wire.TrustClass(request["queue"])
+
+    def _admit(self, sid, manifest, queue):
+        if self.one("SELECT 1 FROM v2_cells WHERE id=?", manifest.sha256):
+            check.require(self._cell(manifest.sha256)["queue"] == queue, "wrong queue")
+        elif queue in self.pending_restart:
+            return JobStatus(JobState.PENDING)
+        else:
+            try:
+                self.offer(manifest, queue)
+            except PermissionError as exc:
+                self.sql("UPDATE jobs SET failure=?,detail=?,finished_at=? WHERE sid=?",
+                         (FailureClass.CONTRACT_FAILURE, str(exc), self.clock(), sid))
+                return JobStatus(JobState.FAILED, FailureClass.CONTRACT_FAILURE, str(exc))
+
+    @restart_transaction
+    def submit(self, spec, after):
+        path, digest = _batch_request(spec)
+        check.require(path, "collection needs a DAG request")
+        manifest, queue = self._request(path, digest)
+        req = spec.resource_req
+        check.require(spec.argv[1] == manifest.sha256 and req.output_bytes == manifest.output_bytes
+                      and req.filesystem == str(self.root) and req.placement == "host:" + QUEUES[queue],
+                      "collection differs from admitted resource request")
+        seq = self.sql("""INSERT INTO jobs(node,attempt,host,request,request_path,request_digest,submitted_at,movable)
+                        VALUES(?,?,?,?,?,?,?,1)""", (spec.node_key, spec.attempt, QUEUES[queue],
+                        codec.sha256([asdict(spec), after]), path, digest, self.clock())).lastrowid
+        sid = f"{spec.node_key}/{spec.attempt}/fed-v2-{seq}"
+        self.sql("UPDATE jobs SET sid=? WHERE seq=?", (sid, seq))
+        self.sql("INSERT INTO v2_jobs(sid,id) VALUES(?,?)", (sid, manifest.sha256))
+        self._admit(sid, manifest, queue)
+
+    @restart_transaction
+    def poll(self, sid):
+        job = self.one("""SELECT jobs.*,v2_jobs.id,v2_cells.queue,revoked_reason FROM jobs JOIN v2_jobs USING(sid)
+                          LEFT JOIN v2_cells ON v2_jobs.id=v2_cells.id WHERE sid=?""", sid)
+        if job["failure"]:
+            return JobStatus(JobState.FAILED, FailureClass(job["failure"]), job["detail"])
+        if job["revoked_reason"] is not None:
+            return JobStatus(JobState.FAILED, FailureClass.CONTRACT_FAILURE, job["revoked_reason"])
+        if job["published"]:
+            return JobStatus(JobState.SUCCEEDED)
+        if job["queue"] is None:
+            status = self._admit(sid, *self._request(job["request_path"], job["request_digest"]))
+            if status:
+                return status
+        self.sweep(job["id"])
+        row = self._cell(job["id"])
+        if row["revoked_reason"] is not None:
+            return JobStatus(JobState.FAILED, FailureClass.CONTRACT_FAILURE, row["revoked_reason"])
+        if row["queue"] in self.pending_restart:
+            return JobStatus(JobState.PENDING)
+        if row["route"] == FALLBACK:
+            result = dict(state=FALLBACK)
+        elif row["collected"] is not None:
+            lease = self._head(row["attempt"])
+            refs = {r: dict(path=p, sha256=d) for r, d, p in self.sql(
+                "SELECT rate,record_sha256,path FROM v2_uploads WHERE token=?", (lease.upload_token_id,))}
+            result = dict(state="CANDIDATE_COLLECTED", attempt=lease.attempt_id, uploads=refs)
+        else:
+            return JobStatus(JobState.RUNNING if row["attempt"] else JobState.PENDING)
+        directory = Path(job["request_path"]).parent / str(job["attempt"])
+        try:
+            data = codec.encoded(dict(result, manifest_sha256=row["id"]))
+            publish_atomic(directory / "result", data, name="collection.json")
+            receipt = dict(key=job["node"], request=job["request_digest"], attempt=job["attempt"],
+                           tree=artifact_tree_fingerprint(directory / "result", sync=True))
+            publish_atomic(directory, codec.encoded(receipt), name="completion.json")
+        except (OSError, ValueError) as exc:
+            # The collection is durable. Retry publication in a fresh DAG attempt directory.
+            self.sql("UPDATE jobs SET failure=?,detail=?,finished_at=? WHERE sid=?",
+                     (FailureClass.TRANSIENT_INFRA, str(exc), self.clock(), sid))
+            return JobStatus(JobState.FAILED, FailureClass.TRANSIENT_INFRA, str(exc))
+        self.sql("UPDATE jobs SET published=1,finished_at=? WHERE sid=?", (self.clock(), sid))
+        return JobStatus(JobState.SUCCEEDED)
+
+
 class FederatedPullBackend:
     def __init__(self, state_dir, *, clock=time.time, verifier=None, lease_s=120, yield_pause_s=60,
                  hedge_completion_ratio=.90, hedge_min_elapsed_s=30, hedge_slow_factor=2,
                  blob_root=None, qualifier=None, affinity_hold_s=30., max_unit_failures=3, fail_pinned_on_yield=False,
-                 max_body_bytes=16 << 20):
+                 max_body_bytes=16 << 20, v2=None):
         self.root = local_state_dir(state_dir)
         self.max_failures = check.integer(max_unit_failures, where="failure limit", minimum=1)
         self.max_body_bytes = check.integer(max_body_bytes, where="body cap", minimum=1)
@@ -195,8 +691,8 @@ class FederatedPullBackend:
             CREATE TABLE IF NOT EXISTS units(
                 sid TEXT, uid TEXT, spec BLOB, grp TEXT, layer TEXT, op TEXT, tier TEXT, peak REAL, sidecar TEXT,
                 sidecar_bytes INTEGER, winner TEXT,
-                score REAL, elapsed REAL, output BLOB, receipt BLOB, queued_at REAL, fail_count INTEGER DEFAULT 0,
-                norm_score REAL, tentative TEXT, tentative_score REAL, candidate BLOB, PRIMARY KEY(sid,uid));
+                score REAL, elapsed REAL, output TEXT, receipt BLOB, queued_at REAL, fail_count INTEGER DEFAULT 0,
+                norm_score REAL, tentative TEXT, tentative_score REAL, candidate TEXT, PRIMARY KEY(sid,uid));
             CREATE TABLE IF NOT EXISTS pulls(
                 lease TEXT, sid TEXT, uid TEXT, host TEXT, start REAL, expiry REAL, hedge INTEGER,
                 state TEXT, PRIMARY KEY(lease,uid));
@@ -221,6 +717,11 @@ class FederatedPullBackend:
         self.stats = defaultdict(self._counters)
         self.dirty = True
         self._flush()
+        try:
+            self.v2 = FederatedControllerV2(self, **v2) if v2 is not None else None
+        except Exception:
+            self.close()
+            raise
 
     def _flush(self):
         try:
@@ -480,6 +981,10 @@ class FederatedPullBackend:
     def host_capacity(self):
         result = {POOL: HostCapacity(POOL, "federated-pull", "federated", 0, 1024, 1024,
                                      exclusive_pools=POOLS, host_only=True)}
+        if self.v2:
+            for queue in self.v2.keys:
+                host = QUEUES[queue]
+                result[host] = HostCapacity(host, "federated-pull", "federated", 0, 1024, 1024, host_only=True)
         for row in self.sql("SELECT profile FROM workers ORDER BY host"):
             p = WorkerProfile.parse(loads(row["profile"]))
             count = {Tier.TIER_A_FULL: 3, Tier.TIER_B_ROUTED_ONLY: 2, Tier.QUARANTINED: 1}[p.capability_tier]
@@ -494,7 +999,7 @@ class FederatedPullBackend:
             paths = loads(argv[argv.index("--python-map") + 1]) if "--python-map" in argv else (
                 argv[0] if argv and argv[0].startswith("/") else sys.executable)
             return f"{host} {pull_python(paths, host)}"
-        return "federated" if host == POOL else self._worker(host, pending=True)[1].arch
+        return "federated" if host in (POOL, *QUEUES.values()) else self._worker(host, pending=True)[1].arch
 
     @transaction
     def attempts(self):
@@ -514,9 +1019,10 @@ class FederatedPullBackend:
     def validate_record(self, spec, record, after):
         _batch_request(spec)
         row = self._one("SELECT request FROM jobs WHERE sid=?", record.submission_id)
-        check.require(row and row[0] == codec.encoded([asdict(spec), after]), "changed federated request")
+        encode = codec.sha256 if spec.argv[0] == V2_SCHEMA else codec.encoded
+        check.require(row and row[0] == encode([asdict(spec), after]), "changed federated request")
 
-    @transaction
+    @restart_transaction
     def submit(self, spec, *, after):
         key, req = spec.node_key, spec.resource_req
         check.require(tuple(s.split("/")[0] for s in after) == spec.after_keys, "wrong dependencies")
@@ -527,6 +1033,10 @@ class FederatedPullBackend:
         check.require(spec.attempt == (prior.attempt + 1 if prior else 1) and
                       (not prior or self.poll([prior.submission_id])[prior.submission_id].failure in self.retryable),
                       "invalid retry")
+        if spec.argv[0] == V2_SCHEMA:
+            check.require(self.v2 is not None, "missing v2 controller")
+            self.v2.submit(spec, after)
+            return self.reconcile(key)
         pinned = req.placement.startswith("host:")
         check.require(req.nodes == 1 and req.gpus == 0 and (req.placement in POOLS or
                       pinned and "," not in req.placement and req.placement != "host:" + POOL), "invalid pull host")
@@ -587,7 +1097,7 @@ class FederatedPullBackend:
                               u.sidecar and u.sidecar.byte_length, self.clock()) for u in units))
         return self.reconcile(key)
 
-    @transaction
+    @restart_transaction
     def poll(self, ids):
         self._expire()
         result = {}
@@ -597,6 +1107,8 @@ class FederatedPullBackend:
                 status = JobStatus(JobState.UNKNOWN)
             elif row[0]:
                 status = JobStatus(JobState.FAILED, FailureClass(row[0]), row[1])
+            elif sid.split("/")[-1].startswith("fed-v2-"):
+                status = self.v2.poll(sid) if self.v2 else JobStatus(JobState.UNKNOWN)
             elif not self._one("SELECT 1 FROM units WHERE sid=? AND winner IS NULL", sid):
                 try:
                     self._publish_result(sid)
@@ -901,14 +1413,15 @@ class FederatedPullBackend:
             self._fail_job(pull["sid"], FailureClass.CONTRACT_FAILURE, verdict.reason)
             return verdict
         if verdict.cross_check_required and not pull["tentative"]:
-            self.sql("UPDATE units SET tentative=?,tentative_score=?,candidate=? WHERE sid=? AND uid=?",
-                     (host, verdict.distortion, raw, *identity))
+            self.sql("UPDATE units SET tentative=?,tentative_score=? WHERE sid=? AND uid=?",
+                     (host, verdict.distortion, *identity))
             self.sql("UPDATE pulls SET state='crosscheck' WHERE lease=? AND state='live'", (lease,))
             return verdict
         now = self.clock()
+        artifact_store.publish_atomic(self.root / "outputs", raw, sha256=receipt.output_sha256)
         check.require(self.sql("""UPDATE units SET winner=?,score=?,norm_score=?,elapsed=?,output=?,receipt=?,
                               candidate=NULL WHERE sid=? AND uid=? AND winner IS NULL""",
-                              (host, verdict.distortion, verdict.norm_score, now - pull["start"], raw,
+                              (host, verdict.distortion, verdict.norm_score, now - pull["start"], receipt.output_sha256,
                                codec.encoded(asdict(receipt)), *identity)).rowcount == 1, "winner conflict")
         self.sql("""UPDATE pulls SET state=CASE WHEN lease=? THEN 'won' ELSE 'lost' END
                     WHERE sid=? AND uid=? AND state='live'""", (lease, *identity))
@@ -944,8 +1457,8 @@ class FederatedPullBackend:
                 if not result.exists():
                     with tempfile.TemporaryDirectory(dir=directory) as tmp:
                         stage = Path(tmp)
-                        for uid, data in self.sql("SELECT uid,output FROM units WHERE sid=?", (sid,)):
-                            publish_atomic(stage, data, name=uid + ".leaf", sha256=units[uid]["output_sha256"])
+                        for uid, item in units.items():
+                            publish_atomic(stage, self.output(sid, uid), name=uid + ".leaf", sha256=item["output_sha256"])
                         publish_atomic(stage, manifest, name="manifest.json")
                         stage.chmod(0o555)
                         stage.rename(result)
@@ -968,7 +1481,11 @@ class FederatedPullBackend:
     def output(self, sid, unit_id):
         row = self._one("SELECT output FROM units WHERE sid=? AND uid=? AND winner IS NOT NULL", sid, unit_id)
         check.require(row, "no committed output")
-        return row[0]
+        if isinstance(row[0], bytes):  # A v1 database from before object storage.
+            return row[0]
+        raw = read_document(self.root / "outputs" / row[0], self.max_body_bytes)[0]
+        check.require(bytes_sha256hex(raw) == row[0], "committed output changed")
+        return raw
 
 
 def _fed(sid):
@@ -1065,7 +1582,7 @@ class CompositeFleetBackend:
         check.require(not prior or _fed(prior.submission_id or "") == (backend is self.federated),
                       "attempt changed backend")
         if backend is self.local:
-            check.require(spec.argv[0] != SCHEMA, "pull batch on local host")
+            check.require(spec.argv[0] not in (SCHEMA, V2_SCHEMA), "pull batch on local host")
             spec, after = self._native(spec, after)
         return backend.submit(spec, after=after)
 
@@ -1094,3 +1611,5 @@ class CompositeFleetBackend:
     def reclaim_expired_leases(self, *, protected=frozenset(), terminal=frozenset()):
         for backend in (self.local, self.federated):
             backend.reclaim_expired_leases(protected=protected, terminal=terminal)
+        if getattr(self.federated, "v2", None) and self.federated.v2.send:
+            self.federated.v2.reconcile_outbound()

@@ -87,6 +87,8 @@ class ControllerLedger:
             resource TEXT, expires REAL, PRIMARY KEY(node, attempt))""")
         self.db.execute("""CREATE TABLE IF NOT EXISTS claims(
             node TEXT, attempt INTEGER, fs TEXT, bytes INTEGER, PRIMARY KEY(node, attempt, fs))""")
+        self.db.execute("""CREATE TABLE IF NOT EXISTS claim_campaign(
+            node TEXT, attempt INTEGER, campaign TEXT, PRIMARY KEY(node, attempt))""")
 
     def close(self):
         self.db.close()
@@ -109,7 +111,7 @@ class ControllerLedger:
         return set(self.db.execute("""SELECT node,attempt,id,state,failure,resource,expires FROM attempts AS a
             WHERE NOT EXISTS (SELECT 1 FROM claims WHERE node=a.node AND attempt=a.attempt)"""))
 
-    def record(self, record, status, claims):
+    def record(self, record, status, claims, *, campaign_id=None):
         row = self.row(record, status)
         key = row[:2]
         with self.db:
@@ -117,12 +119,28 @@ class ControllerLedger:
             self.db.execute("""INSERT OR REPLACE INTO attempts(node,attempt,id,state,failure,resource,expires)
                                VALUES (?,?,?,?,?,?,?)""", row)
             self.db.execute("DELETE FROM claims WHERE node=? AND attempt=?", key)
+            self.db.execute("DELETE FROM claim_campaign WHERE node=? AND attempt=?", key)
             if status.active:
+                if campaign_id is not None:
+                    self.db.execute("INSERT INTO claim_campaign VALUES (?,?,?)", (*key, campaign_id))
                 self.db.executemany("INSERT INTO claims VALUES (?,?,?,?)",
                                     ((*key, fs, size) for fs, size in claims.items()))
 
-    def reserved(self, fs):
-        return sum(row[0] for row in self.db.execute("SELECT bytes FROM claims WHERE fs=?", (fs,)))
+    def reserved(self, fs, *, claiming_campaign=None):
+        """Return committed bytes. A new claim can use the rest of its own reservation."""
+        if not self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='campaign_disk'").fetchone():
+            return sum(row[0] for row in self.db.execute("SELECT bytes FROM claims WHERE fs=?", (fs,)))
+        return self.db.execute("""
+            WITH active AS (SELECT * FROM campaign_reservations WHERE fs_key=:fs OR pool=:fs),
+            tasks AS (
+                SELECT campaign, SUM(bytes) AS used FROM claims LEFT JOIN claim_campaign USING(node,attempt)
+                WHERE fs=:fs OR fs IN (SELECT fs_key FROM active) OR fs IN (SELECT pool FROM active)
+                GROUP BY campaign
+            )
+            SELECT COALESCE((SELECT SUM(used) FROM tasks),0) +
+                   COALESCE(SUM(MAX(reserved_bytes - COALESCE(used,0),0)),0)
+            FROM active LEFT JOIN tasks USING(campaign) WHERE campaign IS NOT :claiming
+        """, {"fs": fs, "claiming": claiming_campaign}).fetchone()[0]
 
 
 @dataclass
@@ -312,8 +330,10 @@ class _Fleet:
 
 class Reconciler:
     def __init__(self, graph: CampaignGraph, backend: JobBackend, ledger: ControllerLedger, pins: Path, *,
-                 max_concurrent=None, max_concurrent_per_placement=None, max_retries=2, ceiling=0.88, usage=filesystem_usage, gate=None, out=None, host_yield_threshold=HOST_YIELD_THRESHOLD):
+                 max_concurrent=None, max_concurrent_per_placement=None, max_retries=2, ceiling=0.88, usage=filesystem_usage, gate=None, out=None, host_yield_threshold=HOST_YIELD_THRESHOLD,
+                 campaign_id=None):
         """``out`` is the campaign directory, which gets the efficiency telemetry of every run. A graph with a root knows it."""
+        self.campaign_id = campaign_id
         self.gate = gate
         root = getattr(graph, "root", None)
         self.telemetry = DagTelemetryCollector(out or (root.parent if root else pins), graph=graph, host_yield_threshold=host_yield_threshold)
@@ -410,6 +430,7 @@ class Reconciler:
                             unlink_owned(request, signature)
                     unlink_owned(path, identity)
                     self.ledger.db.execute("DELETE FROM claims WHERE node=? AND attempt=?", (key, spec.attempt))
+                    self.ledger.db.execute("DELETE FROM claim_campaign WHERE node=? AND attempt=?", (key, spec.attempt))
                     self.ledger.db.execute("DELETE FROM attempts WHERE node=? AND attempt=?", (key, spec.attempt))
                     continue
                 check.require((observed.node_key, observed.previous) == (key, previous), "wrong recovered attempt")
@@ -426,7 +447,7 @@ class Reconciler:
                 elif submitted:
                     record = replace(record, submission_id=submitted)
                 job = _UNKNOWN
-                self.ledger.record(record, job, intent["claims"])
+                self.ledger.record(record, job, intent["claims"], campaign_id=intent.get("campaign_id"))
             if spec.operation:
                 _request_file(spec)
             history[key, record.attempt] = (spec, record, job, intent)
@@ -449,7 +470,7 @@ class Reconciler:
                 check.require(attempt == 1, "incomplete retry history")
             if job.active and key in active:
                 job = polled.get(record.submission_id, _UNKNOWN)
-                self.ledger.record(record, job, intent["claims"])
+                self.ledger.record(record, job, intent["claims"], campaign_id=intent.get("campaign_id"))
             latest[key] = (spec, record, job, intent)
             self.yields[key] += job.failure == FailureClass.HOST_YIELD
         self.terminal = terminal
@@ -653,7 +674,9 @@ class Reconciler:
     def _claims(self, req, result, name):
         claims, capacity = storage_claims(req, self.usage, self.ceiling)
         for fs, size in claims.items():
-            free = capacity[fs] - self.ledger.reserved(fs)
+            reserved = (self.ledger.reserved(fs) if self.campaign_id is None else
+                        self.ledger.reserved(fs, claiming_campaign=self.campaign_id))
+            free = capacity[fs] - reserved
             if size > free:
                 result.waiting[name] = f"byte ceiling on {fs}: need {size}, available {free}"
                 return None
@@ -698,9 +721,10 @@ class Reconciler:
         after = tuple(result.records[p].submission_id for p in self.graph.parents[name])
         _publish_attempt(self.intents / self._pin(intent).name, dict(
             spec=asdict(spec), previous=history, lease=asdict(lease) if lease else None,
-            claims=claims, after=after, chosen_hosts=list(chosen), placement=req.placement))
+            claims=claims, after=after, chosen_hosts=list(chosen), placement=req.placement,
+            **({"campaign_id": self.campaign_id} if self.campaign_id is not None else {})))
         dispatch.publish_request()
-        self.ledger.record(intent, _UNKNOWN, claims)
+        self.ledger.record(intent, _UNKNOWN, claims, campaign_id=self.campaign_id)
         try:
             record = submit(spec, after=after)
         except (TimeoutError, ConnectionError):
@@ -711,7 +735,7 @@ class Reconciler:
         record = replace(record, lease=lease)
         job = JobStatus(JobState.PENDING) if record.submission_id else _UNKNOWN
         self._ack(record)
-        self.ledger.record(record, job, claims)
+        self.ledger.record(record, job, claims, campaign_id=self.campaign_id)
         result.records[name], result.jobs[name] = record, job
         self.telemetry.dispatched(name, record, chosen, req)
         if record.submission_id:

@@ -279,7 +279,7 @@ class HfTokenizer:
         self.tokenizer_sha256 = identity["content_sha256"]
         self.checkpoint = on_policy_checkpoint_identity(directory)
         compat = self.directory / "tokenizer-compat"
-        self.tokenizer = AutoTokenizer.from_pretrained(compat if compat.is_dir() else directory)
+        self.tokenizer = AutoTokenizer.from_pretrained(compat if compat.is_dir() else directory, trust_remote_code=False)
         config = self.directory / "generation_config.json"
         raw = config.read_bytes() if config.is_file() else None
         self.generation_config = None if raw is None else dict(
@@ -316,7 +316,8 @@ class HfModel(HfTokenizer):
         self.device = device
         self.serving = dict(backend="hf", device=device, dtype=dtype, torch=torch.__version__,
                             transformers=importlib.metadata.version("transformers"))
-        self.model = AutoModelForCausalLM.from_pretrained(directory, dtype=getattr(torch, dtype)).to(device).eval()
+        self.model = AutoModelForCausalLM.from_pretrained(
+            directory, dtype=getattr(torch, dtype), trust_remote_code=False).to(device).eval()
 
     def complete(self, request, sampling, seed):
         import torch

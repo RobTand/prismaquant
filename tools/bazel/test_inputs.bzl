@@ -19,6 +19,10 @@ TEST_INPUTS = {
         modules = ["experiments/glm_manifest_read.py", "experiments/glm_nfs_row_read.py"],
         reason = "the reader module names are composed from parametrized f-strings.",
     ),
+    "//tests:test_campaign_registry_and_rce_guard": struct(
+        data = ["//:files/prismaquant", "//:files/tools", "//:files/scripts", "//:files/examples/launchers"],
+        reason = "test_complete_loader_policy scans every .py and .sh file under prismaquant, tools, scripts and examples/launchers.",
+    ),
     "//tests:test_conftest_names_the_test_environment": struct(
         deps = ["@pq_pip//torch", "@pq_pip//transformers"],
         reason = "it checks the terminal summary names torch and transformers versions, which conftest reads from installed metadata without importing them.",

@@ -1793,7 +1793,8 @@ def main(argv: list[str] | None = None) -> int:
                          "vision roots; includes vision/merger Linear claims, "
                          "not a pricing or serving qualification. Default "
                          "remains the text-artifact scope.")
-    ap.add_argument("--trust-remote-code", action="store_true")
+    ap.add_argument("--trust-remote-code", action="store_true",
+                    help="Legacy operator mode also requires PQ_TRUST_REMOTE_CODE_OVERRIDE=1.")
     ap.add_argument("--override-reason", default=None,
                     help="Explicit reason excusing TRACE INCOMPLETENESS only "
                          f"(same record as {WALK_GATE_OVERRIDE_ENV}). Never "
@@ -1825,9 +1826,11 @@ def main(argv: list[str] | None = None) -> int:
     except Exception:  # pragma: no cover - transformers always ships it
         have_causal_lm = False
 
-    cfg = AutoConfig.from_pretrained(
-        args.model, trust_remote_code=args.trust_remote_code)
-    load_kwargs: dict = {"trust_remote_code": args.trust_remote_code}
+    from prismaquant.trust_policy import resolve_trust_remote_code
+
+    trust = resolve_trust_remote_code(allow_legacy_operator_override=args.trust_remote_code)
+    cfg = AutoConfig.from_pretrained(args.model, trust_remote_code=trust)
+    load_kwargs: dict = {"trust_remote_code": trust}
     if args.materialize:
         from .calibration_data import _dtype_from_name
 

@@ -9,6 +9,10 @@ import os
 from concurrent.futures import wait
 from itertools import batched
 from .activation_operators import ACTIVATION_OPERATORS, resolve_activation_contract
+from .dag_federated_contracts import (
+    DagModelFamily, TrustedPoolSealContract, resolve_mode_a_cell, validate_dag_stage_order,
+    verify_b2_digest_pin, verify_rejection_payload_contract,
+)
 from .fold_alias import base_format, is_fold
 from .digests import DIRECT_ASCII_STRICT as codec, is_sha256hex
 from .io_engine import ENGINE, ordered_io_windows, submit_tracked
@@ -192,6 +196,79 @@ def _pqx_wire_pools(spec, base, shard, root):
     return pools
 
 
+def validate_federated_stages(parents):
+    validate_dag_stage_order(DagModelFamily.QWEN4_WIRE_CATALOG, parents)
+
+
+def cache_wire_sha256(pool, leaf, fmt, record):
+    """Bind the whole B2 file to the four planes in the signed receipt."""
+    from .dag_federated_verify import B2CachePin
+
+    path = Path(pool) / _pqx_wire_key(leaf, fmt, record).path
+    require(path.stat().st_size == record["size"], "wrong B2 cache size")
+    return B2CachePin(path, record["sha256"]).wire_sha256(fmt, record["shape"])
+
+
+def record_federated_wire(catalog, cell, record, receipt, *, verifier_key, manifest_sha256, pool):
+    """Attach the signed guard verdict to the assembled cache entry, including a rejected rate."""
+    fmt = format_urtq_name(cell.rate)
+    require(receipt.authentic(verifier_key) and receipt.verification_mode == "CANDIDATE"
+            and (receipt.manifest_sha256, receipt.leaf_id, receipt.rate_label) == (manifest_sha256, cell.leaf, fmt)
+            and receipt.wire_sha256 == cache_wire_sha256(pool, cell.leaf, fmt, record), "invalid verified wire")
+    n, k = record["shape"]
+    guard = record.get("guard", {})
+    require(isinstance(guard.get("reasons"), list) and
+            not (guard["reasons"] and receipt.fp64_row_collapse_guard_passed), "missing or inconsistent base guard")
+    verify_rejection_payload_contract(cell, observed_wire_sha256=receipt.wire_sha256,
+        observed_byte_size=urtq_linear_bytes(k, n, cell.rate).disk_bytes,
+        trusted_guard_rejected=bool(guard["reasons"]))
+    group = catalog.setdefault(fmt, {})
+    require(cell.leaf not in group, "duplicate federated wire")
+    group[cell.leaf] = dict(record, admitted=receipt.fp64_row_collapse_guard_passed, federated=dict(
+        collected=asdict(cell), verified=asdict(receipt)))
+
+
+def rebind_mode_a_catalog(candidate, trusted, selected, *, seal: TrustedPoolSealContract, pool_id, manifest_sha256,
+                          verifier_key=None):
+    """Check the actual scored row and cache pins before the export reads the new catalog."""
+    from .dag_federated_protocol import ServerVerifiedReceipt, shipcard_eligible
+
+    seal.verify_release_input(pool_id, manifest_sha256)
+    routed = {leaf for group in candidate.values() for leaf, entry in group.items() if "federated" in entry}
+    require(selected and routed <= selected.keys(), "incomplete Mode A assignment")
+    require(all(not {"federated", "verified"} & entry.keys() for group in trusted.values() for entry in group.values()),
+            "a trusted pool contains a volunteer record")
+    for leaf, choice in selected.items():
+        fmt = choice["format"]
+        original, entry = candidate[fmt][leaf], trusted[fmt][leaf]
+        _pqx_wire_key(leaf, fmt, entry)
+        verify_b2_digest_pin(choice["b2_cache_sha256"], original["sha256"])
+        candidate_wire, trusted_wire = original["sha256"], entry["sha256"]
+        if leaf in routed:
+            require("federated" in original, "missing candidate receipt")
+            source = ServerVerifiedReceipt.parse(original["federated"]["verified"])
+            result = ServerVerifiedReceipt.parse(choice["trusted_receipt"])
+            candidate_wire = cache_wire_sha256(seal.candidate_pool_id, leaf, fmt, original)
+            trusted_wire = cache_wire_sha256(pool_id, leaf, fmt, entry)
+            require(verifier_key and source.authentic(verifier_key) and source.verification_mode == "CANDIDATE"
+                    and source.fp64_row_collapse_guard_passed and source.leaf_id == leaf and source.rate_label == fmt
+                    and source.wire_sha256 == candidate_wire
+                    and (result.worker_claim_sha256 is None or result.worker_claim_sha256 == source.worker_claim_sha256)
+                    and shipcard_eligible(result, verifier_key, manifest_sha256=source.manifest_sha256,
+                        cell_id=source.cell_id, leaf_id=leaf, role=source.role, rate_label=fmt,
+                        wire_sha256=trusted_wire), "wrong trusted leaf receipt")
+        verify_b2_digest_pin(choice["candidate_wire_sha256"], candidate_wire)
+        decision = resolve_mode_a_cell(candidate_wire, trusted_wire, **choice["verification"])
+        require(decision.bound_wire_sha256 is not None and original.get("admitted", True) is True
+                and entry.get("admitted") is True, f"{leaf}: unresolved or untrusted Mode A cell")
+        row = choice["b2_row"]
+        # The B2 row pins the whole cache file. The verifier signs its four raw planes.
+        verify_b2_digest_pin(row["wire_sha256"], entry["sha256"])
+        require(row["cache_key"] == entry["cache_key"] and row["cache_size"] == entry["size"],
+                f"{leaf}: trusted B2 cache pin differs")
+    return trusted
+
+
 def stage1_wire_catalog(spec, base, plan, *, diags=None):
     ref = spec["wire_shard"]
     root = pin(base, ref).path.resolve().parent
@@ -216,6 +293,11 @@ def stage1_wire_catalog(spec, base, plan, *, diags=None):
         pin_record = pool.get(key, size=record.get("size"), sha256=record.get("sha256"))
         if pin_record is None:
             raise FileNotFoundError(key.path)
+        if "federated" in record:
+            verified = record["federated"]["verified"]
+            require(verified["leaf_id"] == name and verified["rate_label"] == fmt
+                    and verified["fp64_row_collapse_guard_passed"] is record["admitted"],
+                    "different verified catalog cell")
         return pin_record["size"]
     cells = ((name, fmt, record) for fmt, group in shard["catalog"].items() for name, record in group.items())
     # The shared I/O pool reads a window of entries. Every key and pin check still precedes the ordered join.

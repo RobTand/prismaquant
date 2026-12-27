@@ -190,7 +190,7 @@ def _text_config(model_path):
     initialize_model_runtime()
     from transformers import AutoConfig
 
-    config = AutoConfig.from_pretrained(model_path)
+    config = AutoConfig.from_pretrained(model_path, trust_remote_code=False)
     text_config = getattr(config, "text_config", config)
     text_config._attn_implementation = "eager"
     return text_config

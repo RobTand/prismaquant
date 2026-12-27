@@ -1,0 +1,30 @@
+{
+  "app_name": "pq_routed_encode",
+  "gate": "0-D",
+  "trust_class": "PUBLIC_VOLUNTEER",
+  "client": "8.2.13",
+  "default": "native",
+  "signing": "Use a dedicated offline BOINC code-signing key for pq_routed_encode only. This key MUST NEVER sign any generic wrapper, shell script, or interpreter.",
+  "release": "Run build_static_launcher.sh in the build service. Verify the release SHA-256 before offline signing with crypt_prog. Install the signature with update_versions.",
+  "native": {
+    "main_program": "pq_routed_encode",
+    "signed_app_files": ["pq_routed_encode"],
+    "sha256": null,
+    "static_linked": true,
+    "no_wrapper_app": true,
+    "no_job_xml": true,
+    "runtime": "Install the verified Python runtime and supervisor in /opt/prismaquant outside the slot."
+  },
+  "build_inputs_sha256": {
+    "pq_routed_encode_main.c": "7ef22acb07386c91dd37ed53b252121a270ee9fb6b793bc84e85bc19806afc40",
+    "build_static_launcher.sh": "716e1d414b8d4e2da0072d50ec7d40607146342b5caba54b39cddcc7832c3f6d",
+    "pq_routed_encode_wu_template.xml": "5fd14605818488aefc66e6124893bb8e51714f490df43983fd03e856fb5f99b9",
+    "pq_routed_encode_result_template.xml": "e6f5c763a4821d03a83ef29847e6c7c05c0fe319864c36aa7a6a8dbba1e14215"
+  },
+  "buda_enabled": false,
+  "buda_disabled_reason": "Stock dockerwrapper permits server commands and slot mounts. G3 requires a dedicated static program with a fixed image digest and arguments.",
+  "workunit_files": ["offer_bundle.json"],
+  "result_files": ["result.json"],
+  "result_authority": "ADVISORY_ONLY",
+  "wire_upload": "Send rate planes directly through the metered Cloudflare Worker to R2."
+}

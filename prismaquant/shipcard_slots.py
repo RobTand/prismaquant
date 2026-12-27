@@ -20,6 +20,7 @@ from .checkpoint_identity import (
     CHECKPOINT_IDENTITY_FIELDS, parse_checkpoint_identity, snapshot_content_digests as _snapshot_digests,
 )
 from .digests import is_sha256hex
+from .federated_release_contracts import SHIPCARD_FEDERATED_SLOT_NAME, ShipcardFederatedEvidenceSlot
 from .shipcard_evidence import CHECKPOINT_SNAPSHOT_ATTR
 
 BOUNDARY_ENDPOINT = "/v1/chat/completions"
@@ -45,7 +46,7 @@ GOLD_SLOTS = frozenset({"gold.kl", "gold.ppl"})
 #: The byte-matched uniform control's verdict (RobTand/prismaquant#121).
 UNIFORM_CONTROL_SLOT = "uniform_control"
 GRAPH_SLOT = "native_export.graph"
-OPTIONAL_SLOTS = (UNIFORM_CONTROL_SLOT, GRAPH_SLOT)
+OPTIONAL_SLOTS = (UNIFORM_CONTROL_SLOT, GRAPH_SLOT, SHIPCARD_FEDERATED_SLOT_NAME)
 #: The compressed-tensors lane replays the engine observations from each rank.
 ROUTE_SWEEP_SLOT = "route.sweep"
 PRIMARY_METRIC_KEYS = ("kl_confident_mean", "kl_mean", "ppl", "mean_nll", "last_token_kl")
@@ -3384,6 +3385,34 @@ def _ship_gate_replay(slot, record, **context):
     return _verify_ship_gate_record(slot, record, checkpoint_snapshot=context.get("checkpoint_snapshot"))
 
 
+def federated_evidence_slot(record, *, card=None) -> ShipcardFederatedEvidenceSlot:
+    """Read the closed v1 payload. The card owns the surrounding record."""
+    if not isinstance(record, Mapping) or record.get("slot") != SHIPCARD_FEDERATED_SLOT_NAME:
+        raise ValueError("missing federated_provenance record")
+    if record.get("passed") is not True:
+        raise ValueError("federated evidence failed")
+    try:
+        evidence = ShipcardFederatedEvidenceSlot(**record.get("metrics"))
+    except TypeError as exc:
+        raise ValueError("invalid federated_provenance fields") from exc
+    if card is not None:
+        if not card.get("model_sha") or record.get("model_sha") != card["model_sha"]:
+            raise ValueError("federated evidence belongs to another build")
+        build = card.get("build")
+        if (not isinstance(build, Mapping)
+                or build.get("trusted_pool_manifest_sha256") != evidence.trusted_pool_manifest_sha256):
+            raise ValueError("missing or inconsistent trusted pool manifest in the build")
+    return evidence
+
+
+def _federated_replay(slot, record, *, card=None, model_dir=None):
+    try:
+        federated_evidence_slot(record, card=card)
+    except ValueError as exc:
+        return [f"{slot}: {exc}"]
+    return []
+
+
 @dataclass(frozen=True)
 class ShipSlot:
     name: str
@@ -3425,6 +3454,7 @@ _BASE_SLOTS = {
        for name in (*REQUIRED_SLOTS, *OPTIONAL_SLOTS) if name.startswith("native_export.")},
     **{name: ShipSlot(name, _gold_replay, accepts_snapshot=True) for name in GOLD_SLOTS},
     "ship_gate": ShipSlot("ship_gate", _ship_gate_replay, accepts_snapshot=True),
+    SHIPCARD_FEDERATED_SLOT_NAME: ShipSlot(SHIPCARD_FEDERATED_SLOT_NAME, _federated_replay, owns_pass=True),
     UNIFORM_CONTROL_SLOT: ShipSlot(UNIFORM_CONTROL_SLOT, _verify_uniform_control_record,
                                    owns_pass=True, accepts_snapshot=True),
 }

@@ -53,13 +53,21 @@ import subprocess
 import sys
 import time
 from contextlib import ExitStack, contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory, gettempdir
 from typing import Any, Callable, Iterable, Mapping
 
 from .checkpoint_identity import check_checkpoint_load_config
-from .digests import DIRECT_UTF8_LAX, IncrementalSha256, bytes_sha256hex, canonical_json_sha256, file_sha256hex
+from .contract_checks import Contract
+from .dag_federated_protocol import ServerVerifiedReceipt, loads as load_federated_json, shipcard_eligible
+from .digests import (
+    DIRECT_ASCII_STRICT, DIRECT_UTF8_LAX, IncrementalSha256, bytes_sha256hex, canonical_json_sha256, file_sha256hex,
+)
+from .federated_release_contracts import (
+    SHIPCARD_FEDERATED_SLOT_NAME, InclusionProof, MerkleLeafInput, ShipcardFederatedEvidenceSlot,
+    VolunteerPoolAttribution, build_provenance_merkle_tree, check_shipcard_total_budget, verify_inclusion_proof,
+)
 from .mount_facts import MOUNTINFO_PATH, descriptor_mount_id, find_mount
 from .safetensors_header import _strict_json_object, safetensors_header_spans
 from . import shipcard_rs
@@ -73,11 +81,13 @@ from .shipcard_slots import (
     UNIFORM_CONTROL_SLOT,
     compute_kl_ratio,
     extract_receipt_checkpoint_binding,
+    federated_evidence_slot,
     gold_arm_kls,
     lane_slot_verifiers,
     parse_uniform_control_block,
     read_serving_manifest_from_dir_fd,
     replay_uniform_control_for_override,
+    ship_slot,
     ship_slot_registry,
     stat_signature,
     uniform_control_detail,
@@ -2356,6 +2366,12 @@ def _resolved_build(
     return build_payload, artifact_lane({"lane": lane, "build": build_payload}, model_dir=root)
 
 
+def _requires_federated_evidence(build):
+    return isinstance(build, Mapping) and (
+        "trusted_pool_manifest_sha256" in build or build.get("volunteer_pool_attribution") is not None
+    )
+
+
 def _assemble_shipcard(
     root: Path,
     build_payload: dict[str, Any],
@@ -2374,6 +2390,8 @@ def _assemble_shipcard(
     # publisher's non-forceable "omits required slot key(s)" structural one.
     if _is_rate_axis_artifact({"build": build_payload}, model_dir=root):
         slots.append(UNIFORM_CONTROL_SLOT)
+    if _requires_federated_evidence(build_payload):
+        slots.append(SHIPCARD_FEDERATED_SLOT_NAME)
     card = {
         "schema": SCHEMA,
         "created": _now(),
@@ -2471,10 +2489,19 @@ def update_shipcard(
         return card
 
 
-def _publish_shipcard(out: Path, card: Mapping[str, Any], *,
-                      artifact_dir: Path | None = None, check_completed=None) -> Path:
-    encoded = (json.dumps(card, indent=2, default=str) + "\n").encode("utf-8")
+def _encode_shipcard(card: Mapping[str, Any]) -> bytes:
+    slots = card.get("slots")
+    record = slots.get(SHIPCARD_FEDERATED_SLOT_NAME) if isinstance(slots, Mapping) else None
     reserved = card.get("reserved_file_bytes")
+    if record is not None:
+        evidence = federated_evidence_slot(record, card=card)
+        if reserved != SHIPCARD_RESERVED_BYTES:
+            raise ValueError("federated shipcard requires a 256 KiB reservation")
+        encoded = (json.dumps(card, separators=(",", ":"), default=str) + "\n").encode()
+        size = len(evidence.encoded())
+        check_shipcard_total_budget(len(encoded) - size, size)
+    else:
+        encoded = (json.dumps(card, indent=2, default=str) + "\n").encode("utf-8")
     if reserved is not None:
         if isinstance(reserved, bool) or not isinstance(reserved, int) or reserved <= 0:
             raise ValueError("shipcard reserved_file_bytes must be a positive integer")
@@ -2495,6 +2522,12 @@ def _publish_shipcard(out: Path, card: Mapping[str, Any], *,
                 f"is {reserved} bytes; refusing to invalidate the artifact inventory"
             )
         encoded += b" " * (reserved - len(encoded))
+    return encoded
+
+
+def _publish_shipcard(out: Path, card: Mapping[str, Any], *,
+                      artifact_dir: Path | None = None, check_completed=None) -> Path:
+    encoded = _encode_shipcard(card)
     from .cost_stage_checkpoint import atomic_write_bytes, unique_temp_suffix
 
     # Count the staged card before it gets its final name.
@@ -2613,6 +2646,12 @@ def _check_slot_target(target: Path, root: Path, card: Mapping[str, Any]) -> Non
         raise ValueError("external artifact model_sha differs from the shipcard")
 
 
+def _set_federated_record(card, record):
+    federated_evidence_slot(record, card=card)
+    card["slots"][SHIPCARD_FEDERATED_SLOT_NAME] = dict(record)
+    card["updated"] = _now()
+
+
 def fill_slot(
     path: str | os.PathLike,
     slot: str,
@@ -2625,6 +2664,8 @@ def fill_slot(
     def fill(card):
         if root is not None:
             _check_slot_target(target, root, card)
+        if slot == SHIPCARD_FEDERATED_SLOT_NAME and record is not None:
+            return _set_federated_record(card, record)
         if slot not in card["slots"]:
             raise KeyError(
                 f"shipcard {path} has no slot {slot!r}; known: "
@@ -2675,6 +2716,248 @@ def ensure_optional_slot(
         card["updated"] = _now()
 
     return update_shipcard(path, ensure)
+
+
+_ARCHIVE_SCHEMA = "prismaquant.federated_receipt_archive/1"
+MAX_ARCHIVE_LINE_BYTES = 64 * 1024
+
+
+def _federated_json(raw):
+    try:
+        return load_federated_json(raw)
+    except RecursionError as exc:
+        raise ValueError("invalid JSON depth") from exc
+
+
+def _require_trusted_leaves(trusted_leaves):
+    if not isinstance(trusted_leaves, Mapping) or not trusted_leaves:
+        raise ValueError("trusted_leaves must be a non-empty mapping")
+
+
+def _pool_leaves(raw, expected_sha256, trusted_leaves):
+    if raw is None:
+        return None
+    if not isinstance(raw, bytes) or bytes_sha256hex(raw) != expected_sha256:
+        raise ValueError("trusted pool manifest SHA-256 mismatch")
+    manifest = _federated_json(raw)
+    if not isinstance(manifest, dict) or manifest.keys() != {"pool_id", "leaves"}:
+        raise ValueError("invalid trusted pool manifest")
+    Contract().string(manifest["pool_id"], where="trusted pool manifest pool_id")
+    leaves = manifest["leaves"]
+    if not isinstance(leaves, dict) or leaves.keys() != trusted_leaves.keys():
+        raise ValueError("trusted pool manifest leaf selection mismatch")
+    return leaves
+
+
+def _archive_header(model_sha, summary):
+    return DIRECT_ASCII_STRICT.encoded(dict(schema=_ARCHIVE_SCHEMA, model_sha=model_sha, **summary)) + b"\n"
+
+
+def _verified_leaf(receipt, verifier_public_key, pins):
+    try:
+        eligible = shipcard_eligible(receipt, verifier_public_key, **pins)
+    except TypeError as exc:
+        raise ValueError("invalid trusted leaf selection") from exc
+    if not eligible:
+        raise ValueError(f"ineligible server receipt for {receipt.leaf_id}")
+    return MerkleLeafInput(receipt.evidence_layer, receipt.leaf_id, receipt.wire_sha256,
+                           receipt.sha256, receipt.verification_mode, receipt.verified_utc_s)
+
+
+class _ReceiptSelection:
+    """Apply the same selection and receipt checks during sealing and replay."""
+
+    def __init__(self, trusted_leaves, verifier_public_key, manifest, manifest_sha256):
+        _require_trusted_leaves(trusted_leaves)
+        self.trusted = trusted_leaves
+        self.key = verifier_public_key
+        self.pool = _pool_leaves(manifest, manifest_sha256, trusted_leaves)
+        self.seen_leaf_ids = set()
+        self.seen_cell_roles = set()
+        self.claims = set()
+        self.leaves = []
+
+    def add(self, receipt, entry=None):
+        cell_role = receipt.cell_id, receipt.role
+        if receipt.leaf_id in self.seen_leaf_ids or cell_role in self.seen_cell_roles:
+            raise ValueError("duplicate cell role or leaf ID")
+        self.seen_leaf_ids.add(receipt.leaf_id)
+        self.seen_cell_roles.add(cell_role)
+        trusted = self.trusted.get(receipt.leaf_id)
+        if not isinstance(trusted, Mapping) or (entry is not None and entry["pins"] != trusted):
+            raise ValueError("receipt differs from the trusted pool selection")
+        leaf = _verified_leaf(receipt, self.key, trusted)
+        if self.pool is not None and self.pool[receipt.leaf_id] != dict(
+            rate_label=receipt.rate_label, wire_sha256=receipt.wire_sha256, receipt_sha256=leaf.server_receipt_sha256,
+        ):
+            raise ValueError("receipt differs from the trusted pool manifest")
+        if receipt.worker_claim_sha256 is not None:
+            self.claims.add(receipt.worker_claim_sha256)
+        self.leaves.append(leaf)
+        return trusted
+
+    def root(self, contributors):
+        if len(self.leaves) != len(self.trusted):
+            raise ValueError("incomplete trusted leaf selection")
+        Contract().integer(contributors, where="contributors with distinct worker claims",
+                           minimum=0, maximum=len(self.claims))
+        return build_provenance_merkle_tree(self.leaves)
+
+
+def write_federated_receipt_archive(
+    shipcard_path: str | os.PathLike, archive_path: str | os.PathLike, receipts: Iterable[ServerVerifiedReceipt],
+    *, verifier_public_key: bytes, trusted_leaves: Mapping[str, Mapping[str, str]],
+    trusted_pool_manifest_sha256: str, policy_digest_sha256: str, campaign_id: str,
+    publisher_hf_namespace: str, receipt_archive_uri: str, hardware_class_summary: Mapping[str, int],
+    unique_pseudonymous_contributors: int, trusted_pool_manifest: bytes | None = None,
+) -> ShipcardFederatedEvidenceSlot:
+    """Seal the selected leaves in archive order. Keep the archive outside the artifact.
+
+    Supply the sealed pool's shipcard_eligible keyword arguments by leaf_id.
+    Each receipt's manifest_sha256 identifies its work order.
+    """
+    from .export_output_safety import transactional_export_file
+
+    target = Path(shipcard_path)
+    card = load_shipcard(target)
+    root = _slot_artifact_dir(target, card)
+    if Path(archive_path).resolve().is_relative_to(root.resolve()):
+        raise ValueError("store the receipt archive outside the artifact")
+    summary = dict(schema_version=1, campaign_id=campaign_id, acceptance_mode="MODE_A_TRUSTED_REENCODE",
+                   receipt_archive_uri=receipt_archive_uri,
+                   policy_digest_sha256=policy_digest_sha256, trusted_pool_manifest_sha256=trusted_pool_manifest_sha256,
+                   hardware_class_summary=dict(hardware_class_summary), publisher_hf_namespace=publisher_hf_namespace,
+                   unique_pseudonymous_contributors=unique_pseudonymous_contributors)
+    digest = IncrementalSha256()
+    selection = _ReceiptSelection(
+        trusted_leaves, verifier_public_key, trusted_pool_manifest, trusted_pool_manifest_sha256,
+    )
+    with transactional_export_file(target, archive_path, where=_ARCHIVE_SCHEMA) as stage:
+        with stage.open("xb") as stream:
+            def emit(line):
+                if len(line) > MAX_ARCHIVE_LINE_BYTES:
+                    raise ValueError("receipt archive line exceeds 64 KiB")
+                digest.update(line)
+                stream.write(line)
+
+            emit(_archive_header(card["model_sha"], summary))
+            for receipt in receipts:
+                if type(receipt) is not ServerVerifiedReceipt:
+                    raise ValueError("expected a server receipt")
+                pins = selection.add(receipt)
+                emit(DIRECT_ASCII_STRICT.encoded({"pins": dict(pins), "receipt": asdict(receipt)}) + b"\n")
+            evidence = ShipcardFederatedEvidenceSlot(
+                verified_leaf_count=len(selection.leaves),
+                merkle_root_sha256=selection.root(unique_pseudonymous_contributors),
+                receipt_archive_byte_size=stream.tell(), receipt_archive_sha256=digest.hexdigest(), **summary,
+            )
+            stream.flush()
+            os.fsync(stream.fileno())
+        record = ship_slot(SHIPCARD_FEDERATED_SLOT_NAME).make(
+            tool=_ARCHIVE_SCHEMA, passed=True, model_sha=card["model_sha"], metrics=evidence.to_dict(),
+        )
+        _set_federated_record(card, record)
+        _encode_shipcard(card)
+    fill_slot(target, SHIPCARD_FEDERATED_SLOT_NAME, record)
+    return evidence
+
+
+def verify_federated_receipt_archive(
+    archive_path: str | os.PathLike, slot: ShipcardFederatedEvidenceSlot, *, model_sha: str,
+    verifier_public_key: bytes, expected_trusted_pool_manifest_sha256: str,
+    trusted_leaves: Mapping[str, Mapping[str, str]] | None = None,
+    trusted_pool_manifest: bytes | None = None,
+) -> tuple[MerkleLeafInput, ...]:
+    """Replay the archive. Supply the sealed pool selection for an independent check of each leaf."""
+    if slot.acceptance_mode != "MODE_A_TRUSTED_REENCODE":
+        raise ValueError("unexpected acceptance mode")
+    if slot.trusted_pool_manifest_sha256 != expected_trusted_pool_manifest_sha256:
+        raise ValueError("unexpected trusted pool manifest")
+    selection = _ReceiptSelection(
+        trusted_leaves, verifier_public_key, trusted_pool_manifest, expected_trusted_pool_manifest_sha256,
+    )
+    if len(selection.trusted) != slot.verified_leaf_count:
+        raise ValueError("trusted pool leaf count mismatch")
+    summary = slot.to_dict()
+    for key in ("verified_leaf_count", "merkle_root_sha256", "receipt_archive_byte_size", "receipt_archive_sha256"):
+        del summary[key]
+    expected_header = _archive_header(model_sha, summary)
+    digest = IncrementalSha256()
+    fd, opened = _open_regular_nofollow(None, archive_path, kind="receipt archive")
+    with os.fdopen(fd, "rb") as stream:
+        if opened.st_size != slot.receipt_archive_byte_size:
+            raise ValueError("receipt archive byte size mismatch")
+        header = stream.readline(len(expected_header) + 1)
+        if header != expected_header:
+            raise ValueError("receipt archive header mismatch")
+        digest.update(header)
+        total_bytes_read = len(header)
+        while True:
+            line = stream.readline(MAX_ARCHIVE_LINE_BYTES + 1)
+            if not line:
+                break
+            total_bytes_read += len(line)
+            if len(line) > MAX_ARCHIVE_LINE_BYTES:
+                raise ValueError("receipt archive line exceeds 64 KiB")
+            if total_bytes_read > slot.receipt_archive_byte_size:
+                raise ValueError("receipt archive byte size mismatch")
+            if len(selection.leaves) == slot.verified_leaf_count:
+                raise ValueError("excess receipt archive entries")
+            digest.update(line)
+            entry = _federated_json(line)
+            if not isinstance(entry, dict) or entry.keys() != {"pins", "receipt"}:
+                raise ValueError("invalid receipt archive entry")
+            selection.add(ServerVerifiedReceipt.parse(entry["receipt"]), entry)
+        if stat_signature(os.fstat(fd)) != stat_signature(opened) or digest.hexdigest() != slot.receipt_archive_sha256:
+            raise ValueError("receipt archive SHA-256 mismatch")
+    if selection.root(slot.unique_pseudonymous_contributors) != slot.merkle_root_sha256:
+        raise ValueError("receipt archive Merkle root or count mismatch")
+    return tuple(selection.leaves)
+
+
+def verify_shipcard_federated_evidence(
+    shipcard_path: str | os.PathLike, archive_path: str | os.PathLike, *,
+    verifier_public_key: bytes, expected_trusted_pool_manifest_sha256: str, proof: InclusionProof | None = None,
+    trusted_leaves: Mapping[str, Mapping[str, str]] | None = None,
+    trusted_pool_manifest: bytes | None = None,
+) -> ShipcardFederatedEvidenceSlot:
+    """Require the federated slot and replay its archive against the caller's pins."""
+    _require_trusted_leaves(trusted_leaves)
+    fd, _ = _open_regular_nofollow(None, shipcard_path, kind="shipcard")
+    with os.fdopen(fd, "rb") as stream:
+        raw = stream.read(SHIPCARD_RESERVED_BYTES + 1)
+    if len(raw) > SHIPCARD_RESERVED_BYTES:
+        raise ValueError("shipcard exceeds 256 KiB")
+    card = _federated_json(raw)
+    if not isinstance(card, dict) or card.get("schema") != SCHEMA or not isinstance(card.get("slots"), dict):
+        raise ValueError("invalid shipcard")
+    record = card["slots"].get(SHIPCARD_FEDERATED_SLOT_NAME)
+    slot = federated_evidence_slot(record, card=card)
+    build = card["build"]
+    if "volunteer_pool_attribution" in build:
+        try:
+            declared = VolunteerPoolAttribution(**build["volunteer_pool_attribution"])
+        except TypeError as exc:
+            raise ValueError("invalid volunteer pool attribution") from exc
+        expected = VolunteerPoolAttribution.from_shipcard_slot(
+            slot, total_unit_count=build.get("total_unit_count", declared.total_unit_count),
+        )
+        if declared != expected:
+            raise ValueError("volunteer pool attribution differs from the evidence")
+    size = len(slot.encoded())
+    check_shipcard_total_budget(len(raw.rstrip(b" ")) - size, size)
+    leaves = verify_federated_receipt_archive(
+        archive_path, slot, model_sha=card["model_sha"], verifier_public_key=verifier_public_key,
+        expected_trusted_pool_manifest_sha256=expected_trusted_pool_manifest_sha256, trusted_leaves=trusted_leaves,
+        trusted_pool_manifest=trusted_pool_manifest,
+    )
+    if proof is not None and not (
+        type(proof) is InclusionProof and proof.leaf_count == len(leaves)
+        and type(proof.index) is int and 0 <= proof.index < len(leaves)
+        and verify_inclusion_proof(leaves[proof.index], proof, slot.merkle_root_sha256)
+    ):
+        raise ValueError("invalid federated inclusion proof")
+    return slot
 
 
 # ---------------------------------------------------------------------------
@@ -3172,6 +3455,8 @@ def required_slots(
         frozen_files=frozen_files,
     ):
         required.append(UNIFORM_CONTROL_SLOT)
+    if _requires_federated_evidence(card.get("build")):
+        required.append(SHIPCARD_FEDERATED_SLOT_NAME)
     slots = card.get("slots")
     if isinstance(slots, Mapping):
         required.extend(

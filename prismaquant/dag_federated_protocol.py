@@ -638,6 +638,12 @@ class _Counts(dict):
     def _immutable(self, *args, **kwargs):
         raise TypeError("immutable counts")
 
+    def __copy__(self):
+        return self
+
+    def __deepcopy__(self, memo):
+        return self
+
     __setitem__ = __delitem__ = __ior__ = clear = pop = popitem = setdefault = update = _immutable
 
 

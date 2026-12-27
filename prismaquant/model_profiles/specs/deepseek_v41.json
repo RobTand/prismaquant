@@ -113,6 +113,10 @@
     "mtp_speculative_tokens": 5
   },
   "loader_assets": {"require_native_processor": false},
+  "vendored_prompt_encoder": {
+    "vendored_module_path": "prismaquant.vendored.deepseek_v41_encoding",
+    "upstream_sha256": "bd194ea0bb5f65f0ceb16d9c7264edcc78e7abfee39b3722d943813626c5487f"
+  },
   "prompt_encoder": {
     "kind": "module_tokenize_prompt",
     "module_path": "encoding/encoding.py",

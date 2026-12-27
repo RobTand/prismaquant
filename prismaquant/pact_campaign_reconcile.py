@@ -8,9 +8,11 @@ options. Execution supplies common resources and per-stage overrides.
 """
 
 import argparse
+from collections.abc import Callable
 from contextlib import ExitStack, closing, nullcontext
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, field, replace
 from functools import lru_cache, partial
+from itertools import islice
 from math import ceil
 import os
 from pathlib import Path
@@ -26,6 +28,13 @@ from .artifact_store import ArtifactStore, SourceFence, artifact_tree_fingerprin
 from .catalog_rs import rs_hash_files_parallel
 from .io_buffers import rename_new_at
 from .cost_stage_checkpoint import atomic_write_bytes
+from .dag_federated_contracts import (
+    CandidateCellRecord, DagModelFamily, FederatedDagStage, TrustedPoolSealContract,
+    VolunteerEventKind as Event, VolunteerRoute,
+)
+from .dag_federated_protocol import (
+    ComputeInputManifestV2, EXPERT_ROLE_ORDER, ServerVerifiedReceipt, TrustClass, WorkManifestV2, WorkerClaimEnvelope,
+)
 from .dag_graph import CAPTURES, CampaignGraph, Node, TARGETS, stage3_joins, stage_of, tier_node
 from .dag_protocol import RETRYABLE, FailureClass, HostYield, JobState, ResourceReq, SubmissionRecord, check, placement_limits
 from .dag_worker_telemetry import WorkerTelemetry
@@ -69,7 +78,8 @@ CONTROLLER_KEYS = {"roster_kind", "tiers", "tier_sources", "default_tier", "arm_
 # These stages write absolute references. Keep their private version paths stable.
 FAMILIES = {family.SCHEMA: family for family in (pqx_dsv41_dag, g3_dag)}
 ALL_TARGETS = (*TARGETS, *(target for family in FAMILIES.values() for target in family.TARGETS))
-PRIVATE = (GPU - {"measure"}) | EXPORT | pqx_dsv41_dag.STAGES | g3_dag.STAGES
+PRIVATE = (GPU - {"measure"}) | EXPORT | pqx_dsv41_dag.STAGES | g3_dag.STAGES | {"federated_collect"}
+FALLBACK = VolunteerRoute.ROUTE_TRUSTED_FLUX_FALLBACK
 
 
 # G3 and release trees use content digests. Only releases are sealed. Other stages use paths and sizes.
@@ -995,6 +1005,344 @@ def _graph(docs, out, until, capacities=None, *, family=None):
     return graph
 
 
+@dataclass(frozen=True, kw_only=True)
+class FederatedPilot:
+    """Trusted job bindings for one campaign. Keep the private controller settings out of job requests.
+
+    experts maps the native wire or expert node to its signed manifest. The trusted workers supply
+    the preparation, assembly or fallback, and release jobs through the same Node and pin interfaces.
+    Prep publishes input_manifest and reference (w1, w3, w2, h13 and h2 tensors). Supply leaf_ids and
+    runtime to verify_queue. Mode A publishes seal and pool (DSV) or seal, catalog and selected (Qwen).
+    DSV units carry candidate_receipts. The trusted manifest maps leaf|format to each receipt in mode_a.trusted_receipts.
+    """
+    family: DagModelFamily
+    experts: dict
+    nodes: dict
+    prepare: Callable
+    accept: Callable
+    controller: dict = field(repr=False)
+    verifier_public_key: bytes
+    queue: TrustClass = TrustClass.PUBLIC_VOLUNTEER
+    depth_pilots: tuple = ()
+
+
+def verify_collected_expert(verifier, collection, queue):
+    """Call from a scheduled verification job. Return a verdict even for an invalid volunteer wire."""
+    from .dag_federated_protocol import LeaseTransitionRecord
+    from .dag_federated_verify import WireRejected, verify_expert_wire_v2
+
+    manifest = verifier.manifest
+    require(collection["manifest_sha256"] == manifest.sha256, "wrong collection manifest")
+    if collection["state"] == FALLBACK:
+        return dict(state=FALLBACK)
+    require(collection["state"] == "CANDIDATE_COLLECTED"
+            and collection["uploads"].keys() == manifest.expected_rate_bytes_map.keys(), "incomplete collection")
+
+    def verify(item):
+        label, pin = item
+        record = _doc(pin)
+        claim = WorkerClaimEnvelope.parse(record["claim"])
+        lease = LeaseTransitionRecord.parse(record["lease"])
+        require(lease.attempt_id == collection["attempt"] and claim.upload.rate_label == label, "wrong rate attempt")
+        path = Path(pin["path"]).parent / claim.upload.wire_sha256
+        raw = read_document(path, claim.upload.byte_size)[0]
+        return verify_expert_wire_v2(verifier, claim, raw, lease=lease,
+                                     worker_public_key=bytes.fromhex(record["worker_public_key"]))
+
+    try:
+        receipts = []
+        items = iter(collection["uploads"].items())
+        while batch := tuple(islice(items, queue.max_cpu_threads)):
+            futures = [queue.submit(verify, item) for item in batch]
+            receipts.extend(asdict(r) for f in futures for r in f.result())
+    except WireRejected:
+        return dict(state=Event.VERIFICATION_REJECTED, attempt=collection["attempt"])
+    return dict(state="VERIFIED", attempt=collection["attempt"], receipts=receipts)
+
+
+def _verify_job(spec):
+    """Use the trusted preparation job's three weights and two Grams. Keep the signing seed local to the verifier."""
+    from .artifact_store import regular_file
+    from .dag_federated_protocol import SoftwareProvenanceRef, ed25519_public_key
+    from .dag_federated_verify import ExpertVerifier, ScheduledVerifyQueue
+    from .pact_campaign_io import read_tensors
+
+    collection = _doc(spec["collection"])
+    if collection["state"] == FALLBACK:
+        return dict(state=FALLBACK)
+    if "verified" in spec:
+        return _doc(spec["verified"])
+    with regular_file(dag_flux_backend.flux.verifier_seed_file()) as stream:
+        seed = stream.read(33)
+    require(ed25519_public_key(seed).hex() == spec["verifier_key"], "wrong verifier key")
+    reference = read_tensors(Path("/"), spec["reference"])
+    verifier = ExpertVerifier(manifest=WorkManifestV2.parse(spec["manifest"]),
+        controller_public_key=bytes.fromhex(spec["controller_key"]), leaf_ids=spec["leaf_ids"],
+        weights={k: reference[k] for k in EXPERT_ROLE_ORDER}, h13=reference["h13"], h2=reference["h2"],
+        verifier_seed=seed, trusted_producer_runtime=SoftwareProvenanceRef.parse(spec["runtime"]),
+        dsv41=spec["dsv41"], max_row_rel_frob=spec.get("max_row_rel_frob"))
+    with ScheduledVerifyQueue(max_queue_depth=spec["cores"], max_queue_age_s=600, max_cpu_threads=spec["cores"]) as queue:
+        return verify_collected_expert(verifier, collection, queue)
+
+
+def _check_receipts(manifest, receipts, public, collection=None):
+    expected = {(label, role) for label in manifest.expected_rate_bytes_map for role in EXPERT_ROLE_ORDER}
+    uploads = collection["uploads"] if collection else {}
+    claims = {label: WorkerClaimEnvelope.parse(_doc(pin)["claim"]) for label, pin in uploads.items()}
+    seen = {}
+    parsed = list(map(ServerVerifiedReceipt.parse, receipts))
+    for r in parsed:
+        require(r.authentic(public) and r.manifest_sha256 == manifest.sha256 and r.cell_id == manifest.cell_id
+                and (r.rate_label, r.role) in expected and r.leaf_id == seen.setdefault(r.role, r.leaf_id),
+                "invalid expert verification")
+        if collection:
+            claim = claims[r.rate_label]
+            require(r.verification_mode == "CANDIDATE" and r.worker_claim_sha256 == claim.sha256
+                    and (r.role, r.leaf_id) in {(e.role, e.leaf_id) for e in claim.upload.roles},
+                    "receipt differs from the collected claim")
+        else:
+            require(r.verification_mode == "TRUSTED_FALLBACK_ENCODE", "expected trusted fallback receipts")
+        expected.remove((r.rate_label, r.role))
+    require(not expected and len(set(seen.values())) == 3, "missing expert verification")
+    return parsed
+
+
+def _accept_verdict(manifest, collection, verdict, public, controller):
+    if collection["state"] == FALLBACK:
+        require(verdict == dict(state=FALLBACK), "expected trusted fallback")
+        return
+    attempt = collection["attempt"]
+    require(verdict["attempt"] == attempt and verdict["state"] in ("VERIFIED", Event.VERIFICATION_REJECTED),
+            "wrong verification attempt")
+    passed = verdict["state"] == "VERIFIED"
+    if passed:
+        _check_receipts(manifest, verdict["receipts"], public, collection)
+    if controller:
+        reason = controller.verified(manifest.sha256, attempt, passed)
+        require(reason is None, reason)
+
+
+def _accept_assembly(pins, request, public, dsv):
+    """Check the exact signed roster, including each rejected rate, before the native join."""
+    from .pact_campaign_wire import cache_wire_sha256, record_federated_wire
+
+    fallback = request["route"] == FALLBACK
+    docs = _doc(pins["receipts"]) if fallback else _doc(request["verdict"])["receipts"]
+    manifest = WorkManifestV2.parse(request["manifest"])
+    receipts = _check_receipts(manifest, docs, public, None if fallback else _doc(request["collection"]))
+    if dsv:
+        unit = _doc(pins["unit"])
+        if fallback:
+            require(unit.get("schema") == "dsv41.encode_unit.v1"
+                    and not {"verified", "federated", "federated_candidate"} & unit.keys(),
+                    "volunteer marker on trusted fallback")
+            observed = pqx_dsv41_dag.unit_wire_digests(Path(pins["unit"]["path"]).parent, unit)
+            require(observed == {f"{r.leaf_id}|{r.rate_label}": r.wire_sha256 for r in receipts},
+                    "fallback wire differs from signed receipt")
+        else:
+            require(unit.get("schema") == "dsv41.federated_unit.v2"
+                    and not {"job", "host", "wall_s", "peak_bytes", "memory"} & unit.keys()
+                    and unit["candidate_receipts"] == {f"{r.leaf_id}|{r.rate_label}": asdict(r) for r in receipts}
+                    and unit["verified"] == {f"{r.leaf_id}|{r.rate_label}": r.sha256 for r in receipts},
+                    "wrong federated unit receipts")
+        return
+    records = {}
+    for pin in _shard_pins({"assembly": pins}).values():
+        shard = _doc(pin)
+        for fmt, group in shard["catalog"].items():
+            for leaf, entry in group.items():
+                require((leaf, fmt) not in records, "duplicate assembled wire")
+                if fallback:
+                    require(not {"federated", "verified", "federated_candidate"} & (entry.keys() | shard.keys()),
+                            "volunteer marker on trusted fallback")
+                records[leaf, fmt] = Path(pin["path"]).parent, entry
+    require(records.keys() == {(r.leaf_id, r.rate_label) for r in receipts}, "wrong assembled wire roster")
+    cells = {} if fallback else {(cell["leaf"], rate): CandidateCellRecord(**cell)
+             for rate, pin in _doc(request["collection"])["uploads"].items() for cell in _doc(pin)["cells"]}
+    catalog = {}
+    for r in receipts:
+        key = r.leaf_id, r.rate_label
+        pool, entry = records[key]
+        if fallback:
+            require(cache_wire_sha256(pool, *key, entry) == r.wire_sha256, "fallback wire differs from signed receipt")
+            continue
+        record_federated_wire(catalog, cells[key], entry, r, verifier_key=public, manifest_sha256=manifest.sha256, pool=pool)
+        require(catalog[r.rate_label][r.leaf_id] == entry, "wrong federated wire receipts")
+
+
+def federated_pilot_graph(base, pilot, *, controller=None, max_failures=3, max_row_rel_frob=None):
+    """Splice collection into the native producer rows. A failed verification advances to the next DAG round."""
+    from . import pact_campaign_wire
+    from .dag_federated_backend import CAMPAIGNS, collection_node
+    from .dag_federated_protocol import ed25519_public_key
+
+    dsv = pilot.family == DagModelFamily.DSV41_UNIT_JSON
+    family = pqx_dsv41_dag if dsv else pact_campaign_wire
+    capture, depth, seal, score, solve = (("dsv41_capture", "dsv41_depth_gate", "dsv41_encode", "dsv41_b2", "dsv41_solve")
+                                        if dsv else ("capture", "qwen_depth_gate", "wire", "stage1", "solve"))
+    require(pilot.family in tuple(DagModelFamily) and pilot.experts and capture in base.nodes and score in base.nodes,
+            "federation needs a complete pilot campaign")
+    nodes, groups, work, replaced = dict(base.nodes), {}, {}, {}
+    stages = list(FederatedDagStage)
+    groups[capture], groups[seal], groups[score] = stages[0], stages[5], stages[6]
+
+    def add(name, index, parents, manifest=None, node=None):
+        require(name not in nodes, f"duplicate pilot stage {name}")
+        groups[name], work[name] = stages[index], manifest
+        nodes[name] = replace(node or pilot.nodes[stage_of(name)], after=tuple(dict.fromkeys(parents)))
+
+    def depend(name, *parents):
+        nodes[name] = replace(nodes[name], after=tuple(dict.fromkeys((*nodes[name].after, *parents))))
+
+    if dsv:
+        require(depth in nodes, "a pre-existing pool cannot replace the depth gate")
+        groups[depth] = stages[1]
+        depend(depth, capture)
+    else:
+        require(pilot.depth_pilots and all(n.startswith("wire[") and n in nodes for n in pilot.depth_pilots),
+                "Qwen needs depth pilots")
+        add(depth, 1, (capture, *pilot.depth_pilots))
+        for name in base.nodes:
+            if name.startswith("wire[") and name not in pilot.depth_pilots:
+                depend(name, depth)
+            if stage_of(name) == "stage1":
+                depend(name, seal)
+        depend(solve, score)
+        groups[solve] = stages[6]
+
+    manifests = set()
+    for target, manifest in pilot.experts.items():
+        require(target.startswith(seal + "[") and target in nodes and depth in nodes[target].after
+                and manifest.sha256 not in manifests, "duplicate, pilot or unknown expert")
+        manifests.add(manifest.sha256)
+        suffix = manifest.sha256
+        prep, prior = f"expert_prep[{suffix}]", None
+        add(prep, 2, (depth, *nodes[target].after), manifest)
+        for number in range(check.integer(max_failures, where="failure limit", minimum=1)):
+            label = f"[{suffix}.{number}]"
+            after = (prep, prior) if prior else (prep,)
+            collect = "federated_collect" + label
+            add(collect, 3, after, manifest, collection_node(manifest, after=after, queue=pilot.queue,
+                filesystem=pilot.controller.get("object_root", CAMPAIGNS)))
+            prior = "verify_queue" + label
+            add(prior, 4, (*after, collect), manifest)
+        fallback = f"trusted_fallback[{suffix}]"
+        add(fallback, 4, (prep, collect, prior, *nodes[target].after), manifest)
+        replaced[target] = fallback
+        del nodes[target]
+    for name, node in list(nodes.items()):
+        if replaced.keys() & set(node.after):
+            nodes[name] = replace(node, after=tuple(replaced.get(n, n) for n in node.after))
+    if dsv:
+        depend(score, seal)
+        add(solve, 6, (score, seal))
+    add("mode_a", 7, (seal, score, solve))
+    if dsv:
+        add("dsv41_export", 8, ("mode_a", solve))
+        add("dsv41_served", 8, ("mode_a", "dsv41_export"))
+        add("shipcard", 8, ("mode_a", "dsv41_served"))
+    else:
+        for name in base.nodes:
+            if stage_of(name) in ("export-stage4", "stage4", "package", "verify"):
+                depend(name, "mode_a")
+                groups[name] = stages[8]
+    family.validate_federated_stages({stage: {groups[parent] for name, s in groups.items() if s == stage
+        for parent in nodes[name].after if parent in groups and groups[parent] != stage
+        and not (stage_of(name) == "federated_collect" and stage_of(parent) == "verify_queue")}
+        for stage in set(groups.values())})
+    aliases = {new: old for old, new in replaced.items()}
+    pool_role = "pool" if dsv else "catalog"
+
+    def prepare(name, parents):
+        stage = stage_of(name)
+        manifest = work.get(name)
+        if stage == "federated_collect":
+            return dict(queue=pilot.queue, manifest=asdict(manifest))
+        if "mode_a" in parents:
+            trusted = parents["mode_a"]
+            seal_doc = TrustedPoolSealContract(**_doc(trusted["seal"]))
+            release = trusted[pool_role]
+            seal_doc.verify_release_input(str(Path(release["path"]).parent), release["sha256"])
+            if not dsv:
+                parents = {k: v | dict(catalog=release) if k in ("wire", "stage1") else v for k, v in parents.items()}
+        if name in work:
+            request = dict(pilot.prepare(name, parents))
+            if manifest:
+                request["manifest"] = asdict(manifest)
+            if stage == "verify_queue":
+                request.update(collection=_one(parents, "federated_collect")["collection"],
+                    reference=_one(parents, "expert_prep")["reference"], dsv41=dsv, cores=nodes[name].resource_req.cores,
+                    controller_key=ed25519_public_key(pilot.controller["keys"][pilot.queue]).hex(),
+                    verifier_key=pilot.verifier_public_key.hex())
+                if dsv:
+                    if max_row_rel_frob is not None:
+                        request["max_row_rel_frob"] = max_row_rel_frob
+                    require(request.get("max_row_rel_frob") is not None, "DSV4.1 requires max_row_rel_frob")
+                for parent, refs in parents.items():
+                    if stage_of(parent) == "verify_queue" and _doc(refs["verdict"])["state"] == "VERIFIED":
+                        request["verified"] = refs["verdict"]
+            if stage == "trusted_fallback":
+                verdict = _one(parents, "verify_queue")["verdict"]
+                request.update(verdict=verdict, collection=_one(parents, "federated_collect")["collection"],
+                               route=FALLBACK if _doc(verdict)["state"] != "VERIFIED" else "ASSEMBLE")
+            if stage == "mode_a":
+                request["candidate"] = parents[seal][pool_role]
+            if "mode_a" in parents:
+                request.update(mode_a=asdict(seal_doc), pool=seal_doc.trusted_pool_id)
+                if stage == "dsv41_export":
+                    request["verifier_public_key"] = pilot.verifier_public_key.hex()
+                if stage == "shipcard":
+                    request["build"] = request.get("build", {}) | dict(trusted_pool_manifest_sha256=seal_doc.trusted_manifest_sha256)
+            return request
+        request = base.prepare(name, {aliases.get(p, p): refs for p, refs in parents.items()
+                                      if aliases.get(p, p) in base.parents[name]})
+        if dsv and name == seal:
+            request["fallback_receipts"] = {refs["unit"]["sha256"]: refs["receipts"] for p, refs in parents.items()
+                                            if p in aliases and "receipts" in refs}
+        return request
+
+    def accept(stage, request, output):
+        if stage == "federated_collect":
+            ref = _file(output / "collection.json")
+            doc = _doc(ref)
+            require(doc["state"] in ("CANDIDATE_COLLECTED", FALLBACK)
+                    and doc["manifest_sha256"] == WorkManifestV2.parse(request["manifest"]).sha256, "wrong collection")
+            return dict(collection=ref)
+        if stage not in extra:
+            return base.accept(stage, request, output)
+        if stage == "verify_queue":
+            pins = dict(verdict=_file(output / "verdict.json"))
+            _accept_verdict(WorkManifestV2.parse(request["manifest"]), _doc(request["collection"]),
+                            _doc(pins["verdict"]), pilot.verifier_public_key, controller)
+            return pins
+        pins = pilot.accept(stage, request, output)
+        if stage == "expert_prep":
+            ComputeInputManifestV2.parse(_doc(pins["input_manifest"])).require_for(WorkManifestV2.parse(request["manifest"]))
+        if stage == "trusted_fallback":
+            _accept_assembly(pins, request, pilot.verifier_public_key, dsv)
+            if request["route"] == FALLBACK and controller:
+                manifest = WorkManifestV2.parse(request["manifest"])
+                controller.commit(manifest.sha256, str(output), trusted_verification_passed=True, fallback=True)
+        if stage == "mode_a":
+            contract = TrustedPoolSealContract(**_doc(pins["seal"]))
+            candidate, trusted = request["candidate"], pins[pool_role]
+            require((str(Path(candidate["path"]).parent), candidate["sha256"]) ==
+                    (contract.candidate_pool_id, contract.candidate_manifest_sha256), "different candidate pool")
+            pool_id = str(Path(trusted["path"]).parent)
+            contract.verify_release_input(pool_id, trusted["sha256"])
+            if dsv:
+                pqx_dsv41_dag.verify_mode_a_pool(_doc(trusted), contract, pilot.verifier_public_key,
+                                                experts=pilot.experts.values())
+            else:
+                pact_campaign_wire.rebind_mode_a_catalog(_doc(candidate)["catalog"], _doc(trusted)["catalog"],
+                    _doc(pins["selected"]), seal=contract, pool_id=pool_id, manifest_sha256=trusted["sha256"],
+                    verifier_key=pilot.verifier_public_key)
+        return pins
+
+    extra = {stage_of(name) for name in work}
+    return CampaignGraph(nodes, root=base.root, prepare=prepare, accept=accept, store=base.store)
+
+
 def coverage(spec):
     """Use the solver's own binding for every requested objective before submitting solve."""
     from .pact_campaign_io import campaign_case_inputs
@@ -1508,7 +1856,9 @@ def _measure(run_stage, stage, spec, output):
 
 
 def _execute(run_stage, stage, spec, output):
-    if stage in CAPTURES and "groups" in spec:
+    if stage == "verify_queue":
+        write(output, "verdict.json", codec.encoded(_verify_job(spec)))
+    elif stage in CAPTURES and "groups" in spec:
         operation = OPERATIONS.get(stage, stage)
         capture_ready_records(operation, spec, Path("/"), {})  # Refuse an incomplete population before the merge.
         (output / "work").mkdir(parents=True)
@@ -1762,7 +2112,7 @@ def _start_relay(stack, backend, address, **options):
     stack.callback(sampler.request_stop)
 
 
-def _fleet_backend(stack, local, profile, state_dir, *, dry_run=False):
+def _fleet_backend(stack, local, profile, state_dir, *, dry_run=False, pilot=None):
     if state_dir is None and "federated" not in profile:
         return local
     from .dag_federated_backend import CompositeFleetBackend, FederatedPullBackend, local_state_dir
@@ -1799,7 +2149,8 @@ def _fleet_backend(stack, local, profile, state_dir, *, dry_run=False):
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         blobs.mkdir(mode=0o700, exist_ok=True)
     fed = stack.enter_context(closing(FederatedPullBackend(
-        root, verifier=AsymmetricVerifier(blob_root=blobs), blob_root=blobs, **options)))
+        root, verifier=AsymmetricVerifier(blob_root=blobs), blob_root=blobs,
+        v2=pilot.controller if pilot else None, **options)))
     if relay:
         address, settings = relay
         _start_relay(stack, fed, address, blob_root=blobs, max_body_bytes=cap, **settings)
@@ -1807,12 +2158,12 @@ def _fleet_backend(stack, local, profile, state_dir, *, dry_run=False):
 
 
 def run_campaign(spec, out, *, until=None, dry_run=False, backend=None, ledger=LEDGER, records=RECORDS,
-                 federated_state_dir=None):
+                 federated_state_dir=None, pilot=None):
     with ExitStack() as stack:
-        return _run_campaign(stack, spec, out, until, dry_run, backend, ledger, records, federated_state_dir)
+        return _run_campaign(stack, spec, out, until, dry_run, backend, ledger, records, federated_state_dir, pilot)
 
 
-def _run_campaign(stack, spec, out, until, dry_run, backend, ledger, records, federated_state_dir):
+def _run_campaign(stack, spec, out, until, dry_run, backend, ledger, records, federated_state_dir, pilot=None):
     spec, out = Path(spec).resolve(), Path(out).resolve()
     raw, docs, build, until, targets = _family(spec, until)
     if federated_state_dir is not None and "federated" not in docs["execution"]:
@@ -1833,13 +2184,18 @@ def _run_campaign(stack, spec, out, until, dry_run, backend, ledger, records, fe
             from copy import copy
             backend = copy(backend)  # An injected backend can serve another recipe later.
         backend.admission = admission
-    backend = _fleet_backend(stack, backend, profile, federated_state_dir, dry_run=dry_run)
+    backend = _fleet_backend(stack, backend, profile, federated_state_dir, dry_run=dry_run, pilot=pilot)
     capacities = getattr(backend, "host_capacity", dict)() or None
     limits = _limits(profile, capacities is not None)
     if "host_yield_threshold" in profile:
         limits["host_yield_threshold"] = check.integer(profile["host_yield_threshold"], where="host_yield_threshold", minimum=1)
     require(profile.get("commit", source) == source, "different source checkout")
     graph = build(docs, out, until, capacities)
+    if pilot:
+        require(dry_run or getattr(getattr(backend, "federated", None), "v2", None), "missing v2 pull backend")
+        graph = federated_pilot_graph(graph, pilot, controller=None if dry_run else backend.federated.v2,
+            max_row_rel_frob=docs["pins"]["guard"]["max_row_rel_frob"] if pilot.family == DagModelFamily.DSV41_UNIT_JSON else None,
+            max_failures=profile.get("federated", {}).get("max_unit_failures", 3))
     if native and any(node.resource_req.gpus for node in graph.nodes.values()):
         require(admission is not None, "live GPU campaigns require io_gate_path and admission_path in execution.json")
     nodes = {n: dict(after=node.after, resources=asdict(node.resource_req)) for n, node in graph.nodes.items()}

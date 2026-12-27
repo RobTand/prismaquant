@@ -307,7 +307,7 @@ def _tokenize(corpus: Path, tokenizer_dir: Path, max_tokens: int) -> list[int]:
     from transformers import AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(
-        str(tokenizer_dir), trust_remote_code=True
+        str(tokenizer_dir), trust_remote_code=False
     )
     ids = tokenizer.encode(
         corpus.read_text(encoding="utf-8"), add_special_tokens=False

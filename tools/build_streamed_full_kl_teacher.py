@@ -214,7 +214,7 @@ def _build_payload(args: argparse.Namespace) -> dict:
 
     tokenizer = AutoTokenizer.from_pretrained(
         model_path,
-        trust_remote_code=True,
+        trust_remote_code=False,
         local_files_only=True,
     )
     print(

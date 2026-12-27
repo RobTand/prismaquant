@@ -366,6 +366,15 @@ def _scratch_tiers_environment(supplied):
     return {_SCRATCH_TIERS_ENV: raw}
 
 
+VERIFIER_SEED_FILE = 'PQ_VERIFIER_SEED_FILE'
+
+
+def verifier_seed_file(supplied=None):
+    from .contract_checks import Contract
+    value = (os.environ if supplied is None else supplied).get(VERIFIER_SEED_FILE)
+    return Contract().absolute_posix_path(value, where=VERIFIER_SEED_FILE)
+
+
 def _environment(record_dir, supplied):
     supplied = {} if supplied is None else supplied
     spill = _scratch_tiers_environment(supplied)
@@ -377,6 +386,8 @@ def _environment(record_dir, supplied):
     for key, value in supplied.items():
         if key == 'XDG_RUNTIME_DIR' and value == '/run/user/1000':
             environment[key] = value
+        elif key == VERIFIER_SEED_FILE:
+            environment[key] = verifier_seed_file(supplied)
         elif key not in spill and (key not in environment or value != environment[key]):
             raise ValueError('unsupported environment setting; credentials and PB context are forbidden')
     return environment | spill
@@ -862,6 +873,8 @@ def verify_current_job(*, job_id, record_dir, source):
         raise ValueError('current native job/source differs from saved submission')
     xdg = {'XDG_RUNTIME_DIR': '/run/user/1000'} if '--env=XDG_RUNTIME_DIR=/run/user/1000' in launch['native_argv'] else {}
     settings = xdg | _scratch_tiers_environment(os.environ)  # the worker's own scratch tiers must be the saved ones
+    if VERIFIER_SEED_FILE in os.environ:
+        settings[VERIFIER_SEED_FILE] = verifier_seed_file()
     resources = FluxResources(**launch['resources'])
     validate_launch(saved, argv=launch['argv'], source=source, resources=resources,
                     afterok=launch['afterok'], environment=settings, staged_input=launch.get('staged_input'))

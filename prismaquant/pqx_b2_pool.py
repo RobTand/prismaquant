@@ -14,10 +14,15 @@ import os
 from pathlib import Path
 
 from .contract_checks import Contract
-from .digests import bytes_sha256hex, is_sha256hex
+from .dag_federated_contracts import (
+    Dsv41CellPlane, compute_dsv41_cell_wire_sha256, verify_dsv41_stage8_render_rebind,
+)
+from .digests import IncrementalSha256, bytes_sha256hex, is_sha256hex
 from .io_engine import ordered_process_map
 from .pact_campaign_io import pinned_bytes, read_pin
 from .pqx_dsv41_contract import check_method, measured, rejections
+from .pqx_pool import _hash_span
+from .pqx_spec import TORCH_TO_WIRE_DTYPE
 from .safetensors_header import read_descriptor_header, safetensors_header_spans
 from .urtq_spec import (COLLAPSE_REL_FROB, COLLAPSE_ROW_MIN_REL_FROB, COLLAPSE_ROW_REL_FROB, check_urtq_tensors, collapse_reasons,
                         parse_urtq_format_name)
@@ -28,6 +33,7 @@ CONTRACT = "fp32_render_and_delta"
 POOL_GATE_ESTIMATOR = "linear_pool_v1"
 MANIFEST, RECORD = "POOL_MANIFEST.json", "COMPLETE.json"
 PLANES = ("ext.trellis", "urtq1", "su", "sv")
+_TORCH_NAME = {wire: name for name, wire in TORCH_TO_WIRE_DTYPE.items()}
 check = Contract(ValueError, "PQX B2 pool: ")
 _FIELDS = {"schema", "evidence", "rows", "active_targets", "renders", "contributing", "b2"}
 _DIGESTS = ("config_sha256", "index_sha256", "source_tensors_sha256", "roster_sha256", "pool_manifest_sha256", "identity_sha256")
@@ -116,12 +122,54 @@ def _check_b2_row(row, header, guard, where):
     return names
 
 
-def read_unit(root, evidence, part, digest):
+def pool_tensor_digests(path, tensors_sha256, names, stage8=None, *, observed_cells=None):
+    """``{tensor name: SHA-256}`` of the named tensors of a pool file, after one pass over all its bytes gives the digest of its marker.
+
+    That digest covers the name, the type, the shape and the bytes of each tensor, in name order."""
+    header, start = pool_file_header(path)
+    whole, out, cells, planes = IncrementalSha256(), {}, {}, []
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        for name in sorted(header):
+            row, one = header[name], IncrementalSha256() if name in names else None
+            whole.update(f"{name}|{_TORCH_NAME[row['dtype']]}|{tuple(row['shape'])}|".encode())
+            lo, hi = (start + b for b in row["data_offsets"])
+            if stage8 is None and observed_cells is None:
+                _hash_span(fd, lo, hi, whole, path, one)
+                if one is not None:
+                    out[name] = one.hexdigest()
+            else:
+                raw = os.pread(fd, hi - lo, lo)
+                check.require(len(raw) == hi - lo, f"{path}: truncated plane")
+                whole.update(raw)
+                if one is not None:
+                    out[name] = bytes_sha256hex(raw)
+                planes.append(Dsv41CellPlane(name, row["dtype"], tuple(row["shape"]), raw))
+                if len(planes) == len(PLANES):
+                    leaf, _, tail = name.partition("|")
+                    cells[f"{leaf}|{tail.partition('.')[0]}"] = compute_dsv41_cell_wire_sha256(planes)
+                    planes.clear()
+    finally:
+        os.close(fd)
+    check.require(whole.hexdigest() == tensors_sha256 and out.keys() == names, f"{path}: the bytes differ from the digest of the marker")
+    if observed_cells is not None:
+        check.require(not planes and cells.keys().isdisjoint(observed_cells), "incomplete or duplicate cell")
+        observed_cells.update(cells)
+    if stage8 is not None:
+        render, decisions = stage8
+        check.require(not planes and render == verify_dsv41_stage8_render_rebind(
+            cells, decisions, new_render_file=render["file"], new_tensors_sha256=tensors_sha256),
+            f"{path}: incomplete Stage 8 render")
+    return out
+
+
+def read_unit(root, evidence, part, digest, *, federated=False):
     """``[(marker row, file, tensor digest)]`` of one work unit. ``file`` is relative to the pool."""
     here, cells, seen = Path(root) / part, [], []
     held = sorted(here.rglob("*"))
     check.require(not any(p.is_symlink() for p in (here, *held)), f"{part}: a symbolic link in the pool")
     record = read_pin(here, dict(path=RECORD, sha256=digest))
+    check.require(federated or "verified" not in record, f"{part}: volunteer candidate in a release unit")
     bind, files = record["bind"], record["files"]
     check.require(record["schema"] == "dsv41.pool_unit.v2" and type(bind.get("claim")) is str and bind["claim"].strip()
                   and bind == evidence["bound"] | dict(unit=part, claim=bind["claim"]), f"{part}: another decision, or no claim")
@@ -143,8 +191,8 @@ def read_unit(root, evidence, part, digest):
     return cells
 
 
-def _read_item(root, evidence, item):
-    return read_unit(root, evidence, *item)
+def _read_item(root, evidence, federated, item):
+    return read_unit(root, evidence, *item, federated=federated)
 
 
 def read_pool(root, plan, evidence, workers=None):
@@ -155,7 +203,8 @@ def read_pool(root, plan, evidence, workers=None):
     check.require(manifest["schema"] == "dsv41.pool_manifest.v1" and manifest["bound"] == evidence["bound"] and manifest["native_fallback"] == [],
                   "the pool manifest is of another decision, or has a native fallback without a B2")
     check.require({p.name for p in root.iterdir()} == manifest["units"].keys() | {MANIFEST}, "missing or extra pool units")
-    for part in ordered_process_map(partial(_read_item, str(root), evidence), sorted(manifest["units"].items()), max_workers=workers):
+    federated = manifest.get("federated_candidate") is True
+    for part in ordered_process_map(partial(_read_item, str(root), evidence, federated), sorted(manifest["units"].items()), max_workers=workers):
         for row, data, digest in part:
             unit, fmt = leaves.get(row["leaf"]), row["format"]
             check.require(unit is not None and (unit, fmt) not in cells, f"{data}: unknown or duplicate cell {row['leaf']}|{fmt}")

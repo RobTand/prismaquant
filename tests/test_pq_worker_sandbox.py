@@ -1,0 +1,793 @@
+"""One CPU, three bounded input readers and less than 256 MiB per test. No network or GPU."""
+
+from dataclasses import asdict, replace
+import io
+import os
+from pathlib import Path
+import signal
+import socket
+import subprocess
+import sys
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+import urllib3
+
+from prismaquant import dag_federated_protocol as wire
+from prismaquant import pq_worker_daemon as daemon
+from prismaquant import pq_worker_sandbox as sandbox
+from prismaquant.dag_federated_prep import expert_numeric_contract
+from prismaquant.digests import bytes_sha256hex as digest
+from prismaquant.pq_worker_daemon import GpuSample, VolunteerSupervisorV2
+from prismaquant.urtq_names import format_urtq_name
+
+
+CONTROLLER, WORKER = bytes(range(32)), bytes(range(32, 64))
+PUBLIC, KEY = map(wire.ed25519_public_key, (CONTROLLER, WORKER))
+WORKER_ID = wire.worker_key_id_from_public_key(KEY)
+API, METER = "https://api.example.org", "https://meter.example.org"
+HUB, CDN = "https://huggingface.co", "https://cdn-lfs-us-1.hf.co"
+AUTH = {"aUtHoRiZaTiOn": "secret", "x-Pq-signature": "sig", "X-PQ-Nonce": "nonce"}
+NORMAL = GpuSample(20, 40, 80, ())
+RATES = (1, 1.5)
+PIN = "1" * 64
+
+
+def response(status, data=b"", **headers):
+    stream = io.BytesIO(data)
+    stream.status, stream.headers = status, headers
+    return stream
+
+
+class Process:
+    pid = 2_000_000_000
+
+    def __init__(self, code=0):
+        self.code, self.signals = code, []
+
+    def poll(self):
+        return self.code
+
+    def send_signal(self, sig):
+        self.signals.append(sig)
+        if sig == signal.SIGKILL:
+            self.code = -9
+
+    def wait(self, timeout=None):
+        if self.code is None:
+            assert timeout == 2
+            raise subprocess.TimeoutExpired("sandbox", timeout)
+        return self.code
+
+
+def write_results(request):
+    results = []
+    for rate in request.rate_menu:
+        label = format_urtq_name(rate)
+        parts, roles = [], []
+        for i, role in enumerate(("w1", "w3", "w2")):
+            part = bytes([i + 1]) * int(rate * 32) + b"UTQ1" + bytes(64)
+            roles.append(wire.RoleUploadEntry(role, "leaf." + role, len(part), digest(part), role == "w3"))
+            parts.append(part)
+        data = b"".join(parts)
+        upload = wire.UploadReceiptMeta(label, len(data), digest(data), tuple(roles))
+        results.append(asdict(wire.SandboxChildResult(upload)))
+        (Path(request.output_dir) / (label + ".bin")).write_bytes(data)
+    (Path(request.output_dir) / "results.json").write_bytes(wire.codec.encoded(results))
+    return Process()
+
+
+class Https:
+    def __init__(self, grant):
+        self.grant = grant
+        self.requests, self.uploads, self.posts = [], [], []
+        self.range_status, self.tamper, self.disconnect = 206, None, False
+        self.tokens = None
+
+    def __call__(self, method, url, headers, body):
+        self.requests.append((method, url, headers))
+        if method == "POST":
+            doc = wire.loads(body)
+            self.posts.append((url, doc))
+            reply = {"id": digest(body)}
+            if url == API + "/v2/start":
+                if len(self.posts) > 1:
+                    reply["lease"] = asdict(self.grant)
+                    if self.tokens:
+                        reply["upload_tokens"] = self.tokens
+            elif self.disconnect and url == API + "/v2/claim":
+                raise ConnectionError("lost claim acknowledgment")
+            return response(200, wire.codec.encoded(reply))
+        if method == "PUT":
+            assert url == METER + "/v2/upload"
+            body = b"".join(body)
+            label = headers["Authorization"].removeprefix("Bearer token-")
+            assert headers["Content-Length"] == str(len(body))
+            assert headers["Content-Type"] == "application/octet-stream"
+            assert headers["X-PQ-Wire-SHA256"] == digest(body)
+            self.uploads.append((label, body))
+            key = f"candidate/campaign/cell/{self.grant.upload_token_id}/{label}"
+            return response(200, wire.codec.encoded(dict(object_key=key, byte_size=len(body),
+                                                          wire_sha256=digest(body), meter_receipt={"utc_day": 1})))
+        if url == METER + "/v2/object":
+            role = headers["Authorization"].removeprefix("Bearer ")
+            data = b"evil" if self.tamper == "gram" else role.encode()[:4]
+            return response(200, data)
+        assert url.startswith((HUB, CDN))
+        assert not AUTH.keys() & headers.keys()
+        if url.startswith(HUB):
+            assert url == f"{HUB}/source/model/resolve/{'2' * 40}/model.safetensors"
+            return response(302, Location=CDN + "/file")
+        extent = headers["Range"].removeprefix("bytes=")
+        i = int(extent.split("-")[0])
+        data = b"evil" if self.tamper == "weight" else bytes([i]) * 4
+        return response(self.range_status, data, **{"Content-Range": f"bytes {extent}/24"})
+
+
+@pytest.fixture
+def job(tmp_path, monkeypatch):
+    monkeypatch.setenv("GPU_DEVICE_NUM", "3")
+    binding = wire.PublicCampaignBinding("campaign", PIN, "source/model", "2" * 40, "org/output", "mit", "lead", "org")
+    entries = []
+    for index, role in enumerate(tuple(wire.InputRole)[:5], 1):
+        weight = role.startswith("WEIGHT")
+        start = 4 * index if weight else 0
+        raw = bytes([start]) * 4 if weight else role.encode()[:4]
+        entries.append(wire.InputSliceEntry(role, "model.safetensors" if weight else "grams/sidecar.bin",
+                                            start, start + 3, 4, digest(raw), wire.GramPacking.NONE if weight
+                                            else wire.GramPacking.FP32_UPPER_TRI_PACKED))
+    inputs = wire.ComputeInputManifestV2("cell", PIN, tuple(entries))
+    numeric = expert_numeric_contract([(inputs, 32, {r: "leaf." + r for r in wire.EXPERT_ROLE_ORDER})])
+    computation = wire.ComputationIdentity(PIN, "pqx", PIN, "urtq1-1", digest(numeric), RATES, PIN, PIN)
+    software = wire.SoftwareProvenanceRef(PIN, "https://issuer.example.org", "signed-app", PIN, 1, "2.1.0")
+    manifest = wire.WorkManifestV2(binding, computation, software, "cell", "routed_moe_encode", 16, 16,
+                                   inputs.sha256).signed(CONTROLLER)
+    consent = wire.VolunteerCampaignConsent(WORKER_ID, "campaign", "lead", "source/model", "org/output", "mit",
+                                            800, 75, 140).signed(WORKER)
+    cap = wire.HardwareCapabilityRecord("linux", "aarch64", "sm_121a", "13", "595", PIN, "fp64", (16, 16),
+                                        RATES, 128, True, True, False, False, 0)
+    oid = "3" * 32
+    offer = wire.BoincWorkOfferRef("https://boinc.example.org/", "pq_" + oid, "pq_" + oid + "_0", oid,
+                                   "campaign", "cell", manifest.sha256, 900, 1010, 1, None).signed(CONTROLLER)
+    grant = wire.ControllerSignedLeaseGrant("campaign", "cell", "attempt", WORKER_ID, "PUBLIC_VOLUNTEER",
+                                            manifest.sha256, oid, 1000, 1600, "a" * 32,
+                                            manifest.expected_rate_bytes_map,
+                                            binding_mode="LATE_ON_SUPERVISOR_START").signed(CONTROLLER)
+    http, api, probe = Https(grant), Mock(), Mock()
+    probe.sample.return_value = NORMAL
+    accounting = sandbox.BoincAccountingHook(api)
+    network = sandbox.OriginRedirectPolicy(API, METER, transport=http, accounting=accounting)
+    timer = SimpleNamespace(now=12.)
+
+    def advance(duration):
+        timer.now += duration
+
+    launcher = sandbox.SandboxLauncher(PUBLIC, KEY, cap, probe, client_version="2.10.0",
+                                       cancellation=wire.ChildCancellationPolicy(grace_period_s=2),
+                                       device_resolver=lambda _, index, amd: f"/dev/nvidia{index}",
+                                       test_runner=Mock(side_effect=write_results), clock=lambda: timer.now, sleep=advance)
+    tokens = {e.role: e.role.value for e in inputs.entries}
+    tokens.update({label: "token-" + label for label in manifest.expected_rate_bytes_map})
+    worker = VolunteerSupervisorV2(launcher, network, WORKER, progress_dir=tmp_path, meter_tokens=lambda _: tokens)
+    args = dict(manifest=manifest, inputs=inputs, consent=consent, controller_utc_s=1000,
+                numeric_contract=numeric, offer=offer)
+    return SimpleNamespace(worker=worker, args=args, run=lambda **kw: worker.execute(**(args | kw)),
+                           launcher=launcher, grant=grant, network=network, http=http, api=api, probe=probe)
+
+
+def test_hostile_slot_cannot_select_code(job, tmp_path, monkeypatch):
+    slot = tmp_path / "slot"
+    slot.mkdir()
+    sentinel = slot / "poisoned"
+    (slot / "json.py").write_text(f"open({str(sentinel)!r}, 'w').close()\nraise RuntimeError('slot import')")
+    (slot / "job.xml").write_text("<job><append_cmdline_args>1</append_cmdline_args></job>")
+    for name in ("PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "LD_PRELOAD"):
+        monkeypatch.setenv(name, str(slot))
+    # Install a harmless stand-in in a private venv. Isolated Python can only see the installed package.
+    env_root = tmp_path / "installed"
+    python = env_root / "bin" / "python"
+    python.parent.mkdir(parents=True)
+    python.symlink_to(sys.executable)
+    home = Path(sys.executable).resolve().parent
+    (env_root / "pyvenv.cfg").write_text(f"home = {home}\ninclude-system-site-packages = false\n")
+    package = env_root / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages/prismaquant"
+    package.mkdir(parents=True)
+    (package / "__init__.py").touch()
+    (package / "dag_federated_compute_entry.py").write_text(
+        "import json, sys\ndef run_compute_child(source, dest):\n"
+        "    print(json.dumps([sys.flags.isolated, sys.argv, source, dest]))\n")
+    monkeypatch.setattr(sys, "executable", str(python))
+    env = job.launcher.environment()
+    assert not {"PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "LD_PRELOAD"} & env.keys()
+    assert env["CUDA_VISIBLE_DEVICES"] == env["ROCR_VISIBLE_DEVICES"] == env["HIP_VISIBLE_DEVICES"] == "0"
+    assert env["HF_HUB_OFFLINE"] == env["TRANSFORMERS_OFFLINE"] == "1"
+    command = job.launcher.python_command()
+    assert command[1] == "-I"
+    run = subprocess.run([*command, "-c", "import json", "--encoder", "slot:evil"], cwd=slot,
+                         env=env | {"PYTHONPATH": str(slot)}, capture_output=True, check=True, timeout=30)
+    assert wire.loads(run.stdout) == [1, ["pq_routed_encode"], "/request.json", "/out/results.json"]
+    assert not sentinel.exists()
+    request = SimpleNamespace(input_files=[], output_dir=str(tmp_path))
+    wrapped = job.launcher.command(request, tmp_path / "request.json", 4)
+    assert "--unshare-net" in wrapped and wrapped[-len(command):] == command
+    assert "/dev/nvidia3" in wrapped and "/dev/nvidia0" not in wrapped and str(slot) not in wrapped
+
+
+@pytest.mark.parametrize("amd", [False, True])
+def test_physical_gpu_two_maps_to_child_zero(job, tmp_path, amd):
+    capability = job.launcher.capability
+    job.probe.index = 2
+    if amd:
+        capability = replace(capability, gpu_isa="gfx942")
+        job.probe.run.return_value = '{"card2":{"PCI Bus":"0000:A1:00.0"}}'
+        for minor, bus in ((130, "96"), (136, "a1")):
+            device = tmp_path / f"renderD{minor}/device"
+            device.mkdir(parents=True)
+            (device / "uevent").write_text(f"DRIVER=amdgpu\nPCI_SLOT_NAME=0000:{bus}:00.0\n")
+    else:
+        job.probe.api.nvmlDeviceGetMinorNumber.return_value = 7
+    launcher = sandbox.SandboxLauncher(PUBLIC, KEY, capability, job.probe, client_version="2.10.0", gpu_device_num=2,
+                                       device_resolver=lambda *args: sandbox.resolve_gpu_node(*args, drm=tmp_path),
+                                       test_runner=job.launcher.test_runner, clock=job.launcher.clock,
+                                       sleep=job.launcher.sleep)
+    job.worker.launcher = launcher
+    assert len(job.run()) == 2
+    request = launcher.test_runner.call_args.args[0]
+    assert request.gpu_device_num == 0
+    env = launcher.environment()
+    assert {env[key] for key in ("CUDA_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES",
+                                 "GPU_DEVICE_NUM")} == {"0"}
+    args = launcher.command(request, tmp_path / "request.json", 4)
+    binds = [args[i + 1] for i, arg in enumerate(args) if arg == "--dev-bind"]
+    optional = [args[i + 1:i + 3] for i, arg in enumerate(args) if arg == "--ro-bind-try"]
+    assert ["/opt/prismaquant/pyvenv.cfg"] * 2 in optional
+    if amd:
+        assert binds == ["/dev/kfd", "/dev/dri/renderD136"]
+        job.probe.run.assert_called_once_with(["rocm-smi", "-d", "2", "--showbus", "--json"])
+        for path in ("/sys/devices/virtual/kfd", "/sys/class/drm", "/sys/bus/pci"):
+            assert [path, path] in optional
+    else:
+        assert binds == ["/dev/nvidiactl", "/dev/nvidia-uvm", "/dev/nvidia7"]
+        job.probe.api.nvmlDeviceGetMinorNumber.assert_called_once_with(job.probe.device)
+
+
+@pytest.mark.parametrize("url", ["http://huggingface.co/a", "https://x.huggingface.co/a",
+                                 "https://127.0.0.1/a", "https://169.254.169.254/a", "https://10.1.2.3",
+                                 "https://user@huggingface.co/a", HUB + ":444/a", "https://[::1]/"])
+def test_closed_redirects(job, url):
+    sends = []
+
+    def send(method, target, headers, body):
+        sends.append(target)
+        return response(302, Location=CDN + "/b" if len(sends) == 1 else url)
+
+    policy = sandbox.OriginRedirectPolicy(API, METER, transport=send)
+    with pytest.raises(ValueError):
+        policy.fetch(job.args["inputs"].entries[-1], job.args["manifest"].binding, headers=AUTH)
+    assert len(sends) == 2
+    with pytest.raises(ValueError):
+        policy.validate(url)
+
+
+def test_auth_never_follows_redirect_to_hub(job):
+    calls = []
+
+    def send(method, url, headers, body):
+        calls.append(headers)
+        if len(calls) == 1:
+            return response(307, Location=CDN + "/object")
+        return response(200, b"GRAM")
+
+    policy = sandbox.OriginRedirectPolicy(API, METER, transport=send)
+    assert policy.fetch(job.args["inputs"].entries[0], job.args["manifest"].binding, headers=AUTH) == b"GRAM"
+    assert calls == [AUTH | {"Accept-Encoding": "identity"}, {"Accept-Encoding": "identity"}]
+    assert sandbox.strip_pq_headers_for_origin(HUB, AUTH, pq_origins={API, METER}) == {}
+
+
+@pytest.mark.parametrize("content_range, size", [("bytes 8-11/24", 4), ("bytes 4-7/7", 4),
+                                                 ("bytes 4-7/*", 4), ("bytes 4-7/24", 3), ("bytes 4-7/24", 5)])
+def test_range_must_match(job, content_range, size):
+    entry = next(e for e in job.args["inputs"].entries if e.byte_start == 4)
+    policy = sandbox.OriginRedirectPolicy(API, METER, transport=lambda *_: response(
+        206, bytes([4]) * size, **{"Content-Range": content_range}))
+    with pytest.raises(ValueError):
+        policy.fetch(entry, job.args["manifest"].binding)
+
+
+def test_late_start_raw_claims_guard_rejection_and_resume(job):
+    claims = job.run()
+    starts = [wire.SupervisorStartRequest.parse(doc) for url, doc in job.http.posts if url.endswith("/start")]
+    assert starts[0] == starts[1] and starts[0].requested_utc_s == 1000
+    starts[0].require_valid_start(job.args["offer"], job.args["manifest"], job.args["consent"],
+                                  job.launcher.capability, KEY, PUBLIC)
+    assert len(claims) == len(job.http.uploads) == 2
+    for claim, (label, data), size in zip(claims, job.http.uploads, (300, 348), strict=True):
+        claim.require_for(job.grant, job.args["manifest"], KEY)
+        assert claim.upload.rate_label == label and claim.upload.wire_sha256 == digest(data)
+        assert len(data) == size and claim.upload.roles[1].guard_rejected
+        assert data[size // 3] == 2
+    assert job.network.accounting.received == 20 and job.network.accounting.sent == 648
+    job.api.boinc_fraction_done.assert_called_with(1.)
+    assert "<bytes_sent>648</bytes_sent>" in job.api.boinc_send_trickle_up.call_args.args[1]
+    assert job.run(grant=job.grant) == claims
+    assert len(job.http.uploads) == 2 and job.launcher.test_runner.call_count == 1
+
+
+def test_resume_after_lost_claim_ack_does_not_reuse_put(job):
+    job.http.disconnect = True
+    with pytest.raises(ConnectionError):
+        job.run()
+    assert job.http.posts[-1] == job.http.posts[-2] and job.http.posts[-1][0].endswith("/claim")
+    assert all(not url.endswith("/fail") for url, _ in job.http.posts)
+    job.http.disconnect = False
+    claims = job.run(grant=job.grant)
+    assert len(claims) == 2 and len(set(label for label, _ in job.http.uploads)) == len(job.http.uploads) == 2
+    assert job.launcher.test_runner.call_args.args[0].rate_menu == (1.5,)
+
+
+def test_signed_grant_advances_slow_clock_and_supplies_tokens(job):
+    job.http.tokens = job.worker.tokens(job.grant)
+    job.worker.tokens = Mock(side_effect=FileNotFoundError)
+    assert len(job.run(controller_utc_s=998)) == 2
+    assert job.http.posts[0][1]["requested_utc_s"] == 998
+    job.worker.tokens.assert_not_called()
+    assert all(not url.endswith("/fail") for url, _ in job.http.posts)
+
+
+def test_direct_lease_response_includes_meter_capabilities(job):
+    grant = replace(job.grant, binding_mode="DIRECT", boinc_offer_id_or_none=None).signed(CONTROLLER)
+    reply = asdict(grant) | {"upload_tokens": job.worker.tokens(grant)}
+    job.worker.tokens = None
+    claims = job.run(grant=reply, offer=None)
+    assert len(claims) == 2 and all(c.lease_sha256 == grant.sha256 for c in claims)
+
+
+@pytest.mark.parametrize("action,fault", [
+    ("start", socket.gaierror(socket.EAI_AGAIN, "DNS retry")),
+    ("start", 408), ("claim", 429), ("claim", 502),
+    ("claim", urllib3.exceptions.ProtocolError("lost acknowledgment")),
+    ("object", urllib3.exceptions.ReadTimeoutError(None, METER, "read timeout")),
+    ("upload", urllib3.exceptions.ProtocolError("broken receipt")),
+    ("upload", 502),
+])
+def test_network_fault_retries_without_penalty(job, action, fault):
+    attempts = []
+    first_role = job.args["inputs"].entries[0].role
+
+    def send(method, url, headers, body):
+        if url.endswith("/" + action) and (action != "object" or headers["Authorization"] == "Bearer " + first_role):
+            attempts.append(body)
+            if len(attempts) == 1:
+                if isinstance(fault, socket.gaierror):
+                    raise fault
+                if isinstance(fault, int):
+                    return response(fault)
+                stream = job.http(method, url, headers, body)
+                stream.read = Mock(side_effect=[stream.read(1), fault])
+                return stream
+        return job.http(method, url, headers, body)
+
+    job.network.transport = send
+    claims = job.run()
+    assert len(attempts) >= 2 and len(claims) == 2
+    if action in ("start", "claim"):
+        assert attempts[0] == attempts[1]
+    if action == "upload" and not isinstance(fault, int):
+        assert job.http.uploads[0] == job.http.uploads[1]
+    assert all(not url.endswith("/fail") for url, _ in job.http.posts)
+
+
+def test_put_stops_after_three_attempts_without_claim_or_failure(job):
+    def unavailable(method, url, headers, body):
+        stream = job.http(method, url, headers, body)
+        if method == "PUT":
+            stream.read = Mock(side_effect=urllib3.exceptions.ReadTimeoutError(None, url, "receipt timeout"))
+        return stream
+
+    job.network.transport = unavailable
+    with pytest.raises(ConnectionError):
+        job.run()
+    assert len(job.http.uploads) == 3 and len(set(job.http.uploads)) == 1
+    assert all(url.endswith("/start") for url, _ in job.http.posts)
+    journal = job.worker.progress / job.grant.sha256
+    claim = wire.WorkerClaimEnvelope.parse(wire.loads(next(journal.glob("*.put3")).read_bytes()))
+    claim.require_for(job.grant, job.args["manifest"], KEY)
+    assert claim.upload.wire_sha256 == digest(job.http.uploads[0][1])
+    job.network.transport = job.http
+    with pytest.raises(ConnectionError, match="attempt limit"):
+        job.run(grant=job.grant)
+    assert len(job.http.uploads) == 3
+
+
+@pytest.mark.parametrize("action", ["yield", "fail"])
+def test_terminal_report_retries_identical_signed_bytes(job, action):
+    sent = []
+
+    def send(method, url, headers, body):
+        if url.endswith("/" + action):
+            sent.append(body)
+            if len(sent) == 1:
+                return response(502)
+        return job.http(method, url, headers, body)
+
+    job.network.transport = send
+    job.launcher.test_runner = lambda request: Process(75 if action == "yield" else 1)
+    report = job.run()
+    report.require_for(job.grant, KEY)
+    assert sent == [report.canonical_bytes()] * 2
+
+
+def test_lost_receipt_cannot_turn_a_retry_budget_shortfall_into_a_failure(job):
+    job.network.accounting = sandbox.BoincAccountingHook(transfer_limit_bytes=668)
+
+    def send(method, url, headers, body):
+        stream = job.http(method, url, headers, body)
+        if method == "PUT" and len(job.http.uploads) == 1:
+            raise urllib3.exceptions.ProtocolError("lost receipt")
+        return stream
+
+    job.network.transport = send
+    with pytest.raises(ConnectionError, match="transfer limit"):
+        job.run()
+    assert job.network.accounting.sent == 600
+    assert all(not url.endswith("/fail") for url, _ in job.http.posts)
+
+
+def test_child_yields_with_one_durable_rate(job):
+    def partial(request):
+        write_results(replace(request, rate_menu=(1,)))
+        return Process(75)
+
+    job.launcher.test_runner = partial
+    report = job.run()
+    report.require_for(job.grant, KEY)
+    assert report.exit_code == 75 and report.completed_rates == (1,)
+    assert [url for url, _ in job.http.posts[-2:]] == [API + "/v2/claim", API + "/v2/yield"]
+
+
+def test_bad_output_is_never_signed_or_uploaded(job):
+    def corrupt(request):
+        proc = write_results(request)
+        (Path(request.output_dir) / "URTQ1_KA1_M0000.bin").write_bytes(bytes(300))
+        return proc
+
+    job.launcher.test_runner = corrupt
+    report = job.run()
+    report.require_for(job.grant, KEY)
+    assert isinstance(report, wire.LeaseFailureReportV2) and not job.http.uploads
+
+
+def test_expired_grant_and_direct_grant(job):
+    direct = replace(job.grant, binding_mode="DIRECT", boinc_offer_id_or_none=None).signed(CONTROLLER)
+    with pytest.raises(ValueError, match="inactive lease"):
+        job.run(grant=direct, offer=None, controller_utc_s=direct.expires_utc_s)
+    assert not job.http.requests
+    for claim in job.run(grant=direct, offer=None):
+        claim.require_for(direct, job.args["manifest"], KEY)
+
+
+def test_proxy_preserves_certificate_checks_and_refuses_private_dns(monkeypatch):
+    proxy = Mock()
+    monkeypatch.setattr(urllib3, "ProxyManager", proxy)
+    monkeypatch.setattr(sandbox, "getproxies", lambda: {"https": "http://proxy.example.org:8080"})
+    monkeypatch.setattr(sandbox, "proxy_bypass", lambda host: False)
+    monkeypatch.setenv("REQUESTS_CA_BUNDLE", "/etc/example-ca.pem")
+    monkeypatch.setattr(sandbox.socket, "getaddrinfo", lambda *a, **kw: [(0, 0, 0, "", ("10.0.0.1", 443))])
+    with pytest.raises(ValueError, match="non-public"):
+        sandbox._https("GET", HUB, {}, None)
+    proxy.assert_not_called()
+    monkeypatch.setattr(sandbox.socket, "getaddrinfo", lambda *a, **kw: [(0, 0, 0, "", ("1.1.1.1", 443))])
+    sandbox._https("GET", HUB, {}, None)
+    proxy.assert_called_once_with("http://proxy.example.org:8080", cert_reqs="CERT_REQUIRED",
+                                  ca_certs="/etc/example-ca.pem")
+    options = proxy.return_value.urlopen.call_args.kwargs
+    assert options["redirect"] is False and options["preload_content"] is False
+    proxy.return_value.clear.assert_called_once()
+
+
+def test_pinned_addresses_close_pools_and_replace_host(monkeypatch):
+    monkeypatch.setattr(sandbox, "getproxies", lambda: {})
+    monkeypatch.setattr(sandbox, "proxy_bypass", lambda host: False)
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw:
+                        [(0, 0, 0, "", (ip, 443)) for ip in ("1.1.1.1", "8.8.8.8")])
+    first, second = Mock(), Mock()
+    first.urlopen.side_effect = urllib3.exceptions.NewConnectionError(None, "unreachable")
+    second.urlopen.return_value = response(200, b"ok")
+    pools = Mock(side_effect=[first, second])
+    monkeypatch.setattr(urllib3, "HTTPSConnectionPool", pools)
+    policy = sandbox.OriginRedirectPolicy(API, METER)
+    assert policy._request("GET", HUB, limit=2, headers={"hOsT": "wrong", "host": "also wrong"}) == b"ok"
+    assert [call.args[0] for call in pools.call_args_list] == ["1.1.1.1", "8.8.8.8"]
+    for pool in (first, second):
+        assert pool.urlopen.call_args.kwargs["headers"] == {"Host": "huggingface.co", "Accept-Encoding": "identity"}
+        pool.close.assert_called_once()
+    assert second.urlopen.return_value.closed
+
+
+@pytest.mark.parametrize("prefix", ["64:ff9b::", "::ffff:"])
+@pytest.mark.parametrize("ip", ["127.0.0.1", "169.254.169.254", "10.0.0.1", "100.64.0.1"])
+def test_embedded_nonpublic_ipv4_refused(prefix, ip):
+    with pytest.raises(ValueError, match="non-public"):
+        sandbox.OriginRedirectPolicy(f"https://[{prefix}{ip}]", METER)
+
+
+@pytest.mark.parametrize("field", ["manifest", "offer", "consent", "grant"])
+def test_bad_signature_stops_before_fetch(job, field):
+    if field == "grant":
+        job.http.grant = replace(job.grant, signature="0" * 128)
+    else:
+        job.args[field] = replace(job.args[field], signature="0" * 128)
+    with pytest.raises(ValueError):
+        job.run()
+    assert all(method == "POST" for method, *_ in job.http.requests)
+    job.launcher.test_runner.assert_not_called()
+
+
+def test_consent_version_and_sandbox_are_mandatory(job, monkeypatch):
+    for consent in (None, replace(job.args["consent"], campaign_leader_id="other").signed(WORKER)):
+        with pytest.raises(ValueError, match="consent"):
+            job.run(consent=consent)
+    with pytest.raises(ValueError, match="numeric contract"):
+        job.run(numeric_contract=b"tampered")
+    with pytest.raises(ValueError, match="TUF"):
+        job.run(manifest=replace(job.args["manifest"], software=replace(job.args["manifest"].software,
+                                                                         min_client_version="3.0.0")).signed(CONTROLLER))
+    job.launcher.test_runner = None
+    monkeypatch.setattr(sandbox.os, "access", lambda *_: False)
+    with pytest.raises(ValueError, match="network sandbox"):
+        job.run()
+    assert not job.http.requests
+
+
+@pytest.mark.parametrize("error", ["200", "weight", "gram", "cap"])
+def test_signed_input_failure_before_spawn(job, error):
+    if error == "200":
+        job.http.range_status = 200
+    elif error == "cap":
+        job.network.accounting = sandbox.BoincAccountingHook(job.api, transfer_limit_bytes=19)
+    else:
+        job.http.tamper = error
+    report = job.run()
+    assert isinstance(report, wire.LeaseFailureReportV2) and report.exit_code == 1
+    report.require_for(job.grant, KEY)
+    assert job.http.posts[-1] == (API + "/v2/fail", asdict(report))
+    job.launcher.test_runner.assert_not_called()
+    assert not job.http.uploads
+
+
+@pytest.mark.parametrize("reason", ["temp", "power", "stop"])
+def test_measured_preemption(job, reason):
+    proc = Process(None)
+
+    def start(request):
+        if reason == "stop":
+            job.worker.stop.set()
+        return proc
+
+    job.launcher.test_runner = start
+    sample = replace(NORMAL, temp_c=76 if reason == "temp" else 40,
+                     power_watts=141 if reason == "power" else 80, processes=((proc.pid, "compute"),))
+    job.probe.sample.side_effect = [NORMAL, sample, sample, NORMAL]
+    report = job.run()
+    assert proc.signals == [signal.SIGTERM, signal.SIGKILL]
+    assert isinstance(report, wire.LeaseYieldReport) and report.exit_code == 75
+    report.require_for(job.grant, KEY)
+    assert report.request_monotonic_s <= report.exit_monotonic_s < report.vram_released_monotonic_s
+    assert job.http.posts[-1] == (API + "/v2/yield", wire.loads(report.canonical_bytes()))
+
+
+def test_boinc_cap_reserves_before_transfer_and_covers_upload(job):
+    job.network.accounting = sandbox.BoincAccountingHook(job.api, transfer_limit_bytes=319)
+    report = job.run()
+    report.require_for(job.grant, KEY)
+    assert isinstance(report, wire.LeaseFailureReportV2)
+    assert job.network.accounting.received == 20 and not job.http.uploads
+
+
+@pytest.mark.parametrize("expire", [False, True])
+def test_staging_interrupts_after_first_chunk(job, expire):
+    reads = []
+
+    def first_chunk(size):
+        reads.append(size)
+        if expire:
+            job.launcher.sleep(600)
+        else:
+            job.worker.stop.set()
+        return b"G"
+
+    def send(method, url, headers, body):
+        stream = job.http(method, url, headers, body)
+        if headers.get("Authorization") == "Bearer GRAM_H13":
+            stream.read = first_chunk
+        return stream
+
+    job.network.transport = send
+    report = job.run()
+    assert reads == [4] and not job.http.uploads
+    assert report is None if expire else isinstance(report, wire.LeaseYieldReport)
+    assert all(not url.endswith("/fail") for url, _ in job.http.posts)
+    job.launcher.test_runner.assert_not_called()
+
+
+def test_sigkill_reap_is_bounded(job):
+    proc = Mock()
+    proc.wait.side_effect = subprocess.TimeoutExpired("sandbox", 5)
+    with pytest.raises(RuntimeError, match="SIGKILL"):
+        job.launcher._stop(proc, proc.pid)
+    assert [call.kwargs["timeout"] for call in proc.wait.call_args_list] == [2, 5.]
+    proc.send_signal.assert_called_with(signal.SIGKILL)
+
+
+def test_child_deadline_uses_monotonic_time(job, monkeypatch):
+    monkeypatch.setattr(sandbox, "time", SimpleNamespace(monotonic=lambda: 5000., process_time=lambda: 0.,
+                                                        CLOCK_BOOTTIME=7, clock_gettime=lambda c: 9000. if c == 7 else None))
+    assert sandbox.suspend_clock() == 9000.
+    job.launcher.clock = sandbox.suspend_clock
+    assert len(job.run(grant=job.grant)) == 2
+    assert job.launcher.test_runner.call_args.args[0].deadline_monotonic_s == 5600.
+    del sandbox.time.CLOCK_BOOTTIME
+    assert sandbox.suspend_clock() == 5000.
+
+
+@pytest.mark.parametrize("value", ["-1", "+2", "01", "64", "1.0", " 1", ""])
+def test_boinc_assignment_is_strict(tmp_path, monkeypatch, value):
+    monkeypatch.setenv("GPU_DEVICE_NUM", value)
+    with pytest.raises(ValueError):
+        daemon._resolve_gpu_device_num(tmp_path)
+    monkeypatch.setenv("GPU_DEVICE_NUM", "3")
+    assert daemon._resolve_gpu_device_num(tmp_path) == 3
+    init = tmp_path / "init_data.xml"
+    init.write_text(f"<gpu_device_num>{value}</gpu_device_num>")
+    with pytest.raises(ValueError):
+        daemon._resolve_gpu_device_num(tmp_path)
+    init.write_text("<gpu_device_num>63</gpu_device_num>")
+    assert daemon._resolve_gpu_device_num(tmp_path) == 63
+
+
+def test_boinc_slot_refuses_symlinks_and_oversize_xml(tmp_path):
+    slot = tmp_path / "slot"
+    slot.mkdir()
+    target = tmp_path / "private"
+    target.write_text("<gpu_device_num>3</gpu_device_num>")
+    init = slot / "init_data.xml"
+    init.symlink_to(target)
+    with pytest.raises(OSError):
+        daemon._resolve_gpu_device_num(slot)
+    init.unlink()
+    init.write_bytes(b"<init/>" + b" " * (256 << 10))
+    with pytest.raises(ValueError, match="bound"):
+        daemon._resolve_gpu_device_num(slot)
+    result = slot / "result.json"
+    sandbox.BoincAccountingHook(advisory=lambda f: daemon._boinc_advisory(slot, f)).progress(.5)
+    assert wire.loads(result.read_bytes()) == {"status": "advisory_running", "fraction_done": .5}
+    result.unlink()
+    result.symlink_to(target)
+    with pytest.raises(ValueError, match="result file"):
+        daemon._boinc_advisory(slot)
+    assert target.read_text() == "<gpu_device_num>3</gpu_device_num>"
+
+
+@pytest.mark.parametrize("device,binding", [(3, True), (2, False), (0, False)])
+def test_installed_boinc_entrypoint_uses_only_data_from_slot(job, tmp_path, monkeypatch, device, binding):
+    state, slot = tmp_path / "private", tmp_path / "slot"
+    slot.mkdir()
+    bundle = slot / "offer_bundle.json"
+    manifest, offer = job.args["manifest"], job.args["offer"]
+
+    def save(relative, data):
+        path = state / relative
+        path.parent.mkdir(exist_ok=True, parents=True)
+        path.write_bytes(data if isinstance(data, bytes) else wire.codec.encoded(data))
+
+    save("client.json", dict(controller_public_key=PUBLIC.hex(), devices={str(device): asdict(job.launcher.capability)},
+                             probe="nvidia-smi", client_version="2.10.0", transfer_limit_bytes=1000,
+                             controller_origin=API, meter_origin=METER))
+    save("worker.seed", WORKER)
+    monkeypatch.setattr(daemon, "time", SimpleNamespace(monotonic=lambda: 10.))
+    stamp = {"monotonic_s": 5} if binding else {"boottime_s": 7}
+    save("controller_clock.json", dict(boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+                                       utc_s=995, **stamp))
+    save(f"inputs/{manifest.input_manifest_sha256}.json", asdict(job.args["inputs"]))
+    save(f"contracts/{manifest.computation.numeric_contract_sha256}", job.args["numeric_contract"])
+    save(f"consent/{manifest.binding.sha256}.json", asdict(job.args["consent"]))
+    if binding:
+        save(f"tokens/{job.grant.sha256}.json", job.worker.tokens(job.grant))
+    else:
+        job.http.tokens = job.worker.tokens(job.grant)
+    if device:
+        (slot / "init_data.xml").write_text(f"<app_init_data><gpu_device_num>{device}</gpu_device_num></app_init_data>")
+    (slot / "client.json").write_text("poison")
+    monkeypatch.chdir(slot)
+    monkeypatch.setattr(os, "environ", dict(PATH="/usr/bin:/bin", HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1",
+                                            PYTHONDONTWRITEBYTECODE="1", HOME="/nonexistent", LC_ALL="C"))
+    launcher = sandbox.SandboxLauncher
+    policy = sandbox.OriginRedirectPolicy
+    probe = Mock(return_value=job.probe)
+    monkeypatch.setattr(daemon, "NvidiaSmiProbe", probe)
+    monkeypatch.setattr(sandbox, "SandboxLauncher", lambda *a, **kw: launcher(
+        *a, **kw, test_runner=job.launcher.test_runner, clock=job.launcher.clock, sleep=job.launcher.sleep))
+    monkeypatch.setattr(sandbox, "OriginRedirectPolicy", lambda *a, **kw: policy(*a, **kw, transport=job.http))
+    job.api.boinc_init.return_value = 0
+    monkeypatch.setitem(sys.modules, "boinc_api", job.api if binding else None)
+    monkeypatch.setattr(sys, "argv", ["worker", "--boinc-offer", bundle.name])
+    monkeypatch.setattr(daemon, "sys", SimpleNamespace(argv=sys.argv, flags=SimpleNamespace(isolated=True)))
+    entry = daemon.run_boinc_offer
+    monkeypatch.setattr(daemon, "run_boinc_offer", lambda *args: entry(*args, state=state))
+    monkeypatch.setattr(daemon.signal, "signal", Mock())
+    doc = dict(offer_ref=asdict(offer), work_manifest=asdict(manifest))
+    bundle.write_bytes(wire.codec.encoded(doc | {"offer_ref": asdict(replace(offer, signature="0" * 128))}))
+    with pytest.raises(ValueError, match="unsigned BOINC"):
+        daemon.main()
+    assert not job.http.requests
+    bundle.write_bytes(wire.codec.encoded(doc))
+    assert daemon.main() == 0
+    probe.assert_called_once_with(device)
+    assert len(job.http.uploads) == 2 and job.http.posts[0][1]["requested_utc_s"] == 1000
+    raw = (slot / "result.json").read_bytes()
+    assert len(raw) <= 128 and wire.loads(raw) == {"status": "advisory_completed"}
+    if binding:
+        job.api.boinc_init.assert_called()
+        job.api.boinc_fraction_done.assert_called_with(1.)
+        job.api.boinc_finish.assert_called_once_with(0)
+        assert not (slot / "boinc_finish_called").exists()
+        assert not (slot / "boinc_temporary_exit").exists()
+    else:
+        job.api.boinc_init.assert_not_called()
+        assert (slot / "boinc_finish_called").read_text() == "0\n"
+        assert not (slot / "boinc_temporary_exit").exists()
+
+
+@pytest.mark.parametrize("binding,outcome,expected_rc", [
+    (False, 75, 0),
+    (True, 75, 0),
+    (False, 1, 1),
+    (True, 1, 1),
+])
+def test_boinc_exit_protocol_handles_temporary_and_final_exits(tmp_path, monkeypatch, binding, outcome, expected_rc):
+    slot = tmp_path / "slot"
+    slot.mkdir()
+    bundle = slot / "offer_bundle.json"
+    bundle.write_text("{}")
+    api = Mock()
+    api.boinc_init.return_value = 0
+    monkeypatch.chdir(slot)
+    monkeypatch.setitem(sys.modules, "boinc_api", api if binding else None)
+    monkeypatch.setattr(sys, "argv", ["worker", "--boinc-offer", bundle.name])
+    monkeypatch.setattr(daemon, "sys", SimpleNamespace(argv=sys.argv, flags=SimpleNamespace(isolated=True)))
+    monkeypatch.setattr(daemon.signal, "signal", Mock())
+    monkeypatch.setattr(daemon, "run_boinc_offer", lambda *args: outcome)
+    assert daemon.main() == expected_rc
+    if outcome == 75:
+        if binding:
+            api.boinc_temporary_exit.assert_called_once()
+            delay, reason = api.boinc_temporary_exit.call_args.args
+            assert delay > 0 and isinstance(reason, str) and reason
+            api.boinc_finish.assert_not_called()
+            assert not (slot / "boinc_temporary_exit").exists()
+        else:
+            lines = (slot / "boinc_temporary_exit").read_text().splitlines()
+            assert len(lines) == 2 and int(lines[0]) > 0 and lines[1]
+            assert not (slot / "boinc_finish_called").exists()
+    else:
+        if binding:
+            api.boinc_finish.assert_called_once_with(1)
+            api.boinc_temporary_exit.assert_not_called()
+        else:
+            assert (slot / "boinc_finish_called").read_text() == "1\n"
+            assert not (slot / "boinc_temporary_exit").exists()
+
+
+def test_boinc_exit_files_refuse_symlinks(tmp_path):
+    slot = tmp_path / "slot"
+    slot.mkdir()
+    target = tmp_path / "protected"
+    target.write_text("untouched")
+    for name in ("boinc_finish_called", "boinc_temporary_exit"):
+        link = slot / name
+        link.symlink_to(target)
+        with pytest.raises(ValueError, match="result file"):
+            daemon._write_boinc_slot_file(slot, name, b"0\n")
+        link.unlink()
+    assert target.read_text() == "untouched"

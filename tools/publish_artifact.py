@@ -3,6 +3,10 @@
 
 Use --package OUT [--spec SPEC] to publish every tier, main and then catalog.
 Only the verified package can publish a catalog without a shipcard.
+Use --campaign-id for a single automated release. Federated evidence also selects
+this mode. Supply --provenance-archive, --verifier-public-key, --trusted-leaves
+and --trusted-pool-manifest outside the artifact. For a package, use an archive
+directory with one <revision>.jsonl per model. The last JSON line is the receipt.
 
 * the artifact's canonical ``shipcard.json`` must be a readable, regular,
   non-symlink file (this structural rule is not force-overrideable);
@@ -64,9 +68,19 @@ from prismaquant.shipcard import (  # noqa: E402
     unfilled_slots,
     uniform_control_summary,
     verify,
+    verify_shipcard_federated_evidence,
     update_shipcard,
 )
+from prismaquant.campaign_disk_governor import (  # noqa: E402
+    PublishedArtifactReceipt, hub_chunks as _hub_chunks, parse_published_artifact_receipt,
+    publication_receipt_json, stream_identity as _stream_identity, verify_published_revisions_remote,
+)
+from prismaquant.contract_checks import strict_json_loads  # noqa: E402
 from prismaquant.digests import DIRECT_ASCII_STRICT, IncrementalSha256, bytes_sha256hex, text_sha256hex  # noqa: E402
+from prismaquant.federated_release_contracts import (  # noqa: E402
+    CampaignPublicationReceipt, PublishedFileEntry, PublisherIdentityConfig,
+    RevisionPublicationReceipt, validate_model_card_pool_attribution, validate_weights_license_header,
+)
 SNAPSHOT_PREFIX = ".prismaquant-publish-snapshot-"
 REPO_TYPES = ("model", "dataset", "space")
 SNAPSHOT_BLOCK_BYTES = 8 * 1024 * 1024
@@ -114,6 +128,7 @@ def _policy_text(path: Path, snapshot: _FrozenSnapshot | None = None) -> str:
 
 def _publication_license_problem(
     artifact_dir: Path, repo_id: str, *, snapshot: _FrozenSnapshot | None = None,
+    publisher: PublisherIdentityConfig, attribution=None,
 ) -> str | None:
     """Apply #1268 only to the artifact explicitly submitted for publication.
 
@@ -121,17 +136,23 @@ def _publication_license_problem(
     shipcard. This neither edits existing cards nor retroactively gates repos.
     """
     try:
-        if re.fullmatch(r"rdtand/[A-Za-z0-9][A-Za-z0-9._-]*", repo_id) is None:
-            raise ValueError("destination must match the canonical license's rdtand/<repository> URL")
+        if not isinstance(publisher, PublisherIdentityConfig):
+            raise ValueError("missing publisher identity")
+        namespace = publisher.hf_namespace
+        if re.fullmatch(re.escape(namespace) + r"/[A-Za-z0-9][A-Za-z0-9._-]*", repo_id) is None:
+            raise ValueError(f"destination must match the license URL for {namespace}/<repository>")
         template = _LICENSE_TEMPLATE.read_text(encoding="utf-8")
-        expected = template.replace("<repository>", repo_id.split("/", 1)[1])
-        if _policy_text(artifact_dir / "LICENSE", snapshot) != expected:
-            raise ValueError("LICENSE must equal the canonical template with the target repository filled in")
+        validate_weights_license_header(_policy_text(artifact_dir / "LICENSE", snapshot), template, publisher,
+                                        repository=repo_id.split("/", 1)[1])
         readme = _policy_text(artifact_dir / "README.md", snapshot)
         lines = readme.splitlines()
         if not lines or lines[0] != "---":
             raise ValueError("README.md requires YAML front matter")
         end = lines.index("---", 1)
+        if attribution is not None:
+            if attribution.publisher_hf_namespace != namespace:
+                raise ValueError("wrong volunteer pool publisher")
+            validate_model_card_pool_attribution("\n".join(lines[end + 1:]), attribution)
         metadata = yaml.load("\n".join(lines[1:end]), Loader=_CardMetadataLoader)
         if not isinstance(metadata, dict):
             raise ValueError("README.md front matter must be an object")
@@ -570,6 +591,7 @@ class _FrozenSnapshot:
     manifest_sha256: str
     total_bytes: int
     _readers: list[BinaryIO] = dataclasses.field(default_factory=list)
+    verified_campaign: tuple[str, str, str] | None = None
 
     @property
     def paths(self) -> tuple[str, ...]:
@@ -1103,27 +1125,52 @@ def _is_cas_conflict(exc: BaseException) -> bool:
     )
 
 
+def load_published_artifact_receipt(path) -> PublishedArtifactReceipt:
+    return parse_published_artifact_receipt(Path(path).read_bytes())
+
+
+def _finish_campaign(args, bindings, revisions, order):
+    from prismaquant.cost_stage_checkpoint import publish_new_bytes
+
+    receipt = CampaignPublicationReceipt(args.campaign_id, args.publisher.hf_namespace, tuple(revisions))
+    expected = [(args.repo_id, name) for name in order]
+    try:
+        verify_published_revisions_remote(bindings.api_type(), receipt, expected_revisions=expected)
+        raw = publication_receipt_json(receipt)
+        if args.publication_receipt and not publish_new_bytes(args.publication_receipt.absolute(),
+                                                              (raw + "\n").encode(), nofollow=True):
+            raise FileExistsError(args.publication_receipt)
+        print(raw)
+        return 0
+    except Exception as exc:
+        print(f"[publish] REFUSED: inspect the committed campaign before retrying: {exc}", file=sys.stderr)
+        return 1
+
+
 def _publish_snapshot(
     args: argparse.Namespace,
     snapshot: _FrozenSnapshot,
     bindings: _HubBindings,
+    revisions=None,
 ) -> int:
     try:
         prefix = _repo_prefix(args.path_in_repo)
     except ValueError as exc:
         print(f"[publish] ERROR: {exc}", file=sys.stderr)
         return 2
-    if args.repo_type == "model" and prefix:
-        print(
-            "[publish] ERROR: model releases must replace the repository root; "
-            "--path-in-repo must be '.'",
-            file=sys.stderr,
-        )
+    if prefix and (args.repo_type == "model" or revisions is not None or args.campaign_id):
+        print("[publish] ERROR: model and campaign releases must replace the repository root", file=sys.stderr)
+        return 2
+    if (args.campaign_id is not None or revisions is not None) and (
+            revisions is None or snapshot.verified_campaign != (args.campaign_id, args.repo_id, args.revision)):
+        print("[publish] REFUSED: campaign evidence has not passed frozen replay", file=sys.stderr)
         return 2
 
     api = bindings.api_type()
     try:
         if args.package and args.revision != "main":
+            if revisions is not None and api.repo_info(repo_id=args.repo_id, repo_type="model", revision="main").private is not False:
+                raise RuntimeError("campaign publication requires a public repository")
             if args.private and api.repo_info(repo_id=args.repo_id, repo_type=args.repo_type, revision="main").private is not True:
                 raise RuntimeError("--private requires a private Hub repository")
             api.create_branch(repo_id=args.repo_id, repo_type=args.repo_type, branch=args.revision, exist_ok=True)
@@ -1137,6 +1184,8 @@ def _publish_snapshot(
             raise RuntimeError(
                 "remote revision did not resolve to one full 40/64-hex commit"
             )
+        if revisions is not None and getattr(info, "private", None) is not False:
+            raise RuntimeError("campaign publication requires a public repository")
         if args.private and getattr(info, "private", None) is not True:
             raise RuntimeError(
                 "--private is an assertion only; configure the existing Hub "
@@ -1188,6 +1237,10 @@ def _publish_snapshot(
     ]
 
     try:
+        inherited = []
+        if revisions is not None and ".gitattributes" in remote_files - local_remote_paths:
+            chunks = _hub_chunks(api, args.repo_id, parent_commit, ".gitattributes")
+            inherited.append(PublishedFileEntry(".gitattributes", *_stream_identity(chunks)))
         # Empty gitignore content is deliberate. Otherwise a remote .gitignore
         # can silently suppress a member of the verified local artifact.
         api.preupload_lfs_files(
@@ -1336,6 +1389,13 @@ def _publish_snapshot(
         return 1
 
     url = getattr(result, "commit_url", None) or commit_oid
+    if revisions is not None:
+        inventory = tuple(PublishedFileEntry(e.relative_path, e.size, e.sha256) for e in snapshot.entries)
+        shipcard_sha = next((f.sha256 for f in inventory if f.path == SHIPCARD_FILENAME), None)
+        revisions.append(RevisionPublicationReceipt(args.repo_id, args.revision, parent_commit, commit_oid,
+                                                     inventory + tuple(inherited), "PASS", shipcard_sha))
+        print(f"[publish] committed {args.revision} at {url}. Remote verification is pending.")
+        return 0
     print(
         f"[publish] done: {url} (parent={parent_commit}, "
         f"snapshot_sha256={snapshot.manifest_sha256}, "
@@ -1345,8 +1405,39 @@ def _publish_snapshot(
     return 0
 
 
-def _verify_frozen_model(snapshot: _FrozenSnapshot, repo_id: str, forced_override_confirmed: bool = False) -> int:
-    license_problem = _publication_license_problem(snapshot.root, repo_id, snapshot=snapshot)
+def _bind_campaign(args, card, catalog=None):
+    from prismaquant.pact_checkpoint_catalog import catalog_pool_attribution, shipcard_pool_attribution
+
+    attr = shipcard_pool_attribution(card, catalog_pool_attribution(catalog or {}))
+    if attr is not None:
+        if args.campaign_id not in (None, attr.campaign_id):
+            raise ValueError("campaign differs from volunteer pool attribution")
+        args.campaign_id = attr.campaign_id
+    if args.campaign_id is not None:
+        if (args.force_unverified or card.get("forced_unverified") or args.repo_type != "model"
+                or args.private or args.confirm_name is not None):
+            raise ValueError("automated publication requires verified public models without overrides")
+        if attr is None or attr.publisher_hf_namespace != args.publisher.hf_namespace:
+            raise ValueError("campaign requires federated attribution for the publisher")
+        pins = (args.provenance_archive, args.verifier_public_key, args.trusted_leaves, args.trusted_pool_manifest)
+        if not all(pins):
+            raise ValueError("campaign requires an archive, verifier public key, trusted leaves and pool manifest")
+        root = Path(args.package or args.artifact_dir).resolve()
+        if any(path.resolve().is_relative_to(root) for path in pins):
+            raise ValueError("supply independent campaign evidence outside the artifact")
+        manifest = args.trusted_pool_manifest.read_bytes()
+        args.evidence = dict(
+            verifier_public_key=args.verifier_public_key.read_bytes(),
+            trusted_leaves=strict_json_loads(args.trusted_leaves.read_bytes(), duplicate=ValueError, constant=ValueError),
+            trusted_pool_manifest=manifest, expected_trusted_pool_manifest_sha256=bytes_sha256hex(manifest),
+        )
+    return attr
+
+
+def _verify_frozen_model(snapshot: _FrozenSnapshot, repo_id: str, forced_override_confirmed: bool = False,
+                         *, publisher, attribution=None, campaign=None, revision=None) -> int:
+    license_problem = _publication_license_problem(snapshot.root, repo_id, snapshot=snapshot,
+                                                   publisher=publisher, attribution=attribution)
     if license_problem is not None:
         print(f"[publish] ERROR: frozen {license_problem}; nothing was uploaded", file=sys.stderr)
         return 2
@@ -1371,6 +1462,25 @@ def _verify_frozen_model(snapshot: _FrozenSnapshot, repo_id: str, forced_overrid
             "nothing was uploaded",
             file=sys.stderr,
         )
+        return 2
+    from prismaquant.pact_checkpoint_catalog import shipcard_pool_attribution
+
+    try:
+        if shipcard_pool_attribution(frozen_card, attribution) != attribution:
+            raise ValueError("federated evidence changed during freeze")
+        if campaign is not None or attribution is not None:
+            if (campaign is None or attribution is None or attribution.campaign_id != campaign.campaign_id
+                    or frozen_card.get("forced_unverified") or forced_override_confirmed):
+                raise ValueError("campaign requires verified federated evidence")
+            archive = campaign.provenance_archive
+            if campaign.package:
+                archive = archive / f"{revision}.jsonl"
+            slot = verify_shipcard_federated_evidence(frozen_card_path, archive, **campaign.evidence)
+            if (slot.to_dict() != frozen_card["slots"]["federated_provenance"]["metrics"]
+                    or bytes_sha256hex(frozen_card_path.read_bytes()) != frozen_views[SHIPCARD_FILENAME]["sha256"]):
+                raise ValueError("federated evidence changed during replay")
+    except (ValueError, TypeError, OSError) as exc:
+        print(f"[publish] REFUSED: {exc}", file=sys.stderr)
         return 2
     scoped_census = "serving_scope_sha256" in (frozen_card.get("build") or {})
     if (scoped_census or card_route_census_evidence(frozen_card)) and any(
@@ -1406,15 +1516,14 @@ def _verify_frozen_model(snapshot: _FrozenSnapshot, repo_id: str, forced_overrid
             f"files={len(snapshot.entries)} bytes={snapshot.total_bytes} "
             f"sha256={snapshot.manifest_sha256}"
         )
+    if campaign is not None:
+        snapshot.verified_campaign = (campaign.campaign_id, repo_id, revision)
     return 0
 
 
 def _publish_package(args, output, stack):
-    from pkgutil import resolve_name
-    from prismaquant import shipcard
+    from prismaquant import pact_checkpoint_catalog as pact, shipcard
 
-    # Only the package command needs the PACT campaign runtime.
-    pact = resolve_name("prismaquant.pact_checkpoint_catalog")
     snapshots, shared = {}, {}
 
     def freeze(root, files):
@@ -1424,30 +1533,39 @@ def _publish_package(args, output, stack):
         records = {e.relative_path: dict(bytes=e.size, sha256=e.sha256) for e in snapshot.entries}
         return snapshot.root, records, _frozen_file_views(snapshot)
 
-    revisions = pact.verify_revision_trees(output, spec=args.spec, shipcard=shipcard, freeze_revision=freeze)
+    revisions = pact.verify_revision_trees(output, spec=args.spec, shipcard=shipcard, freeze_revision=freeze,
+                                          publisher=args.publisher)
     index = next(e for e in snapshots["catalog"].entries if e.relative_path == pact.INDEX)
     catalog = json.loads(_read_frozen_entry_bytes(index))
     if (catalog.get("catalog_revision") != "catalog" or "common_engine_args" not in catalog
             or not catalog.get("repo_id") or args.repo_id not in (None, catalog["repo_id"])):
         raise ValueError("package requires a published catalog with matching repo_id")
     args.repo_id = catalog["repo_id"]
+    attr = _bind_campaign(args, load_shipcard(snapshots["main"].root / SHIPCARD_FILENAME), catalog)
+    if "LICENSE" in revisions["catalog"]:
+        validate_weights_license_header(_policy_text(snapshots["catalog"].root / "LICENSE", snapshots["catalog"]),
+                                        _LICENSE_TEMPLATE.read_text(encoding="utf-8"), args.publisher,
+                                        repository=args.repo_id.split("/", 1)[1])
     tiers = sorted(revisions.keys() - {"main", "catalog"})
     for name in [*tiers, "main"]:
-        if status := _verify_frozen_model(snapshots[name], args.repo_id):
+        if status := _verify_frozen_model(snapshots[name], args.repo_id, publisher=args.publisher,
+                                          attribution=attr, campaign=args, revision=name):
             print(f"[publish] REFUSED: model revision {name}", file=sys.stderr)
             return status
 
+    snapshots["catalog"].verified_campaign = (args.campaign_id, args.repo_id, "catalog")
     order = [*tiers, "main", "catalog"]
     print(f"[publish] {args.repo_id} publish order: {' -> '.join(order)}")
     if args.dry_run:
         print(f"[publish] --dry-run would create missing branches: {', '.join([*tiers, 'catalog'])}")
         return 0
     bindings = _load_hub_bindings()
+    receipts = []
     for name in order:
         args.revision = name
-        if status := _publish_snapshot(args, snapshots[name], bindings):
+        if status := _publish_snapshot(args, snapshots[name], bindings, receipts):
             return status
-    return 0
+    return _finish_campaign(args, bindings, receipts, order)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1459,7 +1577,14 @@ def main(argv: list[str] | None = None) -> int:
     target.add_argument("artifact_dir", nargs="?", help="exported/ directory to publish")
     target.add_argument("--package", metavar="OUT", help="complete PACT package with upload-plan.json")
     ap.add_argument("--spec", type=Path, help="authenticate the package against the original campaign spec")
-    ap.add_argument("--repo-id", help="rdtand/<name> (defaults to the package repo_id)")
+    ap.add_argument("--repo-id", help="publisher/<name> (defaults to the package repo_id)")
+    ap.add_argument("--publisher-config", type=Path, help="trusted PublisherIdentityConfig JSON")
+    ap.add_argument("--campaign-id", help="verify a campaign and emit a publication receipt")
+    ap.add_argument("--provenance-archive", type=Path, help="receipt archive or package directory of <revision>.jsonl files")
+    ap.add_argument("--verifier-public-key", type=Path, help="pinned 32-byte Ed25519 public key")
+    ap.add_argument("--trusted-leaves", type=Path, help="trusted leaf selection JSON keyed by leaf ID")
+    ap.add_argument("--trusted-pool-manifest", type=Path, help="sealed pool manifest")
+    ap.add_argument("--publication-receipt", type=Path, help="also save the JSON receipt outside the package")
     ap.add_argument("--repo-type", default="model", choices=REPO_TYPES)
     ap.add_argument("--revision",
                     help="explicit destination branch (default: main)")
@@ -1496,6 +1621,18 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     artifact_dir = Path(args.package if args.package is not None else args.artifact_dir)
+    try:
+        args.publisher = (PublisherIdentityConfig.default_rdtand() if args.publisher_config is None else
+                          PublisherIdentityConfig(**strict_json_loads(args.publisher_config.read_bytes(),
+                                                                      duplicate=ValueError, constant=ValueError)))
+        if args.campaign_id is not None and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", args.campaign_id):
+            raise ValueError("invalid campaign ID")
+        if args.publication_receipt and (args.publication_receipt.exists() or args.publication_receipt.is_symlink()
+                                         or args.publication_receipt.resolve().is_relative_to(artifact_dir.resolve())):
+            raise ValueError("use a new receipt path outside the artifact")
+    except (TypeError, ValueError, OSError) as exc:
+        print(f"[publish] ERROR: {exc}", file=sys.stderr)
+        return 2
     if not artifact_dir.is_dir():
         print(
             f"[publish] ERROR: {artifact_dir} is not a directory",
@@ -1507,7 +1644,7 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         print(f"[publish] ERROR: {exc}", file=sys.stderr)
         return 2
-    if args.repo_type == "model" and prefix:
+    if (args.repo_type == "model" or args.campaign_id is not None) and prefix:
         print(
             "[publish] ERROR: model releases must replace the repository root; "
             "--path-in-repo must be '.'",
@@ -1545,7 +1682,7 @@ def main(argv: list[str] | None = None) -> int:
     if canonical_problem is not None:
         print(f"[publish] ERROR: {canonical_problem}", file=sys.stderr)
         return 2
-    license_problem = _publication_license_problem(artifact_dir, args.repo_id)
+    license_problem = _publication_license_problem(artifact_dir, args.repo_id, publisher=args.publisher)
     if license_problem is not None:
         print(f"[publish] ERROR: {license_problem}", file=sys.stderr)
         return 2
@@ -1560,6 +1697,18 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  - {problem}", file=sys.stderr)
         return 2
 
+    try:
+        attr = _bind_campaign(args, card)
+        if args.publication_receipt and not args.campaign_id:
+            raise ValueError("a receipt requires campaign evidence or --campaign-id")
+        if attr:
+            problem = _publication_license_problem(artifact_dir, args.repo_id, publisher=args.publisher,
+                                                   attribution=attr)
+            if problem:
+                raise ValueError(problem)
+    except (TypeError, ValueError, OSError) as exc:
+        print(f"[publish] REFUSED: {exc}", file=sys.stderr)
+        return 2
     _print_bpp_claim_with_control(card, artifact_dir)
 
     forced_override_confirmed = False
@@ -1643,7 +1792,9 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     with snapshot_cm as snapshot:
-        if status := _verify_frozen_model(snapshot, args.repo_id, forced_override_confirmed):
+        if status := _verify_frozen_model(snapshot, args.repo_id, forced_override_confirmed,
+                                          publisher=args.publisher, attribution=attr, revision=args.revision,
+                                          campaign=args if args.campaign_id else None):
             return status
         if args.dry_run:
             print(
@@ -1652,7 +1803,11 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 0
         assert bindings is not None
-        return _publish_snapshot(args, snapshot, bindings)
+        receipts = [] if args.campaign_id else None
+        status = _publish_snapshot(args, snapshot, bindings, receipts)
+        if status or receipts is None:
+            return status
+        return _finish_campaign(args, bindings, receipts, [args.revision])
 
 
 if __name__ == "__main__":

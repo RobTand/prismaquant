@@ -9,6 +9,11 @@ from collections.abc import Mapping
 from .activation_operators import format_operator
 from .contract_checks import Contract, exact_json_equals, strict_json_loads
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
+from .federated_release_contracts import (
+    SHIPCARD_FEDERATED_SLOT_NAME, PublisherIdentityConfig, ShipcardFederatedEvidenceSlot,
+    VolunteerPoolAttribution, render_model_card_pool_attribution, render_weights_license_header,
+    validate_model_card_pool_attribution,
+)
 from .model_structure_metadata import checkpoint_capabilities
 from .pact_campaign_roles import (
     EDITIONS, EMBEDDING_OWNERS, MTP_COUNTS, OPTIONAL_HEADS as HEADS, is_weight_only_embedding_format,
@@ -101,7 +106,7 @@ def _checked_json(raw, digest, schema):
     return doc
 
 
-def verify_revision_trees(output, *, spec=None, shipcard=None, freeze_revision=None, stored_blobs=None):
+def verify_revision_trees(output, *, spec=None, shipcard=None, freeze_revision=None, stored_blobs=None, publisher=None):
     """Compare the plan to local files or to the publisher's frozen bytes."""
     from stat import S_ISREG
 
@@ -156,7 +161,7 @@ def verify_revision_trees(output, *, spec=None, shipcard=None, freeze_revision=N
             f"file identity differs for {path}",
         )
         require(digests[inode] == expected_sha, f"file identity differs for {path}")
-    _verify_catalog_revisions(roots, frozen, revisions, spec, receipt.get("reuse"), shipcard, stored_blobs)
+    _verify_catalog_revisions(roots, frozen, revisions, spec, receipt.get("reuse"), shipcard, stored_blobs, publisher)
     return revisions
 
 
@@ -507,6 +512,42 @@ def _card_image(index):
     return image
 
 
+def pool_attribution(attribution=None, *, evidence=None, total_unit_count=None):
+    """Bind the public summary to the evidence and the declared population."""
+    if isinstance(attribution, ShipcardFederatedEvidenceSlot):
+        require(evidence is None, "duplicate pool evidence")
+        evidence, attribution = attribution, None
+    if isinstance(attribution, Mapping):
+        attribution = VolunteerPoolAttribution(**attribution)
+    require(attribution is None or isinstance(attribution, VolunteerPoolAttribution), "invalid pool attribution")
+    if evidence is not None:
+        if isinstance(evidence, Mapping):
+            evidence = ShipcardFederatedEvidenceSlot(**evidence)
+        require(isinstance(evidence, ShipcardFederatedEvidenceSlot), "invalid pool evidence")
+        CHECK.integer(total_unit_count, where="total_unit_count", minimum=evidence.verified_leaf_count)
+        expected = VolunteerPoolAttribution.from_shipcard_slot(evidence, total_unit_count=total_unit_count)
+        require(attribution in (None, expected), "pool attribution differs from shipcard")
+        return expected
+    return attribution
+
+
+def catalog_pool_attribution(document):
+    return pool_attribution(document.get("volunteer_pool_attribution"),
+                            evidence=document.get(SHIPCARD_FEDERATED_SLOT_NAME),
+                            total_unit_count=document.get("total_unit_count"))
+
+
+def campaign_publisher(document, publisher=None):
+    configured = document.get("campaign_publisher")
+    if configured is not None:
+        if isinstance(configured, Mapping):
+            configured = PublisherIdentityConfig(**configured)
+        require(publisher in (None, configured), "campaign publisher differs")
+        publisher = configured
+    require(isinstance(publisher, PublisherIdentityConfig), "invalid campaign publisher")
+    return publisher
+
+
 def publication_fields(spec, priced, plan, config):
     from pathlib import Path
     from .pact_campaign_io import priced_serving_image
@@ -516,6 +557,12 @@ def publication_fields(spec, priced, plan, config):
     model = CHECK.string(spec.get("base_model", config.get("_name_or_path") or plan["model"]), where="base_model")
     fields = dict(repo_id=spec["repo_id"], serving_image=priced_serving_image(priced),
                   base_model=model if model.count("/") == 1 and not model.startswith("/") else Path(model).name)
+    if "campaign_publisher" in spec:
+        fields["campaign_publisher"] = vars(campaign_publisher(spec))
+    attr = catalog_pool_attribution(spec)
+    if attr:
+        fields["volunteer_pool_attribution"] = dict(vars(attr), participating_hardware_classes=dict(
+            attr.participating_hardware_classes))
     if "public_serving_image" in spec:
         fields["public_serving_image"] = spec["public_serving_image"]
     _card_image(fields)
@@ -586,10 +633,14 @@ CheckpointChoice = namedtuple("CheckpointChoice", (
 class CheckpointCatalog:
     """Check a pinned catalog and find an exact budget optimum."""
 
-    def __init__(self, index_raw, sensitivity_raw, *, index_sha256=None):
+    def __init__(self, index_raw, sensitivity_raw, *, index_sha256=None, publisher=None):
         from .pact_checkpoint_files import parallel_rank_count
 
         self.index = _checked_json(index_raw, index_sha256, "index")
+        if publisher is None and "campaign_publisher" not in self.index:
+            publisher = PublisherIdentityConfig.default_rdtand()
+        self.publisher = campaign_publisher(self.index, publisher)
+        self.attribution = catalog_pool_attribution(self.index)
         CHECK.sha256(self.index.get("serving_sha256"), where="serving")
         self.table = _checked_json(sensitivity_raw, self.index["sensitivity_sha256"], "sensitivity")
         self.shards = self.table["shards"]
@@ -621,7 +672,8 @@ class CheckpointCatalog:
         if "repo_id" in self.index:
             import re
 
-            CHECK.string(self.index["repo_id"], where="repo_id", pattern=re.compile(r"rdtand/[A-Za-z0-9][A-Za-z0-9._-]*"))
+            namespace = re.escape(self.publisher.hf_namespace)
+            CHECK.string(self.index["repo_id"], where="repo_id", pattern=re.compile(namespace + r"/[A-Za-z0-9][A-Za-z0-9._-]*"))
             require("common_engine_args" in self.index, "published catalog requires common_engine_args")
         self.common_args = tuple(self.index.get("common_engine_args", ()))
         require(self.text_engine_args in ((), TEXT_ENGINE_ARGS)
@@ -981,7 +1033,7 @@ class CheckpointCatalog:
     def selected_files(self, choice):
         return dict(self.table["assets"], **{name: self.shards[name] for name in choice.shards})
 
-    def revision_metadata(self, name, choice):
+    def revision_metadata(self, name, choice, *, attribution=None):
         """Build the card and exact weight claim before the shipcard binds the revision."""
         from pathlib import Path
         from shlex import join
@@ -993,7 +1045,8 @@ class CheckpointCatalog:
         files, header = {}, ""
         if repo:
             template = Path(__file__).resolve().parents[1] / "licenses" / "PRISMAQUANT-WEIGHTS-LICENSE-1.0.md"
-            license_text = template.read_text(encoding="utf-8").replace("<repository>", repo.split("/")[1])
+            license_text = render_weights_license_header(template.read_text(encoding="utf-8"), self.publisher,
+                                                         repository=repo.split("/")[1])
             files[LICENSE_FILE] = license_text.encode()
             weights = {s: self.shards[s] for s in choice.shards}
             data, record = self.sidecar(choice)
@@ -1008,7 +1061,8 @@ class CheckpointCatalog:
                       f"license_link: https://huggingface.co/{repo}/blob/main/LICENSE\n---\n\n{summary}\n\n{terms}\n\n"
                       "Accept the license on the Hub. Run `hf auth login` with read access.\n\n")
         else:
-            header = "Local package. Set `repo_id` to `rdtand/<repository>` in the package spec before publication.\n\n"
+            header = (f"Local package. Set `repo_id` to `{self.publisher.hf_namespace}/<repository>` "
+                      "in the package spec before publication.\n\n")
         info = self.describe(choice, tier=self.index["flagship"] if name == "main" else name)
         text = (f"{header}# PrismaQuant checkpoint\n\n"
                 f"The default tier is `{self.index['flagship']}`. Use the parallel settings in the command.\n\n")
@@ -1047,6 +1101,12 @@ class CheckpointCatalog:
             text += f"\nFor MTP, also pass `{join(self.mtp_engine_args)}`.\n"
         elif refusal := self.components["mtp"]["refusal"]:
             text += f"\n{refusal}\n"
+        attr = pool_attribution(attribution) if attribution is not None else self.attribution
+        require(self.attribution in (None, attr), "pool attribution differs from catalog")
+        if attr:
+            require(attr.publisher_hf_namespace == self.publisher.hf_namespace, "wrong pool publisher")
+            text += "\n" + render_model_card_pool_attribution(attr) + "\n"
+            validate_model_card_pool_attribution(text, attr)
         return files | {REVISION_README: text.encode()}
 
     def write_checkpoint(self, choice, recipe, output):
@@ -1086,12 +1146,130 @@ def revision_shipcard(raw, root, shipcard, *, frozen_files=None):
         identity = (shipcard.compute_model_sha(root) if frozen_files is None else
                     shipcard.snapshot_checkpoint_identity(root, frozen_files=frozen_files)["model_sha"])
         require(digest == identity, "shipcard model_sha differs from checkpoint")
-        require(set(shipcard.required_slots(card, model_dir=root)) <= slots.keys(), "missing required shipcard slot")
+        require(set(shipcard.required_slots(card, model_dir=root, frozen_files=frozen_files)) <= slots.keys(),
+                "missing required shipcard slot")
     return card
 
 
-def _verify_catalog_revisions(roots, frozen, revisions, spec, reuse, shipcard, stored_blobs):
-    raise ValueError("retired frame catalogs cannot authenticate published revisions")
+def shipcard_pool_attribution(card, expected=None):
+    """Compare the release plan, build and shipcard evidence before checking the model card."""
+    from .shipcard_slots import federated_evidence_slot
+
+    build = card["build"]
+    declared = pool_attribution(build.get("volunteer_pool_attribution"))
+    require(expected is None or declared in (None, expected), "pool attribution differs from build")
+    slots = card["slots"]
+    if expected or declared or "trusted_pool_manifest_sha256" in build:
+        require(SHIPCARD_FEDERATED_SLOT_NAME in slots, "missing federated evidence")
+    evidence = (federated_evidence_slot(slots[SHIPCARD_FEDERATED_SLOT_NAME], card=card)
+                if SHIPCARD_FEDERATED_SLOT_NAME in slots else None)
+    return pool_attribution(expected or declared, evidence=evidence, total_unit_count=build.get("total_unit_count"))
+
+
+def verify_catalog_shards(root, catalog, recipe, files):
+    """Check every shard header once, including shards outside the native tiers."""
+    from .pact_checkpoint_files import checked_tensor_header
+
+    shards = CHECK.mapping(recipe.get("shards"), where="serving shards")
+    require(shards.keys() == catalog.shards.keys(), "serving shard roster differs")
+    for name, pin in catalog.shards.items():
+        require(name.endswith(".safetensors") and files.get(name) == pin, f"catalog shard differs at {name}")
+        header, offset, size = checked_tensor_header(root / name)
+        row = shards[name]
+        require(sorted(header.keys() - {"__metadata__"}) == row.get("tensors") and row["tensors"]
+                and size == pin["bytes"] and size - offset == row.get("payload_bytes"),
+                f"catalog shard layout differs at {name}")
+
+
+def _verify_package_spec(spec, catalog, recipe, choices):
+    from .pact_checkpoint_files import loader_json
+
+    raw = spec.read_bytes()
+    doc = catalog.index
+    require(bytes_sha256hex(raw) == doc.get("package_sha256"), "package spec differs")
+    plan = loader_json(raw)
+    require(plan.get("flagship") == doc["flagship"] and plan.get("repo_id") == doc["repo_id"],
+            "package identity differs from spec")
+    campaign_publisher(plan, catalog.publisher)
+    if "variants" in plan:
+        from .pact_campaign_report import authenticate_catalog_recipe
+        authenticate_catalog_recipe(spec, catalog, recipe)
+        return
+    tiers = CHECK.mapping(plan.get("tiers"), where="package spec tiers")
+    require(tiers.keys() == choices.keys(), "package tiers differ from spec")
+    for name, choice in choices.items():
+        tier = tiers[name]
+        require(all(exact_json_equals(tier.get(k), doc["tiers"][name].get(k))
+                    for k in ("edition", "budget_bytes", "vision", "mtp", "release"))
+                and exact_json_equals(tier.get("files"), catalog.selected_files(choice)),
+                f"selected tier or files differ from spec at {name}")
+
+
+def _verify_catalog_revisions(roots, frozen, revisions, spec, reuse, shipcard, stored_blobs, publisher=None):
+    from .pact_checkpoint_files import loader_json
+    from .pact_checkpoint_reuse import revision_reuse
+
+    def read(revision, path):
+        if frozen:
+            return frozen[revision][path]["read_bytes"]()
+        return (roots[revision] / path).read_bytes()
+
+    retired = "retired frame catalogs cannot authenticate published revisions"
+    require("main" in revisions and SHIPCARD in revisions["main"], retired)
+    main_card = revision_shipcard(read("main", SHIPCARD), roots["main"], shipcard, frozen_files=frozen.get("main"))
+    require(SHIPCARD_FEDERATED_SLOT_NAME in main_card["slots"] and stored_blobs is None, retired)
+    catalog = CheckpointCatalog(read("catalog", INDEX), read("catalog", SENSITIVITY), publisher=publisher)
+    doc = catalog.index
+    attr = shipcard_pool_attribution(main_card, catalog.attribution)
+    require(attr.publisher_hf_namespace == catalog.publisher.hf_namespace, "wrong pool publisher")
+    require(doc.get("catalog_revision") == "catalog" and doc.get("repo_id"), "missing publication identity")
+    recipe = catalog._serving_recipe(read("catalog", SERVING))
+    files = catalog.shards | catalog.table["assets"]
+    inventory = revisions["catalog"]
+    require(inventory.keys() - {REVISION_README, LICENSE_FILE} == files.keys() | {INDEX, SENSITIVITY, SERVING}
+            and all(exact_json_equals(inventory.get(path), pin) for path, pin in files.items()),
+            "catalog file roster or identity differs")
+    verify_catalog_shards(roots["catalog"], catalog, recipe, inventory)
+    choices, native = {}, {}
+    for name, tier in doc["tiers"].items():
+        choice = choices[name] = catalog.select(tier["budget_bytes"], tier["edition"], vision=tier["vision"],
+                                               mtp=tier["mtp"], release=tier.get("release"))
+        require(name not in ("main", "catalog") and catalog._tier_matches_choice(name, choice),
+                f"tier differs from selected choice at {name}")
+        if tier["native_revision"]:
+            native[name] = choice
+    require(doc.get("flagship") in native, "missing native flagship")
+    native["main"] = native[doc["flagship"]]
+    require(revisions.keys() == native.keys() | {"catalog"}, "published revisions differ from catalog")
+    if spec is not None:
+        _verify_package_spec(spec, catalog, recipe, choices)
+    for name, choice in native.items():
+        files = revisions[name]
+        selected = catalog.selected_files(choice)
+        metadata = catalog.revision_metadata(name, choice, attribution=attr)
+        required = selected.keys() | metadata.keys() | set(LOADER_FILES) | {SHIPCARD}
+        if name == "main":
+            required.update((INDEX, SENSITIVITY))
+            for path in (INDEX, SENSITIVITY):
+                require(files.get(path) == inventory[path], f"main differs from catalog at {path}")
+        require(files.keys() == required and all(exact_json_equals(files[path], pin) for path, pin in selected.items()),
+                f"selected file roster or identity differs at {name}")
+        mapping = loader_json(read(name, WEIGHT_INDEX)).get("weight_map")
+        tensors = [(key, shard) for shard in choice.shards for key in recipe["shards"][shard]["tensors"]]
+        require(len(dict(tensors)) == len(tensors) and mapping == dict(tensors), f"weight map differs at {name}")
+        card = main_card
+        if name != "main":
+            card = revision_shipcard(read(name, SHIPCARD), roots[name], shipcard, frozen_files=frozen.get(name))
+            shipcard_pool_attribution(card, attr)
+        build = card["build"]
+        require(build.get("revision") == name and build.get("files_sha256") == codec.sha256(
+            {path: pin for path, pin in files.items() if path != SHIPCARD}), f"shipcard build differs at {name}")
+        for path, expected in metadata.items():
+            require(read(name, path) == expected, f"revision metadata differs at {name}/{path}")
+    if REVISION_README in inventory:
+        validate_model_card_pool_attribution(read("catalog", REVISION_README).decode(), attr)
+    expected = revision_reuse(revisions, recipe["shards"], doc.get("release_ladders", {}))
+    require(exact_json_equals(reuse, expected), "package reuse record differs")
 
 
 def _budget_label(size):

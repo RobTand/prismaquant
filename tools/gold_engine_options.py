@@ -211,7 +211,6 @@ _PEER_JSON_SPELLING = {
 #: the negated spelling where vLLM publishes one, so "off" is stated rather
 #: than left to the peer's default.
 _PEER_BOOLEAN_SPELLING = {
-    "trust_remote_code": ("--trust-remote-code", None),
     "enforce_eager": ("--enforce-eager", None),
     "disable_log_stats": ("--disable-log-stats", None),
     "language_model_only": ("--language-model-only", None),
@@ -266,6 +265,10 @@ def headless_peer_argv(
         if name in _PEER_POSITIONAL_OR_LOCAL:
             continue
         value = kwargs[name]
+        if name == "trust_remote_code":
+            if value is not False:
+                raise ValueError("gold measurement requires trust_remote_code=False")
+            continue
         if value is None:
             continue
         if name in _PEER_BOOLEAN_SPELLING:
@@ -313,7 +316,7 @@ def parse_headless_peer_argv(argv: list[str]) -> tuple[str, int, dict[str, Any]]
     bool_off = {off: name for name, (_on, off) in _PEER_BOOLEAN_SPELLING.items() if off}
     compiled_off = {off: name for name, off in _PEER_COMPILED_OFF_SPELLING.items()}
     bool_off.update(compiled_off)
-    kwargs: dict[str, Any] = {}
+    kwargs: dict[str, Any] = {"trust_remote_code": False}
     rest, i = argv[5:], 0
     while i < len(rest):
         token = rest[i]
@@ -408,13 +411,13 @@ def gold_llm_kwargs(args: argparse.Namespace, *, max_model_len: int, **extra) ->
     staged = getattr(args, "_staged_model_path", None)
     kwargs = {
         "model": args.model if staged is None else staged,
-        "trust_remote_code": True,
         "dtype": args.dtype,
         **gold_engine_kwargs(args),
         "gpu_memory_utilization": args.gpu_memory_utilization,
         "max_model_len": max_model_len,
         "max_num_seqs": 1,
         **extra,
+        "trust_remote_code": False,
         "enforce_eager": args.enforce_eager,
         "disable_log_stats": True,
     }
@@ -438,6 +441,8 @@ def load_gold_llm(args: argparse.Namespace, kwargs: Mapping[str, Any], *,
     this body. The caller's environment bootstrap must precede this first
     vLLM import.
     """
+    if kwargs.get("trust_remote_code") is not False:
+        raise ValueError("gold measurement requires trust_remote_code=False")
     from vllm import LLM
 
     llm = LLM(**kwargs)

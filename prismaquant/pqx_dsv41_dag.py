@@ -18,7 +18,7 @@ GPU workers are in ``pqx_dsv41_workers.py``.
   refuses any other bytes. See ``pqx_dsv41_workers.py``.
 * ``b2`` settings enter only the B2 requests, so a new cut or host changes no node key of the encode.
 """
-from dataclasses import replace
+from dataclasses import asdict, replace
 from fractions import Fraction
 from functools import partial
 import math
@@ -28,6 +28,7 @@ import re
 import shutil
 
 from .contract_checks import Contract, strict_json_loads
+from .dag_federated_contracts import DagModelFamily, validate_dag_stage_order
 from .dag_graph import CampaignGraph, Node, stage_of
 from .dag_protocol import ResourceReq
 from .digests import DIRECT_ASCII_INDENT1_STRICT, DIRECT_ASCII_STRICT as codec, IncrementalSha256, bytes_sha256hex, file_sha256hex
@@ -623,6 +624,48 @@ def depth_gate(spec, output):
 # ---- the sealed pool -----------------------------------------------------------------------------------------------------
 
 
+def validate_federated_stages(parents):
+    validate_dag_stage_order(DagModelFamily.DSV41_UNIT_JSON, parents)
+
+
+def unit_wire_digests(output, unit):
+    from .pqx_b2_pool import pool_tensor_digests
+
+    digests = {}
+    for file, meta in unit["files"].items():
+        path = _pool_file(output / file)
+        need(path.is_relative_to(output.resolve()), "wire outside the unit")
+        pool_tensor_digests(path, meta["tensors_sha256"], set(), observed_cells=digests)
+    return digests
+
+
+def write_federated_unit(output, spec, receipts, *, verifier_key):
+    """Check every assembled tensor against the verifier. The result has no native job or memory sample."""
+    unit = spec["unit"]
+    need(unit["kind"] == "experts", "only routed experts can use volunteer wires")
+    groups, verified = {}, {}
+    got = check_unit_files(output, unit, spec["plan_doc"], spec["guard"], spec["digests"], spec["bind"], rows=groups)
+    for r in receipts:
+        key = f"{r.leaf_id}|{r.rate_label}"
+        need(r.verification_mode == "CANDIDATE" and r.authentic(verifier_key)
+             and r.manifest_sha256 == spec["manifests"][r.leaf_id] and key not in verified,
+             f"{key}: invalid verifier receipt")
+        verified[key] = r
+    digests = unit_wire_digests(output, got)
+    for rows in groups.values():
+        for row in rows:
+            key = f"{row['leaf']}|{row['format']}"
+            r = verified[key]
+            need(r.wire_sha256 == digests[key] and r.full_gram_distortion == row["proxy_error"]
+                 and r.fp64_row_collapse_guard_passed is row["admitted"],
+                 f"{key}: wire or verdict differs")
+    need(verified.keys() == digests.keys() and len(verified) == len(got["cells"]), "unexpected federated cells")
+    write_dsv41_json(output / "unit.json", dict(got, schema="dsv41.federated_unit.v2", unit=unit,
+        bind=spec["bind"], capture=spec["capture"], code_sha256=spec["code_sha256"],
+        verified={key: r.sha256 for key, r in verified.items()},
+        candidate_receipts={key: asdict(r) for key, r in verified.items()}))
+
+
 def seal_pool(spec, output):
     """Link the files of each accepted unit into one pool directory, and bind each marker to the whole campaign. No payload byte is copied.
 
@@ -649,12 +692,21 @@ def seal_pool(spec, output):
             raw = encode_dsv41_json(m | dict(bind=bind))
             (here / marker).write_bytes(raw)
             markers[marker] = bytes_sha256hex(raw)
-        raw = encode_dsv41_json(dict(schema="dsv41.pool_unit.v2", bind=bind, host=r["host"], job=r["job"], files=r["files"], markers=markers, cells=r["cells"], rejected=sum(not ok for *_, ok in r["cells"]), without_rate=[], unit_price_leaves=r["unit_price_leaves"],
-                        peak_bytes=r["peak_bytes"], wall_s=r["wall_s"], unit_record_sha256=spec["units"][name]["sha256"]))
+        origin = (dict(verified=r["verified"], candidate_receipts=r["candidate_receipts"])
+                  if r.get("schema") == "dsv41.federated_unit.v2" else
+                  {k: r[k] for k in ("host", "job", "peak_bytes", "wall_s")})
+        ref = spec.get("fallback_receipts", {}).get(spec["units"][name]["sha256"])
+        if ref and "verified" not in origin:
+            receipts, _ = load_dsv41_json(ref["path"], ref["sha256"])
+            origin["candidate_receipts"] = {f"{v['leaf_id']}|{v['rate_label']}": v for v in receipts}
+        raw = encode_dsv41_json(dict(schema="dsv41.pool_unit.v2", bind=bind, **origin, files=r["files"], markers=markers, cells=r["cells"], rejected=sum(not ok for *_, ok in r["cells"]), without_rate=[], unit_price_leaves=r["unit_price_leaves"],
+                        unit_record_sha256=spec["units"][name]["sha256"]))
         (here / "COMPLETE.json").write_bytes(raw)
         return name, bytes_sha256hex(raw)
 
-    write_dsv41_json(pool / "POOL_MANIFEST.json", dict(schema="dsv41.pool_manifest.v1", bound=bound, native_fallback=[], units=dict(ordered_thread_map(seal, records.items(), max_workers=8))))
+    federated = spec.get("fallback_receipts") or any(r.get("schema") == "dsv41.federated_unit.v2" for r in records.values())
+    origin = dict(federated_candidate=True) if federated else {}
+    write_dsv41_json(pool / "POOL_MANIFEST.json", dict(schema="dsv41.pool_manifest.v1", bound=bound, native_fallback=[], **origin, units=dict(ordered_thread_map(seal, records.items(), max_workers=8))))
 
 
 def _pool_file(path):
@@ -664,6 +716,66 @@ def _pool_file(path):
     need(all(not d.is_symlink() and d.is_dir() for d in reversed(p.parents))
          and not p.is_symlink() and p.is_file() and p.resolve() == canonical, f"missing or linked pool input {p}")
     return canonical
+
+
+def verify_mode_a_pool(manifest, seal, verifier_public_key, *, selection=None, experts=None):
+    """Bind each selected expert to a sealed candidate receipt and a signed trusted wire."""
+    from .dag_federated_contracts import resolve_mode_a_cell
+    from .dag_federated_protocol import EXPERT_ROLE_ORDER, ServerVerifiedReceipt, shipcard_eligible
+    from .io_engine import ordered_thread_map
+
+    mode = manifest["mode_a"]
+    need(not manifest.get("federated_candidate") and (mode["candidate_pool_id"], mode["candidate_manifest_sha256"]) ==
+         (seal.candidate_pool_id, seal.candidate_manifest_sha256), "different Stage 8 candidate")
+    candidate, _ = load_dsv41_json(_pool_file(Path(seal.candidate_pool_id) / "POOL_MANIFEST.json"),
+                                    seal.candidate_manifest_sha256)
+    trusted = mode.get("trusted_receipts")
+    need(isinstance(trusted, dict) and trusted, "missing trusted receipts")
+    decisions = {cell: resolve_mode_a_cell(**facts) for cell, facts in mode["cells"].items()}
+
+    def read_stage8_unit(item):
+        root, name, sha = item
+        need(Path(name).name == name and name not in ("", ".", "..") and is_digest(sha), "invalid unit pin")
+        return load_dsv41_json(_pool_file(Path(root) / name / "COMPLETE.json"), sha)[0]
+
+    def records(root, doc):
+        units = ((root, name, sha) for name, sha in doc["units"].items())
+        return ordered_thread_map(read_stage8_unit, units, max_workers=8)
+
+    sources, routed, admitted = {}, set(), set()
+    for unit in records(seal.trusted_pool_id, manifest):
+        need("verified" not in unit, "volunteer candidate in a release unit")
+        admitted.update(f"{leaf}|{format_urtq_name(rate)}" for leaf, rate, ok in unit["cells"] if ok is True)
+    for unit in records(seal.candidate_pool_id, candidate):
+        receipts = unit.get("candidate_receipts", {})
+        if "verified" in unit:
+            need(unit["verified"] == {k: digest(v) for k, v in receipts.items()}, "wrong candidate receipt pins")
+        for cell, doc in receipts.items():
+            routed.add(cell.partition("|")[0])
+            if cell in trusted:
+                need(cell not in sources, "duplicate candidate receipt pin")
+                sources[cell] = doc, "CANDIDATE" if "verified" in unit else "TRUSTED_FALLBACK_ENCODE"
+    need(sources.keys() == trusted.keys(), "unbound trusted receipts")
+    leaves, roles = set(), set()
+    for cell, (doc, kind) in sources.items():
+        source, result = ServerVerifiedReceipt.parse(doc), ServerVerifiedReceipt.parse(trusted[cell])
+        leaf, label = source.leaf_id, source.rate_label
+        need(cell == f"{leaf}|{label}" and leaf not in leaves and cell in admitted and cell in decisions
+             and source.verification_mode == kind and source.authentic(verifier_public_key)
+             and source.fp64_row_collapse_guard_passed is True and source.role == leaf.rsplit(".", 1)[-1]
+             and source.wire_sha256 == mode["cells"][cell]["candidate_wire_sha256"]
+             and (selection is None or selection.get(leaf) == label), "wrong selected candidate receipt")
+        need((result.worker_claim_sha256 is None or result.worker_claim_sha256 == source.worker_claim_sha256)
+             and shipcard_eligible(result, verifier_public_key, manifest_sha256=source.manifest_sha256,
+                 cell_id=source.cell_id, leaf_id=leaf, role=source.role, rate_label=label,
+                 wire_sha256=decisions[cell].bound_wire_sha256), "wrong trusted leaf receipt")
+        leaves.add(leaf)
+        roles.add((source.manifest_sha256, source.cell_id, source.role))
+    need(leaves == routed and len(leaves) == len(roles), "incomplete selected expert receipts")
+    if experts is not None:
+        need(roles == {(m.sha256, m.cell_id, role) for m in experts for role in EXPERT_ROLE_ORDER},
+             "different expert manifest roster")
+    return decisions
 
 
 class Pool:
@@ -679,6 +791,7 @@ class Pool:
              and m["bound"].get("pool") == str(self.root) and m.get("native_fallback") == [] and isinstance(m.get("units"), dict),
              f"{root}: the pool is of another place, or has a native fallback without a B2")
         self.bound, self.records, self.units = m["bound"], m["units"], {u["id"]: u for u in plan["units"]}
+        self.federated = m.get("federated_candidate") is True
         have = {p.name for p in self.root.iterdir()} - {"POOL_MANIFEST.json"}
         need(set(self.records) == set(self.units) == have, f"{root}: missing or foreign units {sorted(have ^ set(self.units))[:4]}")
 
@@ -690,7 +803,13 @@ class Pool:
         need(is_digest(sha), f"{u['id']}: missing unit digest")
         d, _ = load_dsv41_json(here / "COMPLETE.json", sha)
         got = check_unit_files(here, u, self.plan, self.guard, self.digests, d["bind"], rows=rows)
-        need(d["bind"] == bind | dict(claim=d["bind"]["claim"]) and d["job"]["exit"] == 0 and all(got[k] == d[k] for k in ("files", "markers", "cells")), f"{u['id']}: the record is not that of its files")
+        if self.federated and "verified" in d:
+            need(u["kind"] == "experts" and not {"host", "job", "peak_bytes", "wall_s"} & d.keys()
+                 and d["verified"].keys() == {f"{leaf}|{format_urtq_name(rate)}" for leaf, rate, _ in got["cells"]}
+                 and all(map(is_digest, d["verified"].values())), "invalid federated unit record")
+        else:
+            need("verified" not in d and d["job"]["exit"] == 0, "failed native job or volunteer marker")
+        need(d["bind"] == bind | dict(claim=d["bind"]["claim"]) and all(got[k] == d[k] for k in ("files", "markers", "cells")), f"{u['id']}: the record is not that of its files")
         return [(r, f"{u['id']}/{file}", d["files"][file]["tensors_sha256"]) for file, group in rows.items() for r in group]
 
     def layer(self, layer):

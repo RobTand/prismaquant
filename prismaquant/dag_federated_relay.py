@@ -1,8 +1,11 @@
 """Authenticated HTTP relay. Use TLS or a private tunnel off loopback."""
 
+import asyncio
 import base64
 from contextlib import suppress
+from copy import deepcopy
 from dataclasses import asdict
+from functools import lru_cache
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
@@ -15,6 +18,7 @@ from threading import BoundedSemaphore, Lock
 import ssl
 import time
 
+from . import dag_federated_protocol as wire
 from .dag_federated_protocol import (
     CanaryResult, CompletionReceipt, LeaseFailure, LeaseYield, WorkerProfile, check, check_transport, codec, envelope, loads,
     WorkerRefused, verify_signature,
@@ -286,3 +290,298 @@ def make_server(address, backend, *, operator_token=None, blob_root, ssl_context
         ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ssl_context.load_cert_chain(certfile, keyfile)
     return FederatedRelayServer(address, Handler, ssl_context, handshake_timeout_s, max_connections)
+
+
+RELAY_POLL_TYPE = "application/vnd.prismaquant.relay-poll.v2+json"
+RELAY_LEASE_TYPE = "application/vnd.prismaquant.relay-lease-read.v2+json"
+_PUBLISHED = dict(manifest=wire.WorkManifestV2, offer=wire.BoincWorkOfferRef,
+                  lease=wire.LeaseTransitionRecord, status=wire.PublicCampaignStatusSnapshot)
+_INBOX = {"start": wire.SupervisorStartRequest, "claim": wire.WorkerClaimEnvelope,
+          "fail": wire.LeaseFailureReportV2, "yield": wire.LeaseYieldReport}
+_MAX_METADATA = 16 * 1024
+
+
+def _metadata(doc):
+    raw = codec.text(doc)
+    check.require(len(raw) <= _MAX_METADATA and "/storage_pool" not in raw and "PRIVATE KEY" not in raw
+                  and not re.search(r"(?i)base64|(?:^|[^a-z0-9])hf_[a-z0-9]{20,}", raw), "invalid relay metadata")
+    return raw
+
+
+class _InboxFull(Exception):
+    pass
+
+
+class KeylessRelayV2:
+    """Mount this ASGI app at /v2 behind an HTTPS proxy. It never calls the controller.
+
+    The controller posts signed records to /v2/controller/{manifest,offer,lease,status}.
+    It signs {protocol,issued_utc_s,nonce,ack} with RELAY_POLL_TYPE and adds signature
+    for POST /v2/controller/poll. Each ack is a message digest from an earlier poll.
+    Workers post signed start, claim, yield or fail records. For POST /v2/lease they
+    sign {protocol,issued_utc_s,nonce,worker_key_id,attempt_id} with RELAY_LEASE_TYPE.
+    """
+
+    def __init__(self, controller_public_key, worker_public_keys, *, db_path=":memory:", clock=time.time,
+                 max_pending_proposals=256, max_pending_per_worker=256, max_pending_total=4096,
+                 tombstone_ttl_s=86400, body_timeout_s=15.0, max_concurrency=32, **unknown):
+        check.require(not unknown and callable(clock), "only public keys and local relay state are allowed")
+        wire.check_ed25519_public_key(controller_public_key)
+        self.controller_public_key = controller_public_key
+        self.worker_public_keys = dict(check.mapping(worker_public_keys, where="worker public keys"))
+        for key_id, public in self.worker_public_keys.items():
+            wire.check_ed25519_public_key(public)
+            check.require(key_id == wire.worker_key_id_from_public_key(public), "wrong worker key id")
+        if db_path != ":memory:":
+            path = Path(db_path)
+            check.require("storage_pool" not in path.parts and "storage_pool" not in path.resolve().parts,
+                          "relay state must be local")
+            db_path = path.resolve()
+        self.max_pending_proposals = check.integer(max_pending_proposals, where="proposal cap", minimum=0)
+        self.max_pending_per_worker = check.integer(max_pending_per_worker, where="worker cap", minimum=0)
+        self.max_pending_total = check.integer(max_pending_total, where="inbox cap", minimum=1)
+        self.tombstone_ttl_s = check.integer(tombstone_ttl_s, where="retention", minimum=1)
+        check.require(0 < body_timeout_s < float("inf"), "invalid body deadline")
+        self._body_timeout_s = body_timeout_s
+        self._slots = asyncio.Semaphore(check.integer(max_concurrency, where="concurrency", minimum=1))
+        self._verified = lru_cache(maxsize=4096)(lambda kind, raw: self._verify(kind, loads(raw)))
+        self.clock, self._lock = clock, Lock()
+        self.db = sqlite3.connect(db_path, check_same_thread=False)
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS published(kind TEXT, ref TEXT, version INTEGER, worker TEXT,
+                offer TEXT, doc TEXT, PRIMARY KEY(kind,ref));
+            CREATE INDEX IF NOT EXISTS by_offer ON published(worker,offer);
+            CREATE TABLE IF NOT EXISTS inbox(seq INTEGER PRIMARY KEY, id TEXT UNIQUE, kind TEXT, doc TEXT);
+            CREATE INDEX IF NOT EXISTS queued ON inbox(seq) WHERE doc IS NOT NULL;
+            CREATE TABLE IF NOT EXISTS nonces(nonce TEXT PRIMARY KEY, expires INTEGER);
+        """)
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if "acked_at" not in {row[1] for row in self.db.execute("PRAGMA table_info(inbox)")}:
+                self.db.execute("ALTER TABLE inbox ADD COLUMN acked_at INTEGER")
+                self.db.execute("ALTER TABLE inbox ADD COLUMN worker TEXT")
+                self.db.execute("DELETE FROM inbox WHERE kind='proposal' AND doc IS NULL")
+                self.db.execute("UPDATE inbox SET acked_at=? WHERE doc IS NULL", (int(clock()),))
+                self.db.execute("UPDATE inbox SET worker=json_extract(doc,'$.worker_key_id') WHERE doc IS NOT NULL")
+            self.db.execute("CREATE INDEX IF NOT EXISTS expired ON inbox(acked_at) WHERE acked_at IS NOT NULL")
+
+    def close(self):
+        self.db.close()
+
+    def _verify(self, kind, doc):
+        _metadata(doc)
+        cls = (_PUBLISHED if kind in _PUBLISHED else _INBOX)[kind]
+        record = cls.parse(doc)
+        public = (self.controller_public_key if kind in _PUBLISHED
+                  else self.worker_public_keys.get(record.worker_key_id))
+        if kind == "lease" and record.worker_key_id not in self.worker_public_keys:
+            raise WorkerRefused("unknown worker")
+        if not public or not record.authentic(public):
+            raise WorkerRefused("invalid signature")
+        if kind in ("yield", "fail"):
+            check.require(re.fullmatch(r"[A-Za-z0-9_ .-]{1,96}", record.reason), "invalid reason")
+        if kind in ("manifest", "claim"):
+            software = record.software if kind == "manifest" else record.worker_reported_runtime
+            check.require(re.fullmatch(r"[A-Za-z0-9_.@:/+-]{1,512}", software.cosign_oidc_identity)
+                          and len(software.cosign_oidc_issuer) <= 256, "invalid OIDC identity")
+        return record
+
+    def push(self, kind, doc):
+        """Cache controller records. A delayed push cannot undo a cancellation."""
+        if kind == "offer" and "manifest" in doc:
+            check.exact_mapping(doc, keys=frozenset(("offer", "manifest")), where="offer")
+            offer = self._verify("offer", doc["offer"])
+            manifest = self._verify("manifest", doc["manifest"])
+            check.require(offer.manifest_sha256 == manifest.sha256 and offer.cell_id == manifest.cell_id
+                          and offer.campaign_id == manifest.binding.campaign_id, "wrong offer manifest")
+            self.push("manifest", doc["manifest"])
+            doc = doc["offer"]
+        if kind in ("grant", "cancel"):
+            kind = "lease"
+        check.require(kind in _PUBLISHED, "unknown controller message")
+        record = self._verify(kind, doc)
+        worker = offer = None
+        if kind == "lease":
+            ref, version = record.attempt_id, record.transition_seq
+            worker, offer = record.worker_key_id, record.boinc_offer_id_or_none
+        elif kind == "status":
+            ref, version = record.campaign_id, record.as_of_utc_s
+            self._fresh(record)
+        else:
+            ref, version = (record.sha256 if kind == "manifest" else record.offer_id), 0
+        raw = record.canonical_bytes().decode()
+        with self._lock, self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            old = self.db.execute("SELECT version,doc FROM published WHERE kind=? AND ref=?", (kind, ref)).fetchone()
+            if old:
+                if old[1] == raw:
+                    return ref
+                check.require(version > old[0], "stale or conflicting publication")
+                if kind == "lease":
+                    prior = wire.LeaseTransitionRecord.parse(loads(old[1]))
+                    check.require(prior.worker_key_id == worker and prior.boinc_offer_id_or_none == offer
+                                  and prior.manifest_sha256 == record.manifest_sha256
+                                  and (version != old[0] + 1 or prior.sha256 == record.prev_lease_sha256_or_none),
+                                  "conflicting lease transition")
+            self.db.execute("INSERT OR REPLACE INTO published VALUES (?,?,?,?,?,?)",
+                            (kind, ref, version, worker, offer, raw))
+        return ref
+
+    def _fresh(self, status):
+        check.require(-60 <= self.clock() - status.as_of_utc_s < status.freshness_sla_s, "stale or future status")
+
+    def read(self, kind, ref):
+        check.require(kind in _PUBLISHED, "unknown publication")
+        with self._lock:
+            row = self.db.execute("SELECT doc FROM published WHERE kind=? AND ref=?", (kind, ref)).fetchone()
+        if not row:
+            return None
+        record = deepcopy(self._verified(kind, row[0]))
+        if kind == "status":
+            self._fresh(record)
+        return record
+
+    def _prune(self):
+        self.db.execute("DELETE FROM inbox WHERE acked_at<=?", (int(self.clock()) - self.tombstone_ttl_s,))
+
+    def _queue(self, kind, doc, worker=None):
+        raw = _metadata(doc)
+        digest = codec.sha256(doc)
+        with self._lock, self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            self._prune()
+            if self.db.execute("SELECT 1 FROM inbox WHERE id=?", (digest,)).fetchone():
+                return digest
+            total, pending = self.db.execute(
+                "SELECT count(*),count(*) FILTER (WHERE worker IS ?) FROM inbox WHERE doc IS NOT NULL",
+                (worker,)).fetchone()
+            cap = self.max_pending_proposals if worker is None else self.max_pending_per_worker
+            if total >= self.max_pending_total or pending >= cap:
+                raise _InboxFull
+            self.db.execute("INSERT INTO inbox(id,kind,doc,worker) VALUES (?,?,?,?)", (digest, kind, raw, worker))
+        return digest
+
+    def submit(self, kind, doc):
+        check.require(kind in _INBOX, "unknown worker message")
+        record = self._verify(kind, doc)
+        result = dict(id=self._queue(kind, doc, record.worker_key_id))
+        if kind == "start":
+            with self._lock:
+                row = self.db.execute("SELECT ref FROM published WHERE worker=? AND offer=? ORDER BY rowid DESC LIMIT 1",
+                                      (record.worker_key_id, record.offer_id)).fetchone()
+            lease = self.read("lease", row[0]) if row else None
+            if lease and lease.manifest_sha256 == record.manifest_sha256:
+                result["lease"] = asdict(lease)
+        return result
+
+    def propose(self, doc):
+        check.exact_mapping(doc, keys=frozenset(("repo_id", "source_commit_sha")), where="proposal")
+        wire._hf_repo(check.string(doc["repo_id"], where="repo_id"))
+        check.string(doc["source_commit_sha"], where="source_commit_sha", pattern=re.compile("[0-9a-f]{40}"))
+        return self._queue("proposal", dict(doc, status="PENDING_APPROVAL"))
+
+    def _signed_request(self, doc, domain, public, fields):
+        check.exact_mapping(doc, keys=frozenset(("protocol", "issued_utc_s", "nonce", "signature", *fields)),
+                            where="signed request")
+        payload = dict(doc)
+        signature = payload.pop("signature")
+        stamp = check.integer(doc["issued_utc_s"], where="issued_utc_s", minimum=1)
+        nonce = check.string(doc["nonce"], where="nonce", pattern=re.compile("[0-9a-f]{32,64}"))
+        if (not public or doc["protocol"] != wire.PROTOCOL_V2 or abs(self.clock() - stamp) > 60
+                or not wire.verify_dsse_ed25519(domain, codec.encoded(payload), signature, public)):
+            raise WorkerRefused("invalid signed request")
+        with self._lock, self.db:
+            self.db.execute("DELETE FROM nonces WHERE expires<?", (self.clock(),))
+            if not self.db.execute("INSERT OR IGNORE INTO nonces VALUES (?,?)", (nonce, stamp + 60)).rowcount:
+                raise WorkerRefused("replayed request")
+
+    def poll(self, doc):
+        self._signed_request(doc, RELAY_POLL_TYPE, self.controller_public_key, ("ack",))
+        ack = doc["ack"]
+        check.require(type(ack) is list and len(ack) <= 64, "invalid ack list")
+        with self._lock, self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            self._prune()
+            now = int(self.clock())
+            for digest in ack:
+                check.sha256(digest, where="ack")
+                self.db.execute("DELETE FROM inbox WHERE id=? AND kind='proposal'", (digest,))
+                self.db.execute("UPDATE inbox SET doc=NULL,acked_at=? WHERE id=? AND doc IS NOT NULL", (now, digest))
+            rows = self.db.execute("SELECT id,kind,doc FROM inbox WHERE doc IS NOT NULL "
+                                   "ORDER BY (kind = 'proposal') ASC, seq ASC LIMIT 64")
+            return [dict(id=digest, kind=kind, record=loads(raw)) for digest, kind, raw in rows]
+
+    def dispatch(self, method, path, doc=None):
+        if method == "GET":
+            match = re.fullmatch(r"/v2/(manifest|offer|status)/([A-Za-z0-9_.-]{1,128})", path)
+            if match:
+                record = self.read(*match.groups())
+                return asdict(record) if record else None
+        if method != "POST":
+            raise KeyError(path)
+        check.mapping(doc, where="metadata")
+        if path == "/v2/controller/poll":
+            return self.poll(doc)
+        if path.startswith("/v2/controller/"):
+            return dict(ref=self.push(path.removeprefix("/v2/controller/"), doc))
+        if path == "/v2/proposal":
+            return dict(id=self.propose(doc))
+        if path == "/v2/lease":
+            worker = check.string(doc.get("worker_key_id"), where="worker")
+            self._signed_request(doc, RELAY_LEASE_TYPE, self.worker_public_keys.get(worker),
+                                 ("worker_key_id", "attempt_id"))
+            record = self.read("lease", check.string(doc["attempt_id"], where="attempt"))
+            return asdict(record) if record and record.worker_key_id == worker else None
+        if path.startswith("/v2/"):
+            return self.submit(path[4:], doc)
+        raise KeyError(path)
+
+    async def __call__(self, scope, receive, send):
+        """ASGI HTTP handler. Read only bounded JSON metadata. Serve no v1 blob routes."""
+        if scope["type"] != "http":
+            raise ValueError("HTTP required")
+        status, raw = 200, b""
+        try:
+            if scope["scheme"] != "https":
+                raise WorkerRefused("HTTPS required")
+            doc = None
+            if scope["method"] == "POST":
+                headers = scope["headers"]
+                sizes = [v for k, v in headers if k == b"content-length"]
+                types = [v.split(b";")[0].lower() for k, v in headers if k == b"content-type"]
+                check.require(types == [b"application/json"] and len(sizes) == 1
+                              and re.fullmatch(rb"[0-9]{1,5}", sizes[0]) and int(sizes[0]) <= _MAX_METADATA
+                              and not any(k in (b"transfer-encoding", b"content-encoding") for k, _ in headers),
+                              "bounded JSON required")
+                body = bytearray()
+                async with asyncio.timeout(self._body_timeout_s):
+                    while True:
+                        event = await receive()
+                        if event["type"] == "http.disconnect":
+                            return
+                        chunk = event.get("body", b"")
+                        check.require(len(body) + len(chunk) <= int(sizes[0]), "long request")
+                        body.extend(chunk)
+                        if not event.get("more_body"):
+                            break
+                check.require(len(body) == int(sizes[0]), "short request")
+                doc = loads(bytes(body))
+            async with self._slots:
+                result = await asyncio.to_thread(self.dispatch, scope["method"], scope["path"], doc)
+            if result is None:
+                status = 404
+            else:
+                raw = codec.encoded(result)
+        except TimeoutError:
+            status = 408
+        except _InboxFull:
+            status = 429
+        except WorkerRefused:
+            status = 403
+        except KeyError:
+            status = 404
+        except (ValueError, TypeError, RecursionError, ArithmeticError):
+            status = 400
+        await send(dict(type="http.response.start", status=status,
+                        headers=[(b"content-type", b"application/json"), (b"cache-control", b"no-store")]))
+        await send(dict(type="http.response.body", body=raw))

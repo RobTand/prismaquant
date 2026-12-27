@@ -310,7 +310,10 @@ class FluxBackend:
         lock = host in self._added and self._added[host].gpus * self._added[host].shares_per_gpu == 1
         resources = flux.FluxResources(req.cores, req.memory_gib, shares, req.walltime_s, placement, req.nodes,
                                        self._scratch.get(host), lock and req.gpus > 0)
-        return dict(argv=argv, resources=resources, afterok=tuple(dependencies), environment=_RUNTIME)
+        environment = _RUNTIME
+        if spec.operation == "verify_queue":
+            environment = _RUNTIME | {flux.VERIFIER_SEED_FILE: flux.verifier_seed_file()}
+        return dict(argv=argv, resources=resources, afterok=tuple(dependencies), environment=environment)
 
     def validate_record(self, spec, record, after):
         saved = self._saved(record.submission_id)
