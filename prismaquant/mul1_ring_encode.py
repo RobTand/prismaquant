@@ -8,10 +8,8 @@ import torch
 from .io_engine import ordered_thread_map
 from .pqx_spec import (CODEBOOK as MUL1_RING_CODEBOOK, EMBED_GROUP_DIM, FP16_MAX, FP16_SUBNORMAL_MIN,
                        MUL1_MULTIPLIER, MUL1_RING_FORMAT, MUL1_RING_KIND_EMBED, STRICT_INT_RATES as MUL1_RING_RATES,
-                       HOST_BF16_FORMAT, MUL1_RING_STREAMED_SUFFIX, TILE, UMA_HOST_REFUSAL, UNDECLARED_HOST_REFUSAL,
-                       check_mul1_ring_rate as _check_rate, format_mul1_ring_name, is_mul1_ring_format_name,
-                       is_mul1_ring_ple_format_name, is_mul1_ring_streamed_format_name, parse_mul1_ring_format_name,
-                       parse_mul1_ring_ple_format_name, pqx_embedding_bytes, pqx_ngram_bytes)
+                       TILE, check_mul1_ring_rate as _check_rate, format_mul1_ring_name, is_mul1_ring_format_name,
+                       parse_mul1_ring_format_name, pqx_embedding_bytes, pqx_ngram_bytes)
 
 CB_SCALE_FP16_BITS, CB_BIAS_FP16_BITS = 0x1EEE, 0xC931
 
@@ -96,7 +94,7 @@ def _viterbi(target, k):
     batch, dim = target.shape
     a, m = 1 << k, 1 << (16 - k)
     book = _book().numpy()
-    costs = np.empty((dim + 1, batch, m), np.float32)
+    costs = np.empty((max(dim, 128) + 1, batch, m), np.float32)
     work = np.empty((batch, 65536), np.float32)
     outgoing, incoming = work.reshape(batch, m, a), work.reshape(batch, a, m)
     high = np.arange(a) * m
@@ -126,8 +124,7 @@ def _viterbi(target, k):
             state = words[rows, loss.argmin(1)] >> k
         return symbols
 
-    span = min(64, dim // 2)
-    warm = np.concatenate((target[:, -span:], target[:, :span]), axis=1)
+    warm = target[:, np.arange(-64, 64) % dim]
     return solve(target, solve(warm))
 
 

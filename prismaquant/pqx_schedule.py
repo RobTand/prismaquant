@@ -313,14 +313,14 @@ def validate_pqx_assignment(assignment, units, roles, gated, degree, *, compat_p
             check.require(name not in roles, f"{name}: lookup cannot have an expert role")
             if runtime == PQX_RUNTIME:
                 from . import pqx_runtime
-                pqx_runtime.contract()
-            layout = pqx_spec.pqx_lookup_bytes(name, unit, fmt, unified_memory, require=check.require)
+                rc = pqx_runtime.contract()
+                check.require(
+                    rc.URTQ1_RUNTIME_CONTRACT["dispatch"].get("ring_embedding_scope") == "excluded_from_route_census",
+                    f"{name}: pinned runtime contract changed ring_embedding_scope",
+                )
+            tp_ranks = len(ranks) if unit.get("tp_axis") == "column" else 1
+            layout = pqx_spec.pqx_lookup_bytes(name, unit, fmt, unified_memory, tp_ranks=tp_ranks, require=check.require)
             wire += layout.disk_bytes
-            if unit.get("tp_axis") == "column" and len(ranks) > 1 and layout.resident_bytes:
-                rows, rem = divmod(unit["out_features"], len(ranks))
-                check.require(not rem, f"{name}: uneven PQX vocabulary partition")
-                layout = pqx_spec.pqx_lookup_bytes(name, dict(unit, out_features=rows), fmt, unified_memory,
-                                                   require=check.require)
             for r in ranks:
                 resident[r] += layout.resident_bytes
             continue

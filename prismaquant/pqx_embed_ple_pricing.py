@@ -32,8 +32,7 @@ def _surrogate(weight, hits, hessian, diag_fisher, *, ple):
     name = "row_hits" if ple else "token_probs"
     p = _tensor(hits, name).double()
     mass = p.sum().item()
-    if (p.shape != (rows,) or (p < 0).any() or not math.isfinite(mass) or mass <= 0
-            or not ple and abs(mass - 1) > 1e-5 or ple and mass > 1 and abs(mass - round(mass)) > 1e-5):
+    if p.shape != (rows,) or (p < 0).any() or not math.isfinite(mass) or mass <= 0:
         raise ValueError(f"invalid {name} shape, sign or total")
     if (hessian is None) == (diag_fisher is None):
         raise ValueError("supply exactly one of hessian and diag_fisher")
@@ -41,45 +40,67 @@ def _surrogate(weight, hits, hessian, diag_fisher, *, ple):
         h = _tensor(hessian, "hessian").double()
         if h.shape != (dim, dim):
             raise ValueError("invalid hessian shape")
-        tol = 1e-8 * max(1., torch.linalg.vector_norm(h).item())
+        tol = 1e-8 * torch.linalg.vector_norm(h).item()
         if not math.isfinite(tol) or torch.linalg.vector_norm(h - h.T) > tol:
             raise ValueError("hessian must be symmetric")
         if torch.linalg.eigvalsh((h + h.T) / 2)[0] < -tol:
             raise ValueError("hessian must be positive semidefinite")
+        f = None
     else:
+        h = None
         f = _tensor(diag_fisher, "diag_fisher")
         if f.shape not in ((dim,), weight.shape) or (f < 0).any():
             raise ValueError("invalid diag_fisher shape or sign")
 
-    def score(candidate):
-        candidate = _weight(candidate, ple)
-        if candidate.shape != weight.shape:
-            raise ValueError("weight shapes differ")
+    def score_rows(orig, cand, probs, fisher):
         step = max(1, (1 << 20) // dim)
-        total = weight.new_zeros((), dtype=torch.float64)
-        for start in range(0, rows, step):
+        total = orig.new_zeros((), dtype=torch.float64)
+        for start in range(0, len(orig), step):
             part = slice(start, start + step)
-            delta = candidate[part].double() - weight[part].double()
-            if hessian is None:
-                total += (delta.square() * (f if f.ndim == 1 else f[part]) * p[part, None]).sum()
+            delta = cand[part].double() - orig[part].double()
+            if h is None:
+                total += (delta.square() * (fisher if fisher.ndim == 1 else fisher[part]) * probs[part, None]).sum()
             else:
-                covariance = (delta * p[part, None]).T @ delta
+                covariance = (delta * probs[part, None]).T @ delta
                 total += (covariance * h).sum()
         if not torch.isfinite(total):
             raise ValueError("nonfinite KL surrogate")
         return max(0., 0.5 * total.item())
 
-    return score
+    def score(candidate):
+        candidate = _weight(candidate, ple)
+        if candidate.shape != weight.shape:
+            raise ValueError("weight shapes differ")
+        return score_rows(weight, candidate, p, f)
+
+    active = (p > 0).nonzero().flatten()
+
+    def score_active(candidate):
+        candidate = _weight(candidate, ple)
+        if candidate.shape != (len(active), dim):
+            raise ValueError("weight shapes differ")
+        return score_rows(weight[active], candidate, p[active], f if f is None or f.ndim == 1 else f[active])
+
+    return score, active, score_active
 
 
 def kl_surrogate_embed_tokens(weight_orig, weight_cand, token_probs, *, hessian=None, diag_fisher=None) -> float:
-    """One half the token probability weighted quadratic error, in nats per token."""
-    return _surrogate(_weight(weight_orig, False), token_probs, hessian, diag_fisher, ple=False)(weight_cand)
+    """One half the per-scored-target hit-weighted quadratic error, in nats per scored target.
+
+    ``token_probs`` holds expected embedding hits per scored target (equal to token probabilities when every input
+    position is scored, and ``input_positions / scored_targets`` in total under completion masking); ``hessian`` or
+    ``diag_fisher`` is the mean per-hit curvature.
+    """
+    return _surrogate(_weight(weight_orig, False), token_probs, hessian, diag_fisher, ple=False)[0](weight_cand)
 
 
 def kl_surrogate_ple(weight_orig, weight_cand, row_hits, *, hessian=None, diag_fisher=None) -> float:
-    """Use expected hits per token directly. Multiple heads can give more than one hit per token."""
-    return _surrogate(_weight(weight_orig, True), row_hits, hessian, diag_fisher, ple=True)(weight_cand)
+    """One half the per-scored-target hit-weighted quadratic error for PLE, in nats per scored target.
+
+    ``row_hits`` holds expected row hits per scored target (may exceed 1 and be non-integer across multiple heads,
+    gating, or completion masking); ``hessian`` or ``diag_fisher`` is the mean per-hit curvature.
+    """
+    return _surrogate(_weight(weight_orig, True), row_hits, hessian, diag_fisher, ple=True)[0](weight_cand)
 
 
 def _menu(kind, unified_memory, formats, *, tied=False, streamed=False):
@@ -89,7 +110,7 @@ def _menu(kind, unified_memory, formats, *, tied=False, streamed=False):
         formats = () if streamed else ("BF16",)
         if not tied:
             formats += tuple(spec.format_mul1_ring_name(k, streamed=streamed) for k in (4, 6, 8))
-        if unified_memory is False:
+        if unified_memory is False and not tied:
             formats += (spec.HOST_BF16_FORMAT,)
     if (not isinstance(formats, (list, tuple)) or not formats or not all(isinstance(f, str) for f in formats)
             or len(set(formats)) != len(formats)):
@@ -121,15 +142,16 @@ def _price_lookup(owner, weight, kind, menu, unified_memory, hits, hessian, diag
     spec.pqx_declared_ranks(unit, owner)
     layouts = {fmt: spec.pqx_lookup_bytes(owner, unit, fmt, unified_memory) for fmt in menu}
     supplied = any(x is not None for x in (hits, hessian, diag_fisher))
+    active = score_active = None
     if measured_kl is not None:
         if supplied or not isinstance(measured_kl, Mapping) or measured_kl.keys() != layouts.keys():
             raise ValueError("measured_kl must cover exactly the menu and exclude surrogate inputs")
         basis = "measured_kl"
     elif supplied or any(map(spec.is_mul1_ring_ple_format_name, menu)):
-        score = _surrogate(weight, hits, hessian, diag_fisher, ple=ple)
+        _, active, score_active = _surrogate(weight, hits, hessian, diag_fisher, ple=ple)
         basis = "hessian" if hessian is not None else "diag_fisher"
 
-    prices, scores = {}, {}
+    prices, scores, active_weight = {}, {}, None
     for fmt, layout in layouts.items():
         raw = fmt in ("BF16", spec.HOST_BF16_FORMAT)
         if measured_kl is not None:
@@ -137,17 +159,22 @@ def _price_lookup(owner, weight, kind, menu, unified_memory, hits, hessian, diag
             if type(kl) not in (int, float) or not math.isfinite(kl) or kl < 0 or raw and kl != 0:
                 raise ValueError(f"invalid measured_kl for {fmt}")
         elif raw:
+            if weight.dtype != torch.bfloat16 and not torch.equal(weight, weight.bfloat16().to(weight.dtype)):
+                raise ValueError(f"{fmt} requires an exact BF16 source weight")
             kl = 0.
         else:
             k, _ = spec.parse_mul1_ring_ple_format_name(fmt)
             if k not in scores:
+                if active_weight is None:
+                    active_weight = weight[active]
                 if ple:
-                    packed = ring.encode_mul1_ring_ple(weight, k, workers=workers, backend=backend)
+                    packed = ring.encode_mul1_ring_ple(active_weight, k, workers=workers, backend=backend)
                     candidate = ring.decode_mul1_ring_ple(packed, k, weight.size(1))
                 else:
-                    _, planes = ring.encode_mul1_ring_embedding(weight, k, seed=unit["seed"], workers=workers, backend=backend)
+                    _, planes = ring.encode_mul1_ring_embedding(active_weight, k, seed=unit["seed"],
+                                                                workers=workers, backend=backend)
                     candidate = ring.decode_mul1_ring_embedding(**planes, k=k)
-                scores[k] = score(candidate)
+                scores[k] = score_active(candidate)
             kl = scores[k]
         prices[fmt] = dict(b2=float(kl), shape=list(weight.shape), pricing_basis="lossless" if raw else basis,
                            disk_bytes=layout.disk_bytes, resident_bytes=layout.resident_bytes)

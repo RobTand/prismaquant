@@ -21,7 +21,7 @@ from .pact_v2_binder import WorkloadCaps, decode_workload, replay_pareto_v2, sol
 from .pact_v2_cli import replay_proposal_bytes
 from .pqx_b2_pool import POOL_GATE_ESTIMATOR, pool_prices
 from .pqx_schedule import PQX_RUNTIME, pqx_schedule_info
-from .pqx_spec import HOST_BF16_FORMAT, LOOKUP_STRUCTURES, pqx_lookup_bytes, pqx_owner_ranks
+from .pqx_spec import EMBEDDING_LOOKUP_OWNERS, HOST_BF16_FORMAT, LOOKUP_STRUCTURES, pqx_lookup_bytes, pqx_owner_ranks
 from .pqx_topology import TOPOLOGIES, check_roster
 from .urtq_names import format_urtq_name, parse_urtq_format_name
 
@@ -97,6 +97,17 @@ def price_campaign(spec, base, output, plan):
     decoder = {n: u for n, u in plan["units"].items() if n not in lookups}
     require(lookups.isdisjoint(plan["source_keys"]) and lookups.isdisjoint(plan["expert_units"]),
             "lookup also declared in the decoder pool")
+    fixed_sources = plan.get("fixed_source_bytes", {})
+    embed_owners = {f"{owner}.weight" for owner in EMBEDDING_LOOKUP_OWNERS} | set(EMBEDDING_LOOKUP_OWNERS)
+    for n in lookups:
+        require(not any(k == n or k.startswith(f"{n}.") for k in fixed_sources),
+                f"{n}: duplicate fixed lookup in fixed_source_bytes")
+        if plan["units"][n]["structure"] == "embed_tokens":
+            require(not any(k in embed_owners or k.endswith(".embed_tokens.weight") for k in fixed_sources),
+                    f"{n}: duplicate fixed embedding in fixed_source_bytes")
+    expected_params = sum(u["in_features"] * u["out_features"] for u in plan["units"].values() if not u.get("tied"))
+    require(plan.get("quantizable_params") == expected_params,
+            f"quantizable_params {plan.get('quantizable_params')} differs from untied scheduled units {expected_params}")
     costs = pool_prices(base, spec["b2_pool"], plan | dict(units=decoder), spec["plan_inputs"]["sha256"], spec.get("workers"))
     if lookups or "lookup_prices" in plan:
         lookup = plan.get("lookup_prices", {})
@@ -289,16 +300,20 @@ def extract_component_choices(assignment, units) -> dict[str, dict[str, str]]:
 
 
 def compile_allocation_for_components(assignment, units, *, seed=0) -> dict[str, dict]:
-    """Return checkpoint entries for resident embeddings. PLE sidecars and host lookups need separate placement."""
+    """Return checkpoint compile entries for resident embeddings; fail closed on PLE sidecars, BF16_HOST or unseeded rings."""
     require(type(seed) is int, "invalid embedding seed")
+    components = extract_component_choices(assignment, units)
+    require(not components.get("ple"),
+            f"PLE sidecar choices cannot be compiled into model.safetensors: {sorted(components.get('ple', ()))}")
     allocation = {}
-    for name, fmt in extract_component_choices(assignment, units).get("embed_tokens", {}).items():
-        if fmt != HOST_BF16_FORMAT:
-            unit = units[name]
-            pqx_lookup_bytes(name, unit, fmt, None)
-            if fmt != "BF16":
-                require(unit.get("seed", seed) == seed, f"{name}: compiler seed differs from the priced embedding")
-            allocation[name] = dict(format=fmt) if fmt == "BF16" else dict(format=fmt, seed=seed)
+    for name, fmt in components.get("embed_tokens", {}).items():
+        require(fmt != HOST_BF16_FORMAT, f"{name}: BF16_HOST requires separate host placement, not checkpoint compile")
+        unit = units[name]
+        pqx_lookup_bytes(name, unit, fmt, None)
+        if fmt != "BF16":
+            require("seed" in unit and type(unit["seed"]) is int and unit["seed"] == seed,
+                    f"{name}: compiler seed {seed} differs from or lacks priced embedding seed {unit.get('seed')!r}")
+        allocation[name] = dict(format=fmt) if fmt == "BF16" else dict(format=fmt, seed=seed)
     return allocation
 
 

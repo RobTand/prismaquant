@@ -34,7 +34,7 @@ SIDECAR_NAME_BY_COMPRESSION = MappingProxyType({
     "none": SIDECAR_CONFIG_NAMES[0], "gzip": SIDECAR_CONFIG_NAMES[2], "zstd": SIDECAR_CONFIG_NAMES[1],
 })
 ALIGN_4K, ALIGN_128, PAD_TENSOR_PREFIX = 4096, 128, "__exl3_pad__."
-EMBED_GROUP_DIM, PLE_MAX_DIM, NGRAM_FORMAT_VERSION = 256, 256, "1"
+EMBED_GROUP_DIM, PLE_MAX_DIM, VOCAB_PAD_ROWS, NGRAM_FORMAT_VERSION = 256, 256, 64, "1"
 MUL1_RING_FORMAT, MUL1_RING_KIND_EMBED = "mul1_ring", "embed"
 MUL1_RING_STREAMED_SUFFIX = "_STREAMED"
 LOOKUP_STRUCTURES = ("embed_tokens", "ple")
@@ -336,12 +336,21 @@ def pqx_ngram_bytes(rows, dim, bits, *, streamed=True):
     return NgramBytes(words, words * 2, size, 0 if streamed else size)
 
 
+def pqx_vocab_partition_rows(rows, ranks=1, *, require=_wire_ok):
+    """vLLM VocabParallelEmbedding pads vocab_size to 64 rows before TP sharding."""
+    _wire_dims(rows, ranks)
+    padded = -(-rows // VOCAB_PAD_ROWS) * VOCAB_PAD_ROWS
+    require(padded % ranks == 0, "uneven PQX vocabulary partition")
+    return padded // ranks
+
+
 def check_lookup_format(structure, fmt, unified_memory, *, tied=False, require=_wire_ok):
     """One format policy for menu construction, pricing, binding and replay."""
     require(type(unified_memory) is bool or unified_memory is None, "unified_memory must be boolean or absent")
     require(type(tied) is bool, "tie_word_embeddings must be boolean")
     if fmt == HOST_BF16_FORMAT:
         require(unified_memory is False, UMA_HOST_REFUSAL if unified_memory is True else UNDECLARED_HOST_REFUSAL)
+        require(not tied, "BF16_HOST requires tie_word_embeddings=false")
     elif fmt != "BF16":
         embed = structure == "embed_tokens"
         require(is_mul1_ring_format_name(fmt) if embed else is_mul1_ring_ple_format_name(fmt),
@@ -349,8 +358,8 @@ def check_lookup_format(structure, fmt, unified_memory, *, tied=False, require=_
         require(not tied, "mul1_ring requires tie_word_embeddings=false")
 
 
-def pqx_lookup_bytes(name, unit, fmt, unified_memory, *, require=_wire_ok):
-    """Price the whole table. A vocabulary shard uses the same layout with fewer rows."""
+def pqx_lookup_bytes(name, unit, fmt, unified_memory, *, tp_ranks=1, require=_wire_ok):
+    """Price disk bytes of the whole table and per-rank device resident bytes (64-row padded for embed_tokens)."""
     rows, dim = unit["out_features"], unit["in_features"]
     _wire_dims(rows, dim)
     kind, axis = unit["structure"], unit.get("tp_axis", "replicated")
@@ -365,13 +374,23 @@ def pqx_lookup_bytes(name, unit, fmt, unified_memory, *, require=_wire_ok):
         require(axis in ("column", "replicated"), f"{name}: invalid embed_tokens tp_axis")
         if is_mul1_ring_format_name(fmt):
             require(dim % EMBED_GROUP_DIM == 0, f"{name}: embed_tokens requires H % 256 == 0")
-            return pqx_embedding_bytes(rows, dim, mode="trellis", bits=parse_mul1_ring_format_name(fmt))
-    else:
-        require(axis == "replicated", f"{name}: ple must be replicated")
-        require(dim <= PLE_MAX_DIM and dim % TILE == 0, f"{name}: invalid PLE dimension")
-        if is_mul1_ring_ple_format_name(fmt):
-            k, offload = parse_mul1_ring_ple_format_name(fmt)
-            return pqx_ngram_bytes(rows, dim, k, streamed=streamed or offload)
+            k = parse_mul1_ring_format_name(fmt)
+            disk = pqx_embedding_bytes(rows, dim, mode="trellis", bits=k)
+            shard_rows = pqx_vocab_partition_rows(rows, tp_ranks, require=require)
+            res = pqx_embedding_bytes(shard_rows, dim, mode="trellis", bits=k).resident_bytes
+            return EmbeddingBytes(disk.disk_bytes, res, disk.trellis_shape, disk.signs_shape,
+                                  disk.trellis_bytes, disk.signs_bytes)
+        disk = pqx_embedding_bytes(rows, dim, mode="streamed" if host else "resident")
+        if host:
+            return disk
+        shard_rows = pqx_vocab_partition_rows(rows, tp_ranks, require=require)
+        res = pqx_embedding_bytes(shard_rows, dim, mode="resident").resident_bytes
+        return EmbeddingBytes(disk.disk_bytes, res)
+    require(axis == "replicated", f"{name}: ple must be replicated")
+    require(dim <= PLE_MAX_DIM and dim % TILE == 0, f"{name}: invalid PLE dimension")
+    if is_mul1_ring_ple_format_name(fmt):
+        k, offload = parse_mul1_ring_ple_format_name(fmt)
+        return pqx_ngram_bytes(rows, dim, k, streamed=streamed or offload)
     return pqx_embedding_bytes(rows, dim, mode="streamed" if host or streamed else "resident")
 
 
@@ -1186,14 +1205,27 @@ def _pqx_fixed_table(entry, slot, degree, unified_memory, require):
 
 def check_lookup_ownership(units, fixed, *, require=_wire_ok):
     """A scheduled lookup cannot also contribute to the fixed payload."""
+    kinds = [unit.get("structure") for unit in units.values()]
+    require(kinds.count("embed_tokens") <= 1, "at most one embed_tokens unit is allowed")
+    if not any(kind in LOOKUP_STRUCTURES for kind in kinds):
+        return
     tables = fixed.get("tables", ())
-    tensors = {table.get("tensor") for table in tables}
+    tensors = []
+    for table in tables:
+        tensor = table.get("tensor")
+        require(isinstance(tensor, str) and bool(tensor),
+                "duplicate fixed lookup: every fixed table needs a tensor name beside a scheduled lookup")
+        tensors.append(tensor)
+    tensor_set = set(tensors)
+    embed_tensors = {f"{owner}.weight" for owner in EMBEDDING_LOOKUP_OWNERS} | set(EMBEDDING_LOOKUP_OWNERS)
     for name, unit in units.items():
         if unit.get("structure") == "embed_tokens":
             require("embedding" not in fixed and not any(t.get("kind") == "embedding" for t in tables)
-                    and f"{name}.weight" not in tensors, f"{name}: duplicate fixed embedding")
+                    and tensor_set.isdisjoint(embed_tensors)
+                    and not any(t.endswith(".embed_tokens.weight") for t in tensors),
+                    f"{name}: duplicate fixed embedding")
         elif unit.get("structure") == "ple":
-            require("ngram" not in fixed and tensors.isdisjoint((name, f"{name}.weight")),
+            require("ngram" not in fixed and not any(t == name or t.startswith(f"{name}.") for t in tensors),
                     f"{name}: duplicate fixed PLE")
 
 

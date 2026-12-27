@@ -497,7 +497,10 @@ def assemble_pqx_prices(spec, base, output, *, gate_estimator=GATE_ESTIMATOR):
                 native = is_urtq_format_name(fmt)
                 if native:
                     require("guard" in row, f"{name}/{fmt}: an URTQ1 price row without its row-collapse verdict")
-                guard = row["guard"] if native and row["guard"]["reasons"] else {}
+                if lookup and "guard" in row:
+                    require(isinstance(row["guard"], dict) and isinstance(row["guard"].get("reasons"), (list, tuple)),
+                            f"{name}/{fmt}: invalid lookup guard")
+                guard = row["guard"] if (native or (lookup and "guard" in row)) and row["guard"]["reasons"] else {}
                 if msg := wire_health(row):
                     guard = dict(guard, wire_health=msg)
                 if guard:
@@ -508,6 +511,7 @@ def assemble_pqx_prices(spec, base, output, *, gate_estimator=GATE_ESTIMATOR):
                 if lookup:
                     require(row.get("shape") == shape and all(type(n) is int for n in row["shape"])
                             and (fmt not in ("BF16", HOST_BF16_FORMAT) or b2 == 0)
+                            and row.get("pricing_basis") in (None, "lossless", "hessian", "diag_fisher", "measured_kl")
                             and all(type(row[k]) is int and row[k] == getattr(layout, k)
                                     for k in ("disk_bytes", "resident_bytes") if k in row),
                             f"invalid lookup B2 shape, loss or bytes at {name}/{fmt}")
