@@ -9,7 +9,7 @@ import pytest
 import torch
 
 from prismaquant import perturbed_x_cache as pxc
-from prismaquant import joint_adjoint_checkpoints as checkpoints
+from prismaquant import joint_checkpoint_records as checkpoints
 from prismaquant.staged_lease import LeaseRefused, LeaseWindow, acquire_entry_window
 from prismaquant.staged_manifest import load_staged_manifest
 from prismaquant.staged_tier_policy import (
@@ -188,7 +188,7 @@ def test_concurrent_readers_borrow_distinct_buffers_and_release_frees_them():
 
 
 def test_exact_entry_windows_follow_the_budget():
-    from prismaquant.joint_adjoint_checkpoints import exact_entry_windows
+    from prismaquant.joint_checkpoint_records import exact_entry_windows
     records = [{"name": f"e{i}", "tensor_bytes": 10} for i in range(5)]
     windows, ahead = exact_entry_windows(records, max_resident_bytes=None)
     assert [len(w) for w in windows] == [1] * 5 and ahead is False
@@ -235,7 +235,7 @@ def test_completed_exact_reader_does_not_fsync(tmp_path, monkeypatch, staged):
     monkeypatch.setattr(os, 'fsync', counted)
     monkeypatch.setattr(LeaseWindow, 'open', observe)
     tensors = checkpoints.read_exact_entry_tensors(record['activation_entries'],
-        expected_session=checkpoints.checkpoint_entry_session(record))
+        expected_session=record["session"])
     for ref, coordinates in zip(refs, sorted(expected)):
         assert torch.equal(tensors[ref.name].view(torch.uint8), expected[coordinates].view(torch.uint8))
     assert len(windows) == (len(refs) if staged else 0)
@@ -259,7 +259,7 @@ def test_grouped_and_single_exact_reads_keep_independent_known_tensor_bytes(tmp_
     def charge(delta):
         held[0] += delta
         assert 0 <= held[0] <= 192
-    session = checkpoints.checkpoint_entry_session(record)
+    session = record["session"]
     with staged_tier_policy_test_context('ssd'):
         with pxc.prefetch_exact_activation_cache_entries(refs, max_tensor_bytes=192,
                 expected_session=session, residency_check=charge) as window:
@@ -322,7 +322,7 @@ def test_parallel_failed_group_joins_started_reads_before_releasing_window(tmp_p
     with staged_tier_policy_test_context('ssd'):
         with pytest.raises(RuntimeError, match='owned exact read failure'):
             with pxc.prefetch_exact_activation_cache_entries(refs, max_tensor_bytes=192,
-                    expected_session=checkpoints.checkpoint_entry_session(record),
+                    expected_session=record["session"],
                     residency_check=charge) as window:
                 exposed.append(window.get(refs[0]))
     assert failed.is_set() and started.is_set() and not active

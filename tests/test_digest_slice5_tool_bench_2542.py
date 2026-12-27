@@ -18,9 +18,7 @@ from tools.benchmarks import joint_validation_pair as pair
 
 ROOT = Path(__file__).resolve().parents[1]
 # Stems, not paths: a literal path would make each tool a library edge of this test.
-MIGRATED = ("bench_fence_rehash", "benchmarks/joint_validation_pair", "chain_roll_bench",
-            "exl3_grouped_down_replay", "joint_prepare_startup_probe", "render_window_bench",
-            "staged_exact_read_bench", "staged_read_stream_ab", "unit_journal_bench")
+MIGRATED = ("benchmarks/joint_validation_pair", "exl3_grouped_down_replay", "staged_read_stream_ab")
 # Each profile and the json.dumps keywords of the calls it replaced.
 ORIGINAL_KWARGS = {
     "DIRECT_ASCII_INDENT1_LAX": {"indent": 1, "sort_keys": True},
@@ -44,23 +42,6 @@ def _outcome(encode, value):
         return type(error), str(error)
 
 
-def _consumer(stem, *names, **owners):
-    """Run a tool's own function bodies without importing the tool.
-
-    Importing chain_roll_bench or bench_fence_rehash would pull their lazy
-    prismaquant imports into this test's reach. The names are those the tool
-    imports from digests.
-    """
-    tree = ast.parse((ROOT / f"tools/{stem}.py").read_text(encoding="utf-8"))
-    body = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
-    namespace = {"Path": Path, "json": json, "os": os, "time": time, **owners}
-    exec(compile(ast.Module(body, []), stem, "exec"), namespace)
-    return SimpleNamespace(**{name: namespace[name] for name in names})
-
-
-chain = _consumer("chain_roll_bench", "_sha256_file", "load_verified_json",
-                  file_sha256hex=digests.file_sha256hex, bytes_sha256hex=digests.bytes_sha256hex)
-fence = _consumer("bench_fence_rehash", "_write_drifted_wires", IncrementalSha256=digests.IncrementalSha256)
 
 
 def _payload(size):
@@ -121,9 +102,6 @@ def test_file_owners_match_the_replaced_reads(tmp_path, monkeypatch, size):
             reads.append(count)
             return self.handle.read(count)
 
-    monkeypatch.setitem(vars(digests), "open", lambda p, mode: Spy(open(p, mode)))
-    assert chain._sha256_file(path) == legacy.hexdigest()
-    assert set(reads) == {1 << 20} and len(reads) == -(-size // (1 << 20)) + 1
     with path.open("rb") as stream:
         want = hashlib.file_digest(stream, "sha256").hexdigest()
     assert pair.sha(path) == want == legacy.hexdigest()
@@ -137,36 +115,10 @@ def test_pair_sha_keeps_its_missing_path_error(tmp_path):
         pair.sha(tmp_path / "absent")
 
 
-def test_verified_json_keeps_its_bytes_and_refusal(tmp_path):
-    path = tmp_path / "slice.json"
-    path.write_bytes(b'{"caf\xc3\xa9": [1, 2]}\n')
-    good = hashlib.sha256(path.read_bytes()).hexdigest()
-    assert chain.load_verified_json(path, good) == {"café": [1, 2]}
-    with pytest.raises(SystemExit, match=f"sha256 {good} is not {'0' * 64}"):
-        chain.load_verified_json(path, "0" * 64)
-
-
-def test_drifted_wires_record_the_hashlib_digest_of_their_bytes(tmp_path):
-    wires = fence._write_drifted_wires(tmp_path, 2, 2)
-    assert len({digest for _, _, digest in wires}) == 2
-    for path, recorded, digest in wires:
-        raw = path.read_bytes()
-        assert (recorded["bytes"], digest) == (2 << 20, hashlib.sha256(raw).hexdigest())
-
-
 @pytest.mark.parametrize("value", VALUES)
 def test_replay_result_json_keeps_its_bytes(value):
     replaced = _outcome(lambda v: json.dumps(v, sort_keys=True, indent=2, allow_nan=False), VALUES[value])
     assert _outcome(exl3.result_json, VALUES[value]) == replaced
-
-
-def test_migrated_tools_keep_only_the_retained_raw_benchmarks():
-    sites = set()
-    for stem in MIGRATED:
-        rel = f"tools/{stem}.py"
-        sites |= inventory._digest_sites(rel, ast.parse((ROOT / rel).read_text(encoding="utf-8")))
-    # The two raw benchmarks of bench_fence_rehash stay under #2543.
-    assert sites == {f"hashlib:tools/{MIGRATED[0]}.py::{scope}" for scope in ("_busy_consumer", "_read_digest")}
 
 
 @pytest.mark.parametrize("stem", [stem for stem in MIGRATED if stem != "exl3_grouped_down_replay"])

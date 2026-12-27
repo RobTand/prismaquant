@@ -11,11 +11,7 @@ from tools import duplication_inventory as inventory
 
 ROOT = Path(__file__).resolve().parents[1]
 # Stems, not paths: a literal path would make each tool a library edge of this test.
-MIGRATED = ("build_stagea_forward_recovery_package",
-            "build_stagea_seed_package", "build_stagea_split_package", "check_readset_coverage",
-            "prepare_extended_joint_quanta", "profile_stage_b_head",
-            "publish_artifact", "regenerate_joint_quanta", "reselect_mtp_fixed",
-            "stage_b_preparation_submission")
+MIGRATED = ("publish_artifact", "reselect_mtp_fixed")
 PAYLOADS = (b"", b"\x00", "café \U0001F600".encode(), bytearray(b"ab" * 4097), memoryview(b"xyz" * 999))
 TEXTS = ("", "café ☃ \U0001F600", "\ud800")
 ROWS = {

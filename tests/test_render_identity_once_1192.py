@@ -32,70 +32,6 @@ import torch
 
 import prismaquant.production_weight_cache as pwc
 
-import test_joint_cost_quantum_runtime as runtime
-from test_quantum_probe_identity_once_1183 import _campaign
-
-
-def _counted_quantum(tmp_path, monkeypatch):
-    """Run the layer-1 quantum on the stub; record renders served and hashed."""
-    single, receipt, output_root = _campaign(tmp_path, monkeypatch)
-    active, served, hashed = [], [], []
-    identity = pwc._cb_cache_tensor_identity
-    get_resident = pwc.ProductionWeightCache.get_resident
-    core = runtime.run_layer_quantum_core
-
-    def counted_identity(tensor):
-        if active:
-            hashed.append(tensor)
-        return identity(tensor)
-
-    def counted_get_resident(self, name, fmt):
-        tensor = get_resident(self, name, fmt)
-        if active:
-            served.append(((name, fmt), tensor))
-        return tensor
-
-    def counted_core(*args, **kwargs):
-        active.append(True)
-        try:
-            return core(*args, **kwargs)
-        finally:
-            active.pop()
-
-    monkeypatch.setattr(pwc, "_cb_cache_tensor_identity", counted_identity)
-    monkeypatch.setattr(pwc.ProductionWeightCache, "get_resident", counted_get_resident)
-    monkeypatch.setattr(runtime, "run_layer_quantum_core", counted_core)
-    payload, record, _counters = runtime._run_quantum(
-        tmp_path, monkeypatch, single=single, layer=1, receipt=receipt,
-        output_root=output_root, plan_sha=runtime._hex("d"),
-        prepared_sha=runtime._hex("e"))
-    return payload, record, served, hashed
-
-
-def _loads(served):
-    """One entry per resident render object: its (name, fmt) and the object."""
-    loads = []
-    for pair, tensor in served:
-        if not any(tensor is seen for _pair, seen in loads):
-            loads.append((pair, tensor))
-    return loads
-
-
-def test_each_resident_render_is_hashed_once_per_load(tmp_path, monkeypatch):
-    payload, _record, served, hashed = _counted_quantum(tmp_path, monkeypatch)
-    loads = _loads(served)
-    rows = {(name, fmt) for name, per_unit in payload["costs"].items()
-            for fmt in per_unit}
-    # The counter is not vacuous: the stub prices two rendered formats per
-    # unit, each loaded once in its window and read by four probes.
-    assert {pair for pair, _tensor in loads} == {
-        pair for pair in rows if pair[1] != "BF16"}
-    assert len(served) >= 4 * len(loads)
-    counts = {pair: sum(1 for value in hashed if value is tensor)
-              for pair, tensor in loads}
-    assert all(count == 1 for count in counts.values()), (
-        f"each resident render must be hashed once per load; hashes per "
-        f"(name, fmt) load: {counts}")
 
 
 # --------------------------------------------------------------------------
@@ -205,57 +141,7 @@ def test_an_lru_eviction_drops_the_identity(tmp_path):
 # Payload and evidence are byte-identical with and without the change
 # --------------------------------------------------------------------------
 
-def _output_bytes(record):
-    root = Path(record["output_space"]["root"])
-    return {str(path.relative_to(root)): path.read_bytes()
-            for path in sorted(root.rglob("*")) if path.is_file()}
 
-
-def _arm(tmp_path, monkeypatch, campaign, patches):
-    """One quantum under ``patches``; its pickled payload and output files.
-
-    Every arm runs in the same directories, so paths in the payload agree,
-    and starts from an empty output space, not a resume.
-    """
-    single, receipt, output_root = campaign
-    with monkeypatch.context() as patch:
-        for target, attribute, value in patches:
-            patch.setattr(target, attribute, value)
-        payload, record, _counters = runtime._run_quantum(
-            tmp_path, monkeypatch, single=single, layer=1,
-            receipt=receipt, output_root=output_root,
-            plan_sha=runtime._hex("d"), prepared_sha=runtime._hex("e"))
-    files = _output_bytes(record)
-    shutil.rmtree(record["output_space"]["root"])
-    return pickle.dumps(payload), files, payload
-
-
-def _rehash_every_read(self, name, fmt, tensor):
-    """Main's behaviour before PQ #1192: hash the render on every read."""
-    return pwc._cb_cache_tensor_identity(tensor)
-
-
-MAIN = [(pwc.ProductionWeightCache, "resident_render_identity", _rehash_every_read),
-        (pwc.ProductionWeightCache, "_loaded_render_identity",
-         lambda self, tensor, observed, requested=None: None)]
-# The memo alone: hashed lazily, on the main thread, once per load.
-MEMO = MAIN[1:]
-
-
-def test_the_payload_and_evidence_are_byte_identical_with_and_without_each_change(
-        tmp_path, monkeypatch):
-    campaign = _campaign(tmp_path, monkeypatch)
-    arms = {name: _arm(tmp_path, monkeypatch, campaign, patches)
-            for name, patches in (("main", MAIN), ("memo", MEMO), ("head", []))}
-    reference, reference_files, payload = arms["main"]
-    assert payload["costs"] and payload["provenance"]["joint_operator_windows"]
-    assert reference_files
-    for name in ("memo", "head"):
-        pickled, files, _payload = arms[name]
-        assert set(files) == set(reference_files), name
-        for path in reference_files:
-            assert files[path] == reference_files[path], (name, path)
-        assert pickled == reference, name
 
 
 # --------------------------------------------------------------------------
@@ -307,24 +193,6 @@ def _threaded_counts(monkeypatch, *, core_only=False):
 
         monkeypatch.setattr(runtime, "run_layer_quantum_core", counted_core)
     return calls
-
-
-def test_the_quantum_main_thread_neither_hashes_a_render_nor_scans_an_archive(
-        tmp_path, monkeypatch):
-    calls = _threaded_counts(monkeypatch, core_only=True)
-    payload, _record, served, _hashed = _counted_quantum(tmp_path, monkeypatch)
-    loads = _loads(served)
-    assert payload["costs"] and loads
-    render_hashes = [(tensor, main) for tensor, main in calls["hash"]
-                     if any(tensor is loaded for _pair, loaded in loads)]
-    assert len(render_hashes) == len(loads)
-    assert not [main for _tensor, main in render_hashes if main], (
-        "a render was hashed on the main thread")
-    # Every loaded render's archive directory was parsed once, on the bytes
-    # its loader read, and none of the parses ran on the main thread.
-    assert len(calls["scan"]) == len(loads)
-    assert {source for source, _main in calls["scan"]} == {"bytes"}
-    assert not [source for source, main in calls["scan"] if main], calls["scan"]
 
 
 @pytest.fixture

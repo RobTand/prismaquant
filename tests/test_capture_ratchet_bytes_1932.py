@@ -17,7 +17,6 @@ from prismaquant import calibration_capture
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import dispatch_capture_chain as dispatch  # noqa: E402
-import dispatch_stage_a_split as split_dispatch  # noqa: E402
 
 _PRETTY_CASES = [
     ({}, b"{}\n"),
@@ -32,7 +31,7 @@ _PRETTY_CASES = [
 
 @pytest.mark.parametrize("value,expected", _PRETTY_CASES)
 def test_existing_dispatch_writers_emit_literal_bytes(tmp_path, value, expected):
-    for index, writer in enumerate((dispatch._write_json, split_dispatch._write_json)):
+    for index, writer in enumerate((dispatch._write_capture_json,)):
         path = tmp_path / str(index) / "record.json"
         writer(path, value)
         assert path.read_bytes() == expected
@@ -47,15 +46,11 @@ def test_named_pretty_profile_encodes_literal_legacy_bytes():
         assert profile.sha256_streamed(value) == profile.sha256(value)
 
 
-def test_capture_writer_reuses_the_existing_dispatch_owner():
-    assert dispatch._write_json is split_dispatch._write_json
-
-
 @pytest.mark.parametrize("value", [{"bad": object()}, {"bad": {1, 2}}])
 def test_json_writer_native_refusal_after_parent_creation(tmp_path, value):
     path = tmp_path / "parent" / "record.json"
     with pytest.raises(TypeError) as refused:
-        dispatch._write_json(path, value)
+        dispatch._write_capture_json(path, value)
     assert refused.value.__cause__ is None
     assert path.parent.is_dir()
     assert not path.exists()
@@ -134,17 +129,6 @@ def test_legacy_capture_aliases_retain_function_identity():
         assert getattr(dispatch, old) is getattr(dispatch, primary)
 
 
-def test_split_help_does_not_import_package_dependencies(tmp_path):
-    env = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
-    script_name = split_dispatch.__file__
-    assert script_name is not None
-    script = Path(script_name).resolve()
-    completed = subprocess.run([sys.executable, "-S", str(script), "--help"],
-                               cwd=tmp_path, env=env, capture_output=True, text=True)
-    assert completed.returncode == 0, completed.stderr
-    assert "seal-forward" in completed.stdout
-
-
 def test_capture_layout_public_contracts(tmp_path):
     prep = {"boundary_storage": {"directory": str(tmp_path / "windows")},
             "session": {"generation": "generation-\u00e9"}}
@@ -169,3 +153,60 @@ def test_capture_chain_seal_refuses_a_census_for_another_model(tmp_path):
                       timeout_s=60, bookend_timeout_s=60)
     assert str(refused.value) == "capture census and spec name different models"
     assert not dispatch.round_directory(tmp_path).exists()
+
+
+def _seal_native_attempt(tmp_path, name="prep", *, status="succeeded", payload_exit=0, query_error=None):
+    round_dir = tmp_path / "round"
+    row = {"argv": ["python3", "-c", "pass"], "demand": {"gpu": 0}}
+    dispatch._write_capture_json(round_dir / dispatch.ROUND_NAME, {"rows": [{"name": name, "row": row}]})
+    state_dir = (round_dir / "native" / name / "attempt-1").resolve()
+    dispatch._write_capture_json(state_dir / "manifest.json", {"rows": [row]})
+    saved = {
+        "schema": dispatch.NATIVE_SUBMISSION_SCHEMA,
+        "name": name,
+        "attempt": "attempt-1",
+        "state_dir": str(state_dir),
+        "row": row,
+    }
+    dispatch._write_capture_json(dispatch.submission_path(round_dir, name), saved)
+    result = {"status": status, "payload_exit": payload_exit, "query_error": query_error}
+    return round_dir, state_dir, saved, result
+
+
+def test_native_ending_accepts_verified_succeeded_row(tmp_path, monkeypatch):
+    from prismaquant import campaign_rows
+    round_dir, _state_dir, _saved, result = _seal_native_attempt(tmp_path)
+    monkeypatch.setattr(campaign_rows, "collect_rows", lambda expected, wait=False: [result])
+    assert dispatch.native_ending(round_dir, "prep") == result
+
+
+def test_unsuccessful_rows_refuse_downstream_reuse(tmp_path, monkeypatch):
+    from prismaquant import campaign_rows
+    round_dir, _state_dir, _saved, result = _seal_native_attempt(tmp_path, status="failed", payload_exit=1)
+    monkeypatch.setattr(campaign_rows, "collect_rows", lambda expected, wait=False: [result])
+    with pytest.raises(dispatch.ChainDispatchRefused, match="downstream reuse refused"):
+        dispatch.native_ending(round_dir, "prep")
+
+
+def test_old_submission_schema_does_not_pass_ending(tmp_path):
+    round_dir, _state_dir, saved, _result = _seal_native_attempt(tmp_path)
+    saved["schema"] = "prismaquant.old.pb.v1"
+    dispatch._write_capture_json(dispatch.submission_path(round_dir, "prep"), saved)
+    with pytest.raises(dispatch.ChainDispatchRefused, match="cannot resume as Flux"):
+        dispatch.native_ending(round_dir, "prep")
+
+
+def test_changed_sealed_row_cannot_reuse_earlier_success(tmp_path):
+    round_dir, _state_dir, saved, _result = _seal_native_attempt(tmp_path)
+    saved["row"] = {"argv": ["python3", "-c", "different"], "demand": {"gpu": 0}}
+    dispatch._write_capture_json(dispatch.submission_path(round_dir, "prep"), saved)
+    with pytest.raises(dispatch.ChainDispatchRefused, match="submission differs from sealed scientific row"):
+        dispatch.native_ending(round_dir, "prep")
+
+
+def test_native_ending_refuses_foreign_attempt_state_dir(tmp_path):
+    round_dir, _state_dir, saved, _result = _seal_native_attempt(tmp_path)
+    saved["state_dir"] = str((tmp_path / "foreign").resolve())
+    dispatch._write_capture_json(dispatch.submission_path(round_dir, "prep"), saved)
+    with pytest.raises(dispatch.ChainDispatchRefused, match="native attempt path differs"):
+        dispatch.native_ending(round_dir, "prep")

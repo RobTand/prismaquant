@@ -30,9 +30,7 @@ CONSOLIDATED_HELPERS = [
 DIGEST_FREE = [
     "tools/measure_served_gold.py",
     "prismaquant/visual_linears.py",
-    "prismaquant/stage_a_chain_resume.py",
     "prismaquant/pact_campaign_container.py",
-    "prismaquant/joint_prewarm_phases.py",
     "tools/full_kl_teacher_payload.py",
 ]
 
@@ -199,7 +197,7 @@ def test_digest_closure_audit_2544_matches_live_and_baseline(root_inventory, bas
     assert audit["supplemental_json_dump_sort_keys_calls"] == []
     assert set(audit["digest_owners"]) == inventory.DIGEST_OWNERS
     retained = [row["scope"] for row in audit["retained_scopes"]]
-    assert len(retained) == len(set(retained)) == 30
+    assert len(retained) == len(set(retained)) == 24
     assert set(root_inventory["primitive_digest_sites"]) == set(baseline["primitive_digest_sites"]) == set(retained)
     for row in audit["retained_scopes"]:
         assert (ROOT / row["file"]).is_file(), row["file"]

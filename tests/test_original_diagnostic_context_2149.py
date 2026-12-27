@@ -8,10 +8,10 @@ from pathlib import Path
 
 import pytest
 
-from prismaquant import joint_cost_stage_a as stage_a, source_generation as sg
+from prismaquant import source_generation as sg
 from prismaquant.cost_stage_checkpoint import canonical_json_sha256
 from prismaquant.streamed_boundary_artifacts import StreamedBoundaryArtifacts
-from prismaquant.stage_a_selected_row_diagnostic import (
+from prismaquant.stage_a_diagnostic_context import (
     SESSION_PREPARATION_OWNER,
     load_original_diagnostic_context,
     load_original_diagnostic_issued_context,
@@ -132,19 +132,6 @@ def test_plain_execution_grammar_preserves_full_draw_and_refuses_legacy_or_recur
         document = dict(case['execution'], **{key: value})
         with pytest.raises(RuntimeError):
             sg.normalize_original_diagnostic_execution(document)
-
-
-def test_typed_context_cannot_enter_ordinary_core_without_selected_diagnostic(tmp_path, monkeypatch):
-    from test_stage_a_chain_resume import _dense_runner
-    from test_layer_major_boundary_capture import draw
-    runner = _dense_runner()
-    root = tmp_path / 'uncreated-core'
-    with pytest.raises(stage_a.AdjointIdentityRefused, match='only a fresh selected-row diagnostic'):
-        stage_a.run_adjoint_capture_core(runner, draw(), execution={}, output_root=root, stride=1,
-            source_model_identity={}, unit_roster_sha256='1' * 64, plan_sha256='2' * 64,
-            prepared_sha256='3' * 64, read_manifest_sha256='4' * 64, implementation_sha256='5' * 64,
-            original_diagnostic_context={})
-    assert not root.exists()
 
 
 def test_context_bound_bytes_digest_is_real_not_an_authority_restamp(authority_case):

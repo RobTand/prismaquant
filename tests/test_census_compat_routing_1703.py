@@ -13,7 +13,6 @@ import json
 import pytest
 
 from prismaquant import calibration_capture as tc
-from prismaquant import glm_capture_compatibility as gcc
 from prismaquant.digests import bytes_sha256hex, indent2_json_file_bytes
 from tests.delegation_recording import record_unary_calls
 
@@ -26,21 +25,6 @@ def test_publish_load_execution_routes(monkeypatch, tmp_path):
     assert len(dumps_calls) == 1
     assert len(hash_calls) == 1
     assert out["sha256"] == bytes_sha256hex(indent2_json_file_bytes(dumps_calls[0]))
-
-
-def test_create_compat_routes(monkeypatch, tmp_path):
-    dumps_calls = record_unary_calls(monkeypatch, gcc, "indent2_json_file_bytes")
-    hash_calls = record_unary_calls(monkeypatch, gcc, "bytes_sha256hex")
-    monkeypatch.setattr(gcc, "_verify", lambda *a, **k: None)
-    monkeypatch.setattr(gcc, "source_derivative_identity", lambda model: {"r": 1})
-    target = tmp_path / "compat.json"
-    out = gcc.create_capture_compatibility(
-        capture={"c": 1}, producer={"p": 2}, forward_equivalence={"f": 3},
-        model="m", output=str(target))
-    assert len(dumps_calls) == 1
-    assert len(hash_calls) == 1
-    assert target.read_bytes() == indent2_json_file_bytes(dumps_calls[0])
-    assert out["sha256"] == bytes_sha256hex(hash_calls[0])
 
 
 def test_strict_indent2_recipe_golden():

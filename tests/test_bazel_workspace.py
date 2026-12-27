@@ -141,25 +141,12 @@ def test_graph_impact_keeps_the_git_checkout_on_the_runner(rule_scope):
 
 @pytest.mark.parametrize('name', [
     'test_no_secret_on_command_line',
-    'test_fleet_acceptance_level1',
 ])
 def test_checkout_sweep_targets_keep_the_real_git_checkout_on_runner(name, rule_scope):
     tags, _, environment = rule_scope['nonhermetic'](name)
     assert {'runner', 'no-remote-exec', 'no-sandbox', 'no-cache'} <= set(tags)
     assert environment['PQ_BAZEL_LANE'] == 'runner'
     assert 'git' in rule_scope['NONHERMETIC']['//tests:' + name].reason.lower()
-
-
-def test_sdk_owned_readers_keep_the_hosted_interpreters_linux_apis(rule_scope):
-    tags, _, environment = rule_scope['nonhermetic']('test_pilot_verified_result_1293')
-    assert {'hosted', 'manual', 'gate-lane-hosted'} <= set(tags)
-    assert 'runner' not in tags
-    assert environment.get('PQ_BAZEL_LANE') != 'runner'
-    reason = rule_scope['NONHERMETIC']['//tests:test_pilot_verified_result_1293'].reason
-    assert reason.startswith('needs os.pidfd_open/P_PIDFD/signal.pidfd_send_signal, absent from '
-                             'python-build-standalone 3.12 (rules_python 2.4.6) on amd64;')
-    assert 'arm64 standalone has pidfd and is excluded only for table simplicity' in reason
-    assert 'Hosted setup-python retains amd64 coverage' in reason
 
 
 @pytest.mark.parametrize('name', [

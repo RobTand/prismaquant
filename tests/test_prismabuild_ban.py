@@ -26,13 +26,10 @@ from tests import prismabuild_scan as scan
 # The rest of each file remains subject to the ban.
 REFUSAL_TOKENS = {
     "prismaquant/shipcard_slots.py": ('producer_id = matched[0].get("pb_action")',),
-    "experiments/build_kda_kernel_qualification.py": ('"pb_action": key',),
     "tests/test_graph_shipcard_receipt.py": ('arm.pop("pb_action")', 'arm["pb_action"] = recorded_id if mismatch else "different-recorded-id"'),
     "tests/graph_receipt_fixtures.py": ('"pb_action": "fixture-equality-action"', 'graph["pb_action"]'),
     "tests/test_bazel_inputs.py": ("'PRISMABUILD_'",),
     "tests/test_container_cache_charge_1091.py": ('"PRISMABUILD_"',),
-    "tests/test_dispatch_joint_quanta.py": ('"PRISMABUILD_"', "'PRISMABUILD_'"),
-    "tests/test_forward_recovery_chain_tools.py": ("'pbrun'",),
     "tests/test_joint_run_progress.py": ('"PRISMABUILD_ACTION_PROGRESS_PHASES"',
         '"PRISMABUILD_ACTION_PROGRESS_PATH"', '"PRISMABUILD_ACTION_PROGRESS_TOKEN"'),
     "tests/test_native_staged_readers.py": ("'PRISMABUILD_ACTION_KEY'", "'PRISMABUILD_READER_HELPER_ROOT'",

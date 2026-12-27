@@ -49,8 +49,6 @@ ALLOWED: dict[str, tuple[int, str]] = {
     # The one sampler thread every periodic sampler is built on (PQ #1299).
     "prismaquant/io_spans.py::PeriodicSampler.__init__": (1, "sampler"),
     "prismaquant/joint_checkpoint_records.py::stream_exact_entry_tensors": (1, "reader"),
-    "prismaquant/joint_quantum_handoff.py::HandoffStream.__enter__": (1, "writer"),
-    "prismaquant/joint_replay_spill.py::StageBReplaySpill._start_arenas": (1, "writer"),
     "prismaquant/layer_streaming.py::_layer_read_pool": (1, "reader"),
     "prismaquant/perturbed_x_cache.py::_exact_read_pool": (1, "reader"),
     "prismaquant/production_weight_cache.py::ProductionWeightCache.prefetch": (1, "reader"),
@@ -58,14 +56,9 @@ ALLOWED: dict[str, tuple[int, str]] = {
     "prismaquant/source_prefetch.py::prefetch_files_to_page_cache": (1, "reader"),
     "prismaquant/streaming_model.py::_build_streaming_context": (1, "reader"),
     "prismaquant/calibration_capture_cache.py::_parallel_prefetch_capture": (1, "reader"),
-    "prismaquant/bounded_publication.py::BoundedPublisher.__init__": (1, "writer"),
     "tools/benchmarks/joint_validation_pair.py::main": (1, "tool"),
-    "tools/build_t4_overlay_catalog.py::main": (1, "tool"),
     "tools/measure_wire_rehash_readers.py::main": (1, "tool"),
-    "tools/staged_exact_read_bench.py::child_ceiling": (1, "tool"),
-    "tools/staged_exact_read_bench.py::child_sink_ceiling": (1, "tool"),
     "tools/tp_decode_feasibility.py::_spawn_loopback": (1, "tool"),
-    "tools/unit_journal_bench.py::cmd_child": (1, "tool"),
 }
 
 

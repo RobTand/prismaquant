@@ -8,7 +8,7 @@ import pytest
 
 # joint_cost_quantum and joint_cost_stage_a are checked in test_quantum_failure_counters and
 # test_stage_a_produced_readahead: importing them here takes this test over the reach budget.
-from prismaquant import digests, stage_b_workspace_profile, validation_harness
+from prismaquant import digests, validation_harness
 
 # Each new profile and the json.dumps keywords of the calls it replaced.
 RECIPES = {
@@ -68,16 +68,6 @@ def test_blake2b_16_hex_matches_hashlib(data):
 def test_blake2b_16_hex_literals():
     assert digests.blake2b_16_hex(b"") == "cae66941d9efbd404e4d88758ea67670"
     assert digests.blake2b_16_hex(memoryview(b"abc")) == "cf4ab791c62b8d2b2109c90275287816"
-
-
-def test_write_profile_bytes_and_refusal(tmp_path):
-    value = {"b": tmp_path, "a": [1.5, "\u00e9"]}
-    raw = (oracle(value, indent=2, allow_nan=False, default=str) + "\n").encode()
-    assert stage_b_workspace_profile.write_profile(tmp_path / "p.json", value) == hashlib.sha256(raw).hexdigest()
-    assert (tmp_path / "p.json").read_bytes() == raw
-    with pytest.raises(ValueError):
-        stage_b_workspace_profile.write_profile(tmp_path / "n.json", {"x": math.nan})
-    assert not (tmp_path / "n.json").exists()
 
 
 def test_model_reference_digest(tmp_path):

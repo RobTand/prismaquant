@@ -10,7 +10,6 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from test_container_cache_roots_1072 import _docker_env, _scratch, _spec
-from test_dispatch_joint_quanta import _COTANGENT, _SPILL
 import inspect
 
 CACHE = ("PRISMAQUANT_CONTAINER_CACHE_ROOT", "PRISMAQUANT_CONTAINER_CACHE_MAX_BYTES")
@@ -25,21 +24,22 @@ def _runner():
 
 
 def _layout(tmp_path, *, cache=None, pins=None):
-    cot, spill = str(tmp_path / "cot"), str(tmp_path / "spill")
+    work = str(tmp_path / "work")
     cache = str(cache or tmp_path / "compile")
-    env = {**_scratch(_COTANGENT, cot, 1), **_scratch(_SPILL, spill, 1 << 30),
-           **_scratch(CACHE, cache, (1 << 30) + 1),
-           "PRISMAQUANT_TMPDIR": f"{spill}/row-tmp", **(pins or {})}
-    return _spec(env, roots=tuple(dict.fromkeys((cot, spill, cache)))), env
+    env = {
+        **_scratch(CACHE, cache, (1 << 30) + 1),
+        "PRISMAQUANT_TMPDIR": f"{work}/row-tmp",
+        **(pins or {}),
+    }
+    roots = tuple(dict.fromkeys((work, cache)))
+    return _spec(env, roots=roots), env
 
 
 def test_cache_pair_is_declared_independently_without_creating_directories(tmp_path):
     runner = _runner()
     spec, env = _layout(tmp_path)
     declared = runner.local_scratch_environment(spec, env)
-    names = [name for pair in (_COTANGENT, _SPILL, CACHE) for name in pair]
-    assert set(declared) == set(names)
-    assert {name: declared[name] for name in names} == {name: env[name] for name in names}
+    assert declared == {name: env[name] for name in CACHE}
     assert list(tmp_path.iterdir()) == []
 
 
@@ -54,17 +54,6 @@ def test_cache_forwarding_and_defaults_do_not_reuse_spill_or_tmp():
         "XDG_CACHE_HOME": env[CACHE[0]] + "/xdg"}
     assert inside["PRISMAQUANT_TMPDIR"] == env["PRISMAQUANT_TMPDIR"]
     assert not [name for name in inside if name.startswith("PRISMABUILD_")]
-
-
-@pytest.mark.parametrize("cache_relation", ["same", "ancestor", "descendant"])
-def test_distinct_cache_refuses_overlapping_scratch_roots(tmp_path, cache_relation):
-    root = {"same": tmp_path / "spill", "ancestor": tmp_path,
-            "descendant": tmp_path / "spill" / "compile"}[cache_relation]
-    spec, env = _layout(tmp_path, cache=root)
-    # A descendant is also a nested mount beneath spill: the existing
-    # per-kind guard may reject it before the cache-specific disjoint check.
-    with pytest.raises(RuntimeError, match="disjoint|nested container mounts"):
-        _runner().local_scratch_environment(spec, env)
 
 
 def test_explicitly_empty_cache_pair_is_not_treated_as_absent(tmp_path):

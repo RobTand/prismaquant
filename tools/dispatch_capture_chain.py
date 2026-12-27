@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
+import re
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -13,11 +15,7 @@ TOOLS = Path(__file__).resolve().parent
 if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 
-from dispatch_stage_a_split import (  # noqa: E402
-    SplitDispatchRefused,
-    _write_json,
-    native_ending,
-)
+from prismaquant.digests import DIRECT_ASCII_INDENT2_LAX  # noqa: E402
 from prismaquant.campaign_rows import (  # noqa: E402
     load_spec, campaign_row, row_memory_gb,
 )
@@ -30,8 +28,82 @@ PRIORITY = 0
 QUANTUM_PROGRESS_PHASE = "capture"
 
 
-class ChainDispatchRefused(SplitDispatchRefused):
+class ChainDispatchRefused(RuntimeError):
     """The chain cannot be sealed or a row cannot be submitted yet."""
+
+
+NATIVE_SUBMISSION_SCHEMA = "prismaquant.split.native-submission.v1"
+
+
+def _write_capture_json(path: Path, value) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + ".tmp")
+    with temporary.open("w") as stream:
+        stream.write(DIRECT_ASCII_INDENT2_LAX.text(value) + "\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(temporary, path)
+    descriptor = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def submission_path(round_dir, name) -> Path:
+    return Path(round_dir) / "submissions" / f"{name}.json"
+
+
+def _attempt_state(round_dir, name, saved) -> Path:
+    from dataclasses import asdict
+    from prismaquant.flux_jobs import load_submission
+    if (not isinstance(saved, dict) or saved.get("schema") != NATIVE_SUBMISSION_SCHEMA
+            or saved.get("name") != name):
+        raise ValueError("old or invalid submission state cannot resume as Flux")
+    if not re.fullmatch(r"attempt-[1-9]\d*", saved["attempt"]):
+        raise ValueError("invalid native attempt name")
+    expected = Path(round_dir).resolve() / "native" / name / saved["attempt"]
+    if Path(saved["state_dir"]) != expected:
+        raise ValueError("native attempt path differs")
+    if "submissions" in saved:
+        submission = load_submission(expected / "rows" / "00000")
+        descriptor = {**asdict(submission), "record_dir": str(submission.record_dir)}
+        if saved["submissions"] != [descriptor]:
+            raise ValueError("saved submission descriptor differs from native record")
+    return expected
+
+
+def native_result(round_dir, name, *, wait=False) -> dict:
+    """Collect the saved ID, validating the exact application and launch intent."""
+    from prismaquant.campaign_rows import collect_rows
+    path = submission_path(round_dir, name)
+    try:
+        saved = json.loads(path.read_text())
+        expected = _attempt_state(round_dir, name, saved)
+        document = json.loads((Path(round_dir) / ROUND_NAME).read_bytes())
+        entry, = [entry for entry in document["rows"] if entry["name"] == name]
+        if saved["row"] != entry["row"]:
+            raise ValueError("submission differs from sealed scientific row")
+        intent = json.loads((expected / "manifest.json").read_bytes())
+        if intent["rows"] != [saved["row"]]:
+            raise ValueError("saved row differs from native manifest")
+        results = collect_rows(expected, wait=wait)
+        if len(results) != 1:
+            raise ValueError("one row requires exactly one native result")
+        return results[0]
+    except (OSError, ValueError, KeyError, TypeError, IndexError, RuntimeError) as exc:
+        raise ChainDispatchRefused(f"row {name}: native state unavailable or unknown: {exc}") from exc
+
+
+def _succeeded(result) -> bool:
+    return result["status"] == "succeeded" and result["payload_exit"] == 0 and not result["query_error"]
+
+
+def native_ending(round_dir, name) -> dict:
+    result = native_result(round_dir, name)
+    if not _succeeded(result):
+        raise ChainDispatchRefused(f"row {name} is {result['status']}; downstream reuse refused")
+    return result
 
 
 def round_directory(workspace) -> Path:
@@ -94,7 +166,7 @@ def seal(spec_path, workspace, *, ranges, boundary_storage, timeout_s, bookend_t
                 "census": {"path": str(census_path), "sha256": sha256(census_path)},
                 "ranges": [list(pair) for pair in pairs], "rows": rows,
                 **({"pipeline": True} if pipeline else {})}
-    _write_json(round_dir / ROUND_NAME, document)
+    _write_capture_json(round_dir / ROUND_NAME, document)
     return document
 
 
@@ -148,12 +220,7 @@ def require_outputs(document, entry) -> None:
 
 def _native_ending(round_dir, name) -> dict:
     """Native completion barrier, with this caller's refusal type."""
-    try:
-        return native_ending(round_dir, name)
-    except ChainDispatchRefused:
-        raise
-    except SplitDispatchRefused as exc:
-        raise ChainDispatchRefused(str(exc)) from exc
+    return native_ending(round_dir, name)
 
 
 def require_capture_ready(round_dir, document, index) -> None:
@@ -207,7 +274,7 @@ def main(argv=None) -> int:
             document = load_round(round_directory(args.workspace))
             for entry in document["rows"]:
                 print(DIRECT_ASCII_SPACED_LAX.text({"name": entry["name"], "row": entry["row"]}))
-    except SplitDispatchRefused as exc:
+    except ChainDispatchRefused as exc:
         print(f"[capture-chain] refused: {exc}", file=sys.stderr)
         return 2
     return 0

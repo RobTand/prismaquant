@@ -17,8 +17,6 @@ from prismaquant.joint_aura_rows import joint_identity_sha256
 import hashlib
 from prismaquant import stage_inputs
 from prismaquant.digests import file_sha256hex
-from prismaquant.joint_head_walk_quanta import PREPARED_SCHEMA
-from prismaquant.joint_stage_b_head import read_joint_stage_plan
 from prismaquant.joint_aura import make_joint_probe_identity
 
 
@@ -182,17 +180,6 @@ def _plan(tmp_path):
                            'require_prefetched_residency': True}}
 
 
-def test_plan_admits_reference_default_but_refuses_unknown_backend(tmp_path):
-    config = _plan(tmp_path)
-    path = tmp_path / 'plan.json'
-    path.write_text(json.dumps(config))
-    assert read_joint_stage_plan(path, file_sha256hex(path)) == config
-    config['execution']['projection_backend'] = {'name': 'unqualified'}
-    path.write_text(json.dumps(config))
-    with pytest.raises(ValueError, match='unsupported joint projection backend'):
-        read_joint_stage_plan(path, file_sha256hex(path))
-
-
 def test_repeated_row_admission_uses_prewarmed_metadata_without_file_io(monkeypatch):
     joint_projection_contract.projection_qualification.cache_clear()
     qualification, digest = joint_projection_contract.projection_qualification()
@@ -207,38 +194,6 @@ def test_repeated_row_admission_uses_prewarmed_metadata_without_file_io(monkeypa
 
 def qualification_nvcc():
     return joint_projection_contract.projection_qualification()[0]['runtime']['compiler']['nvcc_version']
-
-
-def test_plan_preflight_refuses_an_unqualified_image_without_a_device(tmp_path, monkeypatch):
-    """Step 3a loads the plan in the campaign's own container, before the GB10."""
-    qualification, _ = joint_projection_contract.projection_qualification()
-    environment = {key: value for key, value in qualification['runtime'].items() if key != 'device'}
-    config = _plan(tmp_path)
-    config['execution']['projection_backend'] = selector()
-    path = tmp_path / 'plan.json'
-    path.write_text(json.dumps(config))
-    # A CPU-only preflight container reads no device properties, so the device
-    # block is the one axis it cannot compare; every other axis it can.
-    monkeypatch.setattr(torch.cuda, 'is_available', lambda: False)
-    monkeypatch.setattr(backend, '_environment_identity', lambda: deepcopy(environment))
-    assert read_joint_stage_plan(path, file_sha256hex(path)) == config
-    unqualified = dict(environment, compiler={'nvcc_version': qualification_nvcc(),
-                                              'cxx_version': 'c++ (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0\n'})
-    monkeypatch.setattr(backend, '_environment_identity', lambda: deepcopy(unqualified))
-    with pytest.raises(RuntimeError, match='unqualified runtime identity: compiler'):
-        read_joint_stage_plan(path, file_sha256hex(path))
-
-
-def test_the_synthesize_stage_is_not_held_to_the_projection_runtime(tmp_path, monkeypatch):
-    """#552's decode runs off the qualified box on purpose; it loads no backend."""
-    config = _plan(tmp_path)
-    config['execution']['projection_backend'] = selector()
-    path = tmp_path / 'plan.json'
-    path.write_text(json.dumps(config))
-    monkeypatch.setattr(torch.cuda, 'is_available', lambda: False)
-    monkeypatch.setattr(backend, '_environment_identity',
-                        lambda: pytest.fail('synthesize read the projection runtime identity'))
-    assert read_joint_stage_plan(path, file_sha256hex(path), projection_runtime=False) == config
 
 
 def test_refusal_names_the_qualified_and_the_executing_image(monkeypatch):
@@ -349,54 +304,6 @@ def _write_plan(tmp_path):
     path = tmp_path / "plan.json"
     path.write_bytes(raw)
     return path, expected, raw, hashlib.sha256(raw).hexdigest()
-
-
-def test_joint_plan_load_does_not_accept_path_replacement_after_real_hash(tmp_path, monkeypatch):
-    path, expected, original_raw, digest = _write_plan(tmp_path)
-    changed = deepcopy(expected)
-    changed["model"] = "another-source-checkpoint"
-    replacement = tmp_path / "replacement.json"
-    replacement.write_text(json.dumps(changed))
-    swaps = []
-    real_file_hash = stage_inputs.file_sha256hex
-    real_bytes_hash = stage_inputs.bytes_sha256hex
-
-    def replace_once():
-        if not swaps:
-            replacement.replace(path)
-            swaps.append(path)
-
-    def observe_file_hash(value):
-        actual = real_file_hash(value)
-        if Path(value) == path:
-            replace_once()
-        return actual
-
-    def observe_owned_hash(raw):
-        actual = real_bytes_hash(raw)
-        if raw == original_raw:
-            replace_once()
-        return actual
-
-    monkeypatch.setattr(stage_inputs, "file_sha256hex", observe_file_hash)
-    monkeypatch.setattr(stage_inputs, "bytes_sha256hex", observe_owned_hash)
-
-    try:
-        loaded = read_joint_stage_plan(path, digest, projection_runtime=False)
-    except ValueError as refused:
-        assert any(word in str(refused).lower()
-                   for word in ("checksum", "identity mismatch", "owned bytes", "changed"))
-    else:
-        assert loaded == expected, "joint plan parsed bytes that its supplied digest did not authenticate"
-
-    assert swaps == [path], "the post-digest replacement observer did not run"
-    assert json.loads(path.read_text()) == changed
-
-
-def test_joint_plan_load_keeps_unchanged_public_intake(tmp_path):
-    path, expected, _raw, digest = _write_plan(tmp_path)
-
-    assert read_joint_stage_plan(path, digest, projection_runtime=False) == expected
 
 
 def test_probe_identity_binds_exact_calibration_bytes_and_explicit_measurement_contract():

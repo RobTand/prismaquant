@@ -4,7 +4,6 @@ from __future__ import annotations
 import ast
 from unicodedata import normalize
 
-from prismaquant.joint_stage_b_head import RENDER_JOURNAL_STAGE
 from tests.boundary_gate import code_strings, python_files
 
 TABLE = "calibration_census"
@@ -62,13 +61,3 @@ def test_no_module_reaches_a_private_census_name():
                    if rel != OWNER_PATH
                    for name in private_reaches(rel, source))
     assert found == [], "give the helper a public name in calibration_census"
-
-
-def test_only_the_campaign_table_spells_its_layout_names():
-    # The journal reader owns the stage. Reserve both checkpoint names. Other artifacts share cost.pkl.
-    names = {RENDER_JOURNAL_STAGE, "cost.anchors.json", "cost.anchors.json.parts"}
-    found = sorted(
-        f"{rel}: {text!r}"
-        for rel, source in python_files("prismaquant") if rel != "prismaquant/joint_stage_b_head.py"
-        for _node, text in code_strings(ast.parse(source)) if text in names)
-    assert found == [], "keep layout names in joint_stage_b_head"

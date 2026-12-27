@@ -14,14 +14,12 @@ import pytest
 from prismaquant import campaign_container_spec as container_spec
 from prismaquant import campaign_rows
 
-from stage_a_spool_spec import with_spool
 
 ROOT = Path(__file__).resolve().parents[1]
 for _entry in (ROOT, ROOT / "tools"):
     if str(_entry) not in sys.path:
         sys.path.insert(0, str(_entry))
 
-import dispatch_joint_quanta as joint  # noqa: E402
 
 IMAGE = "sha256:" + "a" * 64
 OTHER_IMAGE = "sha256:" + "b" * 64
@@ -33,60 +31,11 @@ GB10_PYTHON = "/home/rob/gb10-venvs/example/bin/python"
 IMAGE_FLAG = "--container-image"
 
 
-def _write_spec(path: Path, container: dict) -> Path:
-    # The Stage A row refuses a spec without the produced spool (PQ #1012).
-    path.write_text(json.dumps(with_spool({"container": container, "env": {}})))
-    return path
-
-
 def _embedded_spec(argv: list) -> dict:
     """The spec document the submission actually seals inside its argv."""
 
     command = argv["argv"] if isinstance(argv, dict) else argv
     return json.loads(command[command.index("--spec") + 1])
-
-
-@pytest.fixture
-def joint_spec(tmp_path, monkeypatch):
-    spec = _write_spec(tmp_path / "spec.json", {"image": IMAGE})
-    monkeypatch.setattr(joint, "SPEC_PATH", spec)
-    return spec
-
-
-def _quantum_record(tmp_path: Path) -> Path:
-    import hashlib
-    record_path = tmp_path / "layer-001.json"
-    slice_path = tmp_path / "layer-001.data-manifest.json"
-    slice_path.write_bytes(json.dumps({"slice": "layer-001"}).encode())
-    adjoint_path = tmp_path / "layer-001.adjoint-slice.json"
-    adjoint_path.write_bytes(b'{"slice": "fixture"}')
-    if not (tmp_path / "plan.json").exists():
-        (tmp_path / "plan.json").write_text("{}")  # the row reads its plan
-    record_path.write_text(json.dumps({
-        "schema": joint.RECORD_SCHEMA, "quantum_id": "layer-001", "layer": 1,
-        "identity_sha256": "3" * 64,
-        "campaign": {"plan_path": str(tmp_path / "plan.json"),
-                     "plan_sha256": "1" * 64,
-                     "prepared_path": "/fixture/prepared.json",
-                     "prepared_sha256": "2" * 64},
-        "read_set": {"manifest_path": str(slice_path),
-                     "manifest_sha256": hashlib.sha256(
-                         slice_path.read_bytes()).hexdigest()},
-        "chunks": [{"name": "layer-001-chunk-000"}],
-        # The row's stage-A slice file (PQ #993); quantum_argv checks only
-        # that its bytes hash to the bound digest.
-        "adjoint": {"slice_path": str(adjoint_path),
-                    "slice_sha256": hashlib.sha256(adjoint_path.read_bytes()).hexdigest()}}))
-    return record_path
-
-
-def test_quantum_seals_the_image_in_the_spec(tmp_path, joint_spec):
-    record_path = _quantum_record(tmp_path)
-    record = json.loads(record_path.read_text())
-    argv = joint.quantum_argv(record, timeout_s=3600, record_path=record_path,
-                              output_root=tmp_path / "out")
-    embedded = _embedded_spec(argv)
-    assert embedded["container"]["image"] == IMAGE
 
 
 # ---------------------------------------------------------------------------

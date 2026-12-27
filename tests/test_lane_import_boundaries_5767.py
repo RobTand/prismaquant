@@ -14,7 +14,6 @@ CUTS = {
     "prismaquant/expert_projection.py": {"calibration_capture", "calibration_cli", "lane_spec"},
     "prismaquant/serving_scope.py": {"calibration_capture", "format_registry"},
     "prismaquant/serving_scope_metadata.py": {"serving_scope", "calibration_capture"},
-    "prismaquant/bounded_publication.py": {"calibration_capture_cache", "calibration_capture"},
 }
 
 

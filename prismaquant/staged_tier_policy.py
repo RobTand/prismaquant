@@ -7,8 +7,8 @@ miss/fence failure and record only counters. This module is the shared
 policy those readers enforce (principle 8: one abstraction, not per-callsite
 knobs).
 
-Activation is explicit and process-global. The joint campaign entrypoints
-(``joint_cost_quantum``, ``joint_cost_stage_a``) activate it from their
+Activation is explicit and process-global. Campaign entrypoints
+activate it from their
 sealed ``--allowed-tiers`` flag — always, after the identity gates and
 before any bulk byte, so a campaign run cannot waive silently. There is
 deliberately no ambient-environment fallback in the production path.

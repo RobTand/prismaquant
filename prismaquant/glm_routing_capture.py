@@ -83,7 +83,7 @@ def visit_routed_sequences(runners, tokens, consume, *, first_layer=3, map_fn=ma
     then layer, and the sha256 of each sequence's hidden state after the last layer.
     Refuses a boundary or a final state that arrives twice, from one range or two.
     """
-    from .stage_a_chain_seed import tensor_payload_sha256
+    from .joint_checkpoint_records import tensor_payload_sha256
     from .chain_range_split import even_ranges
 
     runners = list(runners)

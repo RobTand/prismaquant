@@ -33,7 +33,7 @@ REPO = Path(__file__).resolve().parents[1]
 # #3061 (#6082) consolidates the joint-aura transition lifecycle helpers; primitive_digest_sites unchanged at 199.
 # After removal of six retired sites, the #2544 audit retains 30 scopes.
 # Removal of the memory sampler leaves 68 groups of helpers with the same name.
-TOKEN_ONLY_BASELINE_SHA256 = "5599cd556bb0dc78652ef2ae4e86ee693bb28ddd86b26de23ec50476d6f4db7b"
+TOKEN_ONLY_BASELINE_SHA256 = "50a34d0b098712ea079c77e6ef5e1050489a239d619ad1664a9b8a6c7d22544e"
 # Supplied main 6d8288ad had 277 primitive scopes. The migration removed
 # retired PB tooling in 8c336f2e3, 728a6e8fd, a4cf01ccc, adaf3d9f6,
 # 989eaa5fc and cb07374d5. 3ffa08ae7 consolidated SealedBuffer.seal;
@@ -189,9 +189,9 @@ def test_token_route_removes_only_enumerated_main_baseline_scopes():
     audit = json.loads((REPO / "docs/audits/digest_closure_audit_2544.json").read_text())
     retained = {row["scope"] for row in audit["retained_scopes"]}
     live = retained & set(main_sites)
-    assert live.isdisjoint(removals) and len(live) == 30
+    assert live.isdisjoint(removals) and len(live) == 24
     assert set(baseline["primitive_digest_sites"]) == retained
-    assert len(baseline["primitive_digest_sites"]) == 30
+    assert len(baseline["primitive_digest_sites"]) == 24
     canonical = json.dumps(baseline, sort_keys=True, separators=(",", ":")).encode()
     assert hashlib.sha256(canonical).hexdigest() == TOKEN_ONLY_BASELINE_SHA256, (
         "regenerate the reviewed native baseline after classifying source removals; "
@@ -201,7 +201,7 @@ def test_token_route_removes_only_enumerated_main_baseline_scopes():
 
 def test_the_chunked_payload_matches_its_golden_at_any_chunk_width():
     """Chunked feeds equal the whole-bytes digest at every width."""
-    from prismaquant.stage_a_chain_seed import tensor_payload_sha256
+    from prismaquant.joint_checkpoint_records import tensor_payload_sha256
 
     tensor = torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], dtype=torch.float32)
     assert tensor_payload_sha256(tensor) == DEVICE_CHUNKS_GOLDEN

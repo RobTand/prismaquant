@@ -5,7 +5,7 @@ import pytest
 import torch
 
 from prismaquant import io_engine, layer_streaming, perturbed_x_cache as pxc
-from prismaquant import joint_adjoint_checkpoints as checkpoints
+from prismaquant import joint_checkpoint_records as checkpoints
 from prismaquant.staged_manifest import load_staged_manifest
 from prismaquant.staged_tier_policy import active_policy, TierPolicyRefused, staged_tier_policy_test_context
 from prismaquant.staged_whole_file import read_staged_whole_file
@@ -62,7 +62,7 @@ def test_equal_sized_sources_keep_their_own_bytes_and_never_adopt_a_changed_obje
 def checkpoint_inputs(tmp_path_factory):
     _, record, _, _, _, files = _checkpoint(tmp_path_factory.mktemp('strict-checkpoint'))
     refs = tuple(checkpoints.reference_from_record(row) for row in record['activation_entries'])
-    return refs, tuple(files), tuple(checkpoints.checkpoint_entry_session(record).items())
+    return refs, tuple(files), tuple(record["session"].items())
 
 
 @pytest.mark.parametrize('fault', ['unmapped', 'corrupt', 'missing'])

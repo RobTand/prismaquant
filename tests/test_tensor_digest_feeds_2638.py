@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 import torch
 
-from prismaquant import digests, production_weight_cache, stage_a_chain_seed
+from prismaquant import digests, production_weight_cache, joint_checkpoint_records as stage_a_chain_seed
 
 
 def _observe_digest_updates(monkeypatch, owner):

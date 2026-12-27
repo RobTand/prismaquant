@@ -679,7 +679,7 @@ def selected_anchor_resources(model_path, *, unit_shapes, counts, max_act_rows,
         # measured 11-15 GiB box peak (RobTand/prismaquant#1491).
         source_validation_bytes=sum(source['body_source_file_bytes'][k] for k in layers)
             + widest_weight + source_hash_window,
-        # bounded_publication.BoundedPublisher's own bound, charged as itself.
+        # Publication staging's own bound, charged as itself.
         # Staged artifacts are host bytes waiting to be written: the CPU BF16
         # render (_canonical_rendered_weight_tensor) and the wire blob, live
         # from the reserve that admits them to the os.replace that publishes

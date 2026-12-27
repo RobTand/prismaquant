@@ -3,17 +3,15 @@ from pathlib import Path
 
 import pytest
 
-from prismaquant import residency_map, stage_b_prep_io
+from prismaquant import residency_map
 from prismaquant.staged_manifest import materialize
 
 
 @pytest.fixture(autouse=True)
 def _forget_state(monkeypatch):
     residency_map.reset_residency_resolver_for_tests()
-    stage_b_prep_io.reset_staged_reads_for_tests()
     yield
     residency_map.reset_residency_resolver_for_tests()
-    stage_b_prep_io.reset_staged_reads_for_tests()
 
 
 def _bind_without_policy(monkeypatch, binding):

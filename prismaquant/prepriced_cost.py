@@ -327,12 +327,11 @@ def validate_prepriced_cost(
                 "research acknowledgement; the pipeline override cannot accept it")
         # A content-equal second reference seal is one identity (#1270); the
         # report keeps the per-seal row counts, not the whole row map.
-        from .joint_catalog_extension import hessian_references
         # The lane whose rungs consume a per-unit Hessian owns the identity
         # rule; with no such lane a table has no Hessian claim to check.
         hessian_identity = single_lane_hook("hessian_identity")
         hessian = ({} if hessian_identity is None else hessian_identity(
-            payload["costs"], references=lambda: hessian_references(payload)))
+            payload["costs"], references=lambda: {}))
         hessian.pop("row_capture_sha256", None)
         binding = _model_binding(payload, model)
         validate_native_cost_source_for_model(payload, model=model, where=str(source))

@@ -57,7 +57,7 @@ def mtp_layer_initialization_contract(layer, receipt, *, input_manifest):
     """
     import transformers
 
-    from prismaquant.stage_a_chain_seed import tensor_payload_sha256
+    from .joint_checkpoint_records import tensor_payload_sha256
     from .source_load_contract import MTP_LAYER_INITIALIZATION_SCHEMA
     from .streaming_initialization import (
         _initialization_digest, validate_mtp_layer_initialization_contract,
@@ -215,7 +215,7 @@ def write_final_hidden(runner, calibration_ids, boundary_records, *, boundary_se
     Returns ``(records, head_check)``. Refuses an output directory that
     already holds entries: a retry writes to a new one.
     """
-    from .joint_adjoint_checkpoints import exact_entry_record, stream_exact_entry_tensors
+    from .joint_checkpoint_records import exact_entry_record, stream_exact_entry_tensors
     from .perturbed_x_cache import write_exact_activation_cache_entry
 
     n_sequences = int(calibration_ids.shape[0])

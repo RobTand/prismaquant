@@ -20,11 +20,7 @@ import pytest
 from prismaquant import (
     artifact_collection,
     artifact_collection_legacy,
-    joint_catalog_extension,
-    joint_cost_read_schedule,
-    joint_head_walk_quanta,
     joint_served_activation,
-    joint_stageb_resources,
     measured_runtime_prices,
     quality_prefill_contract,
     quality_prefill_coverage,
@@ -67,7 +63,6 @@ TEXT_LOADERS = {
 }
 
 BYTE_LOADERS = {
-    "joint_cost_read_schedule": joint_cost_read_schedule._decode_unique,
     "runtime_provenance": lambda data: runtime_provenance._strict_json(data, "/p/m.json", "manifest"),
 }
 
@@ -112,8 +107,6 @@ def test_every_refusal_case_is_exercised():
     for constant in ("NaN", "Infinity", "-Infinity"):
         assert outcomes['{"a": %s}' % constant]["text"] == f"m contains non-JSON constant {constant}"
     assert outcomes['{"a": 1']["text"] == "m is not valid strict JSON"
-    assert outcome(lambda: joint_cost_read_schedule._decode_unique(b"\xff"))["text"] == (
-        "joint COST read schedule: invalid UTF-8 JSON")
 
 
 # --- contract checks -----------------------------------------------------------
@@ -210,11 +203,7 @@ def test_contract_bindings_are_the_shared_checks():
 
 
 REQUIRE_SITES = {
-    "joint_catalog_extension": joint_catalog_extension,
-    "joint_cost_read_schedule": joint_cost_read_schedule,
-    "joint_head_walk_quanta": joint_head_walk_quanta,
     "joint_served_activation": joint_served_activation,
-    "joint_stageb_resources": joint_stageb_resources,
 }
 
 

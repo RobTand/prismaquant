@@ -315,8 +315,7 @@ class CaptureMemoryGuard:
         THE AGGREGATE. ``aggregate_envelope=True`` (only with a declared
         ``device_bytes``) is the third shape, for a caller whose plan was
         written against the CONSERVATIVE SUM ``cgroup + cuda_reserved`` rather
-        than against the two sides apart: the retained COST plan
-        (``joint_retained_window_plan.RetainedWindowBudget``) states one
+        than against the two sides apart: a unified-memory aggregate plan states one
         ``physical_limit_bytes`` that is ``cpu cap + device envelope`` and
         charges every reservation it makes to that one number, because it does
         not know -- on a unified-memory box it cannot know -- which side a

@@ -387,7 +387,11 @@ def _qualified_quality_members(binding, *, members, source_model, calibration):
     from .cost_stage_checkpoint import canonical_json_sha256
     from .production_weight_cache import ProductionWeightCache
     from .stage_inputs import read_bound as _read_bound
-    from .joint_head_walk_quanta import PREPARED_SCHEMA, RENDER_COMPARISON_BY_ORIGIN
+    PREPARED_SCHEMA = "prismaquant.joint_aura.prepared.v3"
+    RENDER_COMPARISON_BY_ORIGIN = {
+        "encoded": "independent_render_vs_wire",
+        "synthesized_from_wire": "wire_round_trip_only",
+    }
 
     completion_raw = _read_bound(binding, "native full-quality preparation")
     completion = json.loads(completion_raw)

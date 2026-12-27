@@ -19,7 +19,6 @@ RECORDED_EVIDENCE = (
     "docs/design/domain_numerics_census_1303_20261002.md",
     "docs/design/joint_quanta_765_688_2026-09-19.md",
 
-    "prismaquant/kernels/kda_chunk_qualification.json",
     "prismaquant/kernels/joint_projection_reduce_qualification.json",
 )
 

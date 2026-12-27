@@ -160,16 +160,3 @@ def test_activation_candidates_use_one_weight_cache_key(tmp_path):
     assert [Path(cache.weights[key]).read_bytes() for key in keys] == [b"original render"] * 2
     with pytest.raises(ValueError, match="invalid for"):
         candidate_format(weight, FP8_T2)
-
-
-def test_retained_window_reads_one_render_for_both_activation_choices(tmp_path):
-    from prismaquant.joint_statistics_replay import retained_window_keys
-    from prismaquant.production_weight_cache import ProductionWeightCache
-
-    weight = "PQ_FP8_R1024"
-    t2 = candidate_format(weight, FP8_T2)
-    key = ("linear", weight)
-    path = tmp_path / "render.pt"
-    torch.save(torch.ones(2, 2), path)
-    cache = ProductionWeightCache(weights={key: str(path)}, levers={})
-    assert retained_window_keys([["linear"]], {"linear": (t2, weight)}, cache) == [(0, (key,))]
