@@ -1,0 +1,40 @@
+# pqx-ext==0.4.1 encodes only gfx1100, gfx1151 and gfx1201.
+# Discovery covers RDNA2/3/3.5/4 and CDNA2/3. Other ISAs need future kernels.
+# Use --pid=host --device=/dev/kfd --device=/dev/dri. Select one GPU per slot.
+# Use --group-add with the host video and render GIDs. Mount the config read-only.
+# Pass the verified image digest with -e PQ_WORKER_IMAGE_DIGEST=<64 hex digits>
+# or mount the digest file with -v /host/digest:/etc/pq-worker-image-digest:ro.
+# Enable unprivileged user namespaces for bwrap --unshare-all --proc /proc.
+# Use --security-opt seccomp=/path/to/bwrap.json to allow namespace and mount calls.
+# On AppArmor hosts, select a profile that permits user namespaces with --security-opt apparmor=<profile>.
+# Use --security-opt systempaths=unconfined to unmask /proc. This exposes host paths with --pid=host.
+# Mount /cache and /tmp writable by 65532.
+FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
+ENV PQ_REQUIRE_HOST_PID=1 PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/tmp \
+    HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 PATH=/opt/prismaquant/bin:$PATH
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    bubblewrap ca-certificates python3-venv libgomp1 rocm-smi psmisc libnuma1 libdrm-amdgpu1 && \
+    rm -rf /var/lib/apt/lists/* && python3 -m venv /opt/prismaquant && install -d -o 65532 -g 65532 /cache
+RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/rocm7.14 torch==2.14.1+rocm7.14 && \
+    pip install --no-cache-dir numpy==2.3.5 urllib3==2.6.3 packaging==25.0 cryptography==46.0.5 \
+    https://github.com/RobTand/pqx-ext/releases/download/v0.4.1/pqx_ext-0.4.1%2Brocm714-cp312-cp312-manylinux_2_39_x86_64.whl#sha256=126f00ae5c014c4ec919e30ab08dd59a934f0686ffd16ee2eedcc71c1c83e6ee
+WORKDIR /opt/prismaquant
+COPY prismaquant/__init__.py prismaquant/contract_checks.py prismaquant/digests.py \
+     prismaquant/file_identity.py prismaquant/io_buffers.py prismaquant/io_rs.py prismaquant/io_engine.py \
+     prismaquant/rust_engines.py prismaquant/staged_manifest.py prismaquant/staged_tier_policy.py \
+     prismaquant/residency_map.py prismaquant/staged_lease.py prismaquant/staged_whole_file.py \
+     prismaquant/checkpoint_read_scope.py prismaquant/artifact_store.py prismaquant/safetensors_header.py \
+     prismaquant/dag_federated_protocol.py prismaquant/dag_federated_verify.py prismaquant/dag_federated_prep.py \
+     prismaquant/dag_federated_contracts.py prismaquant/federated_release_contracts.py \
+     prismaquant/dag_federated_compute_entry.py prismaquant/dag_boinc_adapter.py \
+     prismaquant/trust_policy.py prismaquant/model_structure_metadata.py prismaquant/wire_producer_contract.py \
+     prismaquant/boinc_app_signing.py prismaquant/pq_worker_sandbox.py prismaquant/pq_worker_daemon.py \
+     prismaquant/urtq_names.py prismaquant/urtq_spec.py prismaquant/urtq_encode_fast.py \
+     prismaquant/ieee_matmul.py prismaquant/trace_disjointness.py prismaquant/tensor_digests.py \
+     prismaquant/pqx_backend.py prismaquant/pqx_header.py prismaquant/pqx_pool.py \
+     prismaquant/pqx_spec.py prismaquant/pqx_rates.py prismaquant/pqx_dsv41_contract.py \
+     ./lib/python3.12/site-packages/prismaquant/
+USER 65532:65532
+VOLUME ["/cache", "/tmp"]
+ENTRYPOINT ["python", "-I", "-B", "-u", "-m", "prismaquant.pq_worker_daemon"]
+CMD ["--config", "/run/secrets/pq-worker.json"]

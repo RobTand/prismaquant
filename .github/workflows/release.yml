@@ -326,3 +326,106 @@ jobs:
             args+=(--prerelease)
           fi
           gh release create "${GITHUB_REF_NAME}" "${args[@]}" dist/*
+
+  volunteer-runtime:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      matrix:
+        artifact: [boinc, cuda, rocm]
+    env:
+      ARTIFACT: ${{ matrix.artifact }}
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Build the unsigned static launcher for offline crypt_prog signing
+        if: matrix.artifact == 'boinc'
+        run: |
+          set -euo pipefail
+          mkdir handoff
+          deploy/boinc/build_static_launcher.sh handoff/native
+          python3 - <<'PY'
+          from pathlib import Path
+          from prismaquant.dag_boinc_adapter import validate_signed_boinc_app_bundle
+          from prismaquant.digests import file_sha256hex
+          release = Path("handoff/native")
+          validate_signed_boinc_app_bundle(Path("deploy/boinc"), release,
+                                           binary_sha256=file_sha256hex(release / "pq_routed_encode"))
+          PY
+          readelf -lW handoff/native/pq_routed_encode > handoff/program-headers.txt
+          if grep -Eq 'INTERP|DYNAMIC' handoff/program-headers.txt; then exit 1; fi
+          grep -q LOAD handoff/program-headers.txt
+          echo "SUBJECT=native/pq_routed_encode" >> "$GITHUB_ENV"
+
+      - name: Build the OCI image with its SBOM and BuildKit provenance
+        if: matrix.artifact != 'boinc'
+        run: |
+          set -euo pipefail
+          file=docker/Dockerfile.pq-worker
+          if [[ "$ARTIFACT" == rocm ]]; then file+=-rocm; fi
+          mkdir handoff
+          docker buildx create --driver docker-container --use
+          docker buildx build --file "$file" --platform linux/amd64 --sbom=true --provenance=mode=max \
+            --metadata-file handoff/build.json --output type=oci,dest=handoff/oci,tar=false .
+          digest=$(jq -er '."containerimage.digest" | select(test("^sha256:[a-f0-9]{64}$"))' handoff/build.json)
+          subject="pq-worker-$ARTIFACT"
+          cp "handoff/oci/blobs/sha256/${digest#sha256:}" "handoff/$subject"
+          echo "${digest#sha256:}  handoff/$subject" | sha256sum --check
+          echo "SUBJECT=$subject" >> "$GITHUB_ENV"
+
+      - name: Attest the launcher or OCI index with keyless Cosign and verify SLSA provenance
+        env:
+          IDENTITY: ${{ github.server_url }}/${{ github.workflow_ref }}
+          ISSUER: https://token.actions.githubusercontent.com
+        run: |
+          set -euo pipefail
+          cosign="$RUNNER_TEMP/cosign"
+          curl -fsSL https://github.com/sigstore/cosign/releases/download/v3.1.7/cosign-linux-amd64 -o "$cosign"
+          echo "51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe  $cosign" | sha256sum --check
+          chmod 755 "$cosign"
+          cd handoff
+          jq -n '{
+            buildDefinition: {
+              buildType: (env.GITHUB_SERVER_URL + "/" + env.GITHUB_REPOSITORY + "/.github/workflows/release.yml"),
+              externalParameters: {ref: env.GITHUB_REF, version: env.VERSION, artifact: env.ARTIFACT},
+              internalParameters: {},
+              resolvedDependencies: [{uri: ("git+" + env.GITHUB_SERVER_URL + "/" + env.GITHUB_REPOSITORY),
+                                      digest: {gitCommit: env.GITHUB_SHA}}]
+            },
+            runDetails: {
+              builder: {id: env.IDENTITY},
+              metadata: {invocationId: (env.GITHUB_SERVER_URL + "/" + env.GITHUB_REPOSITORY +
+                "/actions/runs/" + env.GITHUB_RUN_ID + "/attempts/" + env.GITHUB_RUN_ATTEMPT)}
+            }
+          }' > provenance.json
+          "$cosign" attest-blob --yes --type slsaprovenance1 --predicate provenance.json \
+            --bundle sigstore.json "$SUBJECT"
+          "$cosign" verify-blob-attestation --type slsaprovenance1 --bundle sigstore.json \
+            --certificate-identity "$IDENTITY" --certificate-oidc-issuer "$ISSUER" "$SUBJECT"
+          jq -ejcS '.dsseEnvelope' sigstore.json > slsa.dsse.json
+          sha256sum "$SUBJECT" slsa.dsse.json sigstore.json > SHA256SUMS
+          digest=$(sha256sum "$SUBJECT" | cut -d' ' -f1)
+          name="$SUBJECT@sha256:$digest"
+          if [[ "$ARTIFACT" == boinc ]]; then name=pq_routed_encode-x86_64-linux-static; fi
+          jq -n --arg name "$name" --arg digest "$digest" --argjson size "$(stat -c%s "$SUBJECT")" \
+            --arg dsse "$(sha256sum slsa.dsse.json | cut -d' ' -f1)" '{
+            logical_name: $name, artifact_sha256: $digest, byte_size: $size,
+            cosign_oidc_issuer: env.ISSUER, cosign_oidc_identity: env.IDENTITY,
+            slsa_v1_1_dsse_sha256: $dsse, min_client_version: (env.VERSION | capture("^(?<v>[0-9]+[.][0-9]+[.][0-9]+)").v)
+          }' > target.json
+          test -s target.json
+          # Preserve the launcher mode and the two-file native signing directory.
+          if [[ "$ARTIFACT" == boinc ]]; then tar -cf ../boinc.tar .; fi
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: volunteer-${{ matrix.artifact }}-handoff
+          path: ${{ matrix.artifact == 'boinc' && 'boinc.tar' || 'handoff/' }}
+          compression-level: 0
+          if-no-files-found: error

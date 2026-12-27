@@ -41,6 +41,9 @@ class R2SpendCeilingConfig:
     staging_ttl_s: int = _DAY
     max_upload_attempts: int = 3
     max_reads_per_object: int = 16
+    max_campaign_daily_bytes: int = 64 << 30
+    max_campaign_daily_class_a_ops: int = 50_000
+    max_campaign_daily_spend_usd: Decimal = Decimal("1")
 
     # R2 Standard. Reserve the higher announced storage rate. DeleteObject is free.
     class_a_usd_per_million = Decimal("4.50")
@@ -49,23 +52,27 @@ class R2SpendCeilingConfig:
 
     def __post_init__(self):
         for name, value in vars(self).items():
-            if name != "max_daily_spend_usd":
+            if not name.endswith("_spend_usd"):
                 wire.check.integer(value, where=name, minimum=int(name in ("staging_ttl_s", "max_upload_attempts")),
                                    maximum=_MAX_INT)
-        try:
-            limit = Decimal(str(self.max_daily_spend_usd))
-        except InvalidOperation as exc:
-            raise ValueError("invalid spend cap") from exc
-        wire.check.require(limit.is_finite() and 0 <= limit <= _MAX_INT and limit.as_tuple().exponent >= -13,
-                           "invalid spend cap")
-        object.__setattr__(self, "max_daily_spend_usd", limit)
+                continue
+            try:
+                limit = Decimal(str(value))
+            except InvalidOperation as exc:
+                raise ValueError("invalid spend cap") from exc
+            wire.check.require(limit.is_finite() and 0 <= limit <= _MAX_INT and limit.as_tuple().exponent >= -13,
+                               "invalid spend cap")
+            object.__setattr__(self, name, limit)
 
-    def admit(self, uploaded, a, b, staged, peak):
+    def admit(self, uploaded, a, b, staged, peak, *, campaign=False):
+        byte_cap = self.max_campaign_daily_bytes if campaign else self.max_daily_upload_bytes
+        a_cap = self.max_campaign_daily_class_a_ops if campaign else self.max_daily_class_a_ops
+        spend_cap = self.max_campaign_daily_spend_usd if campaign else self.max_daily_spend_usd
         # Multiply both sides by 30. Do not round the daily peak storage charge.
         ops = (a * self.class_a_usd_per_million + b * self.class_b_usd_per_million) / 10**6
-        if (uploaded > self.max_daily_upload_bytes or a > self.max_daily_class_a_ops
+        if (uploaded > byte_cap or a > a_cap
                 or b > self.max_daily_class_b_ops or staged > self.max_unreaped_staged_bytes
-                or 30 * ops + peak * self.storage_usd_per_gb_month / 10**9 > 30 * self.max_daily_spend_usd):
+                or 30 * ops + peak * self.storage_usd_per_gb_month / 10**9 > 30 * spend_cap):
             raise R2MeterError(429, "R2 ceiling exceeded")
 
 
@@ -78,6 +85,37 @@ def _upload_key(doc):
     for name in ("expected_byte_size", "expires_utc_s"):
         wire.check.integer(doc[name], where=name, minimum=1, maximum=_MAX_INT)
     return wire.upload_consumption_key(doc["upload_token_id"], doc["rate_label"])
+
+
+def _access_scope(op, expires_utc_s, object_key):
+    wire.check.require(op in ("GET", "HEAD", "ACK", "LIST", "REAP") and type(object_key) is str
+                       and object_key.isascii() and len(object_key) <= 512
+                       and bool(object_key) == (op in ("GET", "HEAD", "ACK")), "invalid R2 operation")
+    wire.check.integer(expires_utc_s, where="expiry", minimum=1, maximum=_MAX_INT)
+
+
+def verify_r2_capability_token(token, public_key, op, *, now=None):
+    """Verify the signed scope without opening the meter or reading a body."""
+    try:
+        if not isinstance(token, str) or not re.fullmatch(r"[\w-]{1,1919}\.[0-9a-f]{128}", token, re.ASCII):
+            raise ValueError
+        encoded, signature = token.split(".")
+        raw = base64.urlsafe_b64decode(encoded + "===")
+        if (base64.urlsafe_b64encode(raw).decode().rstrip("=") != encoded
+                or not wire.verify_dsse_ed25519(_CAPABILITY, raw, signature, public_key)):
+            raise ValueError
+        doc = wire.loads(raw)
+        if doc["op"] != op:
+            raise ValueError
+        if op == "PUT":
+            _upload_key(doc)
+        else:
+            _access_scope(**doc)
+    except (ValueError, TypeError, KeyError) as exc:
+        raise R2MeterError(403, "invalid capability") from exc
+    if (time.time() if now is None else now) >= doc["expires_utc_s"]:
+        raise R2MeterError(410, "expired capability")
+    return doc
 
 
 class R2MeteredTokenMint:
@@ -109,10 +147,7 @@ class R2MeteredTokenMint:
 
     def authorize(self, op, expires_utc_s, object_key=""):
         """Bind a read or controller operation to one key. LIST and REAP have no key."""
-        wire.check.require(op in ("GET", "HEAD", "ACK", "LIST", "REAP") and type(object_key) is str
-                           and object_key.isascii() and len(object_key) <= 512
-                           and bool(object_key) == (op in ("GET", "HEAD", "ACK")), "invalid R2 operation")
-        wire.check.integer(expires_utc_s, where="expiry", minimum=1, maximum=_MAX_INT)
+        _access_scope(op, expires_utc_s, object_key)
         return self._sign(dict(op=op, object_key=object_key, expires_utc_s=expires_utc_s))
 
 
@@ -140,6 +175,14 @@ class DurableObjectMeterSimulator:
         """)
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
+            if not self.db.execute("SELECT 1 FROM sqlite_master WHERE name='campaign_meter'").fetchone():
+                self.db.execute("CREATE TABLE campaign_meter(id TEXT PRIMARY KEY, day, uploaded, a, b, staged, peak)")
+                self.db.execute("""
+                    INSERT INTO campaign_meter
+                    SELECT substr(path,1,instr(path,'/')-1),-1,0,0,0,sum(size),sum(size)
+                    FROM (SELECT substr(key,instr(key,'/')+1) AS path,size FROM uploads WHERE key IS NOT NULL)
+                    GROUP BY 1
+                """)
             columns = {row[1] for row in self.db.execute("PRAGMA table_info(uploads)")}
             for name, spec in (("digest", "TEXT"), ("attempts", "INTEGER DEFAULT 1"),
                                ("receipt", "TEXT"), ("reads", "INTEGER DEFAULT 0")):
@@ -152,6 +195,24 @@ class DurableObjectMeterSimulator:
 
     def close(self):
         self.db.close()
+
+    def _charge(self, table, identifier, day, op, size, staged_delta):
+        row = self.db.execute(f"SELECT day,uploaded,a,b,staged,peak FROM {table} WHERE id=?", (identifier,)).fetchone()
+        old, uploaded, a, b, staged, peak = row or (-1, 0, 0, 0, 0, 0)
+        if day < old:
+            raise R2MeterError(503, "UTC clock moved backwards")
+        if day > old:
+            uploaded = a = b = 0
+            peak = staged
+        uploaded += size
+        staged += staged_delta
+        peak = max(peak, staged)
+        a += op in ("PUT", "LIST")
+        b += op in ("GET", "HEAD")
+        self.config.admit(uploaded, a, b, staged, peak, campaign=table == "campaign_meter")
+        self.db.execute(f"INSERT OR REPLACE INTO {table} VALUES(?,?,?,?,?,?,?)",
+                        (identifier, day, uploaded, a, b, staged, peak))
+        return a
 
     def _reserve(self, op, doc=None, *, key=None, digest=None, length=None):
         size = staged_delta = 0
@@ -187,22 +248,10 @@ class DurableObjectMeterSimulator:
                 if row[0] >= self.config.max_reads_per_object:
                     raise R2MeterError(429, "object read limit")
                 self.db.execute("UPDATE uploads SET reads=reads+1 WHERE key=?", (key,))
-            old, uploaded, a, b, staged, peak = self.db.execute(
-                "SELECT day,uploaded,a,b,staged,peak FROM meter").fetchone()
             day = now // _DAY
-            if day < old:
-                raise R2MeterError(503, "UTC clock moved backwards")
-            if day > old:
-                uploaded = a = b = 0
-                peak = staged
-            uploaded += size
-            staged += staged_delta
-            peak = max(peak, staged)
-            a += op in ("PUT", "LIST")
-            b += op in ("GET", "HEAD")
-            self.config.admit(uploaded, a, b, staged, peak)
-            self.db.execute("UPDATE meter SET day=?,uploaded=?,a=?,b=?,staged=?,peak=?",
-                            (day, uploaded, a, b, staged, peak))
+            a = self._charge("meter", 1, day, op, size, staged_delta)
+            if key is not None:
+                self._charge("campaign_meter", key.split("/")[1], day, op, size, staged_delta)
             if op == "PUT":
                 self.db.execute("INSERT INTO uploads(token,rate,key,size,due,state,digest) VALUES(?,?,?,?,?,'pending',?) "
                                 "ON CONFLICT(token,rate) DO UPDATE SET attempts=attempts+1",
@@ -211,26 +260,9 @@ class DurableObjectMeterSimulator:
         self.r2_calls[op] += 1
         return key, dict(utc_day=day, class_a_ops=a)
 
-    def _capability(self, op, token):
-        if not isinstance(token, str) or len(token) > 2048 or not re.fullmatch(r"[\w-]+\.[0-9a-f]{128}", token, re.ASCII):
-            raise R2MeterError(403, "invalid capability")
-        encoded, signature = token.split(".")
-        try:
-            raw = base64.urlsafe_b64decode(encoded + "===")
-        except ValueError as exc:
-            raise R2MeterError(403, "invalid capability") from exc
-        if not wire.verify_dsse_ed25519(_CAPABILITY, raw, signature, self.public_key):
-            raise R2MeterError(403, "invalid capability")
-        doc = wire.loads(raw)
-        if doc["op"] != op:
-            raise R2MeterError(403, "wrong capability scope")
-        if self.clock() >= doc["expires_utc_s"]:
-            raise R2MeterError(410, "expired capability")
-        return doc
-
     def access(self, op, token):
         """Simulate the authenticated read and reconciliation routes."""
-        doc = self._capability(op, token)
+        doc = verify_r2_capability_token(token, self.public_key, op, now=self.clock())
         if op == "LIST":
             return self.list()
         if op == "REAP":
@@ -240,7 +272,7 @@ class DurableObjectMeterSimulator:
         return {"GET": self.get, "HEAD": self.head, "ACK": R2StagingReaper(self).ack}[op](doc["object_key"])
 
     def put(self, token, body, *, content_length, wire_sha256):
-        doc = self._capability("PUT", token)
+        doc = verify_r2_capability_token(token, self.public_key, "PUT", now=self.clock())
         if type(content_length) is not int:
             raise R2MeterError(400, "Content-Length mismatch")
         wire.check.sha256(wire_sha256, where="wire_sha256")
@@ -290,12 +322,14 @@ class DurableObjectMeterSimulator:
             self.db.execute("BEGIN IMMEDIATE")
             # A delete can finish after midnight. Carry the pre-delete peak into that day.
             day = int(self.clock()) // _DAY
-            self.db.execute("UPDATE meter SET day=?,uploaded=0,a=0,b=0,peak=staged WHERE day<?", (day, day))
             # Retain the consumption key after deletion and across UTC rollovers.
             removed = self.db.execute("UPDATE uploads SET state='gone',due=NULL,key=NULL WHERE key=? "
                                       "AND state IN ('pending','ready','acked')", (key,))
             if removed.rowcount > 0:
-                self.db.execute("UPDATE meter SET staged=staged-?", (size,))
+                for table, identifier in (("meter", 1), ("campaign_meter", key.split("/")[1])):
+                    self.db.execute(f"UPDATE {table} SET day=?,uploaded=0,a=0,b=0,peak=staged WHERE id=? AND day<?",
+                                    (day, identifier, day))
+                    self.db.execute(f"UPDATE {table} SET staged=staged-? WHERE id=?", (size, identifier))
 
 
 class R2StagingReaper:

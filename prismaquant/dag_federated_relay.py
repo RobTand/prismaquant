@@ -19,11 +19,13 @@ import ssl
 import time
 
 from . import dag_federated_protocol as wire
+from .dag_federated_enrollment import EdgeRateLimiter, EnrollmentRegistry, EnrollmentRequest, client_address
+from .dag_federated_r2_meter import R2MeterError, verify_r2_capability_token
 from .dag_federated_protocol import (
     CanaryResult, CompletionReceipt, LeaseFailure, LeaseYield, WorkerProfile, check, check_transport, codec, envelope, loads,
     WorkerRefused, verify_signature,
 )
-from .digests import file_digest_sha256hex
+from .digests import file_digest_sha256hex, text_sha256hex
 from .file_identity import file_stat_signature
 from .staged_manifest import open_regular
 
@@ -298,6 +300,8 @@ _PUBLISHED = dict(manifest=wire.WorkManifestV2, offer=wire.BoincWorkOfferRef,
                   lease=wire.LeaseTransitionRecord, status=wire.PublicCampaignStatusSnapshot)
 _INBOX = {"start": wire.SupervisorStartRequest, "claim": wire.WorkerClaimEnvelope,
           "fail": wire.LeaseFailureReportV2, "yield": wire.LeaseYieldReport}
+_ACTIVE = (wire.LeaseTransition.GRANT, wire.LeaseTransition.RENEW)
+_SIDECARS = {wire.InputRole.GRAM_H13, wire.InputRole.GRAM_H2, wire.InputRole.PRIOR_H13, wire.InputRole.PRIOR_H2}
 _MAX_METADATA = 16 * 1024
 
 
@@ -324,11 +328,17 @@ class KeylessRelayV2:
 
     def __init__(self, controller_public_key, worker_public_keys, *, db_path=":memory:", clock=time.time,
                  max_pending_proposals=256, max_pending_per_worker=256, max_pending_total=4096,
-                 tombstone_ttl_s=86400, body_timeout_s=15.0, max_concurrency=32, **unknown):
+                 tombstone_ttl_s=86400, body_timeout_s=15.0, max_concurrency=32,
+                 enrollment: EnrollmentRegistry | None = None, max_pending_enrollments=256,
+                 rate_limiter: EdgeRateLimiter | None = None, controller_rate_limiter: EdgeRateLimiter | None = None,
+                 **unknown):
         check.require(not unknown and callable(clock), "only public keys and local relay state are allowed")
         wire.check_ed25519_public_key(controller_public_key)
         self.controller_public_key = controller_public_key
+        self.enrollment, self.rate_limiter = enrollment, rate_limiter
+        self.controller_rate_limiter = controller_rate_limiter
         self.worker_public_keys = dict(check.mapping(worker_public_keys, where="worker public keys"))
+        check.require(enrollment is None or not self.worker_public_keys, "enrollment relay cannot mix static worker keys")
         for key_id, public in self.worker_public_keys.items():
             wire.check_ed25519_public_key(public)
             check.require(key_id == wire.worker_key_id_from_public_key(public), "wrong worker key id")
@@ -338,6 +348,7 @@ class KeylessRelayV2:
                           "relay state must be local")
             db_path = path.resolve()
         self.max_pending_proposals = check.integer(max_pending_proposals, where="proposal cap", minimum=0)
+        self.max_pending_enrollments = check.integer(max_pending_enrollments, where="enrollment cap", minimum=0)
         self.max_pending_per_worker = check.integer(max_pending_per_worker, where="worker cap", minimum=0)
         self.max_pending_total = check.integer(max_pending_total, where="inbox cap", minimum=1)
         self.tombstone_ttl_s = check.integer(tombstone_ttl_s, where="retention", minimum=1)
@@ -345,8 +356,10 @@ class KeylessRelayV2:
         self._body_timeout_s = body_timeout_s
         self._slots = asyncio.Semaphore(check.integer(max_concurrency, where="concurrency", minimum=1))
         self._verified = lru_cache(maxsize=4096)(lambda kind, raw: self._verify(kind, loads(raw)))
+        self._verified_tokens = lru_cache(maxsize=1024)(self._token_expiry)
         self.clock, self._lock = clock, Lock()
         self.db = sqlite3.connect(db_path, check_same_thread=False)
+        self._shared_registry = enrollment and db_path != ":memory:" and db_path == enrollment.path
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS published(kind TEXT, ref TEXT, version INTEGER, worker TEXT,
                 offer TEXT, doc TEXT, PRIMARY KEY(kind,ref));
@@ -357,6 +370,8 @@ class KeylessRelayV2:
         """)
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
+            if "tokens" not in {row[1] for row in self.db.execute("PRAGMA table_info(published)")}:
+                self.db.execute("ALTER TABLE published ADD COLUMN tokens TEXT")
             if "acked_at" not in {row[1] for row in self.db.execute("PRAGMA table_info(inbox)")}:
                 self.db.execute("ALTER TABLE inbox ADD COLUMN acked_at INTEGER")
                 self.db.execute("ALTER TABLE inbox ADD COLUMN worker TEXT")
@@ -368,13 +383,18 @@ class KeylessRelayV2:
     def close(self):
         self.db.close()
 
+    def _worker_key(self, worker, *, active=True):
+        if self.enrollment:
+            return self.enrollment.public_key(worker, active=active)
+        return self.worker_public_keys.get(worker)
+
     def _verify(self, kind, doc):
         _metadata(doc)
         cls = (_PUBLISHED if kind in _PUBLISHED else _INBOX)[kind]
         record = cls.parse(doc)
         public = (self.controller_public_key if kind in _PUBLISHED
-                  else self.worker_public_keys.get(record.worker_key_id))
-        if kind == "lease" and record.worker_key_id not in self.worker_public_keys:
+                  else self._worker_key(record.worker_key_id))
+        if kind == "lease" and not self._worker_key(record.worker_key_id, active=record.transition in _ACTIVE):
             raise WorkerRefused("unknown worker")
         if not public or not record.authentic(public):
             raise WorkerRefused("invalid signature")
@@ -386,6 +406,35 @@ class KeylessRelayV2:
                           and len(software.cosign_oidc_issuer) <= 256, "invalid OIDC identity")
         return record
 
+    def _check_tokens(self, grant, tokens):
+        check.mapping(tokens, where="upload tokens")
+        rates = grant.expected_rate_bytes_map
+        check.require(grant.transition in _ACTIVE and rates.keys() <= tokens.keys() <= rates.keys() | _SIDECARS,
+                      "wrong grant rates")
+        expiry = grant.expires_utc_s
+        for label, token in tokens.items():
+            op = "PUT" if label in rates else "GET"
+            cap = verify_r2_capability_token(token, self.controller_public_key, op, now=self.clock())
+            check.require(grant.issued_utc_s < cap["expires_utc_s"] <= grant.expires_utc_s, "wrong capability expiry")
+            expiry = min(expiry, cap["expires_utc_s"])
+            if op == "PUT":
+                check.require(cap["kind"] == "candidate" and cap["upload_token_id"] == grant.upload_token_id
+                              and cap["rate_label"] == label and cap["campaign_id"] == grant.campaign_id
+                              and cap["cell_id"] == grant.cell_id and cap["expected_byte_size"] == rates[label],
+                              "wrong upload capability")
+            else:
+                check.require(cap["object_key"].startswith(f"sidecar/{grant.campaign_id}/"), "wrong sidecar capability")
+        return expiry
+
+    def _token_expiry(self, raw, tokens):
+        # Both callers authenticate the lease. Bind the cached expiry to both exact documents.
+        try:
+            return self._check_tokens(wire.LeaseTransitionRecord.parse(loads(raw)), loads(tokens))
+        except R2MeterError as exc:
+            if exc.status_code != 410:
+                raise
+            return 0
+
     def push(self, kind, doc):
         """Cache controller records. A delayed push cannot undo a cancellation."""
         if kind == "offer" and "manifest" in doc:
@@ -396,12 +445,20 @@ class KeylessRelayV2:
                           and offer.campaign_id == manifest.binding.campaign_id, "wrong offer manifest")
             self.push("manifest", doc["manifest"])
             doc = doc["offer"]
+        tokens = None
+        if kind in ("grant", "lease") and "lease" in doc:
+            check.exact_mapping(doc, where="grant bundle", keys=frozenset(("lease", "upload_tokens")))
+            tokens = codec.text(check.mapping(doc["upload_tokens"], where="upload tokens"))
+            doc = doc["lease"]
         if kind in ("grant", "cancel"):
             kind = "lease"
         check.require(kind in _PUBLISHED, "unknown controller message")
         record = self._verify(kind, doc)
+        raw = record.canonical_bytes().decode()
         worker = offer = None
         if kind == "lease":
+            if tokens is not None and self._verified_tokens(raw, tokens) <= self.clock():
+                raise R2MeterError(410, "expired capability")
             ref, version = record.attempt_id, record.transition_seq
             worker, offer = record.worker_key_id, record.boinc_offer_id_or_none
         elif kind == "status":
@@ -409,12 +466,14 @@ class KeylessRelayV2:
             self._fresh(record)
         else:
             ref, version = (record.sha256 if kind == "manifest" else record.offer_id), 0
-        raw = record.canonical_bytes().decode()
         with self._lock, self.db:
             self.db.execute("BEGIN IMMEDIATE")
-            old = self.db.execute("SELECT version,doc FROM published WHERE kind=? AND ref=?", (kind, ref)).fetchone()
+            old = self.db.execute("SELECT version,doc,tokens FROM published WHERE kind=? AND ref=?", (kind, ref)).fetchone()
             if old:
                 if old[1] == raw:
+                    if tokens is not None:
+                        check.require(old[2] in (None, tokens), "conflicting upload tokens")
+                        self.db.execute("UPDATE published SET tokens=? WHERE kind=? AND ref=?", (tokens, kind, ref))
                     return ref
                 check.require(version > old[0], "stale or conflicting publication")
                 if kind == "lease":
@@ -423,8 +482,8 @@ class KeylessRelayV2:
                                   and prior.manifest_sha256 == record.manifest_sha256
                                   and (version != old[0] + 1 or prior.sha256 == record.prev_lease_sha256_or_none),
                                   "conflicting lease transition")
-            self.db.execute("INSERT OR REPLACE INTO published VALUES (?,?,?,?,?,?)",
-                            (kind, ref, version, worker, offer, raw))
+            self.db.execute("INSERT OR REPLACE INTO published VALUES (?,?,?,?,?,?,?)",
+                            (kind, ref, version, worker, offer, raw, tokens))
         return ref
 
     def _fresh(self, status):
@@ -441,37 +500,64 @@ class KeylessRelayV2:
             self._fresh(record)
         return record
 
-    def _prune(self):
-        self.db.execute("DELETE FROM inbox WHERE acked_at<=?", (int(self.clock()) - self.tombstone_ttl_s,))
+    def _prune(self, db):
+        db.execute("DELETE FROM inbox WHERE acked_at<=?", (int(self.clock()) - self.tombstone_ttl_s,))
 
     def _queue(self, kind, doc, worker=None):
-        raw = _metadata(doc)
-        digest = codec.sha256(doc)
         with self._lock, self.db:
             self.db.execute("BEGIN IMMEDIATE")
-            self._prune()
-            if self.db.execute("SELECT 1 FROM inbox WHERE id=?", (digest,)).fetchone():
-                return digest
-            total, pending = self.db.execute(
-                "SELECT count(*),count(*) FILTER (WHERE worker IS ?) FROM inbox WHERE doc IS NOT NULL",
-                (worker,)).fetchone()
-            cap = self.max_pending_proposals if worker is None else self.max_pending_per_worker
-            if total >= self.max_pending_total or pending >= cap:
-                raise _InboxFull
-            self.db.execute("INSERT INTO inbox(id,kind,doc,worker) VALUES (?,?,?,?)", (digest, kind, raw, worker))
+            return self._enqueue(self.db, kind, doc, worker)
+
+    def _enqueue(self, db, kind, doc, worker):
+        raw = _metadata(doc)
+        digest = codec.sha256(doc)
+        if self.enrollment and kind in ("claim", "yield", "fail"):
+            attempt = doc.get("attempt_id")
+            rows = db.execute("SELECT doc FROM published WHERE kind='lease' AND worker=? AND (? IS NULL OR ref=?)",
+                              (worker, attempt, attempt))
+            if not any(text_sha256hex(lease) == doc["lease_sha256"] and loads(lease)["transition"] in _ACTIVE
+                       for lease, in rows):
+                raise WorkerRefused("unknown lease")
+        self._prune(db)
+        if db.execute("SELECT 1 FROM inbox WHERE id=?", (digest,)).fetchone():
+            return digest
+        enrollment = kind in ("register", "consent")
+        total, pending = db.execute(
+            "SELECT count(*),count(*) FILTER (WHERE worker IS ?) FROM inbox WHERE doc IS NOT NULL "
+            "AND (kind IN ('register','consent')) = ?", (worker, enrollment)).fetchone()
+        cap = self.max_pending_proposals if worker is None else self.max_pending_per_worker
+        if total >= (self.max_pending_enrollments if enrollment else self.max_pending_total) or pending >= cap:
+            raise _InboxFull
+        db.execute("INSERT INTO inbox(id,kind,doc,worker) VALUES (?,?,?,?)", (digest, kind, raw, worker))
         return digest
 
     def submit(self, kind, doc):
         check.require(kind in _INBOX, "unknown worker message")
         record = self._verify(kind, doc)
+        if kind == "start" and self.enrollment:
+            manifest = self.read("manifest", record.manifest_sha256)
+            offer = self.read("offer", record.offer_id)
+            if not manifest or not offer:
+                raise WorkerRefused("unknown campaign or offer")
+            wire._require_offer(offer, record.offer_id, manifest, self.controller_public_key)
+            self.enrollment.require_start(record, manifest.binding)
         result = dict(id=self._queue(kind, doc, record.worker_key_id))
         if kind == "start":
             with self._lock:
-                row = self.db.execute("SELECT ref FROM published WHERE worker=? AND offer=? ORDER BY rowid DESC LIMIT 1",
+                row = self.db.execute("SELECT doc,tokens FROM published WHERE worker=? AND offer=? ORDER BY rowid DESC LIMIT 1",
                                       (record.worker_key_id, record.offer_id)).fetchone()
-            lease = self.read("lease", row[0]) if row else None
+            lease = self._verified("lease", row[0]) if row else None
             if lease and lease.manifest_sha256 == record.manifest_sha256:
+                check.require(lease.worker_key_id == record.worker_key_id and lease.boinc_offer_id_or_none == record.offer_id,
+                              "wrong lease recipient")
+                if self.enrollment:
+                    check.require(lease.trust_class == wire.TrustClass.PUBLIC_VOLUNTEER
+                                  and lease.campaign_id == manifest.binding.campaign_id and lease.cell_id == manifest.cell_id
+                                  and lease.expected_rate_bytes_map == manifest.expected_rate_bytes_map,
+                                  "lease differs from public campaign")
                 result["lease"] = asdict(lease)
+                if row[1] is not None and lease.transition in _ACTIVE and self._verified_tokens(*row) > self.clock():
+                    result["upload_tokens"] = loads(row[1])
         return result
 
     def propose(self, doc):
@@ -501,17 +587,18 @@ class KeylessRelayV2:
         check.require(type(ack) is list and len(ack) <= 64, "invalid ack list")
         with self._lock, self.db:
             self.db.execute("BEGIN IMMEDIATE")
-            self._prune()
+            self._prune(self.db)
             now = int(self.clock())
             for digest in ack:
                 check.sha256(digest, where="ack")
                 self.db.execute("DELETE FROM inbox WHERE id=? AND kind='proposal'", (digest,))
                 self.db.execute("UPDATE inbox SET doc=NULL,acked_at=? WHERE id=? AND doc IS NOT NULL", (now, digest))
             rows = self.db.execute("SELECT id,kind,doc FROM inbox WHERE doc IS NOT NULL "
-                                   "ORDER BY (kind = 'proposal') ASC, seq ASC LIMIT 64")
+                                   "ORDER BY (kind = 'proposal') ASC, (kind IN ('register','consent')) ASC, "
+                                   "seq ASC LIMIT 64")
             return [dict(id=digest, kind=kind, record=loads(raw)) for digest, kind, raw in rows]
 
-    def dispatch(self, method, path, doc=None):
+    def dispatch(self, method, path, doc=None, client_bucket="local"):
         if method == "GET":
             match = re.fullmatch(r"/v2/(manifest|offer|status)/([A-Za-z0-9_.-]{1,128})", path)
             if match:
@@ -520,6 +607,24 @@ class KeylessRelayV2:
         if method != "POST":
             raise KeyError(path)
         check.mapping(doc, where="metadata")
+        if path.startswith("/v2/enroll/"):
+            if not self.enrollment:
+                raise KeyError(path)
+            if path == "/v2/enroll/challenge":
+                check.require(not doc, "expected empty challenge request")
+                return asdict(self.enrollment.challenge(client_bucket))
+            kind = path.removeprefix("/v2/enroll/")
+            cls = {"register": EnrollmentRequest, "consent": wire.VolunteerCampaignConsent}[kind]
+            record = cls.parse(doc)
+
+            def enqueue(worker):
+                if self._shared_registry:
+                    self._enqueue(self.enrollment.db, kind, doc, worker)
+                else:
+                    self._queue(kind, doc, worker)
+
+            worker = self.enrollment.register(record, client_bucket, enqueue=enqueue)
+            return dict(id=record.sha256, worker_key_id=worker)
         if path == "/v2/controller/poll":
             return self.poll(doc)
         if path.startswith("/v2/controller/"):
@@ -528,7 +633,7 @@ class KeylessRelayV2:
             return dict(id=self.propose(doc))
         if path == "/v2/lease":
             worker = check.string(doc.get("worker_key_id"), where="worker")
-            self._signed_request(doc, RELAY_LEASE_TYPE, self.worker_public_keys.get(worker),
+            self._signed_request(doc, RELAY_LEASE_TYPE, self._worker_key(worker),
                                  ("worker_key_id", "attempt_id"))
             record = self.read("lease", check.string(doc["attempt_id"], where="attempt"))
             return asdict(record) if record and record.worker_key_id == worker else None
@@ -540,10 +645,19 @@ class KeylessRelayV2:
         """ASGI HTTP handler. Read only bounded JSON metadata. Serve no v1 blob routes."""
         if scope["type"] != "http":
             raise ValueError("HTTP required")
-        status, raw = 200, b""
+        status, raw, retry = 200, b"", 0
         try:
             if scope["scheme"] != "https":
                 raise WorkerRefused("HTTPS required")
+            client = ()
+            limiter = self.controller_rate_limiter if scope["path"].startswith("/v2/controller/") else self.rate_limiter
+            if limiter or (self.enrollment and scope["path"].startswith("/v2/enroll/")):
+                ip, asn = client_address(scope, limiter and limiter.trust_proxy_headers)
+                if limiter:
+                    retry = limiter.retry_after(ip, asn)
+                    if retry:
+                        raise _InboxFull
+                client = (str(ip),)
             doc = None
             if scope["method"] == "POST":
                 headers = scope["headers"]
@@ -567,7 +681,7 @@ class KeylessRelayV2:
                 check.require(len(body) == int(sizes[0]), "short request")
                 doc = loads(bytes(body))
             async with self._slots:
-                result = await asyncio.to_thread(self.dispatch, scope["method"], scope["path"], doc)
+                result = await asyncio.to_thread(self.dispatch, scope["method"], scope["path"], doc, *client)
             if result is None:
                 status = 404
             else:
@@ -582,6 +696,8 @@ class KeylessRelayV2:
             status = 404
         except (ValueError, TypeError, RecursionError, ArithmeticError):
             status = 400
-        await send(dict(type="http.response.start", status=status,
-                        headers=[(b"content-type", b"application/json"), (b"cache-control", b"no-store")]))
+        headers = [(b"content-type", b"application/json"), (b"cache-control", b"no-store")]
+        if retry:
+            headers.append((b"retry-after", str(retry).encode()))
+        await send(dict(type="http.response.start", status=status, headers=headers))
         await send(dict(type="http.response.body", body=raw))

@@ -20317,3 +20317,105 @@ It reads the source configuration to distinguish linear attention from
 standalone MLA queries. A missing layer type prevents KDA assignment.
 These names describe ownership. The serving profile still determines
 which projections accept quantized weights.
+
+## Volunteer Compute Federation v2 (BOINC-first hybrid execution)
+
+The pilot adds routed expert work to the existing fleet DAG. The same
+reconciler schedules preparation, collection, verification, selection and
+export. `CompositeFleetBackend` routes jobs to Flux or the pull backend.
+There is no second scheduler. See `pact_campaign_reconcile.py:1173`,
+`dag_federated_backend.py:1496`, `dag_federated_contracts.py:203`,
+`tests/test_single_dag_path.py:1` and
+`tests/test_federated_chaos_and_security_acceptance.py:1`.
+
+**Public work and consent.** `campaign_registry.py` requires operator
+approval for an ungated public source, a fixed commit, an open license,
+calibration disclosure and a public release target. `CampaignPublisherSpec`
+supplies the publisher identity. `dag_federated_protocol.py` uses DSSE
+Ed25519 signatures over canonical JSON. A `WorkManifestV2` pins the
+computation, inputs, software and permitted operation. A signed
+`VolunteerCampaignConsent` binds the worker to the campaign, leader,
+repositories, license and device limits. Leader revocation blocks starts
+and renewals. When the controller must issue another offer, it cancels
+revoked work and reports a contract failure. It cannot send that work to
+private GPUs.
+
+**BOINC guardrails G1–G5.** `dag_boinc_adapter.py` sends one data file,
+`offer_bundle.json`. A signed `BoincWorkOfferRef` reserves no lease.
+Only a valid supervisor start can obtain a late-bound lease.
+The Gate 0-D pilot uses a separate BOINC host outside the relay VM.
+It runs only in a time-limited Flux allocation and stops before trusted
+B2 or re-encoding. See `deploy/boinc/docker-compose.boinc.yml:1`.
+`deploy/boinc/pq_routed_encode_main.c` is a static launcher with no
+`PT_INTERP`, WrapperApp, `job.xml` or shell. It uses fixed arguments and
+six environment entries. Without the BOINC API, `pq_worker_daemon.py`
+writes `boinc_temporary_exit` for a retry. On success it writes
+`result.json` (at most 128 bytes) before `boinc_finish_called`.
+BOINC results are `ADVISORY_ONLY`. Host yields do not count toward the
+failure limit for trusted Flux fallback.
+
+**Worker isolation.** The supervisor checks signatures and fetches pinned
+ranges. `pq_worker_sandbox.py` restricts HTTPS origins and redirects,
+rejects nonpublic addresses including private IPv4 targets through NAT64,
+and removes PQ credentials from Hub and CDN requests. The compute child
+runs under `bwrap --unshare-net` with `HF_HUB_OFFLINE=1` and
+`TRANSFORMERS_OFFLINE=1`. The protocol accepts only listed operations.
+`trust_policy.py` rejects remote code execution and `auto_map` in campaign
+inputs. The audited DeepSeek profile permits digest checks on inert
+`.py` bytes outside the import path. `prompt_encoder.py` imports the
+reviewed `vendored/deepseek_v41_encoding.py` module. Campaign loaders
+cannot enable `trust_remote_code=True`.
+
+**Transport and cost.** `KeylessRelayV2` in `dag_federated_relay.py`
+holds public keys only. It verifies signed metadata, including
+`PublicCampaignStatusSnapshot`, and reads bounded HTTPS bodies
+asynchronously before taking a dispatch slot. `dag_federated_enrollment.py`
+adds relay-side public enrollment with bounded anonymous PoW challenges,
+BOINC weak-key / Science United account digests, worker/account revocation
+and bounded IP/prefix/ASN `EdgeRateLimiter` buckets (isolated from
+`/v2/controller/*`). Enrollment and proposal queues have separate caps and
+lower poll priority than active worker traffic, and public `claim`/`yield`/
+`fail` submissions require a matching active published lease. `/v2/start`
+delivers verified controller-signed rate `PUT` and sidecar `GET` capability
+bundles (omitting expired capabilities cleanly). Workers upload wire bytes
+directly through `deploy/cloudflare/r2_upload_meter_worker.js`
+(`deploy/cloudflare/wrangler.toml`), which preflights stateless Ed25519
+capabilities before invoking the global SQLite Durable Object meter.
+`dag_federated_r2_meter.py` issues one capability per lease and rate and
+enforces both global and per-campaign daily spend, byte, class A/B and
+staging limits before I/O. Only deletion restores staging capacity.
+
+**Signed runtime releases.** `boinc_app_signing.py` verifies offline TUF
+root rotation chains (supporting expired intermediate hops and same-root
+restarts), mandatory static ELF launcher bytes, dual offline BOINC RSA
+(`crypt_prog`) and Ed25519 release signatures, and strict separation from
+online `server`, `controller` and `relay` keys. `wire_producer_contract.py`
+separates volunteer GPU discovery families from `pqx-ext==0.4.1` qualified
+encoder ISAs (`sm_120`/`sm_121a` CUDA; `gfx1100`/`gfx1151`/`gfx1201` ROCm) and checks
+Cosign/SLSA/TUF release pins. Non-root offline worker containers live in
+`docker/Dockerfile.pq-worker` and `docker/Dockerfile.pq-worker-rocm`;
+`.github/workflows/release.yml` adds the keyless Cosign/SLSA handoff job
+for `boinc`, `cuda` and `rocm` artifacts without touching offline keys.
+
+**Release evidence.** `dag_federated_prep.py` pins weight ranges and
+packed Grams. `dag_federated_verify.py` checks all three projections,
+full Gram distortion and the FP64 row guard. A candidate cannot ship.
+Mode A re-encodes selected leaves on trusted hardware and binds B2 scores
+to the trusted bytes. A separate sealed pool carries Layer 4
+`verified_by_server` evidence from signed `ServerVerifiedReceipt` records.
+`pqx_dsv41_dag.py` and `pact_campaign_wire.py` check the pool bindings.
+`pqx_export.py` rejects volunteer candidate pools. `shipcard.py` and
+`shipcard_slots.py` bind the external receipt archive and Merkle root
+to the build in the `federated_provenance` slot. Campaign publication
+requires the matching Volunteer Compute Pool Attribution section.
+
+**Storage and cleanup.** Use a dedicated ZFS dataset at
+`/storage_pool/pq-campaigns` with a quota and `sync=standard`.
+`campaign_disk_governor.py` shares reservations with `dag_reconciler.py`.
+New reservations pause at 75% pool use (`PAUSE`) and stop at 85% (`STOP`).
+`tools/publish_artifact.py` and `federated_release_contracts.py` bind
+publication to the approved revisions and file digests. The lifecycle
+controller checks Hub branch heads and immutable inventories before
+pruning. It saves the prune plan and requires a seven-day ZFS grace
+snapshot on the same dataset. Recovery checks the saved evidence and
+file identities again. Shared files and receipt archives stay on disk.
