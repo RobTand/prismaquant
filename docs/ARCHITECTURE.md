@@ -1,6 +1,6 @@
 # PrismaQuant Architecture
 
-As of: 2026-12-26. The default export is compressed-tensors on vanilla vLLM.
+As of: 2026-12-27. The default export is compressed-tensors on vanilla vLLM.
 The separate PQX compiler supports URTQ1, native FP8 E4M3 and BF16.
 GGUF is deprecated. Preserve its existing implementation.
 See [the container table](#11-the-three-artifact-containers), [pipeline defaults](#33-defaults-at-head)
@@ -15007,6 +15007,39 @@ If a host stops before cleanup, check its local `/var/tmp/pq-dsv41-state` agains
 - `prismaquant/pqx_dsv41_workers.py` runs in the pinned container. The sweep numerics and the encoder package of the
   capture are pinned files outside this checkout. The worker holds the expert Grams, the prices and the B2 sums. An edit
   of these needs a new bit comparison with the capture tree.
+
+**The B2 worker (#6597).** `b2()` wraps the pinned sweep for each forward and each reverse part. `PoolDeltas` supplies
+the deltas, and `RenderB2` makes the scores.
+
+- *Teacher reads.* The worker compares each tensor of the `source_tensors` digest list with its digest when the teacher
+  reads it. The list has the routed experts, the dense weights and scales, and `head.weight`. A changed bit stops a
+  forward part and a reverse part at that read. The gates, the norms, the embedding, the indexer and Engram are not in
+  the list. For the tensors that the sweep reader loads, the pinned check for holes and zeros stays.
+- *One read of each expert.* In the reverse, the teacher gives its decoded BF16 matrices of the present expert to
+  `PoolDeltas`. BF16 holds each finite E2M1 product exactly, so the FP32 source has the same bits. The delta path reads
+  the dense and head sources itself, with the same digests.
+- *Delta render.* Each delta has the bits of `render_urtq1(...) - source` and its strides `(1, N)`. A matrix product adds
+  in another order for another layout, and then the last digits of B2 change. CUDA uses one fused Triton kernel. The
+  CPU, ROCm and a host without Triton use the render in chunks. Tests run the body of the kernel in NumPy. No GPU test
+  of the kernel is in the gate.
+- *Pool files on the device.* Reader threads copy each file to the device before its use. The files of all layers
+  together stay within one sixteenth of the smaller of H and U: 1.6 GiB for H = 64 GiB and U = 26 GiB. This sum includes
+  the files in use, the files that load, and the files of the next layer. The next layer starts when the present layer
+  needs at most half of these bytes. A file above the budget loads alone. The head needs 2.1 GiB with its source.
+  A budget below 0.6 GiB can go above its limit: it permits one expert file in use and one that loads, or the dense
+  files of one layer.
+- *Deltas on the device.* These bytes are not in the upload budget. The head keeps 4.9 GiB until `Sweep.head` returns.
+  The dense leaves of a layer keep up to 3.5 GiB until `cells` closes the layer.
+- *Stores of the sweep.* `--ram-gib` and `--pending-gib` hold tensors on the device. For U of 28 GiB or less they are at
+  most 4 and 2. Above 28 GiB they are `U // 4` and `U // 8`, at most 16 and 8. `--ahead-gib` holds stored experts in host
+  memory and comes from H.
+- *End of a part.* `cells` refuses a layer with a nonfinite source, also when a caller asks again. `close` joins the index
+  and file readers and then closes the source files, after success and after a failure.
+
+The peak of the live reverse part was 18.46 to 20.16 GiB of 26 GiB with the stores 4 and 2, before the uploads by the
+readers. No GPU run has measured this version. Before a campaign uses it, one GPU run must compare its B2 records with those of
+the version before #6597 and measure the reserved peak. Do not raise the stores or the upload budget of a Spark before that.
+The writer digest changes with this code, so a run also needs a new release decision.
 
 **Routed prices (Option A).** The encoder verifies the Fisher markers, vectors, visits, counts and hashes before it selects a price.
 Only leaves with `.ffn.experts.` use `p_out=None` and `unit_price=true`. The label is `unit (routed policy)`.
