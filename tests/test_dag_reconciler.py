@@ -1,7 +1,7 @@
 """Small controller fixtures. One worker, one CPU, under 128 MiB of fixture data."""
 
 from contextlib import closing
-from dataclasses import replace
+from dataclasses import asdict, replace
 from graphlib import CycleError
 from hashlib import sha256
 import json
@@ -13,7 +13,8 @@ import pytest
 from prismaquant import dag_reconciler as dag
 from prismaquant.dag_graph import CampaignGraph, Node
 from prismaquant.dag_protocol import (
-    ExclusiveLease, FailureClass, HostCapacity, JobState, JobStatus, ResourceReq, SubmissionId, SubmissionRecord,
+    ExclusiveLease, FailureClass, HostCapacity, JobState, JobStatus, ResourceReq, StorageTier, SubmissionId, SubmissionRecord,
+    rank_cache_tiers,
 )
 
 
@@ -585,6 +586,168 @@ def fleet(backend):
 
 def task(seconds=None, **resources):
     return replace(ONE, resource_req=ResourceReq(estimated_duration_s=seconds, **resources))
+
+
+@pytest.mark.parametrize("bad", [dict(gpus=1), dict(exclusive="pool"), dict(vram_limit_bytes=1),
+                                  dict(per_host={"h": dict(exclusive="h")}), dict(io_preload=1)])
+def test_preload_cannot_hold_a_device_or_lease(bad):
+    with pytest.raises(ValueError, match="io_preload"):
+        ResourceReq.from_dict({"io_preload": True} | bad)
+
+
+@pytest.mark.parametrize("preload_first", [False, True])
+@pytest.mark.parametrize("uma", [False, True])
+def test_preloads_share_only_the_free_cores_and_booked_ram(tmp_path, ledger, backend, preload_first, uma):
+    cap = HostCapacity("h", "arch-runtime", "arch", 2, 12, 32, exclusive_pools=("gb10",), uma=uma)
+    backend.capacities = {"h": cap}
+    # The same host envelope leaves 2 GiB on UMA and 10 GiB with discrete VRAM.
+    gpu = task(100, gpus=1, cores=10, exclusive="gb10", host_limit_bytes=22 << 30,
+               vram_limit_bytes=8 << 30, memory_gib=30 if uma else 22)
+    io = task(200 if preload_first else 10, cores=2, memory_gib=2 if uma else 10, placement="cpu", io_preload=True)
+    graph = CampaignGraph(dict(gpu=gpu, io=io), root=tmp_path / "objects", prepare=lambda *_: {}, accept=lambda *_: {},
+                          store=SimpleNamespace(publish_request=publish_request))
+    first = dag.Reconciler(graph, backend, ledger, tmp_path).reconcile()
+    assert list(first.records) == (["io", "gpu"] if preload_first else ["gpu", "io"])
+    assert first.records["io"].lease is None and first.records["gpu"].lease.hosts == ("h",)
+    assert [s.resource_req.placement for s in backend.specs] == ["host:h", "host:h"]
+    bound = first.bound["gpu"]
+    assert json.loads((bound.root / "request-1.json").read_bytes())["limits"] == dict(
+        host_limit_bytes=22 << 30, vram_limit_bytes=8 << 30, memory_gib=30 if uma else 22)
+    assert dag.Reconciler(graph, backend, ledger, tmp_path).reconcile().records == first.records
+    assert backend.protected == {first.records["gpu"].node_key}
+
+
+def test_gpu_lease_survives_recovery_and_only_shares_with_bounded_preloads(tmp_path, ledger, fleet):
+    fleet.capacities = {"host_a": replace(fleet.capacities["host_a"], uma=True, gpus=2)}
+    graph = CampaignGraph(dict(gpu=task(gpus=1, exclusive="gb10", cores=16, memory_gib=106)))
+    first = dag.Reconciler(graph, fleet, ledger, tmp_path).reconcile()
+    record = first.records["gpu"]
+    path = tmp_path / "intents" / f"{record.node_key}.1.json"
+    old = json.loads(path.read_bytes())
+    for field in ("io_preload", "preload_tier"):
+        del old["spec"]["resource_req"][field]
+    path.write_text(json.dumps(old))
+    assert asdict(dag._spec(old["spec"]))["resource_req"] == old["spec"]["resource_req"] | {"eligible_hosts": ()}
+    other = CampaignGraph(dict(
+        compute=task(100), device=task(90, gpus=1), big=task(80, memory_gib=5, io_preload=True),
+        wide=task(70, cores=5, io_preload=True), fits=task(60, cores=2, memory_gib=2, io_preload=True),
+        extra=task(50, cores=1, memory_gib=3, io_preload=True)))
+    run = dag.Reconciler(other, fleet, ledger, tmp_path)
+    assert run.reconcile().records.keys() == {"fits"}
+    assert run.reconcile().records.keys() == {"fits"}
+    fleet.jobs[record.submission_id] = DONE
+    assert run.reconcile().records.keys() == other.nodes.keys()
+
+
+def test_preload_respects_cpu_and_external_leases(tmp_path, ledger, fleet, monkeypatch):
+    owners = {"host_b": "e" * 64}
+    monkeypatch.setattr(fleet, "lease_owners", lambda: owners, raising=False)
+    graph = CampaignGraph(dict(cpu=task(100, exclusive="gb10"), io=task(10, io_preload=True, placement="cuda")))
+    run = dag.Reconciler(graph, fleet, ledger, tmp_path)
+    assert run.reconcile().waiting == {"io": "host capacity busy"}
+    owners.clear()
+    assert "io" in run.reconcile().records and fleet.specs[-1].resource_req.placement == "host:host_b"
+
+
+def test_measured_tiers_round_trip_and_choose_the_fastest_shared_worker(tmp_path, ledger, fleet):
+    tiers = (StorageTier("hdd_nfs", 4, 800, True), StorageTier("local_nvme", 12, 500, False),
+             StorageTier("host_pinned", 200, 20, False), StorageTier("rdma_ram_arc", 100, 180, True))
+    cap = replace(fleet.capacities["host_b"], storage_tiers=tiers, uma=True)
+    assert HostCapacity.from_dict(json.loads(json.dumps(asdict(cap)))) == cap
+    assert HostCapacity.from_dict(dict(host="c", platform="arch", arch="arch", gpus=0, cores=1, memory_gib=1)).storage_tiers == ()
+    assert [t.name for t in rank_cache_tiers(cap)] == ["rdma_ram_arc", "local_nvme", "hdd_nfs"]
+    assert rank_cache_tiers(replace(cap, uma=False)) == (tiers[2], tiers[3], tiers[1], tiers[0])
+    fleet.capacities["host_b"] = cap
+    fleet.capacities["cpu"] = replace(fleet.capacities["cpu"], storage_tiers=tiers[:2])
+    graph = CampaignGraph(dict(load=task(io_preload=True, placement="cpu", host_limit_bytes=1 << 30)),
+                          root=tmp_path / "objects", prepare=lambda *_: {}, accept=lambda *_: {},
+                          store=SimpleNamespace(publish_request=publish_request))
+    run = dag.Reconciler(graph, fleet, ledger, tmp_path).reconcile()
+    spec, = fleet.specs
+    assert (spec.resource_req.placement, spec.resource_req.preload_tier) == ("host:host_b", "rdma_ram_arc")
+    root = run.bound["load"].root
+    assert json.loads((root / "request-1.json").read_bytes())["spec"] == {"tier": "rdma_ram_arc"}
+    assert json.loads((root / "request.json").read_bytes())["spec"] == {}
+    fleet.capacities["host_b"] = replace(cap, storage_tiers=())
+    assert dag.Reconciler(graph, fleet, ledger, tmp_path).reconcile().jobs["load"].state == JobState.RUNNING
+
+
+def test_uma_rejects_a_booking_that_excludes_device_bytes(tmp_path, ledger, fleet):
+    fleet.capacities["host_a"] = replace(fleet.capacities["host_a"], uma=True)
+    gpu = task(cores=10, gpus=1, placement="host:host_a", exclusive="gb10",
+               memory_gib=100, host_limit_bytes=100 << 30, vram_limit_bytes=1)
+    with pytest.raises(ValueError, match="insufficient host capacity"):
+        dag.Reconciler(CampaignGraph(dict(gpu=gpu)), fleet, ledger, tmp_path).reconcile()
+    assert not fleet.specs
+
+
+@pytest.mark.parametrize("rate", [0, -1, True, float("nan"), float("inf")])
+def test_unmeasured_storage_bandwidth_is_invalid(rate):
+    with pytest.raises(ValueError, match="bandwidth"):
+        StorageTier("path", rate, 1, True)
+
+
+def test_active_wave_drains_on_the_other_host_and_then_backfills(tmp_path, ledger, fleet):
+    a, b = "host_a", "host_b"
+    top = "dsv41_pool:L35_40"
+    def cut(group, seconds):
+        return replace(task(seconds, gpus=1, exclusive="gb10"), after=("forward",), colocate="forward", cache_group=group)
+
+    graph = CampaignGraph(dict(
+        active=replace(task(500, gpus=1, placement="host:host_a"), cache_group=top),
+        forward=task(20, gpus=1, placement="host:host_b"),
+        drift=cut("dsv41_pool:L20_25", 200), aligned=cut(top, 10),
+        fresh=replace(task(800, gpus=1, placement="host:host_b"), after=("forward",), cache_group=top)))
+    first = dag.Reconciler(graph, fleet, ledger, tmp_path).reconcile()
+    fleet.jobs[first.records["forward"].submission_id] = DONE
+    run = dag.Reconciler(graph, fleet, ledger, tmp_path)
+    next_wave = run.reconcile()
+    assert set(next_wave.waiting) == {"drift", "fresh"}
+    assert next_wave.hosts["active"] == (a,) and next_wave.records["aligned"].lease.hosts == (b,)
+    events = [json.loads(line) for line in (tmp_path / "dag_telemetry.jsonl").read_text().splitlines()]
+    assert [(e["node"], e["wave_hit"]) for e in events if e.get("cache_group") == top] == [("active", False), ("aligned", True)]
+    fleet.jobs[next_wave.records["aligned"].submission_id] = DONE
+    drain = run.reconcile()
+    assert drain.waiting.keys() == {"fresh"} and drain.records["drift"].lease.hosts == (b,)
+    fleet.jobs[drain.records["drift"].submission_id] = DONE
+    assert "fresh" in run.reconcile().records
+    fleet.jobs.update(dict.fromkeys(fleet.jobs, DONE))
+    assert run.reconcile().accepted.keys() == graph.nodes.keys()
+
+
+def test_equal_ready_waves_start_together_with_graph_order_as_tie_break(tmp_path, ledger, fleet):
+    def cut(wave):
+        return replace(task(gpus=1, exclusive="gb10"), cache_group=wave)
+    graph = CampaignGraph(dict(one=cut("top"), other=cut("lower"), peer=cut("top"), last=cut("lower")))
+    run = dag.Reconciler(graph, fleet, ledger, tmp_path)
+    first = run.reconcile()
+    assert list(first.records) == ["one", "peer"]
+    assert {r.lease.resource_id for r in first.records.values()} == {"host_a", "host_b"}
+    fleet.jobs.update(dict.fromkeys(fleet.jobs, DONE))
+    assert not run.reconcile().waiting
+
+
+def test_preload_keeps_local_state_until_drain_without_blocking_the_other_host(tmp_path, ledger, fleet):
+    forward = task(100, gpus=1, exclusive="gb10")
+    start = replace(forward, after=("first",))
+    graph = CampaignGraph(dict(
+        first=forward,
+        load=replace(task(10, io_preload=True, placement="cpu"), after=("first",)),
+        reverse=replace(forward, after=("first", "load"), colocate="first"),
+        second=start, third=start,
+        drain2=replace(forward, after=("second",), colocate="second"),
+        drain3=replace(forward, after=("third",), colocate="third")))
+    run = dag.Reconciler(graph, fleet, ledger, tmp_path)
+    first = run.reconcile().records["first"]
+    fleet.jobs[first.submission_id] = DONE
+    warming = run.reconcile()
+    assert warming.records.keys() == {"first", "load", "second"}
+    assert warming.records["second"].lease.hosts != first.lease.hosts
+    fleet.jobs[warming.records["load"].submission_id] = DONE
+    drain = dag.Reconciler(graph, fleet, ledger, tmp_path).reconcile()
+    assert drain.records["reverse"].lease.hosts == first.lease.hosts and "third" not in drain.records
+    fleet.jobs[drain.records["reverse"].submission_id] = DONE
+    assert run.reconcile().records["third"].lease.hosts == first.lease.hosts
 
 
 def test_restarts_restore_only_the_remaining_host_yield_pause(tmp_path, ledger, fleet, monkeypatch):

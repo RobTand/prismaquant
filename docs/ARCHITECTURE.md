@@ -14722,7 +14722,10 @@ The controller recovers byte claims and leases from shared intents before admiss
 Each tick accounts for pending, running and unknown attempts across all campaigns in the ledger.
 The controller subtracts physical GPUs, cores and GiB of memory on each assigned host.
 It charges a legacy attempt without a host pin once, after it accounts for known assignments.
-It charges each new submission before it selects the next job. An exclusive lease blocks all other work on that host.
+It charges each new submission before it selects the next job. An exclusive GPU lease blocks all other compute on that host.
+Only a CPU job with `ResourceReq.io_preload=True` can share that lease. It cannot request a GPU, VRAM or a lease.
+In either admission order, the cores and booked memory of both jobs must fit. A CPU lease or an unknown owner blocks both.
+The controller restores these charges from durable intents. Older requests default to `io_preload=False`.
 With live host capacity, the controller sets no default `execution.max_concurrent` and no default per-placement slot limit.
 The GPUs, cores, memory and exclusive leases of each host then limit admission.
 A backend without host capacity, such as `--dry-run`, keeps eight jobs and one wire slot per eligible host.
@@ -14732,7 +14735,11 @@ See `prismaquant/pact_campaign_reconcile.py:1695`.
 
 The scheduler computes the critical path from each node to its most distant leaf.
 It adds the node's `estimated_duration_s` or `walltime_s` to the longest remaining child path.
-It orders ready jobs by longest path, longest processing time, fewest eligible hosts and graph order.
+`Reconciler._ready()` puts jobs that drain local state first. Within each class it prefers a `Node.cache_group`
+active on another host, then larger ready groups. Equal groups use the priority of their first job.
+It breaks ties by longest path, longest processing time, fewest eligible hosts and graph order.
+Locality changes only the order. A job can start without a peer. The `dispatched` event for a grouped job includes
+`cache_group` and `wave_hit`. A hit means another host has a pending or running job in the group at dispatch.
 When capacity or a lease blocks a job, it checks the remaining jobs for backfill.
 For a single GPU job, the scheduler tries each host that fits until it gets the required lease and admission.
 If none can run the job, it reserves up to the requested host count for that tick for exclusive or multi-host work.
@@ -14762,8 +14769,15 @@ and `FluxBackend.acquire_exclusive_lease` in `prismaquant/dag_flux_backend.py`.
 **Hosts.** `ResourceReq.per_host` states the cores and memory for each host. It can also name that host as the
 exclusive lease for a single-node job. The
 controller charges that amount, and the saved launch holds it. `HostCapacity.uma` states unified memory.
-`Node.colocate` names a parent whose host holds state on local storage. Such a node runs on that host, and before new
-work, so at most one chain keeps its state on a host.
+The host booking includes the GPU envelope on UMA. A discrete GPU has a separate VRAM limit.
+`HostCapacity.storage_tiers` defaults to an empty tuple. Each tier declares `name`, `bandwidth_gbps`, `capacity_gib` and `shared`.
+`rank_cache_tiers` sorts by decreasing measured bandwidth, then by name. It excludes pinned host RAM on UMA.
+A discrete GPU can use pinned host RAM. A shared RDMA path such as `rdma_ram_arc` or `rdma_nvme_stage`
+can outrank `local_nvme` or `hdd_nfs`. Preloads prefer the host with the fastest declared shared path.
+With equal rates or no measurements, they prefer CPU-only hosts. The attempt records the chosen tier.
+`Node.colocate` names a parent whose host holds state on local storage. The child runs there before new work.
+While the child waits for a bound preload, another chain can start on a different host.
+The scheduler keeps the first host available for the child.
 
 **GPU admission.** Live Flux campaigns with GPU nodes require `execution.io_gate_path` and `execution.admission_path`.
 DSV4.1 requires both paths at plan time for all targets after capture. Relative paths start at the recipe directory.
@@ -14885,8 +14899,15 @@ flowchart TD
     P --> S
     S --> B[dsv41_b2_decision]
     I[Pinned plan and sealed pool] --> B
-    B --> F[First forward and first reverse cut]
-    F --> G[dsv41_b2_pilot]
+    B --> F[First forward]
+    B --> W[One preload for the top cut]
+    F --> U[First reverse cut]
+    W --> U
+    U --> G[dsv41_b2_pilot]
+    W --> L[One preload for each later cut in order]
+    G --> L
+    L --> R
+    W --> R
     G --> R[Remaining reverse cuts on the forward host]
     G --> X
     G --> T
@@ -14909,6 +14930,20 @@ The recipe still needs `b2` and the original capture. If supplied, `encode` must
 This path needs no `paired_l2`. The decision checks the capture digest, generation, plan digest and complete pool binding.
 `evidence.bound.manifest_sha256` identifies the earlier encoder. `evidence.b2.writer_sha256` must identify the current B2 code.
 Without the pin, the graph uses the plan and pool from its own capture and encode nodes.
+
+Each `dsv41_b2[preload-L<lo>_<hi>]` node reads the sealed pool once for all shards of that cut.
+The decision releases the first forward job and the top preload together. Only the top preload includes the head.
+The pilot requires the first reverse cut. Later preloads wait for the pilot and the preceding preload.
+After the pilot, a preload can overlap the preceding cut on another shard. To bound read-ahead, each preload
+also requires the first shard to finish the cut two positions earlier. The pilot covers the first such dependency.
+Each reverse job requires its own preload receipt and uses `cache_group=dsv41_pool:L<lo>_<hi>`.
+
+The preload requests two cores and 2 GiB. It reads the pinned files in plan order and hashes tensor spans
+in blocks of at most 4 MiB. It verifies each marker, payload size and name-ordered tensor SHA-256.
+The controller checks `preload.json` (`dsv41.b2_preload.v1`) against the sealed unit records.
+The receipt binds the pool digest, cut, file count, payload bytes, tier and verification result.
+The tier names the declared shared path, or `shared_fs` when the host supplies no measurement.
+The receipt proves the reads. The OS can evict pages before use, so the GPU worker still verifies the bytes it reads.
 
 The controller passes its fleet, worker launcher and store to the graph builder. The worker dispatches each
 operation. CPU stages run in the job. GPU stages start the pinned container. Each reverse cut needs the previous

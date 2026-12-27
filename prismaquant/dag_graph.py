@@ -26,6 +26,7 @@ class Node:
     bind_host: Callable[[dict, tuple[str, ...]], dict] | None = None
     #: A parent whose host holds state on local storage. The node runs there, before new work.
     colocate: str | None = None
+    cache_group: str | None = None
 
 
 def stage_of(name):
@@ -151,6 +152,8 @@ class BoundJob:
         if req.host_limit_bytes is not None:
             request["limits"] = dict(host_limit_bytes=req.host_limit_bytes, vram_limit_bytes=req.vram_limit_bytes,
                                      memory_gib=req.memory_gib)
+            if req.preload_tier:
+                request["spec"]["tier"] = req.preload_tier
         check.require(isinstance(request, dict) and request.get("name") == self.request["name"],
                       "host binding changed the node name")
         if codec.encoded(request) == codec.encoded(self.request):
@@ -240,6 +243,8 @@ class CampaignGraph:
             check.require(len(set(parents)) == len(parents) and set(parents) <= nodes.keys(),
                           f"{name} has duplicate or missing dependencies")
             check.require(nodes[name].colocate in (None, *parents), f"{name} must run on the host of one of its parents")
+            if nodes[name].cache_group is not None:
+                check.string(nodes[name].cache_group, where="cache_group")
         self.nodes = {n: nodes[n] for n in TopologicalSorter(self.parents).static_order()}
 
     def bind(self, name, bound, accepted):
