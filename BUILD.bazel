@@ -12781,6 +12781,7 @@ pq_py_library(
         ":prismaquant/fleet_defaults",
         ":prismaquant/io_engine",
         ":prismaquant/pqx_dsv41_contract",
+        ":prismaquant/pqx_pool",
         ":prismaquant/urtq_names",
         ":prismaquant/urtq_spec",
     ],
