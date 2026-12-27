@@ -318,6 +318,8 @@ def _source_reader(common, model, rows, spec):
     digests = D.load_dsv41_json(spec["runtime"]["source_tensors"], want)[0]["tensors"] if model == common.MODEL else None
 
     class SourceReader(common.Reader):
+        listed = frozenset(digests or ())
+
         def check(self, key, buf):
             need(digests is None or bytes_sha256hex(memoryview(buf.numpy())) == digests.get(key), f"{key}: not the bytes of the pinned source")
             return super().check(key, buf)
@@ -802,7 +804,8 @@ PARITY_N_TILE_CHUNK = 256  # 256 N-tiles = 4,096 output rows (~0.47 GiB decode /
 
 
 def _render_urtq1_chunked(trellis, su, sv, rate, dev, tile_chunk=PARITY_N_TILE_CHUNK):
-    """Bit-identical to ``U.render_urtq1`` on ``dev``, decoded in N-tile chunks to bound peak VRAM."""
+    """Bit-identical to ``U.render_urtq1`` on ``dev``, decoded in N-tile chunks to bound peak VRAM. The strides are also ``(1, N)``: a matrix product
+    with another layout adds in another order, so its last bits differ."""
     import torch
     from . import urtq_spec as U
 
@@ -814,7 +817,7 @@ def _render_urtq1_chunked(trellis, su, sv, rate, dev, tile_chunk=PARITY_N_TILE_C
         if n_tiles <= tile_chunk:
             return U.render_urtq1(trellis.to(dev), su.to(dev), sv.to(dev), rate)
         su_dev = su.to(dev)
-        out = torch.empty((n, k), dtype=torch.float32, device=dev)
+        out = torch.empty((k, n), dtype=torch.float32, device=dev).T
         for c0 in range(0, n_tiles, tile_chunk):
             c1 = min(c0 + tile_chunk, n_tiles)
             r0, r1 = c0 * U.TILE, c1 * U.TILE
@@ -877,17 +880,16 @@ def _triton_render_sub_kernel():
         sv = tl.load(sv_ptr + n_idx).to(tl.float32)
         p1 = tl.inline_asm_elementwise("mul.rn.f32 $0, $1, $2;", "=f,f,f", [code, su], dtype=tl.float32, is_pure=True, pack=1)
         val = tl.inline_asm_elementwise("mul.rn.f32 $0, $1, $2;", "=f,f,f", [p1, sv], dtype=tl.float32, is_pure=True, pack=1)
-        out_off = n_idx * (m64 * 16) + k_idx
-        src = tl.load(src_ptr + out_off)
+        src = tl.load(src_ptr + n_idx * (m64 * 16) + k_idx)  # The source is [N, K] in row order, and the result is [K, N] in row order.
         diff = tl.inline_asm_elementwise("sub.rn.f32 $0, $1, $2;", "=f,f,f", [val, src], dtype=tl.float32, is_pure=True, pack=1)
-        tl.store(out_ptr + out_off, diff)
+        tl.store(out_ptr + k_idx * (n64 * 16) + n_idx, diff)
 
     _TRITON_RENDER_SUB_KERNEL = _urtq1_render_sub_kernel
     return _urtq1_render_sub_kernel
 
 
 def _render_urtq1_delta(trellis, su, sv, rate, source, dev):
-    """Bit-identical ``U.render_urtq1(trellis, su, sv, rate) - source`` on ``dev`` with zero large intermediates."""
+    """Bit-identical ``U.render_urtq1(trellis, su, sv, rate) - source`` on ``dev`` with zero large intermediates, and with its strides ``(1, N)``."""
     import torch
     from . import urtq_spec as U
 
@@ -897,22 +899,26 @@ def _render_urtq1_delta(trellis, su, sv, rate, source, dev):
     need(trellis.dtype == torch.int16 and trellis.ndim == 3 and w16 == U.urtq_rate(rate).words and w16 % 8 == 0, "trellis tensor")
     need(su.shape == (k,) and sv.shape == (n,) and su.dtype == sv.dtype and su.dtype in (torch.float16, torch.bfloat16), "scale tensors")
     need(tuple(source.shape) == (n, k), "render_urtq1_delta shape mismatch")
-    if dev.type == "cuda" and torch.cuda.is_available() and getattr(torch.version, "hip", None) is None and source.dtype == torch.float32:
-        kernel = _triton_render_sub_kernel()
-        if kernel is not None:
-            with torch.no_grad():
-                tables = _TRITON_URTQ_TABLES.get(dev)
-                if tables is None:
-                    tables = (torch.from_numpy(U.codeword_table()).to(dev), U.ring_slots().reshape(256).to(device=dev, dtype=torch.int32))
-                    _TRITON_URTQ_TABLES[dev] = tables
-                book_dev, slot_dev = tables
-                words = trellis.to(dev).contiguous().view(torch.int32)
-                su_dev, sv_dev = su.to(dev).contiguous(), sv.to(dev).contiguous()
-                src_dev = source if source.device == dev and source.is_contiguous() else source.to(dev).contiguous()
-                out = torch.empty((n, k), dtype=torch.float32, device=dev)
-                kernel[(k_tiles * n_tiles,)](words, su_dev, sv_dev, src_dev, out, book_dev, slot_dev, k_tiles, n_tiles, W32=w16 // 2, K2=w16 // 8, HASH_MULT=U.HASH_MULTIPLIER, num_warps=4)
-                return out
-    return _render_urtq1_chunked(trellis, su, sv, rate, dev).sub_(source)
+    fused = dev.type == "cuda" and torch.cuda.is_available() and getattr(torch.version, "hip", None) is None and source.dtype == torch.float32
+    kernel = _triton_render_sub_kernel() if fused else None
+    if kernel is None:
+        return _render_urtq1_chunked(trellis, su, sv, rate, dev).sub_(source)
+    return _fused_delta(kernel, trellis, su, sv, rate, source, dev)
+
+
+def _fused_delta(kernel, trellis, su, sv, rate, source, dev):
+    """One launch of ``kernel`` for each tile. It writes the ``[K, N]`` matrix, and the result is its transpose."""
+    import torch
+    from . import urtq_spec as U
+
+    k_tiles, n_tiles, w16 = trellis.shape
+    with torch.no_grad():
+        if dev not in _TRITON_URTQ_TABLES:
+            _TRITON_URTQ_TABLES[dev] = torch.from_numpy(U.codeword_table()).to(dev), U.ring_slots().reshape(256).to(device=dev, dtype=torch.int32)
+        planes = trellis.to(dev).contiguous().view(torch.int32), su.to(dev).contiguous(), sv.to(dev).contiguous(), source.to(dev).contiguous()
+        out = torch.empty((k_tiles * U.TILE, n_tiles * U.TILE), dtype=torch.float32, device=dev)
+        kernel[(k_tiles * n_tiles,)](*planes, out, *_TRITON_URTQ_TABLES[dev], k_tiles, n_tiles, W32=w16 // 2, K2=w16 // 8, HASH_MULT=U.HASH_MULTIPLIER, num_warps=4)
+        return out.T
 
 
 def _drop_page_cache(path):
@@ -1104,22 +1110,25 @@ def parity(spec, output, telemetry, device="cuda:0", ext=None):
 # ---- B2 ------------------------------------------------------------------------------------------------------------------
 
 BLOCK = 16384  # Outputs of one product. Only the head has more, and its product over all 131,072 outputs would take 2.1 GB.
-SLAB = 16 << 20  # Pinned bytes of one reader thread. At most 18 readers run, so the pinned memory stays below 0.3 GiB.
+SLAB = 16 << 20  # Pinned bytes of one reader thread. At most 2 x READERS threads run, so the pinned memory is at most 0.25 GiB.
+READERS = 8  # Threads that read the pool files of one layer.
 
 
 def _b2_store_budgets(spec):
     """``(ram, ahead, pending)`` in GiB for the stores of the sweep.
 
-    ``ram`` and ``pending`` keep tensors on the device until their use or their write, so the GPU envelope limits them on each host.
-    ``ahead`` keeps the stored experts in host memory. On a Spark, the 36 GiB of the sweep hold all three. The upper limits are 16, 8 and 8."""
+    ``ram`` and ``pending`` keep tensors on the device until their use or their write, and ``ahead`` keeps the stored experts in host memory.
+    With ``(4, 2)`` the live reverse part used up to 20.16 of its 26 GiB. So a device limit of 28 GiB or less gets no larger stores before a GPU
+    run proves the room."""
     host, device = (spec["budget"][k] // D.GIB for k in ("host_limit_bytes", "vram_limit_bytes"))
-    ram, pending = (4, 2) if host >= 12 else (max(1, min(host, device) // 4), 1)
-    return min(16, max(ram, device // 4)), min(8, max(1, host // 32)), min(8, max(pending, device // 8))
+    ram, pending = (4, 2) if device <= 28 else (16, 8)
+    return min(ram, device // 4), min(8, max(host // 32, min(1, host // 8))), min(pending, device // 8)
 
 
-def _b2_files_ahead(spec):
-    """Pool files read before their use. A file of 8 experts is 0.32 GB (w1 and w3) or 0.16 GB (w2) for six rates, and it waits on the device."""
-    return 8 if spec["budget"]["host_limit_bytes"] >= 48 * D.GIB and spec["budget"]["vram_limit_bytes"] >= 24 * D.GIB else 3
+def _b2_upload_bytes(spec):
+    """The bytes of pool files that all layers together may have on the device or on the way to it: 1.6 GiB of the 26 GiB of a Spark. The host holds
+    a file while it loads, so the smaller limit counts."""
+    return min(spec["budget"][k] for k in ("host_limit_bytes", "vram_limit_bytes")) // 16
 
 
 def _upload(tensors, device, copies):
@@ -1165,12 +1174,14 @@ class _LayerFiles:
     """The files of one layer. Nothing changes the index of a layer later, so a late read cannot meet the names of another layer.
 
     The reads start now: first the expert files in the order of the experts, then the dense files. An expert file stays until a later expert or a
-    dense leaf comes. A dense file stays until its last leaf took it. So no file is read two times, in any order of the dense leaves."""
+    dense leaf comes. A dense file stays until its last leaf took it. So no file is read two times, in any order of the dense leaves.
 
-    def __init__(self, index, read, ahead):
+    ``window`` bounds the bytes that are read ahead. ``PoolDeltas.open`` keeps room for the files that the leaves use now."""
+
+    def __init__(self, index, read, window):
         from .io_engine import ordered_thread_map
 
-        self.rows, self.file, self.sha = index
+        self.rows, self.file, self.sha, self.size = index
         self.waiting, self.held, self.verified = {}, {}, {}
         for (leaf, _), f in self.file.items():
             self.waiting.setdefault(f, set()).add(leaf)
@@ -1178,8 +1189,8 @@ class _LayerFiles:
         self.last = {f: max((expert(x) for x in names), default=None) if all(expert(x) is not None for x in names) else None for f, names in self.waiting.items()}
         routed = sorted((f for f, e in self.last.items() if e is not None), key=lambda f: (min(expert(x) for x in self.waiting[f]), any(x.endswith("w2") for x in self.waiting[f]), f))
         load = lambda f: f and (f, read(f, self.sha[f], sorted(self.waiting[f])))
-        self.reads = ordered_thread_map(load, [None, *routed, *sorted(set(self.sha) - set(routed))], max_workers=ahead + 1, max_in_flight=ahead + 1)
-        next(self.reads)  # A map starts at its first ``next``. The empty item starts the reads of ``ahead`` files and waits for none.
+        self.reads = ordered_thread_map(load, [None, *routed, *sorted(set(self.sha) - set(routed))], max_workers=READERS, max_in_flight_bytes=window, size_fn=lambda f: self.size[f] if f else 0)
+        next(self.reads)  # A map starts at its first ``next``. The empty item starts the reads of the window and waits for none.
 
     def take(self, file, leaf):
         """The tensors of ``file`` for ``leaf``."""
@@ -1203,6 +1214,10 @@ class _LayerFiles:
             if not self.waiting[file]:
                 self.held.pop(file, None)
 
+    def left(self):
+        """The bytes of the files that are not read yet or that a leaf still needs."""
+        return sum(n for f, n in self.size.items() if f not in self.verified or f in self.held)
+
     def drain(self):
         """Read and hash each file that no token needed, and end the readers. Raise the failure of any read."""
         self.held.clear()
@@ -1219,19 +1234,33 @@ class PoolDeltas:
     microbatch asks for them again.
 
     ``span`` names the layers that the job scores, from the last one down. ``experts`` holds the decoded matrices of the expert that the sweep
-    scores now (:func:`_b2_sweep`). Without it, this class also reads and decodes the source of each expert. Only the thread of the sweep uses it."""
+    scores now (:func:`_b2_sweep`). Without it, this class also reads and decodes the source of each expert. Only the thread of the sweep uses it.
+    It is a context manager: its end joins each reader."""
 
     def __init__(self, request, reader, t, device, span, experts=None):
         import torch
         from .io_engine import ordered_thread_map
 
         spec = D.read(request)
-        self.common, self.t, self.device, self.span, self.experts, self.ahead = sys.modules["dsv41_common"], t, device, span, experts, _b2_files_ahead(spec)
+        self.common, self.t, self.device, self.span, self.experts, self.upload = sys.modules["dsv41_common"], t, device, span, experts, _b2_upload_bytes(spec)
         self.plan, self.pool = D.open_pool(spec)
         self.source = _source_reader(self.common, reader.model, reader.rows, spec)
         self.copies = torch.cuda.Stream(device=device) if torch.device(device).type == "cuda" else None
-        self.indexes, self.known = ordered_thread_map(lambda l: (l, self.pool.layer(l)), span, max_workers=2, max_in_flight=2), {}
+        self.indexes, self.known = ordered_thread_map(lambda l: (l, self.sized(*self.pool.layer(l))), span, max_workers=2, max_in_flight=2), {}
         self.layers, self.kept, self.finite, self.now, self.files = {}, {}, {}, None, None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+    def sized(self, rows, at, sha):
+        """The index of one layer with the bytes that each file takes on the device: its pool tensors and its source tensors."""
+        names = {}
+        for (leaf, _), f in at.items():
+            names.setdefault(f, set()).add(leaf)
+        return rows, at, sha, {f: (self.pool.root / f).stat().st_size + sum(b - a for a, b in (self.source.rows[k]["data_offsets"] for k in self.sources(x))) for f, x in names.items()}
 
     def index(self, layer):
         """The checked cells of one layer. The next layer is read ahead."""
@@ -1243,6 +1272,10 @@ class PoolDeltas:
     def leaf_spec(self, leaf):
         t = self.t
         return ("head", 0, (t["vocab_size"], t["hidden_size"]), "head") if leaf == "head" else self.common.leaves(t, int(leaf.split(".")[1]), [int(leaf.split(".")[4])] if ".experts." in leaf else [])[leaf]
+
+    def sources(self, names):
+        """The source tensors that the leaves of one file need. The sweep has the source of its experts."""
+        return sorted(k for k in {f"{self.leaf_spec(x)[0]}{s}" for x in names if self.experts is None or ".experts." not in x for s in (".weight", ".scale")} if k in self.source.rows)
 
     def stored(self, key):
         """The checked bytes of one source tensor, around the page cache. Only a file system without O_DIRECT gets a normal read."""
@@ -1256,17 +1289,21 @@ class PoolDeltas:
         return out
 
     def read(self, file, sha, names):
-        """``(pool tensors, source tensors)`` of one file on the device. Both have their committed digests. The sweep has the source of its experts."""
+        """``(pool tensors, source tensors)`` of one file on the device. Both have their committed digests."""
         path = self.pool.root / file
         got = self.common.read_tensors(path, sha)
         _drop_page_cache(path)
-        keys = {f"{self.leaf_spec(x)[0]}{s}" for x in names if self.experts is None or ".experts." not in x for s in (".weight", ".scale")}
-        return tuple(_upload(x, self.device, self.copies) for x in (got, {k: self.stored(k) for k in sorted(keys) if k in self.source.rows}))
+        return tuple(_upload(x, self.device, self.copies) for x in (got, {k: self.stored(k) for k in self.sources(names)}))
 
     def open(self, layer):
-        """The files of one layer. The first call starts their reads."""
+        """The files of one layer. The first call starts their reads.
+
+        The files of all layers stay within ``upload`` bytes together. The window of the new layer leaves room for what the present layer still
+        needs, and later for the one expert file in use that the window does not count. A file above the budget, as that of the head, is alone."""
         if layer not in self.layers:
-            self.layers[layer] = _LayerFiles(self.index(layer), self.read, self.ahead)
+            index = self.index(layer)
+            largest = max(index[3].values())
+            self.layers[layer] = _LayerFiles(index, self.read, max(largest, self.upload - max(largest, sum(x.left() for x in self.layers.values()))))
         return self.layers[layer]
 
     def enter(self, layer):
@@ -1290,41 +1327,49 @@ class PoolDeltas:
         need(tuple(out.shape) == (n, k), f"source shape {source}")
         return out
 
+    def render(self, leaf):
+        """The deltas of one leaf. The end of this frame frees its FP32 source and the tensors of its files, before the next layer starts."""
+        out = {}
+        for name, row in self.files.rows[leaf].items():
+            if row["admitted"]:
+                got, raw = self.files.take(self.files.file[leaf, name], leaf)
+                if not out:
+                    source = self.original(leaf, raw)
+                out[name] = _render_urtq1_delta(*(got[f"{leaf}|{name}.{k}"] for k in ("ext.trellis", "su", "sv")), row["rate"], source, self.device)
+        return out
+
     def __call__(self, leaf):
         self.enter(-1 if leaf == "head" else int(leaf.split(".")[1]))
         if leaf in self.kept:
             return self.kept[leaf]
-        out, used = {}, set()
-        for name, row in self.files.rows[leaf].items():
-            if row["admitted"]:
-                file = self.files.file[leaf, name]
-                got, raw = self.files.take(file, leaf)
-                used.add(file)
-                if not out:
-                    source = self.original(leaf, raw)
-                out[name] = _render_urtq1_delta(*(got[f"{leaf}|{name}.{k}"] for k in ("ext.trellis", "su", "sv")), row["rate"], source, self.device)
+        out = self.render(leaf)
         if ".experts." not in leaf:
             self.kept[leaf] = out
-            [self.files.finished(f, leaf) for f in used]
+            [self.files.finished(f, leaf) for f in {self.files.file[leaf, name] for name in out}]
             for layer in self.span[self.span.index(self.now) + 1:][:1]:  # The experts of this layer are finished. Use the time of its attention.
-                self.open(layer)
+                if 2 * self.files.left() <= self.upload:
+                    self.open(layer)
         return out
 
     def cells(self, layer):
         """``({leaf: its admitted formats}, {file with such a cell: digest})``. Each file was read and hashed in this job, also one that no token
-        needed. Each source that a delta used was finite."""
+        needed. Each source that a delta used was finite. The layer is finished, so its dense deltas leave the device now."""
         import torch
-        flags = self.finite.pop(layer, {})
+        flags = self.finite.get(layer, {})
         bad = [x for x, ok in zip(flags, torch.stack([*flags.values()]).tolist()) if not ok] if flags else []
         need(not bad, f"nonfinite FP32 source of {len(bad)} leaves: {bad[:4]}")
-        rows, at, files = self.index(layer)
+        self.finite.pop(layer, None)  # Only now: a second call after a failure must fail again.
+        if layer == self.now:
+            self.kept.clear()
+        rows, at, *_ = self.index(layer)
         menu = {x: [f for f, r in v.items() if r["admitted"]] for x, v in rows.items()}
         self.open(layer).drain()
         return menu, {f: self.layers[layer].verified[f] for f in {at[x, f] for x, v in menu.items() for f in v}}
 
     def close(self):
-        """End each reader, and free the tensors of the files. After a full sweep no reader is left."""
+        """End each reader, free the tensors of the files, and then close the source files that the readers used."""
         self.kept.clear(), self.indexes.close(), [files.close() for files in self.layers.values()]
+        self.source.close()
 
 
 class RenderB2:
@@ -1375,16 +1420,21 @@ class RenderB2:
 
 
 def _b2_sweep(common, base, spec, experts):
-    """The pinned sweep ``base`` for the reverse of B2. It compares the bytes of each stored expert with the digest list when it reads them, and
-    ``experts`` then holds the decoded matrices of the expert that it scores now. So no expert is read, hashed, copied or decoded two times."""
+    """The pinned sweep ``base`` for each part of B2. It compares each tensor of the digest list with its digest when the teacher reads it: the
+    routed experts, the dense weights and scales, and the head. ``experts`` then holds the decoded matrices of the expert that it scores now. So
+    the reverse reads, hashes, copies and decodes no expert two times."""
     class B2Sweep(base):
         def __init__(self, a, cfg, rows, digests, device, tokenizer=None):
             import torch
             super().__init__(a, cfg, rows, digests, device, tokenizer=tokenizer)
             need(self.dtype in (torch.bfloat16, torch.float32), f"{self.dtype} does not hold a BF16 expert")
-            # The digest list has the weights of the URTQ1 leaves, but not the gates and the norms that the sweep also reads.
-            plain, checked = self.reader.check, _source_reader(common, a.model_dir, rows, spec).check
-            self.reader.check = lambda key, buf: (checked if ".ffn.experts." in key else plain)(key, buf)
+            # The list has the source of each URTQ1 leaf, but not the gates, the norms and the indexer that the teacher also reads.
+            plain, source = self.reader.check, _source_reader(common, a.model_dir, rows, spec)
+            self.reader.check = lambda key, buf: (source.check if key in source.listed or ".ffn.experts." in key else plain)(key, buf)
+
+        def head(self, observe, grams=None):
+            super().head(observe, grams)
+            observe.deltas.kept.clear()  # The 4.9 GiB of the head must not wait for the first expert of the last layer.
 
         def expert_stream(self, l, wanted):
             try:
@@ -1427,15 +1477,14 @@ def b2(spec, output, telemetry, device="cuda:0", request=Path("/scratch/request.
     argv = ["--model-dir", model, "--generation", Path(spec["capture"]["root"]) / "GENERATION.json", "--draw", Path(runtime["draws"]) / spec["b2"]["draw"], "--rows", "{}:{}".format(*part["rows"]), "--pool", request, "--out", output,
             "--device", device, "--seed", method["seed"], "--probes", method["probes"], "--ram-gib", ram, "--ahead-gib", ahead, "--pending-gib", pending, "--state", spec["state_dir"], *(("--engram", runtime["engram"]) if "engram" in runtime else ()), *extra]
     identity, experts, made = _b2_draw_identity(spec), {}, []
-    changes = [(common, "draw_identity", identity), (sweep, "draw_identity", identity)]
+    changes = [(common, "draw_identity", identity), (sweep, "draw_identity", identity), (sweep, "Sweep", _b2_sweep(common, sweep.Sweep, spec, experts))]
     if part["layers"] is None:
         argv += ["--forward", f"0:{spec['layers']}", "--reverse-rows", part["rows"][1] - part["rows"][0]]
     else:
         lo, hi = part["layers"]
         argv += ["--handoff-sha256", spec["state"]["sha256"], "--reverse-layers", f"{lo}:{hi}"]
         span = [*([-1] if hi == spec["layers"] else []), *range(hi - 1, lo - 1, -1)]
-        changes += [(sweep, "Sweep", _b2_sweep(common, sweep.Sweep, spec, experts)),
-                    (sys.modules["dsv41_b2"], "PoolDeltas", lambda *args: made.append(PoolDeltas(*args, span, experts)) or made[-1])]
+        changes.append((sys.modules["dsv41_b2"], "PoolDeltas", lambda *args: made.append(PoolDeltas(*args, span, experts)) or made[-1]))
     RenderB2.made.clear()
     setup_s = time.perf_counter() - start
     try:
