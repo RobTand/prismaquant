@@ -16403,6 +16403,17 @@ The 14 rates cover 1.0 through 7.0 bits per weight in half-bit steps and
 rotation. `prismaquant/pqx_native_encode.py` handles native FP8 E4M3 and
 BF16 leaves. Legacy EXL3 formats serve as comparison controls.
 
+`prismaquant/mul1_ring_encode.py` encodes untied input embeddings
+(`EMBEDDING_LOOKUP_OWNERS` in `prismaquant/pqx_spec.py`) on the CPU.
+`MUL1_RING_K1` through `MUL1_RING_K8` use the affine `mul1` codebook.
+Each 256-channel group has a circular stream of K-bit symbols and one
+FP16 scale (`>= 2^-24`, falling back to the zero ring when smaller).
+All tokens share FP16 signs for the Walsh-Hadamard transform. The encoder
+requires `H % 256 == 0`, selects a boundary state over a 64-symbol
+warm-up window across the join, fixes both ends to that state for the
+Viterbi search, and supports deterministic chunk parallelism via
+`ordered_thread_map` (`workers`).
+
 `prismaquant/pqx_runtime.py:10` pins the runtime contract. Its activation
 rules distinguish prefill and decode. URTQ1 defaults to A16. A leaf can
 declare a different prefill precision only within the pinned capability.
@@ -18819,8 +18830,8 @@ qualification requires the pinned contract and the serving evidence in §9.
 ## 9. Serving lanes
 
 **PQX lane (#6494).** `prismaquant/lane_specs/pqx.json:1` declares PQX safetensors 1.0.
-One release can hold URTQ1 trellis, native FP8 E4M3 and BF16 leaves.
-`prismaquant/pqx_compile.py:1272` writes it, and the `vllm-pqx` plugin serves it with
+One release can hold URTQ1, native FP8 E4M3, BF16 and `mul1_ring` token embeddings.
+`prismaquant/pqx_compile.py` writes it, and the `vllm-pqx` plugin serves it with
 the `pqx_ext` kernels (`quant_method: "pqx"`). The `EXL3_*` names are the legacy
 trellis formats of the lane, `mul1` and RTQ1. They are comparison controls.
 The profile vocabulary includes `pqx`, but no model profile declares the lane and
@@ -19295,7 +19306,7 @@ execution (`--enforce-eager`). Unified-memory and unknown topologies
 because device and host share one physical memory pool.
 
 **Stage 3 `pqx-1.0` emission (URTQ step 7).** `compile_pqx_release`
-(`prismaquant/pqx_compile.py:1272`) writes a `pqx-1.0` release from `pqx_leaf`
+(`prismaquant/pqx_release_compiler.py`) writes a `pqx-1.0` release from `pqx_leaf`
 records with a complete owner map, an allowlisted descriptor per leaf, and pins
 checked again on the written spans. A plane can be a tensor or a byte range of a file (`Plane`). Worker threads
 write the shards and never load a range, and the bytes do not depend on their number. `scan_provenance`
@@ -19314,6 +19325,35 @@ shard divisibility for native 8-bit leaves, and `include_moe_tables=True` /
 `NativeFpMoePlan` resident reconciliation; the binder and the promotion gate
 share this byte check). A shard
 never splits a leaf, so Stage 4 reads each leaf from one file.
+
+**Token embeddings (#6581).** Omit the input embedding owner to keep the
+source tensor. Select `BF16` to cast it or `MUL1_RING_K1` through
+`MUL1_RING_K8` to encode it with an optional integer `seed` (default 0);
+unknown entry keys are refused. The ring requires an allowlisted
+embedding owner (`EMBEDDING_LOOKUP_OWNERS`: `model.embed_tokens`,
+`model.language_model.embed_tokens`, `embed`), a weight without bias, no
+`cache_key`, and a hidden size divisible by 256 (§5.7). Both
+`compile_pqx_checkpoint` and `compile_pqx_release` refuse tied weights:
+without a separate non-MTP output head (`head.*` or `(*.|)lm_head.*`),
+every config scope must set `tie_word_embeddings` to false. The release
+sets it to false at the root and in each existing `text_config` and
+removes `tie_embedding`. The compiler pins both `trellis` and `signs`
+with SHA-256. Their disk and resident sizes must match
+`pqx_embedding_bytes` in trellis mode with a difference of 0 B. The ring
+adds no `must_understand` token and does not change the summary codebook.
+
+The CPU check used synthetic 512 × 512 weights (seed 6581), sign seed 17,
+and BF16 output. With the 64-symbol circular warm-up window, relative L2
+error for Gaussian weights was 0.067320 (K=4), 0.019624 (K=6), and
+0.010192 (K=8); after lognormal row and column scaling it was 0.065780
+(K=4), 0.017493 (K=6), and 0.006914 (K=8), with 4-worker chunk
+encoding matching single-worker planes bit for bit (17.8–22.2 rows/s).
+These checks do not qualify a serving route. The Flux run directory is
+`/mnt/shared/flux-jobs/dsv41-urtq1-campaign-20261225/integration/pq-embed-ple-rd-6581-work/runs/`.
+See `coord51-pra-r1fix-quality-P2AXDzyr` (current), `quality-zMaEcW4a`
+(16-symbol window), and `coord51-pra-r1fix-tests-Zi1gP8ye` (1,146 passed).
+Each directory holds the `flux_cpu.sh` command arguments in `args`, the
+commits in `source`, and the results in `stdout`.
 
 **Stage 4 SVH-QAD and promotion (URTQ step 8).** Run the v2 driver with
 `python -m prismaquant.pqx_svhqad_v2 --spec SPEC --output-dir DIR` or call

@@ -5140,6 +5140,29 @@ pq_py_test(
     timeout = "moderate",
 )
 
+pq_py_library(
+    name = "test_mul1_ring_embed_lib",
+    srcs = [
+        "test_mul1_ring_embed.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/layer_config",
+        "//:prismaquant/mul1_ring_encode",
+        "//:prismaquant/pact_embedding",
+        "//:prismaquant/pqx_cache",
+        "//:prismaquant/pqx_compile",
+        "//:prismaquant/pqx_pool",
+        "//:prismaquant/pqx_spec",
+        "//:prismaquant/urtq_spec",
+        ":pqx_release_fixtures",
+        "@pq_pip//numpy",
+        "@pq_pip//pytest",
+        "@pq_pip//safetensors",
+        "@pq_pip//torch",
+    ],
+)
+
 pq_py_test(
     name = "test_native_source_resident_intake_audit",
     path = "tests/test_native_source_resident_intake_audit.py",
@@ -15932,6 +15955,7 @@ pq_py_test(
         "//:prismaquant/mtp_draft.py",
         "//:prismaquant/mtp_production_cache.py",
         "//:prismaquant/mtp_rung_selection.py",
+        "//:prismaquant/mul1_ring_encode.py",
         "//:prismaquant/native_execution_contract.py",
         "//:prismaquant/native_moe_panel.py",
         "//:prismaquant/native_results.py",
@@ -24940,6 +24964,21 @@ pq_py_test(
     name = "test_source_passthrough_family",
     path = "tests/test_source_passthrough_family.py",
     library = ":test_source_passthrough_family_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
+    name = "test_mul1_ring_embed",
+    path = "tests/test_mul1_ring_embed.py",
+    library = ":test_mul1_ring_embed_lib",
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
