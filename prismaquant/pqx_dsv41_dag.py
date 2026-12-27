@@ -8,7 +8,8 @@ GPU workers are in ``pqx_dsv41_workers.py``.
 
     dsv41_capture ─► dsv41_encode[pilots] ─► dsv41_parity[LAYER-FAMILY] ─► dsv41_depth_gate ─► dsv41_encode[all others]
                                                                                                      │
-    dsv41_b2[SHARD-*] ◄─ dsv41_b2_pilot ◄─ dsv41_b2[first shard] ◄─ dsv41_b2_decision ◄─ dsv41_encode (the sealed pool)
+    dsv41_b2_decision ─┬─► first forward ─┬─► first reverse ─► dsv41_b2_pilot ─┬─► other forwards
+                       └─► top preload ───┘                                   └─► later preloads
 
 * The capture is an input. Its manifest, generation and parts are read, never written.
 * The depth pilots include one dense unit and one expert unit per depth layer and the head. Each eligible producer
@@ -51,6 +52,7 @@ FAMILIES = ("spark", "celestia")
 NUMERICS = ("dsv41_common.py", "dsv41_engram.py", "dsv41_sweep.py")
 CONTRACT = "fp32_render_and_delta"
 PLANES = ("ext.trellis", "urtq1", "su", "sv")
+_POOL_DTYPES = {"I16": "int16", "I32": "int32", "F16": "float16", "BF16": "bfloat16"}
 #: How a kind of host encodes. The batch and the tile limit are those of the qualified runs of that kind.
 KINDS = {"spark": dict(cores=10, batch=8, max_tiles=2048, unified=True, bank_cache=False),
          "celestia": dict(cores=6, batch=4, max_tiles=1024, unified=False, bank_cache=True),
@@ -385,19 +387,40 @@ def reasons(guard, rate, base):
                                    ("max_row_rel_frob", worst > base["row_rel_frob"] and excess > base["row_min_rel_frob"])) if hit]
 
 
-def dsv41_header(path):
-    """The tensor records of a safetensors file. They tile it."""
-    with open(path, "rb") as f:
+def dsv41_header(path, tensors_sha256=None):
+    """Check one open file. Preload uses the encoder's name-ordered tensor digest, with 4 MiB reads."""
+    with open(path, "rb", opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW)) as f:
+        fd, size = f.fileno(), os.fstat(f.fileno()).st_size
         n = int.from_bytes(f.read(8), "little")
-        head, size = parse_dsv41_json(f.read(n), str(path)), os.fstat(f.fileno()).st_size - 8 - n
-    head.pop("__metadata__", None)
-    at = 0
-    for k in sorted(head, key=lambda k: head[k]["data_offsets"]):
-        a, b = head[k]["data_offsets"]
-        need(a == at <= b, f"{path}: a gap before {k}")
-        at = b
-    need(at == size, f"{path}: bytes after the last tensor, or a cut file")
-    return head
+        need(0 < n <= min(size - 8, 100_000_000), f"{path}: invalid header length")
+        head, start = parse_dsv41_json(f.read(n), str(path)), 8 + n
+        head.pop("__metadata__", None)
+        at = 0
+        for row in sorted(head.values(), key=lambda row: row["data_offsets"]):
+            a, b = row["data_offsets"]
+            need(type(a) is type(b) is int and at == a <= b, f"{path}: invalid tensor span")
+            at = b
+        need(start + at == size, f"{path}: bytes after the last tensor, or a cut file")
+        if tensors_sha256 is not None:
+            from .pqx_pool import _hash_span
+
+            window = 32 << 20
+            h = IncrementalSha256()
+            for name, row in sorted(head.items()):
+                dtype, shape = row["dtype"], tuple(row["shape"])
+                a, b = row["data_offsets"]
+                need(dtype in _POOL_DTYPES and all(type(x) is int and x > 0 for x in shape)
+                     and b - a == math.prod(shape) * (4 if dtype == "I32" else 2), f"{path}: invalid {name}")
+                h.update(f"{name}|torch.{_POOL_DTYPES[dtype]}|{shape}|".encode())
+                for offset in range(start + a, start + b, window):
+                    end = min(offset + window, start + b)
+                    _hash_span(fd, offset, end, h, path)
+                    if size > window and end < size and hasattr(os, "posix_fadvise"):
+                        os.posix_fadvise(fd, offset, end - offset, os.POSIX_FADV_DONTNEED)
+            if hasattr(os, "posix_fadvise"):
+                os.posix_fadvise(fd, 0, size, os.POSIX_FADV_DONTNEED)
+            need(h.hexdigest() == tensors_sha256 and os.fstat(fd).st_size == size, f"{path}: tensor digest or size differs")
+        return head
 
 
 def fisher_label(leaf):
@@ -430,7 +453,7 @@ def check_unit(doc):
     need(doc["peak_bytes"] == process and 0 < doc["wall_s"] <= SOFT_S, f"{doc['unit']['id']}: invalid process peak or duration")
 
 
-def check_unit_files(here, unit, plan, guard, digests, bind, *, rows=None):
+def check_unit_files(here, unit, plan, guard, digests, bind, *, rows=None, preload=False):
     """``{files, markers, cells}`` of the output of one encode job. Its worker read each file again after the write, and compared the tensor
     digest. This reads each marker and header. Parity and B2 hash the payload that they use."""
     have = {str(p.relative_to(here)) for p in here.rglob("*") if p.is_file()} - {"unit.json", "COMPLETE.json"}
@@ -438,7 +461,7 @@ def check_unit_files(here, unit, plan, guard, digests, bind, *, rows=None):
     for name in sorted(n for n in have if n.endswith(".json")):
         (m, out["markers"][name]), file = load_dsv41_json(here / name), name.removesuffix(".json") + ".safetensors"
         need(m["bind"] == bind and m["guard"] == guard and m["digests"] == digests and set(m["files"]) == {file} <= have and is_digest(m["files"][file]["tensors_sha256"]), f"{unit['id']}/{name}: another job, guard, checkpoint or file")
-        head = dsv41_header(here / file)
+        head = dsv41_header(here / file, m["files"][file]["tensors_sha256"] if preload else None)
         need(sum(b - a for a, b in (h["data_offsets"] for h in head.values())) == m["files"][file]["bytes"], f"{unit['id']}/{file}: payload bytes")
         check_rows(name, m["rows"], head, guard)
         out["files"][file] = m["files"][file]
@@ -682,15 +705,24 @@ class Pool:
         have = {p.name for p in self.root.iterdir()} - {"POOL_MANIFEST.json"}
         need(set(self.records) == set(self.units) == have, f"{root}: missing or foreign units {sorted(have ^ set(self.units))[:4]}")
 
+    def record(self, u):
+        here, bind = self.root / u["id"], self.bound | dict(unit=u["id"])
+        sha = self.records[u["id"]]
+        need(is_digest(sha), f"{u['id']}: missing unit digest")
+        d, _ = load_dsv41_json(_pool_file(here / "COMPLETE.json"), sha)
+        need(d["bind"] == bind | dict(claim=d["bind"]["claim"]) and d["job"]["exit"] == 0, f"{u['id']}: foreign unit")
+        return d
+
+    def check_files(self, u, d, *, rows=None, preload=False):
+        here = self.root / u["id"]
+        need(not any(p.is_symlink() for p in here.rglob("*")), f"{u['id']}: a symbolic link in the pool")
+        got = check_unit_files(here, u, self.plan, self.guard, self.digests, d["bind"], rows=rows, preload=preload)
+        need(all(got[k] == d[k] for k in ("files", "markers", "cells")), f"{u['id']}: the record is not that of its files")
+
     def unit(self, u):
         """``[(marker row, file, tensor digest)]`` of one unit."""
-        here, bind = self.root / u["id"], self.bound | dict(unit=u["id"])
-        need(not any(p.is_symlink() for p in (here, *here.rglob("*"))), f"{u['id']}: a symbolic link in the pool")
-        sha, rows = self.records[u["id"]], {}
-        need(is_digest(sha), f"{u['id']}: missing unit digest")
-        d, _ = load_dsv41_json(here / "COMPLETE.json", sha)
-        got = check_unit_files(here, u, self.plan, self.guard, self.digests, d["bind"], rows=rows)
-        need(d["bind"] == bind | dict(claim=d["bind"]["claim"]) and d["job"]["exit"] == 0 and all(got[k] == d[k] for k in ("files", "markers", "cells")), f"{u['id']}: the record is not that of its files")
+        d, rows = self.record(u), {}
+        self.check_files(u, d, rows=rows)
         return [(r, f"{u['id']}/{file}", d["files"][file]["tensors_sha256"]) for file, group in rows.items() for r in group]
 
     def layer(self, layer):
@@ -955,6 +987,28 @@ def b2_decision(spec, output):
     write_dsv41_json(output / "evidence.json", decision["evidence"])
 
 
+def _preload_receipt(spec, *, warm):
+    """Count sealed payload bytes. Only the worker reads the payloads."""
+    plan, pool = open_pool(spec)
+    lo, hi = spec["layers"]
+    need(type(lo) is type(hi) is int and 0 <= lo < hi <= plan["layers"], "invalid preload cut")
+    files = size = 0
+    for unit in plan["units"]:
+        layer = unit["layer"]
+        if lo <= layer < hi or layer == -1 and hi == plan["layers"]:
+            record = pool.record(unit)
+            if warm:
+                pool.check_files(unit, record, preload=True)
+            files += len(record["files"])
+            size += sum(f["bytes"] for f in record["files"].values())
+    return dict(schema="dsv41.b2_preload.v1", layers=[lo, hi], files_count=files, bytes_warmed=size,
+                pool_manifest_sha256=pool.sha256, digests_verified=True)
+
+
+def preload_cut(spec, output):
+    write_dsv41_json(output / "preload.json", _preload_receipt(spec, warm=True))
+
+
 def check_layer(name, layer, doc, part, evidence, expected, layers, experts_per_token):
     """The scores of one layer: exactly its admitted cells, the files of the pool with their digests, and each token of the shard."""
     r, method, rows = doc["b2"], evidence["b2"], part["rows"]
@@ -1117,7 +1171,8 @@ def drop_state(spec, output):
     write_dsv41_json(output / "dropped.json", dict(schema="dsv41.b2_dropped.v1", shard=spec["shard"]))
 
 
-CPU = {"capture": verify_capture, "depth": depth_gate, "seal": seal_pool, "decision": b2_decision, "pilot": b2_pilot, "receipts": b2_receipts, "drop": drop_state}
+CPU = {"capture": verify_capture, "depth": depth_gate, "seal": seal_pool, "decision": b2_decision, "preload": preload_cut,
+       "pilot": b2_pilot, "receipts": b2_receipts, "drop": drop_state}
 
 
 # ---- acceptance ----------------------------------------------------------------------------------------------------------
@@ -1159,6 +1214,10 @@ def accept_dsv41(stage, spec, output):
     if op == "decision":
         need(read(output / "evidence.json") == read_dsv41_decision(spec["decision"]["path"], spec["decision"]["sha256"])["evidence"], "another decision")
         return dict(evidence=ref("evidence.json"), expected=ref("expected.json"))
+    if op == "preload":
+        doc, sha = load_dsv41_json(output / "preload.json")
+        need(codec.encoded(doc) == codec.encoded(_preload_receipt(spec, warm=False)), "invalid preload receipt")
+        return dict(preload=dict(path=str(output / "preload.json"), sha256=sha))
     if op == "b2":
         check_part(spec, output)
         return dict(part=ref("part.json"))
@@ -1285,7 +1344,7 @@ def graph(docs, out, until, fleet, documents, launcher, store):
     if "pool" not in docs and until != "dsv41_capture" and plan["layers"] > max(DEPTH_LAYERS):
         need(docs["encode"].get("paired_l2"), "production depth needs paired_l2")
     base = ResourceReq.from_dict(dict(dict(cores=4, memory_gib=8, walltime_s=1800, ttl_s=1800, placement="x86_64"), **execution["resources"]))
-    need(base.output_bytes > 0 and not base.gpus, "execution.resources needs the output bytes of a CPU stage")
+    need(base.output_bytes > 0 and not base.gpus and not base.io_preload, "execution.resources needs the output bytes of a CPU stage")
     shared = dict(capture={k: capture[k] for k in ("root", "sha256")} | dict(kept=pins["continuation"]["parts"]), runtime={k: runtime[k] for k in sorted(set(runtime) - {"images", "wheels"})}, guard=pins["guard"], digests=checkpoint(pins["source"]))
     from .fleet_defaults import SPARK_SHARED_GIB
 
@@ -1293,11 +1352,11 @@ def graph(docs, out, until, fleet, documents, launcher, store):
     inventory = {h.host: h for h in fleet.hosts}
     worker_sha = tree_sha(Path(__file__).parent, ("pqx_dsv41_workers.py", "pqx_dsv41_contract.py"))
 
-    def add(name, after, make, req=base, bind=None, colocate=None):
+    def add(name, after, make, req=base, bind=None, colocate=None, cache_group=None, any_after=()):
         if not req.gpus:
             req = replace(req, host_limit_bytes=req.memory_gib * GIB)
         nodes[name] = Node((*launcher, "--worker", stage_of(name)), after=tuple(dict.fromkeys(after)), resource_req=req, bind_host=bind, colocate=colocate, revision=revisions.get(name),
-                           input_pins=dict(output_root=codec.sha256(str(out)), worker=worker_sha))
+                           cache_group=cache_group, any_after=any_after, input_pins=dict(output_root=codec.sha256(str(out)), worker=worker_sha))
         prepare[name] = make
 
     def gpu(hosts, shape, estimate, output_bytes):
@@ -1333,7 +1392,7 @@ def graph(docs, out, until, fleet, documents, launcher, store):
     required = {until}
     for name in reversed(CampaignGraph(nodes).nodes):
         if name in required:
-            required.update(nodes[name].after)
+            required.update(nodes[name].after, nodes[name].any_after)
     unknown = revisions.keys() - nodes.keys()
     need(not unknown, f"unknown execution.revisions nodes: {sorted(unknown)}")
     return CampaignGraph({n: v for n, v in nodes.items() if n in required}, root=Path(out) / "objects", prepare=lambda name, parents: prepare[name](parents), accept=accept_dsv41, store=store)
@@ -1360,7 +1419,8 @@ def _encode_nodes(docs, plan, add, gpu, shared, fleet, worker_sha):
         need(hosts, f"no host may encode {name}")
         gate = () if name in first.values() or name in producers else ("dsv41_depth_gate",)
         make = encode(u, pilot_host=hosts[0]) if name in producers else encode(u)
-        add(unit_name(name), ("dsv41_capture", *gate), make, *gpu(hosts, encode_shape(u, execution.get("memory_bounds")), ESTIMATE_S[u["kind"]], 2 << 30 if u["kind"] == "experts" else 4 << 30))
+        request = gpu(hosts, encode_shape(u, execution.get("memory_bounds")), ESTIMATE_S[u["kind"]], 2 << 30 if u["kind"] == "experts" else 4 << 30)
+        add(unit_name(name), ("dsv41_capture", *gate), make, *request, cache_group=f"dsv41_source:{label(u['layer'])}")
 
     def parity(layer, family, ids):
         def make(p):
@@ -1408,9 +1468,11 @@ def _b2_nodes(docs, plan, add, gpu, shared):
 
     add("dsv41_b2_decision", parents, lambda p: dict(common(p), op="decision"))
     requests = {k: gpu(sorted(b2["hosts"]), k, ESTIMATE_S["b2"], 1 << 30) for k in ("b2_forward", "b2_reverse")}
-    parts_of = {}
+    filesystem = requests["b2_forward"][0].filesystem
+    preload = ResourceReq(cores=2, memory_gib=2, io_preload=True, walltime_s=1800, placement="cpu",
+                          filesystem=filesystem, output_bytes=1 << 20, estimated_duration_s=240)
     drop_gib = check.integer(docs["execution"].get("drop_memory_gib", 2), where="drop_memory_gib", minimum=1, maximum=90)
-    drop = ResourceReq(cores=1, memory_gib=drop_gib, walltime_s=600, placement="aarch64", filesystem=requests["b2_forward"][0].filesystem,
+    drop = ResourceReq(cores=1, memory_gib=drop_gib, walltime_s=600, placement="aarch64", filesystem=filesystem,
                        output_bytes=1 << 20, exclusive="gb10" if drop_gib * GIB > BUDGET else None)
 
     def part(shard, rows, layers, above, forward=None):
@@ -1424,17 +1486,27 @@ def _b2_nodes(docs, plan, add, gpu, shared):
                         evidence_doc=load_dsv41_json(held["evidence"]["path"], held["evidence"]["sha256"])[0])
         return make
 
+    inputs = (*parents, "dsv41_b2_decision")
+    first = next(iter(shards))
+    cuts = shards[first]["cuts"]
+    labels = [f"L{lo:02d}_{hi:02d}" for lo, hi in cuts]
+    loads = [f"dsv41_b2[preload-{label}]" for label in labels]
+    parts_of = {s: [f"dsv41_b2[{s}-{label}]" for label in ("forward", *labels)] for s in shards}
+    for i, cut in enumerate(cuts):
+        deps = (*parents, "dsv41_b2_pilot", loads[i-1]) if i else inputs
+        # The fastest shard sets the read-ahead limit. Its identity is not a pool input.
+        progress = tuple(parts[i-1] for parts in parts_of.values()) if i >= 2 else ()
+        add(loads[i], deps, lambda p, cut=cut: dict(common(p), op="preload", layers=cut), preload, any_after=progress)
     for shard, v in shards.items():
-        gate = ("dsv41_b2_pilot",) if parts_of else ()
-        names = [f"dsv41_b2[{shard}-forward]", *(f"dsv41_b2[{shard}-L{lo:02d}_{hi:02d}]" for lo, hi in v["cuts"])]
-        inputs = (*parents, "dsv41_b2_decision")
+        gate = () if shard == first else ("dsv41_b2_pilot",)
+        names = parts_of[shard]
         add(names[0], (*inputs, *gate), part(shard, v["rows"], None, None), *requests["b2_forward"])
-        for above, name, cut in zip(names, names[1:], v["cuts"]):
-            pilot = ("dsv41_b2_pilot",) if not parts_of and above == names[1] else ()
-            add(name, (*inputs, names[0], above, *pilot), part(shard, v["rows"], list(cut), above, names[0]), *requests["b2_reverse"], colocate=above)
-        if not parts_of:
+        for i, cut in enumerate(cuts):
+            pilot = ("dsv41_b2_pilot",) if shard == first and i == 1 else ()
+            add(names[i+1], (*inputs, names[0], names[i], *pilot, loads[i]), part(shard, v["rows"], cut, names[i], names[0]),
+                *requests["b2_reverse"], colocate=names[i], cache_group=f"dsv41_pool:{labels[i]}")
+        if shard == first:
             add("dsv41_b2_pilot", names[:2], lambda p, names=tuple(names[:2]): dict(op="pilot", parts=[p[n]["part"] for n in names]))
-        parts_of[shard] = names
         add(f"dsv41_b2[{shard}-drop]", (names[0], names[-1], "dsv41_b2_pilot"), lambda p, name=names[0], shard=shard: dict(op="drop", shard=shard, forward=str(Path(p[name]["part"]["path"]).parent)), drop, colocate=names[0])
     add("dsv41_b2", ("dsv41_b2_decision", "dsv41_b2_pilot", *(n for names in parts_of.values() for n in names[1:]), *(f"dsv41_b2[{s}-drop]" for s in shards)), lambda p: dict(
         op="receipts", b2=tuning, decision=b2["decision"], evidence_doc=load_dsv41_json(p["dsv41_b2_decision"]["evidence"]["path"], p["dsv41_b2_decision"]["evidence"]["sha256"])[0],

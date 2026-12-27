@@ -26,6 +26,9 @@ class Node:
     bind_host: Callable[[dict, tuple[str, ...]], dict] | None = None
     #: A parent whose host holds state on local storage. The node runs there, before new work.
     colocate: str | None = None
+    cache_group: str | None = None
+    #: Wait for one acceptance. These nodes supply no input pins.
+    any_after: tuple[str, ...] = ()
 
 
 def stage_of(name):
@@ -235,12 +238,18 @@ class CampaignGraph:
         check.require((root is None) == (prepare is None) == (accept is None) == (store is None), "incomplete stage contract")
         self.root, self.prepare, self.accept, self.store = root, prepare, accept, store
         self.parents = {name: tuple(node.after) for name, node in nodes.items()}
+        order = TopologicalSorter()
         for name, parents in self.parents.items():
             check.string(name, where="node", pattern=re.compile(r"[\w.-]+(?:\[[\w.-]+\])?"))
-            check.require(len(set(parents)) == len(parents) and set(parents) <= nodes.keys(),
+            check.require(isinstance(nodes[name].any_after, tuple), f"{name} needs a tuple for any_after")
+            deps = (*parents, *nodes[name].any_after)
+            check.require(len(set(deps)) == len(deps) and set(deps) <= nodes.keys(),
                           f"{name} has duplicate or missing dependencies")
+            order.add(name, *deps)
             check.require(nodes[name].colocate in (None, *parents), f"{name} must run on the host of one of its parents")
-        self.nodes = {n: nodes[n] for n in TopologicalSorter(self.parents).static_order()}
+            if nodes[name].cache_group is not None:
+                check.string(nodes[name].cache_group, where="cache_group")
+        self.nodes = {n: nodes[n] for n in order.static_order()}
 
     def bind(self, name, bound, accepted):
         node = self.nodes[name]
