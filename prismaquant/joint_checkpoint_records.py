@@ -6,7 +6,7 @@ import json
 import os
 from pathlib import Path
 
-from .digests import DIRECT_ASCII_STRICT
+from .digests import DIRECT_ASCII_STRICT, IncrementalSha256
 from .exact_activation_contract import EXACT_ACTIVATION_SCHEMA, ExactActivationReference
 
 
@@ -206,3 +206,27 @@ def stream_exact_entry_tensors(records, *, expected_session, max_resident_bytes=
             release(slot)
         if reader is not None:
             reader.shutdown(wait=True)
+
+
+def adjoint_space(output_root: str | Path) -> Path:
+    return Path(output_root).resolve() / "stage-a-adjoint"
+
+
+def boundary_entry_directory(space: str | Path) -> Path:
+    return Path(space).resolve() / "exact-boundaries"
+
+
+def tensor_payload_sha256(tensor, *, chunk_bytes: int = 1 << 26) -> str:
+    """sha256 of a tensor's contiguous payload bytes, dtype and shape aside.
+
+    The bytes are copied to the host ``chunk_bytes`` at a time, so hashing a
+    device tensor holds one chunk beside it, not a second copy of it.
+    """
+    import torch
+
+    data = tensor.detach().contiguous().reshape(-1)
+    digest = IncrementalSha256()
+    step = max(1, int(chunk_bytes) // max(data.element_size(), 1))
+    for start in range(0, data.numel(), step):
+        digest.update(data[start:start + step].to("cpu").view(torch.uint8).numpy())
+    return digest.hexdigest()

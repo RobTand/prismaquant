@@ -1,326 +1,72 @@
 {
-  "schema": "pq2317.independent_launch_contracts.v1",
-  "scope": {
-    "files": 23,
-    "standard_library_help_modes": 8,
-    "scientific_package_help_modes": 14,
-    "no_parser_batch_modules": 1
+  "cutover": {
+    "authority": "CEO Option B dec-1005-213921-b04d",
+    "individual_restored_residuals": 18,
+    "limit": "The original supported-context matrix is retained, including residual-source contexts. CPU help does not qualify native execution; native scope remains unexercised for acceptance.",
+    "original_calls": 58,
+    "original_context_population": 36,
+    "retained_proven_routes": 40
   },
-  "source_reference": "99a578e071b; actual original import/argument/caller context, not an invented uniform contract",
   "rows": [
-    {
-      "file": "tools/band_serial_handoff_live_pair.py",
-      "kind": "Standard-library argument/help entry",
-      "supported_probe": [
-        "/usr/bin/python3",
-        "-S",
-        "tools/band_serial_handoff_live_pair.py",
-        "--help"
-      ],
-      "working_directory": "Outside the repository; no coordinator PYTHONPATH",
-      "whole_body_standard_library": false,
-      "limit": "Help does not qualify a scientific producer body. Chain spec and render analyze additionally have actual standard-library output/publication probes."
-    },
-    {
-      "file": "tools/bench_fence_rehash.py",
-      "kind": "Standard-library argument/help entry",
-      "supported_probe": [
-        "/usr/bin/python3",
-        "-S",
-        "tools/bench_fence_rehash.py",
-        "--help"
-      ],
-      "working_directory": "Outside the repository; no coordinator PYTHONPATH",
-      "whole_body_standard_library": false,
-      "limit": "Help does not qualify a scientific producer body. Chain spec and render analyze additionally have actual standard-library output/publication probes."
-    },
     {
       "file": "tools/build_glm_derivative_image.py",
       "kind": "Standard-library argument/help entry",
+      "limit": "Help does not qualify a scientific producer body. Chain spec and render analyze additionally have actual standard-library output/publication probes.",
       "supported_probe": [
         "/usr/bin/python3",
         "-S",
         "tools/build_glm_derivative_image.py",
         "--help"
       ],
-      "working_directory": "Outside the repository; no coordinator PYTHONPATH",
       "whole_body_standard_library": true,
-      "limit": "Help does not qualify a scientific producer body. Chain spec and render analyze additionally have actual standard-library output/publication probes."
-    },
-    {
-      "file": "tools/build_stagea_forward_recovery_package.py",
-      "kind": "Package-dependent argument/help entry",
-      "supported_probe": [
-        "Qualified SDK4 interpreter",
-        "-m",
-        "tools.build_stagea_forward_recovery_package",
-        "--help"
-      ],
-      "working_directory": "Source checkout; coordinator PYTHONPATH cleared",
-      "dependencies": "Original scientific/package dependencies remain real, including Torch/PQX where imported. No standard-library-only promise.",
-      "limit": "Argument/help bootstrap only; actual serialization boundaries and any native operations need their separate evidence."
-    },
-    {
-      "file": "tools/build_stagea_seed_package.py",
-      "kind": "Package-dependent argument/help entry",
-      "supported_probe": [
-        "Qualified SDK4 interpreter",
-        "-m",
-        "tools.build_stagea_seed_package",
-        "--help"
-      ],
-      "working_directory": "Source checkout; coordinator PYTHONPATH cleared",
-      "dependencies": "Original scientific/package dependencies remain real, including Torch/PQX where imported. No standard-library-only promise.",
-      "limit": "Argument/help bootstrap only; actual serialization boundaries and any native operations need their separate evidence."
-    },
-    {
-      "file": "tools/build_stagea_split_package.py",
-      "kind": "Package-dependent argument/help entry",
-      "supported_probe": [
-        "Qualified SDK4 interpreter",
-        "-m",
-        "tools.build_stagea_split_package",
-        "--help"
-      ],
-      "working_directory": "Source checkout; coordinator PYTHONPATH cleared",
-      "dependencies": "Original scientific/package dependencies remain real, including Torch/PQX where imported. No standard-library-only promise.",
-      "limit": "Argument/help bootstrap only; actual serialization boundaries and any native operations need their separate evidence.",
-      "additional_supported_probe": [
-        "Qualified SDK4 interpreter",
-        "-m",
-        "tools.build_stagea_split_package",
-        "forward",
-        "--help"
-      ]
-    },
-    {
-      "file": "tools/capture_glm_routing_replay.py",
-      "kind": "Package-dependent argument/help entry",
-      "supported_probe": [
-        "Qualified SDK4 interpreter",
-        "-m",
-        "tools.capture_glm_routing_replay",
-        "--help"
-      ],
-      "working_directory": "Source checkout; coordinator PYTHONPATH cleared",
-      "dependencies": "Original scientific/package dependencies remain real, including Torch/PQX where imported. No standard-library-only promise.",
-      "limit": "Argument/help bootstrap only; actual serialization boundaries and any native operations need their separate evidence."
-    },
-    {
-      "file": "tools/chain_roll_bench.py",
-      "kind": "Standard-library argument/help entry",
-      "supported_probe": [
-        "/usr/bin/python3",
-        "-S",
-        "tools/chain_roll_bench.py",
-        "--help"
-      ],
-      "working_directory": "Outside the repository; no coordinator PYTHONPATH",
-      "whole_body_standard_library": false,
-      "limit": "Help does not qualify a scientific producer body. Chain spec and render analyze additionally have actual standard-library output/publication probes."
-    },
-    {
-      "file": "tools/check_stageb_a4_group_quantizer.py",
-      "kind": "Package-dependent argument/help entry",
-      "supported_probe": [
-        "Qualified SDK4 interpreter",
-        "-m",
-        "tools.check_stageb_a4_group_quantizer",
-        "--help"
-      ],
-      "working_directory": "Source checkout; coordinator PYTHONPATH cleared",
-      "dependencies": "Original scientific/package dependencies remain real, including Torch/PQX where imported. No standard-library-only promise.",
-      "limit": "Argument/help bootstrap only; actual serialization boundaries and any native operations need their separate evidence.",
-      "additional_required_context": "Real tiny GPU script execution with the retained owner-produced served activation policy; help does not qualify native grouped activation."
-    },
-    {
-      "file": "tools/check_stageb_a4_quantizer.py",
-      "kind": "Unconditional GPU batch module; no argument parser",
-      "supported_probe": [
-        "Qualified GPU interpreter",
-        "tools/check_stageb_a4_quantizer.py"
-      ],
-      "working_directory": "Actual source checkout; its own repository-root bootstrap",
-      "dependencies": "Torch, the qualified serving runtime and real CUDA device; actual 4 by 1024 bfloat16 activation",
-      "cpu_population": "Named missing-CUDA skip, not a pretend help or no-Torch success",
-      "limit": "Use the authorized tiny native execution and a permanent GPU subprocess test; no model or benchmark."
-    },
-    {
-      "file": "tools/checkpoint_parse_probe.py",
-      "kind": "Standard-library argument/help entry",
-      "supported_probe": [
-        "/usr/bin/python3",
-        "-S",
-        "tools/checkpoint_parse_probe.py",
-        "--help"
-      ],
-      "working_directory": "Outside the repository; no coordinator PYTHONPATH",
-      "whole_body_standard_library": false,
-      "limit": "Help does not qualify a scientific producer body. Chain spec and render analyze additionally have actual standard-library output/publication probes."
-    },
-    {
-      "file": "tools/compare_stage_a_checkpoints.py",
-      "kind": "Package-dependent argument/help entry",
-      "supported_probe": [
-        "Qualified SDK4 interpreter",
-        "-m",
-        "tools.compare_stage_a_checkpoints",
-        "--help"
-      ],
-      "working_directory": "Source checkout; coordinator PYTHONPATH cleared",
-      "dependencies": "Original scientific/package dependencies remain real, including Torch/PQX where imported. No standard-library-only promise.",
-      "limit": "Argument/help bootstrap only; actual serialization boundaries and any native operations need their separate evidence."
-    },
-    {
-      "file": "tools/dispatch_joint_quanta.py",
-      "kind": "Package-dependent argument/help entry",
-      "supported_probe": [
-        "Qualified SDK4 interpreter",
-        "-m",
-        "tools.dispatch_joint_quanta",
-        "--help"
-      ],
-      "working_directory": "Source checkout; coordinator PYTHONPATH cleared",
-      "dependencies": "Original scientific/package dependencies remain real, including Torch/PQX where imported. No standard-library-only promise.",
-      "limit": "Argument/help bootstrap only; actual serialization boundaries and any native operations need their separate evidence."
+      "working_directory": "Outside the repository; no coordinator PYTHONPATH"
     },
     {
       "file": "tools/measure_wire_rehash_readers.py",
       "kind": "Standard-library argument/help entry",
+      "limit": "Help does not qualify a scientific producer body. Chain spec and render analyze additionally have actual standard-library output/publication probes.",
       "supported_probe": [
         "/usr/bin/python3",
         "-S",
         "tools/measure_wire_rehash_readers.py",
         "--help"
       ],
-      "working_directory": "Outside the repository; no coordinator PYTHONPATH",
       "whole_body_standard_library": true,
-      "limit": "Help does not qualify a scientific producer body. Chain spec and render analyze additionally have actual standard-library output/publication probes."
+      "working_directory": "Outside the repository; no coordinator PYTHONPATH"
     },
     {
+      "dependencies": "Original scientific/package dependencies remain real, including Torch/PQX where imported. No standard-library-only promise.",
       "file": "tools/nvfp4_served_qdq_bench.py",
       "kind": "Package-dependent argument/help entry",
+      "limit": "Argument/help bootstrap only; actual serialization boundaries and any native operations need their separate evidence.",
       "supported_probe": [
         "Qualified SDK4 interpreter",
         "-m",
         "tools.nvfp4_served_qdq_bench",
         "--help"
       ],
-      "working_directory": "Source checkout; coordinator PYTHONPATH cleared",
+      "working_directory": "Source checkout; coordinator PYTHONPATH cleared"
+    },
+    {
       "dependencies": "Original scientific/package dependencies remain real, including Torch/PQX where imported. No standard-library-only promise.",
-      "limit": "Argument/help bootstrap only; actual serialization boundaries and any native operations need their separate evidence."
-    },
-    {
-      "file": "tools/profile_stage_b_head.py",
-      "kind": "Standard-library argument/help entry",
-      "supported_probe": [
-        "/usr/bin/python3",
-        "-S",
-        "tools/profile_stage_b_head.py",
-        "--help"
-      ],
-      "working_directory": "Outside the repository; no coordinator PYTHONPATH",
-      "whole_body_standard_library": false,
-      "limit": "Help does not qualify a scientific producer body. Chain spec and render analyze additionally have actual standard-library output/publication probes."
-    },
-    {
-      "file": "tools/regenerate_joint_quanta.py",
-      "kind": "Package-dependent argument/help entry",
-      "supported_probe": [
-        "Qualified SDK4 interpreter",
-        "-m",
-        "tools.regenerate_joint_quanta",
-        "--help"
-      ],
-      "working_directory": "Source checkout; coordinator PYTHONPATH cleared",
-      "dependencies": "Original scientific/package dependencies remain real, including Torch/PQX where imported. No standard-library-only promise.",
-      "limit": "Argument/help bootstrap only; actual serialization boundaries and any native operations need their separate evidence."
-    },
-    {
-      "file": "tools/render_window_bench.py",
-      "kind": "Standard-library argument/help entry",
-      "supported_probe": [
-        "/usr/bin/python3",
-        "-S",
-        "tools/render_window_bench.py",
-        "--help"
-      ],
-      "working_directory": "Outside the repository; no coordinator PYTHONPATH",
-      "whole_body_standard_library": false,
-      "limit": "Help does not qualify a scientific producer body. Chain spec and render analyze additionally have actual standard-library output/publication probes."
-    },
-    {
       "file": "tools/reselect_mtp_fixed.py",
       "kind": "Package-dependent argument/help entry",
+      "limit": "Argument/help bootstrap only; actual serialization boundaries and any native operations need their separate evidence.",
       "supported_probe": [
         "Qualified SDK4 interpreter",
         "-m",
         "tools.reselect_mtp_fixed",
         "--help"
       ],
-      "working_directory": "Source checkout; coordinator PYTHONPATH cleared",
-      "dependencies": "Original scientific/package dependencies remain real, including Torch/PQX where imported. No standard-library-only promise.",
-      "limit": "Argument/help bootstrap only; actual serialization boundaries and any native operations need their separate evidence."
-    },
-    {
-      "file": "tools/retire_stage_a_run.py",
-      "kind": "Package-dependent argument/help entry",
-      "supported_probe": [
-        "Qualified SDK4 interpreter",
-        "-m",
-        "tools.retire_stage_a_run",
-        "--help"
-      ],
-      "working_directory": "Source checkout; coordinator PYTHONPATH cleared",
-      "dependencies": "Original scientific/package dependencies remain real, including Torch/PQX where imported. No standard-library-only promise.",
-      "limit": "Argument/help bootstrap only; actual serialization boundaries and any native operations need their separate evidence."
-    },
-    {
-      "file": "tools/stage_b_preparation_submission.py",
-      "kind": "Package-dependent argument/help entry",
-      "supported_probe": [
-        "Qualified SDK4 interpreter",
-        "-m",
-        "tools.stage_b_preparation_submission",
-        "--help"
-      ],
-      "working_directory": "Source checkout; coordinator PYTHONPATH cleared",
-      "dependencies": "Original scientific/package dependencies remain real, including Torch/PQX where imported. No standard-library-only promise.",
-      "limit": "Argument/help bootstrap only; actual serialization boundaries and any native operations need their separate evidence."
-    },
-    {
-      "file": "tools/stagea_forward_recovery.py",
-      "kind": "Package-dependent argument/help entry",
-      "supported_probe": [
-        "Qualified SDK4 interpreter",
-        "-m",
-        "tools.stagea_forward_recovery",
-        "--help"
-      ],
-      "working_directory": "Source checkout; coordinator PYTHONPATH cleared",
-      "dependencies": "Original scientific/package dependencies remain real, including Torch/PQX where imported. No standard-library-only promise.",
-      "limit": "Argument/help bootstrap only; actual serialization boundaries and any native operations need their separate evidence."
-    },
-    {
-      "file": "tools/staged_exact_read_bench.py",
-      "kind": "Package-dependent argument/help entry",
-      "supported_probe": [
-        "Qualified SDK4 interpreter",
-        "-m",
-        "tools.staged_exact_read_bench",
-        "--help"
-      ],
-      "working_directory": "Source checkout; coordinator PYTHONPATH cleared",
-      "dependencies": "Original scientific/package dependencies remain real, including Torch/PQX where imported. No standard-library-only promise.",
-      "limit": "Argument/help bootstrap only; actual serialization boundaries and any native operations need their separate evidence."
+      "working_directory": "Source checkout; coordinator PYTHONPATH cleared"
     }
   ],
-  "cutover": {
-    "authority": "CEO Option B dec-1005-213921-b04d",
-    "original_calls": 58,
-    "retained_proven_routes": 40,
-    "individual_restored_residuals": 18,
-    "original_context_population": 36,
-    "limit": "The original supported-context matrix is retained, including residual-source contexts. CPU help does not qualify native execution; native scope remains unexercised for acceptance."
-  }
+  "schema": "pq2317.independent_launch_contracts.v1",
+  "scope": {
+    "files": 23,
+    "no_parser_batch_modules": 1,
+    "scientific_package_help_modes": 14,
+    "standard_library_help_modes": 8
+  },
+  "source_reference": "99a578e071b; actual original import/argument/caller context, not an invented uniform contract"
 }

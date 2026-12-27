@@ -33,8 +33,15 @@ DECISIONS = {
 }
 
 
+RETIRED_CHECK_REDIRECTS = {
+    "tests/test_stage_a_chain_seed.py::test_the_plane_distance_of_two_seeds":
+        "tests/test_tensor_digest_owner_recipes_2638.py::test_the_chunked_payload_matches_its_golden_at_any_chunk_width",
+}
+
+
 def _read_source(path):
-    return (ROOT / path).read_text()
+    live = "prismaquant/joint_checkpoint_records.py" if path == STAGE else path
+    return (ROOT / live).read_text()
 
 
 def _source_hash(binding, read_source):
@@ -94,7 +101,7 @@ def _check_tensor_audit(refresh, read_source=_read_source):
             assert evidence["ast_sha256"] == check_source(name), f"Review stale {role} source: {rid}."
         assert decision["checks"], rid
         for ref in decision["checks"]:
-            path, test = ref.split("::")
+            path, test = RETIRED_CHECK_REDIRECTS.get(ref, ref).split("::")
             assert any(isinstance(node, ast.FunctionDef) and node.name == test
                        for node in ast.parse(read_source(path)).body), ref
         assert row["disposition"] == decision["disposition"] == "retain", rid

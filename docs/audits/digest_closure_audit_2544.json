@@ -196,36 +196,6 @@
       "verification_ref": "docs/results/joint_projection_fused_reduction_2026-09-07.md"
     },
     {
-      "scope": "hashlib:prismaquant/kernels/kda_chunk.py::_code_sha256",
-      "family": "hashlib",
-      "file": "prismaquant/kernels/kda_chunk.py",
-      "call_count": 1,
-      "category": "standalone_2543",
-      "issue": "#2543",
-      "reason": "Standalone CUDA/Triton kernel build-cache digest with zero package imports.",
-      "verification_ref": "docs/audits/digest_site_census_pq1301_2026-10-04.json"
-    },
-    {
-      "scope": "hashlib:prismaquant/kernels/kda_chunk.py::probe_digest",
-      "family": "hashlib",
-      "file": "prismaquant/kernels/kda_chunk.py",
-      "call_count": 1,
-      "category": "standalone_2543",
-      "issue": "#2543",
-      "reason": "Standalone CUDA/Triton kernel probe-cache digest with zero package imports.",
-      "verification_ref": "docs/audits/digest_site_census_pq1301_2026-10-04.json"
-    },
-    {
-      "scope": "hashlib:prismaquant/kernels/kda_chunk.py::source_sha256",
-      "family": "hashlib",
-      "file": "prismaquant/kernels/kda_chunk.py",
-      "call_count": 1,
-      "category": "standalone_2543",
-      "issue": "#2543",
-      "reason": "Standalone CUDA/Triton kernel source-cache digest with zero package imports.",
-      "verification_ref": "docs/audits/digest_site_census_pq1301_2026-10-04.json"
-    },
-    {
       "scope": "hashlib:prismaquant/perturbed_x_cache.py::_read_exact_entry",
       "family": "hashlib",
       "file": "prismaquant/perturbed_x_cache.py",
@@ -274,26 +244,6 @@
       "issue": "#2542",
       "reason": "Chunked FP32 tensor value stream identity explicitly retained under #2638.",
       "verification_ref": "tests/test_tensor_digest_retention_2638.py"
-    },
-    {
-      "scope": "hashlib:tools/bench_fence_rehash.py::_busy_consumer",
-      "family": "hashlib",
-      "file": "tools/bench_fence_rehash.py",
-      "call_count": 1,
-      "category": "standalone_2543",
-      "issue": "#2543",
-      "reason": "Raw CPU-consumer hashlib microbenchmark loop measuring fence-rehash throughput.",
-      "verification_ref": "tests/test_digest_slice5_tool_bench_2542.py"
-    },
-    {
-      "scope": "hashlib:tools/bench_fence_rehash.py::_read_digest",
-      "family": "hashlib",
-      "file": "tools/bench_fence_rehash.py",
-      "call_count": 1,
-      "category": "standalone_2543",
-      "issue": "#2543",
-      "reason": "Raw hashlib.file_digest microbenchmark measuring stat-fenced read throughput.",
-      "verification_ref": "tests/test_digest_slice5_tool_bench_2542.py"
     },
     {
       "scope": "hashlib:tools/build_diverse_calibration.py::_json_digest",
@@ -416,16 +366,6 @@
       "verification_ref": "tests/test_profile_observer_bootstrap_1942.py"
     },
     {
-      "scope": "sorted-json:prismaquant/stage_b_pass_profile.py::PassProfileSession.__exit__",
-      "family": "sorted-json",
-      "file": "prismaquant/stage_b_pass_profile.py",
-      "call_count": 1,
-      "category": "graph_impact_blocked",
-      "issue": "#2541",
-      "reason": "Dev-only torch.profiler timing JSON log; test_stage_b_pass_profile does not reach prismaquant/digests.py so adding an import violates CI graph_impact edge_tolerance=0.",
-      "verification_ref": "tests/test_stage_b_pass_profile.py"
-    },
-    {
       "scope": "sorted-json:tools/build_diverse_calibration.py::_json_digest",
       "family": "sorted-json",
       "file": "tools/build_diverse_calibration.py",
@@ -483,5 +423,5 @@
     },
     "baseline_scope": "The baseline digest belongs to the original audited tree. The retained scope counts describe this extract only."
   },
-  "duplication_baseline_sha256": "5599cd556bb0dc78652ef2ae4e86ee693bb28ddd86b26de23ec50476d6f4db7b"
+  "duplication_baseline_sha256": "50a34d0b098712ea079c77e6ef5e1050489a239d619ad1664a9b8a6c7d22544e"
 }

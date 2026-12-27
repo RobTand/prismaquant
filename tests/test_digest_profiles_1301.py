@@ -110,7 +110,6 @@ SITES = (
     ("prismaquant.aura_checkpoint_journal", "_canonical_json", _WHERE),
     ("prismaquant.aura_checkpoint_journal", "_checkpoint_json_sha256", _WHERE),
     ("prismaquant.artifact_collection", "_canonical_bytes", _WHERE),
-    ("prismaquant.glm_capture_compatibility", "_digest", {}),
     ("prismaquant.boundary_control", "digest", {}),
 
     ("prismaquant.joint_aura_rows", "joint_identity_sha256", {}),
@@ -177,7 +176,6 @@ def test_round_trip_keeps_its_bytes(name):
 
 #: Sites that became a binding to a profile method: (module, name, profile, method).
 PROFILE_BINDINGS = (
-    ("prismaquant.glm_capture_compatibility", "_digest", DIRECT_UTF8_STRICT, "sha256"),
     ("prismaquant.boundary_control", "digest", DIRECT_UTF8_STRICT, "sha256"),
     ("prismaquant.measured_runtime_prices", "identity_sha256", DIRECT_ASCII_STRICT, "sha256"),
     ("prismaquant.glm_mtp_capture", "_json_sha256", DIRECT_ASCII_STRICT, "sha256"),

@@ -149,7 +149,7 @@ def glm_route_record(runner, module, router, captured, *, layer, calibration,
         topk_weights_dtype=str(captured["top_k_weights"].dtype),
         topk_ids_dtype=str(captured["top_k_index"].dtype),
         # The device select_original_routes OBSERVED at the boundary, before
-        # its host copy (indexed, e.g. 'cuda:0'): joint_cost_quantum builds
+        # its host copy (indexed, e.g. 'cuda:0'): build_streamed_source_runner builds
         # the streamed runner with torch.device("cuda"), whose str() is the
         # unindexed 'cuda', and validate_glm_routing requires the indexed
         # device that actually produced the tensors (#1536).

@@ -14,7 +14,6 @@ from test_capture_original_material import material, _owner, _forget_state  # no
 from prismaquant import cost_streaming as cs, layer_streaming as ls
 from prismaquant import streamed_model_identity as cs_identity
 from prismaquant.calibration_capture_cache import original_checkpoint_description
-from prismaquant import joint_cost_stage_a as stage_a
 
 pytestmark = pytest.mark.own_process
 
@@ -107,25 +106,6 @@ def test_original_source_checkpoint_identity_uses_existing_schema(original_runne
     assert {row['name'] for row in identity['metadata']} == {'config.json', 'model.safetensors.index.json'}
     assert identity['content_sha256']
     assert identity == legacy
-
-
-def test_stage_a_original_identity_bypasses_legacy_proof_inputs(original_runner, monkeypatch):
-    from prismaquant import joint_statistics_replay
-    s = original_runner
-    _no_pool_proof(monkeypatch)
-    monkeypatch.setattr(joint_statistics_replay, 'source_identity_proof_kwargs',
-                        lambda *a: pytest.fail('legacy stat proof entered'))
-    config = {'model': s['model']}
-    identity = stage_a._stage_a_source_identity(s['runner'], config, None)
-    assert identity == cs_identity.build_streamed_model_identity(s['runner'], s['model'])
-
-
-@pytest.mark.parametrize('cache', ['source_identity_cache', 'source_digest_cache'])
-def test_stage_a_original_identity_rejects_legacy_config_cache(original_runner, monkeypatch, cache):
-    s = original_runner
-    _no_pool_proof(monkeypatch)
-    with pytest.raises(RuntimeError, match='original.*cache'):
-        stage_a._stage_a_source_identity(s['runner'], {'model': s['model'], cache: {}}, None)
 
 
 def test_public_original_checkpoint_metadata_uses_actual_owned_bytes(material):

@@ -240,11 +240,3 @@ def test_moved_names_have_one_home(old):
     for name, home in MOVED[old].items():
         assert not hasattr(module, name), f"{old}.{name} still exists beside {home}.{name}"
         assert hasattr(importlib.import_module(home), name), f"{home}.{name} is missing"
-
-
-def test_conftest_restores_the_activation_scale_variable_the_joint_lease_reads():
-    import conftest
-
-    from prismaquant.joint_statistics_replay import ACTIVATION_SCALE_ENV
-
-    assert conftest.ACTIVATION_SCALE_ENV == ACTIVATION_SCALE_ENV

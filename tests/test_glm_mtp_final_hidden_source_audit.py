@@ -82,7 +82,7 @@ def _publish(cli, inputs):
 
 @pytest.fixture(scope="module")
 def source_pair(tmp_path_factory, request):
-    from prismaquant import joint_cost_quantum
+    from prismaquant import cost_streaming as joint_cost_quantum
     from tools import glm_mtp_capture as cli
 
     monkeypatch = pytest.MonkeyPatch()
@@ -119,7 +119,7 @@ def source_pair(tmp_path_factory, request):
         return fixture._runner(item.env, source_authentication=source_authentication,
                                name="audit-cli-source")
 
-    monkeypatch.setattr(joint_cost_quantum, "build_quantum_source_runner", actual_tiny_runner)
+    monkeypatch.setattr(joint_cost_quantum, "build_streamed_source_runner", actual_tiny_runner)
     inputs = [_publish(cli, item) for item in inputs]
     finals = [json.loads(item.final.read_text()) for item in inputs]
     assert finals[0]["inputs"]["calibration_sha256"] == finals[1]["inputs"]["calibration_sha256"]
@@ -194,59 +194,6 @@ def _pricing_intake(current, selected, prefetch):
     config = {"canonical_capture": current.plan["canonical_capture"]}
     calibration = {"calibration_sha256": final["inputs"]["calibration_sha256"]}
     return runner, data, config, calibration
-
-
-@pytest.mark.parametrize("dev", [False, True], ids=["certified", "dev"])
-@pytest.mark.parametrize("different", [False, True], ids=["same_source", "other_source"])
-def test_real_pricing_admits_source_before_prefetch(
-        source_pair, monkeypatch, capsys, dev, different):
-    from prismaquant import glm_mtp_quantum
-
-    pair = source_pair
-    current, selected = pair.b, pair.a if different else pair.b
-    prefetched = []
-
-    def after_admission(layer):
-        prefetched.append(layer)
-        raise _AdmissionReached
-
-    runner, data, config, calibration = _pricing_intake(current, selected, after_admission)
-    monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "1" if dev else "0")
-    capsys.readouterr()
-    expected = RuntimeError if different and not dev else _AdmissionReached
-    try:
-        with pytest.raises(expected) as error:
-            glm_mtp_quantum.run_mtp_scope(
-                runner, config=config, data=data, production_cache=None,
-                calibration_ids=current.env.ids, calibration=calibration,
-                source_model={}, projection_backend=None, operator_windows={}, device_bytes=1)
-        if different and not dev:
-            assert "source model" in str(error.value)
-            assert not prefetched
-        else:
-            assert prefetched == [int(current.env.mtp.layer_idx)]
-        if different and dev:
-            lines = capsys.readouterr().out.splitlines()
-            assert any("[DEV-MODE]" in line and "final-hidden source" in line for line in lines), lines
-    finally:
-        assert all(_sha(path) == digest for path, digest in pair.owned.items())
-
-
-@pytest.mark.parametrize("dev", [False, True], ids=["certified", "dev"])
-def test_pricing_calibration_stays_strict(source_pair, monkeypatch, dev):
-    from prismaquant import glm_mtp_quantum
-
-    def unexpected_prefetch(layer):
-        pytest.fail(f"prefetched layer {layer} before calibration admission")
-
-    runner, data, config, calibration = _pricing_intake(source_pair.b, source_pair.b, unexpected_prefetch)
-    calibration["calibration_sha256"] = "0" * 64
-    monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "1" if dev else "0")
-    with pytest.raises(RuntimeError, match="another calibration draw"):
-        glm_mtp_quantum.run_mtp_scope(
-            runner, config=config, data=data, production_cache=None,
-            calibration_ids=source_pair.b.env.ids, calibration=calibration,
-            source_model={}, projection_backend=None, operator_windows={}, device_bytes=1)
 
 
 def test_same_source_can_have_an_independent_canonical_capture(source_pair, tmp_path):

@@ -270,8 +270,9 @@ def validate_joint_aura_entry(entry: Mapping) -> bool:
         if (arithmetic != probe["arithmetic"] or arithmetic["projection_dtype"] != "torch.float32"
                 or arithmetic["delta_dtype"] != "torch.float32" or aggregation not in (WHOLE_DRAW, PER_SEQUENCE)):
             raise ValueError("invalid projection arithmetic")
-        from .joint_replay_regime import replay_regime_of
-        replay_regime_of(arithmetic)
+        if ("stage_b_replay_regime" in arithmetic
+                or arithmetic.get("operator_accumulation") == "fp32_gemm_over_spilled_rows_in_capture_order_by_row_chunk"):
+            raise ValueError("retired Stage B replay regime stamp is unsupported")
         from .matmul_arithmetic import bf16_reduction_of
         bf16_reduction_of(arithmetic)
     except (KeyError, TypeError, RuntimeError) as exc:

@@ -25,10 +25,8 @@ ORIGINAL_KWARGS = {
     "DIRECT_ASCII_INDENT2_STRICT": {"indent": 2, "allow_nan": False},
 }
 # Stems, not paths: a literal path would make each tool a library edge of this test.
-MIGRATED = ("band_serial_handoff_live_pair", "build_glm_derivative_image", "capture_glm_routed_layers",
-            "capture_glm_routing_replay", "check_stageb_a4_group_quantizer", "check_stageb_a4_quantizer",
-            "derive_retained_window_budget", "device_envelope_probe", "dispatch_joint_quanta",
-            "glm_mtp_capture",
+MIGRATED = ("build_glm_derivative_image", "capture_glm_routed_layers",
+            "device_envelope_probe", "glm_mtp_capture",
             "measure_wire_rehash_readers", "vllm_prompt_smoke")
 
 

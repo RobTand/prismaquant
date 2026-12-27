@@ -122,7 +122,7 @@ def final_hidden_phase(args):
     import torch
 
     from prismaquant import glm_mtp_capture as cap
-    from prismaquant.joint_cost_quantum import build_quantum_source_runner
+    from prismaquant.cost_streaming import build_streamed_source_runner as build_quantum_source_runner
 
     started = time.monotonic()
     plan, plan_ref, ids, calibration, _manifest, owner = _plan_inputs(args)

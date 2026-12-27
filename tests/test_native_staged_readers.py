@@ -9,7 +9,7 @@ import pytest
 import torch
 from safetensors.torch import save
 
-from prismaquant import io_engine, residency_map, residency_shard_reader, stage_b_prep_io
+from prismaquant import io_engine, residency_map, residency_shard_reader
 from prismaquant.staged_manifest import ManifestRefused, load_staged_manifest, publish_staged_json, materialize
 from prismaquant.staged_tier_policy import staged_tier_policy_test_context, TierPolicyRefused
 from prismaquant.staged_whole_file import read_staged_entry, read_staged_whole_file
@@ -43,7 +43,6 @@ def test_owned_whole_io_and_metadata_without_canonical_file(tmp_path, monkeypatc
     raw = b'independently-known\x00\xff\n'
     source, data, binding, _ = fixture(tmp_path, raw)
     resolver = bind(monkeypatch, binding)
-    reads = stage_b_prep_io.bind_staged_reads(manifest_sha256=binding['read_contract_sha256'], allowed_tiers='ssd')
     with staged_tier_policy_test_context('ssd'):
         assert read_staged_whole_file(source, sha(raw), label='fixture') == raw
         got, receipt, _ = io_engine.read_file(source, len(raw), staged=resolver.staged_read(source))
@@ -51,7 +50,6 @@ def test_owned_whole_io_and_metadata_without_canonical_file(tmp_path, monkeypatc
         value, _ = io_engine.load_file(source, len(raw), binding=sha(raw),
                                       decode=lambda raw, receipt, staged: (raw, None))
         assert value == raw
-        assert reads.whole(source, where='metadata') == raw
         sealed = read_staged_entry(resolver, source, resolver.staged_read(source), label='sealed', sealed=True)
         try:
             sealed.require_sealed()
@@ -371,10 +369,6 @@ def test_source_result_and_publication_authority_cannot_use_ambient_context(tmp_
     for name in ('client_sdk', 'sdk_submodule', 'resolve_context', 'load_claimed_manifest',
                  'discover_launch_queue_root', 'set_lease_helper_root'):
         assert not hasattr(staged_lease, name)
-    with pytest.raises(stage_b_prep_io.PreparationPublicationRefused,
-                       match='native preparation declaration unavailable'):
-        stage_b_prep_io.bind_preparation_publication(tmp_path, required=True)
-    assert stage_b_prep_io.bind_preparation_publication(tmp_path, required=False) is None
 
 
 def test_manifest_duplicate_fields_and_symlink_refuse(tmp_path, manifest_template):

@@ -210,7 +210,7 @@ def _runner(env, *, source_authentication=None, name="offload"):
 
 def _write_boundaries(env, activations):
     """Stage A's layer-input entries, as the shared boundary manifest lists them."""
-    from prismaquant.joint_adjoint_checkpoints import exact_entry_record
+    from prismaquant.joint_checkpoint_records import exact_entry_record
     from prismaquant.perturbed_x_cache import write_exact_activation_cache_entry
 
     session = {"generation": "stage-a", "run_identity_sha256": "f" * 64}

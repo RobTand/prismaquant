@@ -117,14 +117,8 @@ def native_staged_state(monkeypatch):
     monkeypatch.setattr(staged_tier_policy, '_ACTIVE', None)
     monkeypatch.setattr(staged_tier_policy, '_OWNER', None)
     monkeypatch.setattr(staged_tier_policy, '_STACK', [])
-    owner = sys.modules.get('prismaquant.stage_b_prep_io')
-    if owner is not None:
-        owner.reset_staged_reads_for_tests()
     try:
         yield
     finally:
-        owner = sys.modules.get('prismaquant.stage_b_prep_io')
-        if owner is not None:
-            owner.reset_staged_reads_for_tests()
         residency_map.reset_residency_resolver_for_tests()
         assert not any(name == 'prismabuild' or name.startswith('prismabuild.') for name in sys.modules)

@@ -84,13 +84,12 @@ MANIFEST_SOURCE_BLOBS = {
 # #6492: tensor_digests.py declares import numpy for Tensor.numpy() under Bazel; all guarded digest functions are unchanged.
 CURRENT_SOURCE_BLOBS = {'prismaquant/activation_cache_io.py': ('a953acf0c27eaf4a125e9a2d37b82162d1ebd9b5',
                                         '389f18ee607471274330f06f7a56fe2be1419c2782999aa26c504352ca8e992d'),
- 'prismaquant/perturbed_x_cache.py': ('a4009a31b793dc46fd7874a3fb73bbc34bfe11f0',
-                                      '61dccd42e7461e04f546ff433927a17e03f4155157bb4ca88962354cee93d9e4'),
+ 'prismaquant/perturbed_x_cache.py': ('2bef8c6ee8fe4d28479d10cdfdc69d5f7ad408f9',
+                                      '84d46f4763b64be0cb8547893c0ff69f6fa68f09cd4f77b0fb73bfb903de42f9'),
  'prismaquant/digests.py': ('f642abfc9cf1f2dd69b02cd3f8b299cec2e89a4b',
                             '9ad83d2812eae80e3a7688e5cbd47ef14f618f4099f88ace903ad52422b4c7e5'),
  'prismaquant/tensor_digests.py': ('80f1db1c8bba6b07550a967f6d7449bc97d8ebc9',
-                                   'e5c5cac9841adb126fe366e951a70c6e639f250fc58ec97012ae139f5b3e7823'),
-}
+                                   'e5c5cac9841adb126fe366e951a70c6e639f250fc58ec97012ae139f5b3e7823')}
 
 # The original producer test is archived, not runnable current coverage. Keep its
 # historical evidence string below and check the active calibration-hash oracle.

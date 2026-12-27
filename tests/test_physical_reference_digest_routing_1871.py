@@ -192,25 +192,6 @@ def test_produced_budget_refuses_before_any_write(tmp_path):
         assert owner.telemetry["live_artifact_bytes"] == 0
 
 
-def test_readback_template_refuses_before_prewrite_or_write(tmp_path):
-    with _owner(tmp_path) as owner:
-        directory = owner.directory
-        assert directory is not None
-        previous = owner._produced, owner._produced_plan
-        owner._produced = object()
-        owner._produced_plan = {"write_only": False}
-        try:
-            with pytest.raises(RuntimeError) as refused:
-                owner.write_produced_files([("a", b"x")], kind="fixture", boundary_index=0)
-            assert str(refused.value) == (
-                "produced files are never read back by the action that writes "
-                "them, so they commit at their origin, which needs a "
-                "write-only produced-output declaration")
-            assert sorted(path.name for path in directory.iterdir()) == ["generation.json"]
-        finally:
-            owner._produced, owner._produced_plan = previous
-
-
 def test_produced_reference_uses_existing_byte_owner(tmp_path, monkeypatch):
     files = [("a", bytearray(b"\xff\x00")), ("b", memoryview(b"A0B1")[::2])]
     seen = []

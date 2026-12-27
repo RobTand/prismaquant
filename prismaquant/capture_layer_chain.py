@@ -441,7 +441,7 @@ def retire_range(capture_root, prep, layers, *, units) -> None:
 def _boundary_references(prep, records, *, layer, samples) -> list:
     """The references of boundary ``layer`` for batches ``samples``: each batch once, in order, at its own path."""
     from .exact_activation_contract import activation_cache_filename
-    from .joint_adjoint_checkpoints import reference_from_record
+    from .joint_checkpoint_records import reference_from_record
     start, stop = samples
     entries = generation_directory(prep) / "entries"
     if not isinstance(records, list) or len(records) != stop - start:
@@ -721,7 +721,7 @@ class ChainQuantum:
         """
         if self.last:
             return None
-        from .joint_adjoint_checkpoints import exact_entry_record
+        from .joint_checkpoint_records import exact_entry_record
         ends = {stop: (start, stop) for start, stop in boundary_ranges(self.prep)}
 
         def consume(index, hidden):
@@ -744,7 +744,7 @@ class ChainQuantum:
 
     def complete(self, *, witness, verified, capture_binding=None, terminal_names=()) -> Path:
         """Record this range's fragment; call inside :meth:`owner`."""
-        from .joint_adjoint_checkpoints import exact_entry_record
+        from .joint_checkpoint_records import exact_entry_record
         if self.storage is None:
             raise CaptureChainRefused("a quantum records its fragment while it owns the generation")
         if len(self.outputs) != (0 if self.last else self.prep["n_batches"]):

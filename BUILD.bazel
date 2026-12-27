@@ -313,20 +313,6 @@ pq_py_library(
 )
 
 pq_py_library(
-    name = "tools/joint_prepare_startup_probe",
-    srcs = [
-        "tools/joint_prepare_startup_probe.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/autoscale",
-        ":prismaquant/digests",
-        ":prismaquant/joint_stage_b_head",
-        ":prismaquant/memory_management",
-    ],
-)
-
-pq_py_library(
     name = "tools/pq_profile_artifact",
     srcs = [
         "tools/pq_profile_artifact.py",
@@ -577,28 +563,6 @@ pq_py_library(
 )
 
 pq_py_library(
-    name = "prismaquant/joint_replay_spill",
-    srcs = [
-        "prismaquant/joint_replay_spill.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/activation_cache_io",
-        ":prismaquant/contract_checks",
-        ":prismaquant/dev_mode",
-        ":prismaquant/io_engine",
-        ":prismaquant/joint_aura",
-        ":prismaquant/joint_replay_metadata",
-        ":prismaquant/joint_replay_regime",
-        ":prismaquant/memory_management",
-        ":prismaquant/perturbed_x_cache",
-        ":prismaquant/routed_experts",
-        "@pq_pip//torch",
-        "@pq_pip//xxhash",
-    ],
-)
-
-pq_py_library(
     name = "prismaquant/contract_checks",
     srcs = [
         "prismaquant/contract_checks.py",
@@ -674,24 +638,6 @@ pq_py_library(
 )
 
 pq_py_library(
-    name = "tools/build_stagea_seed_package",
-    srcs = [
-        "tools/build_stagea_seed_package.py",
-    ],
-    data = [
-        "tools/build_stagea_seed_package.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/digests",
-        ":prismaquant/joint_adjoint_slices",
-        ":prismaquant/joint_quantum_row",
-        ":prismaquant/stage_a_chain_seed",
-        ":prismaquant/stage_a_head",
-    ],
-)
-
-pq_py_library(
     name = "archive/duquant_dqpp_2026-05-13/duquant",
     srcs = [
         "archive/duquant_dqpp_2026-05-13/duquant.py",
@@ -743,7 +689,6 @@ pq_py_library(
         "//tests:test_probe_identity_routing_1688.py",
         "archive/refactor_2026-10-16/tools/refactor_joint_row_contract.py",
         "prismaquant/allocator_candidates.py",
-        "prismaquant/glm_mtp_quantum.py",
         "prismaquant/joint_aura.py",
         "prismaquant/joint_aura_rows.py",
         "prismaquant/joint_projection_backend.py",
@@ -798,30 +743,6 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/digests",
         ":prismaquant/served_task_witness_core",
-    ],
-)
-
-pq_py_library(
-    name = "prismaquant/joint_forward_resume",
-    srcs = [
-        "prismaquant/joint_forward_resume.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/aura_provenance",
-        ":prismaquant/cost_stage_checkpoint",
-        ":prismaquant/dev_mode",
-        ":prismaquant/digests",
-        ":prismaquant/exact_activation_contract",
-        ":prismaquant/joint_checkpoint_records",
-        ":prismaquant/joint_forward_campaign",
-        ":prismaquant/model_profiles/__init__",
-        ":prismaquant/model_profiles/base",
-        ":prismaquant/native_results",
-        ":prismaquant/residency_map",
-        ":prismaquant/stage_a_produced_output",
-        ":prismaquant/staged_lease",
-        ":prismaquant/staged_tier_policy",
     ],
 )
 
@@ -918,13 +839,6 @@ pq_py_library(
 )
 
 pq_py_library(
-    name = "prismaquant/joint_replay_regime",
-    srcs = [
-        "prismaquant/joint_replay_regime.py",
-    ],
-)
-
-pq_py_library(
     name = "prismaquant/runtime_shape_validators",
     srcs = [
         "prismaquant/runtime_shape_validators.py",
@@ -1004,7 +918,6 @@ pq_py_library(
         ":prismaquant/joint_aura_rows",
         ":prismaquant/joint_projection_backend",
         ":prismaquant/joint_projection_contract",
-        ":prismaquant/joint_replay_regime",
         ":prismaquant/joint_served_activation",
         ":prismaquant/matmul_arithmetic",
         ":prismaquant/memory_management",
@@ -1115,17 +1028,6 @@ pq_py_library(
 )
 
 pq_py_library(
-    name = "prismaquant/joint_prewarm_phases",
-    srcs = [
-        "prismaquant/joint_prewarm_phases.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/digests",
-    ],
-)
-
-pq_py_library(
     name = "experiments/glm_streaming_source_gate",
     srcs = [
         "experiments/glm_streaming_source_gate.py",
@@ -1156,26 +1058,6 @@ pq_py_library(
 )
 
 pq_py_library(
-    name = "tools/unit_journal_bench",
-    srcs = [
-        "tools/unit_journal_bench.py",
-    ],
-    data = [
-        "tools/unit_journal_bench.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/aura_checkpoint_journal",
-        ":prismaquant/cost_stage_checkpoint",
-        ":prismaquant/digests",
-        ":prismaquant/io_spans",
-        ":prismaquant/joint_aura_rows",
-        ":prismaquant/joint_price_step",
-        ":prismaquant/memory_management",
-    ],
-)
-
-pq_py_library(
     name = "rust/crates/pq-measured-prices-rs/differential",
     srcs = [
         "rust/crates/pq-measured-prices-rs/differential.py",
@@ -1184,41 +1066,6 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/measured_prices_rs",
         ":prismaquant/measured_runtime_prices",
-    ],
-)
-
-pq_py_library(
-    name = "experiments/pq1246_host_staging_measure",
-    srcs = [
-        "experiments/pq1246_host_staging_measure.py",
-    ],
-    data = [
-        "prismaquant/joint_adjoint_checkpoints.py",
-        "prismaquant/joint_cost_quantum.py",
-        "prismaquant/perturbed_x_cache.py",
-    ],
-    deps = [
-        "//tests:test_joint_cost_quantum_runtime_lib",
-        "//tests:test_joint_operator_windows_lib",
-        "//tests:test_stageb_cotangent_scratch_lib",
-        "//tests:test_stageb_one_pass_spill_lib",
-        "//tests:test_streamed_cost_checkpoints_lib",
-        ":prismaquant/__init__",
-        ":prismaquant/aura_cost",
-        ":prismaquant/aura_provenance",
-        ":prismaquant/cost_stage_checkpoint",
-        ":prismaquant/joint_adjoint_checkpoints",
-        ":prismaquant/joint_adjoint_slices",
-        ":prismaquant/joint_cost_quantum",
-        ":prismaquant/joint_cost_stage_a",
-        ":prismaquant/joint_replay_spill",
-        ":prismaquant/joint_retained_window_plan",
-        ":prismaquant/joint_statistics_replay",
-        ":prismaquant/perturbed_x_cache",
-        ":prismaquant/production_weight_cache",
-        "@pq_pip//numpy",
-        "@pq_pip//pytest",
-        "@pq_pip//torch",
     ],
 )
 
@@ -1303,24 +1150,6 @@ pq_py_library(
 )
 
 pq_py_library(
-    name = "tools/checkpoint_parse_probe",
-    srcs = [
-        "tools/checkpoint_parse_probe.py",
-    ],
-    data = [
-        "tools/checkpoint_parse_probe.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/cost_stage_checkpoint",
-        ":prismaquant/digests",
-        ":prismaquant/interned_json",
-        ":prismaquant/io_spans",
-        ":prismaquant/joint_stage_b_head",
-    ],
-)
-
-pq_py_library(
     name = "archive/hdq_2026-05-14/prismaquant/run_joint_hadamard_search",
     srcs = [
         "archive/hdq_2026-05-14/prismaquant/run_joint_hadamard_search.py",
@@ -1384,51 +1213,6 @@ pq_py_library(
     deps = [
         ":tools/ci/gate_partition",
         "@pq_pip//pytest",
-    ],
-)
-
-pq_py_library(
-    name = "prismaquant/joint_layer_quanta",
-    srcs = [
-        "prismaquant/joint_layer_quanta.py",
-    ],
-    data = [
-        "prismaquant/joint_layer_quanta.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/cost_stage_checkpoint",
-        ":prismaquant/dev_mode",
-        ":prismaquant/digests",
-        ":prismaquant/joint_adjoint_checkpoints",
-        ":prismaquant/joint_adjoint_slices",
-        ":prismaquant/joint_campaign_ledger",
-        ":prismaquant/joint_catalog_extension",
-        ":prismaquant/joint_head_walk_quanta",
-        ":prismaquant/joint_quantum_row",
-        ":prismaquant/joint_replay_spill",
-        ":prismaquant/qname_layers",
-        ":prismaquant/qnames",
-        ":prismaquant/source_read_plan",
-    ],
-)
-
-pq_py_library(
-    name = "prismaquant/joint_quanta_join",
-    srcs = [
-        "prismaquant/joint_quanta_join.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/cost_currency",
-        ":prismaquant/cost_stage_checkpoint",
-        ":prismaquant/dev_mode",
-        ":prismaquant/digests",
-        ":prismaquant/joint_adjoint_slices",
-        ":prismaquant/joint_aura_rows",
-        ":prismaquant/joint_campaign_ledger",
-        ":prismaquant/joint_layer_quanta",
-        ":prismaquant/schemas",
     ],
 )
 
@@ -1513,52 +1297,6 @@ pq_py_library(
         ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/digests",
         ":prismaquant/priced_cell",
-    ],
-)
-
-pq_py_library(
-    name = "prismaquant/recorded_cas_receipt",
-    srcs = [
-        "prismaquant/recorded_cas_receipt.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/digests",
-    ],
-)
-
-pq_py_library(
-    name = "prismaquant/joint_campaign_ledger",
-    srcs = [
-        "prismaquant/joint_campaign_ledger.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/dev_mode",
-        ":prismaquant/digests",
-    ],
-)
-
-pq_py_library(
-    name = "tools/staged_exact_read_bench",
-    srcs = [
-        "tools/staged_exact_read_bench.py",
-    ],
-    data = [
-        "tools/staged_exact_read_bench.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/digests",
-        ":prismaquant/io_spans",
-        ":prismaquant/joint_adjoint_checkpoints",
-        ":prismaquant/memory_management",
-        ":prismaquant/perturbed_x_cache",
-        ":prismaquant/residency_map",
-        ":prismaquant/residency_shard_reader",
-        ":prismaquant/staged_lease",
-        ":prismaquant/staged_tier_policy",
-        "@pq_pip//torch",
     ],
 )
 
@@ -1863,17 +1601,6 @@ pq_py_library(
 )
 
 pq_py_library(
-    name = "prismaquant/joint_quantum_row",
-    srcs = [
-        "prismaquant/joint_quantum_row.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/stage_a_produced_output",
-    ],
-)
-
-pq_py_library(
     name = "experiments/sparse_rate_adaptive",
     srcs = [
         "experiments/sparse_rate_adaptive.py",
@@ -1929,27 +1656,6 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/digests",
-    ],
-)
-
-pq_py_library(
-    name = "experiments/joint_statistics_scale_profile",
-    srcs = [
-        "experiments/joint_statistics_scale_profile.py",
-    ],
-    deps = [
-        ":experiments/joint_allocator_turnover_profile",
-        ":experiments/joint_operator_windows_profile",
-        ":experiments/workspace_netdata",
-        ":prismaquant/__init__",
-        ":prismaquant/autoscale",
-        ":prismaquant/format_registry",
-        ":prismaquant/joint_aura",
-        ":prismaquant/joint_statistics_plan",
-        ":prismaquant/joint_statistics_replay",
-        ":prismaquant/memory_management",
-        ":prismaquant/perturbed_x_cache",
-        "@pq_pip//torch",
     ],
 )
 
@@ -2081,21 +1787,6 @@ pq_py_library(
 )
 
 pq_py_library(
-    name = "prismaquant/produced_output_spool",
-    srcs = [
-        "prismaquant/produced_output_spool.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/file_identity",
-        ":prismaquant/io_engine",
-        ":prismaquant/native_results",
-        ":prismaquant/stage_a_produced_output",
-        ":prismaquant/staged_manifest",
-    ],
-)
-
-pq_py_library(
     name = "experiments/joint_projection_reduce_policy_tests",
     srcs = [
         "experiments/joint_projection_reduce_policy_tests.py",
@@ -2220,17 +1911,6 @@ pq_py_library(
         ":prismaquant/digests",
         ":tools/__init__",
         ":tools/pq_profile_records",
-    ],
-)
-
-pq_py_library(
-    name = "prismaquant/joint_adjoint_capture",
-    srcs = [
-        "prismaquant/joint_adjoint_capture.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/joint_cost_stage_a",
     ],
 )
 
@@ -2444,32 +2124,6 @@ pq_py_library(
 )
 
 pq_py_library(
-    name = "tools/capture_glm_routing_replay",
-    srcs = [
-        "tools/capture_glm_routing_replay.py",
-    ],
-    data = [
-        "tools/capture_glm_routing_replay.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/calibration_data",
-        ":prismaquant/cost_stage_checkpoint",
-        ":prismaquant/digests",
-        ":prismaquant/glm_routing_replay",
-        ":prismaquant/joint_adjoint_checkpoints",
-        ":prismaquant/joint_aura",
-        ":prismaquant/joint_cost_quantum",
-        ":prismaquant/joint_statistics_replay",
-        ":prismaquant/matmul_arithmetic",
-        ":prismaquant/perturbed_x_cache",
-        ":prismaquant/stage_inputs",
-        ":prismaquant/streamed_model_identity",
-        "@pq_pip//torch",
-    ],
-)
-
-pq_py_library(
     name = "prismaquant/runtime_price_primitives",
     srcs = [
         "prismaquant/runtime_price_primitives.py",
@@ -2503,7 +2157,6 @@ pq_py_library(
         ":prismaquant/digests",
         ":prismaquant/incremental_probe",
         ":prismaquant/joint_aura_rows",
-        ":prismaquant/joint_catalog_extension",
         ":prismaquant/lane_spec",
         ":prismaquant/research_cost_acceptance",
         ":prismaquant/schemas",
@@ -2695,27 +2348,6 @@ pq_py_library(
 )
 
 pq_py_library(
-    name = "prismaquant/glm_kda_capture_kernel",
-    srcs = [
-        "prismaquant/glm_kda_capture_kernel.py",
-    ],
-    data = [
-        ":files/prismaquant/kernels",
-        "prismaquant/glm_kda_capture_kernel.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/dev_mode",
-        ":prismaquant/digests",
-        ":prismaquant/glm_source_derivative",
-        ":prismaquant/joint_projection_backend",
-        ":prismaquant/kernels/__init__",
-        ":prismaquant/kernels/kda_chunk",
-        "@pq_pip//torch",
-    ],
-)
-
-pq_py_library(
     name = "experiments/chrome_trace_summary",
     srcs = [
         "experiments/chrome_trace_summary.py",
@@ -2754,22 +2386,6 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         "@pq_pip//pytest",
-    ],
-)
-
-pq_py_library(
-    name = "tools/assemble_t4_overlay",
-    srcs = [
-        "tools/assemble_t4_overlay.py",
-    ],
-    data = [
-        "tools/assemble_t4_overlay.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/digests",
-        ":prismaquant/joint_catalog_extension",
-        ":tools/rebind_t4_qualified_results",
     ],
 )
 
@@ -3097,23 +2713,6 @@ pq_py_library(
 )
 
 pq_py_library(
-    name = "tools/compare_joint_layer_gate",
-    srcs = [
-        "tools/compare_joint_layer_gate.py",
-    ],
-    data = [
-        "tools/compare_joint_layer_gate.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/aura_checkpoint_journal",
-        ":prismaquant/cost_stage_checkpoint",
-        ":prismaquant/digests",
-        ":prismaquant/qnames",
-    ],
-)
-
-pq_py_library(
     name = "prismaquant/aura_additivity_gate",
     srcs = [
         "prismaquant/aura_additivity_gate.py",
@@ -3123,18 +2722,6 @@ pq_py_library(
         ":prismaquant/digests",
         ":prismaquant/joint_aura_rows",
         ":prismaquant/layer_config",
-    ],
-)
-
-pq_py_library(
-    name = "prismaquant/joint_catalog_schema",
-    srcs = [
-        "prismaquant/joint_catalog_schema.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/schemas",
-        ":prismaquant/stage_inputs",
     ],
 )
 
@@ -3214,10 +2801,13 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/glm_source_derivative",
-        ":prismaquant/joint_forward_resume",
         ":prismaquant/layer_streaming",
         ":prismaquant/memory_management",
+        ":prismaquant/model_profiles/__init__",
+        ":prismaquant/model_profiles/base",
+        ":prismaquant/model_profiles/registry",
         ":prismaquant/routed_experts",
+        ":prismaquant/stage_inputs",
         ":prismaquant/streamed_boundary_artifacts",
         ":prismaquant/streaming_model",
         "@pq_pip//torch",
@@ -3261,18 +2851,6 @@ pq_py_library(
         ":prismaquant/tensor_digests",
         "@pq_pip//safetensors",
         "@pq_pip//torch",
-    ],
-)
-
-pq_py_library(
-    name = "experiments/pq2097_roll_host_red",
-    srcs = [
-        "experiments/pq2097_roll_host_red.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/joint_adjoint_checkpoints",
-        "@pq_pip//pytest",
     ],
 )
 
@@ -3331,7 +2909,6 @@ pq_py_library(
     ],
     data = [
         "prismaquant/__init__.py",
-        "prismaquant/pact_campaign_container.py",
     ],
     deps = [
         ":prismaquant/__init__",
@@ -3870,27 +3447,6 @@ pq_py_library(
 )
 
 pq_py_library(
-    name = "experiments/kda_kernel_mode_receipt",
-    srcs = [
-        "experiments/kda_kernel_mode_receipt.py",
-    ],
-    deps = [
-        ":experiments/stage_b_kda_capture_bench",
-        ":prismaquant/__init__",
-        ":prismaquant/glm_kda_capture_kernel",
-        ":prismaquant/joint_adjoint_checkpoints",
-        ":prismaquant/kernels/__init__",
-        ":prismaquant/kernels/kda_chunk",
-        ":prismaquant/layer_streaming",
-        ":prismaquant/model_profiles/__init__",
-        ":prismaquant/model_profiles/glm5_next",
-        ":prismaquant/streamed_boundary_artifacts",
-        "@pq_pip//torch",
-        "@pq_pip//transformers",
-    ],
-)
-
-pq_py_library(
     name = "prismaquant/gpu_guard",
     srcs = [
         "prismaquant/gpu_guard.py",
@@ -4166,39 +3722,6 @@ pq_py_library(
 )
 
 pq_py_library(
-    name = "experiments/joint_operator_windows_profile",
-    srcs = [
-        "experiments/joint_operator_windows_profile.py",
-    ],
-    data = [
-        "experiments/joint_operator_windows_profile.py",
-    ],
-    deps = [
-        "//tests:test_glm5_next_streamed_forward_parity_lib",
-        "//tests:test_glm_campaign_streaming_lib",
-        ":experiments/workspace_netdata",
-        ":prismaquant/__init__",
-        ":prismaquant/aura_cost",
-        ":prismaquant/cost_stage_checkpoint",
-        ":prismaquant/cost_streaming",
-        ":prismaquant/format_registry",
-        ":prismaquant/joint_aura",
-        ":prismaquant/joint_aura_rows",
-        ":prismaquant/joint_statistics_replay",
-        ":prismaquant/memory_management",
-        ":prismaquant/model_profiles/__init__",
-        ":prismaquant/model_profiles/glm5_next",
-        ":prismaquant/production_weight_cache",
-        ":prismaquant/render_cache_paths",
-        ":prismaquant/routed_experts",
-        ":prismaquant/streamed_model_identity",
-        ":prismaquant/streaming_model",
-        "@pq_pip//torch",
-        "@pq_pip//transformers",
-    ],
-)
-
-pq_py_library(
     name = "prismaquant/decision_units",
     srcs = [
         "prismaquant/decision_units.py",
@@ -4230,10 +3753,10 @@ pq_py_library(
         ":prismaquant/calibration_capture_cache",
         ":prismaquant/calibration_data",
         ":prismaquant/cost_stage_checkpoint",
+        ":prismaquant/cost_streaming",
         ":prismaquant/digests",
         ":prismaquant/glm_mtp",
         ":prismaquant/glm_mtp_capture",
-        ":prismaquant/joint_cost_quantum",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/registry",
         ":prismaquant/model_runtime",
@@ -4253,26 +3776,6 @@ pq_py_library(
         ":prismaquant/digests",
         ":prismaquant/pact_planning_contracts",
         ":prismaquant/sequence_group_plan",
-    ],
-)
-
-pq_py_library(
-    name = "experiments/pb905_checkpoint_export",
-    srcs = [
-        "experiments/pb905_checkpoint_export.py",
-    ],
-    data = [
-        "experiments/pb905_checkpoint_export.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/cost_stage_checkpoint",
-        ":prismaquant/digests",
-        ":prismaquant/joint_adjoint_checkpoints",
-        ":prismaquant/memory_management",
-        ":prismaquant/perturbed_x_cache",
-        ":prismaquant/staged_launch",
-        ":prismaquant/streamed_boundary_artifacts",
     ],
 )
 
@@ -4344,27 +3847,6 @@ pq_py_library(
 )
 
 pq_py_library(
-    name = "prismaquant/glm_capture_compatibility",
-    srcs = [
-        "prismaquant/glm_capture_compatibility.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/calibration_capture_cache",
-        ":prismaquant/container_runtime_identity",
-        ":prismaquant/digests",
-        ":prismaquant/glm_source_derivative",
-        ":prismaquant/joint_aura",
-        ":prismaquant/model_profiles/__init__",
-        ":prismaquant/model_profiles/glm5_next",
-        ":prismaquant/recorded_cas_receipt",
-        ":prismaquant/streaming_model",
-        "@pq_pip//torch",
-        "@pq_pip//transformers",
-    ],
-)
-
-pq_py_library(
     name = "archive/refactor_2026-10-16/tools/verify_calibration_repeat_owner",
     srcs = [
         "archive/refactor_2026-10-16/tools/verify_calibration_repeat_owner.py",
@@ -4372,21 +3854,6 @@ pq_py_library(
     data = [
         "archive/refactor_2026-10-16/tools/verify_calibration_repeat_owner.py",
         "prismaquant/calibration_data.py",
-    ],
-)
-
-pq_py_library(
-    name = "tools/stagea_forward_recovery",
-    srcs = [
-        "tools/stagea_forward_recovery.py",
-    ],
-    data = [
-        "tools/stagea_forward_recovery.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/digests",
-        ":prismaquant/joint_forward_resume",
     ],
 )
 
@@ -4414,50 +3881,6 @@ pq_py_library(
         ":prismaquant/measured_runtime_prices",
         ":prismaquant/native_row_admission",
         ":prismaquant/runtime_provenance",
-    ],
-)
-
-pq_py_library(
-    name = "experiments/stage_b_capture_workspace_profile",
-    srcs = [
-        "experiments/stage_b_capture_workspace_profile.py",
-    ],
-    data = [
-        ":files/experiments/results",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/joint_adjoint_slices",
-        ":prismaquant/joint_cost_quantum",
-        ":prismaquant/joint_retained_window_plan",
-        ":prismaquant/joint_stage_b_head",
-        ":prismaquant/stage_b_workspace_profile",
-        ":prismaquant/staged_tier_policy",
-    ],
-)
-
-pq_py_library(
-    name = "tools/prepare_extended_joint_quanta",
-    srcs = [
-        "tools/prepare_extended_joint_quanta.py",
-    ],
-    data = [
-        "tools/dispatch_joint_quanta.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/digests",
-        ":prismaquant/joint_adjoint_slices",
-        ":prismaquant/joint_catalog_extension",
-        ":prismaquant/joint_replay_regime",
-        ":prismaquant/joint_replay_spill",
-        ":prismaquant/stage_a_produced_output",
-        ":prismaquant/stage_b_prep_io",
-        ":prismaquant/stage_inputs",
-        ":prismaquant/staged_tier_policy",
-        ":tools/__init__",
-        ":tools/dispatch_joint_quanta",
-        ":tools/regenerate_joint_quanta",
     ],
 )
 
@@ -4594,11 +4017,18 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/aura_provenance",
+        ":prismaquant/calibration_data",
         ":prismaquant/cost_stage_checkpoint",
-        ":prismaquant/joint_adjoint_checkpoints",
+        ":prismaquant/digests",
+        ":prismaquant/joint_checkpoint_records",
         ":prismaquant/original_diagnostic_inputs",
         ":prismaquant/original_source_coordinates",
+        ":prismaquant/residency_map",
         ":prismaquant/schemas",
+        ":prismaquant/stage_inputs",
+        ":prismaquant/staged_tier_policy",
+        ":prismaquant/staged_whole_file",
         ":prismaquant/streamed_boundary_artifacts",
     ],
 )
@@ -4716,22 +4146,6 @@ pq_py_library(
 )
 
 pq_py_library(
-    name = "tools/bench_fence_rehash",
-    srcs = [
-        "tools/bench_fence_rehash.py",
-    ],
-    data = [
-        "tools/bench_fence_rehash.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/digests",
-        ":prismaquant/io_engine",
-        ":prismaquant/joint_catalog_extension",
-    ],
-)
-
-pq_py_library(
     name = "prismaquant/pact_campaign_hessian",
     srcs = [
         "prismaquant/pact_campaign_hessian.py",
@@ -4786,18 +4200,6 @@ pq_py_library(
 )
 
 pq_py_library(
-    name = "prismaquant/joint_incoming_plane",
-    srcs = [
-        "prismaquant/joint_incoming_plane.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/joint_checkpoint_records",
-        "@pq_pip//torch",
-    ],
-)
-
-pq_py_library(
     name = "prismaquant/serve_dispatch_table",
     srcs = [
         "prismaquant/serve_dispatch_table.py",
@@ -4840,20 +4242,6 @@ pq_py_library(
 filegroup(
     name = "files/prismaquant/model_profiles/specs",
     srcs = glob(["prismaquant/model_profiles/specs/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
-)
-
-pq_py_library(
-    name = "experiments/stageb_checkpoint_host_replay",
-    srcs = [
-        "experiments/stageb_checkpoint_host_replay.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/aura_checkpoint_journal",
-        ":prismaquant/aura_cost",
-        ":prismaquant/cost_stage_checkpoint",
-        ":prismaquant/joint_checkpoint_publication",
-    ],
 )
 
 pq_py_library(
@@ -4931,21 +4319,6 @@ pq_py_library(
 filegroup(
     name = "files/tools/g3job",
     srcs = glob(["tools/g3job/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
-)
-
-pq_py_library(
-    name = "prismaquant/readset_coverage",
-    srcs = [
-        "prismaquant/readset_coverage.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/dev_mode",
-        ":prismaquant/digests",
-        ":prismaquant/joint_quantum_row",
-        ":prismaquant/layer_streaming",
-        ":prismaquant/source_read_plan",
-    ],
 )
 
 pq_py_library(
@@ -5184,13 +4557,6 @@ pq_py_library(
 )
 
 pq_py_library(
-    name = "prismaquant/data_manifest_contract",
-    srcs = [
-        "prismaquant/data_manifest_contract.py",
-    ],
-)
-
-pq_py_library(
     name = "tools/g3job/g3_one_arm_smoke",
     srcs = [
         "tools/g3job/g3_one_arm_smoke.py",
@@ -5258,13 +4624,6 @@ pq_py_library(
     name = "archive/reap_2026-05-15/prismaquant/adaptive_sampling",
     srcs = [
         "archive/reap_2026-05-15/prismaquant/adaptive_sampling.py",
-    ],
-)
-
-pq_py_library(
-    name = "prismaquant/bounded_publication",
-    srcs = [
-        "prismaquant/bounded_publication.py",
     ],
 )
 
@@ -5406,48 +4765,6 @@ pq_py_library(
 )
 
 pq_py_library(
-    name = "tools/dispatch_joint_quanta",
-    srcs = [
-        "tools/dispatch_joint_quanta.py",
-    ],
-    data = [
-        "tools/dispatch_joint_quanta.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/campaign_container_spec",
-        ":prismaquant/campaign_rows",
-        ":prismaquant/cost_stage_checkpoint",
-        ":prismaquant/dev_mode",
-        ":prismaquant/digests",
-        ":prismaquant/flux_jobs",
-        ":prismaquant/glm_kda_capture_kernel",
-        ":prismaquant/joint_adjoint_slices",
-        ":prismaquant/joint_campaign_ledger",
-        ":prismaquant/joint_cost_quantum",
-        ":prismaquant/joint_dispatch_pilot",
-        ":prismaquant/joint_eval_panel",
-        ":prismaquant/joint_layer_quanta",
-        ":prismaquant/joint_projection_backend",
-        ":prismaquant/joint_quantum_handoff",
-        ":prismaquant/joint_quantum_row",
-        ":prismaquant/joint_replay_regime",
-        ":prismaquant/joint_replay_spill",
-        ":prismaquant/joint_stageb_resources",
-        ":prismaquant/matmul_arithmetic",
-        ":prismaquant/native_results",
-        ":prismaquant/pact_campaign_container",
-        ":prismaquant/produced_output_spool",
-        ":prismaquant/production_weight_cache",
-        ":prismaquant/readset_coverage",
-        ":prismaquant/schemas",
-        ":prismaquant/source_read_plan",
-        ":prismaquant/stage_a_produced_output",
-        ":prismaquant/streamed_boundary_artifacts",
-    ],
-)
-
-pq_py_library(
     name = "prismaquant/bound_checkpoint",
     srcs = [
         "prismaquant/bound_checkpoint.py",
@@ -5504,21 +4821,6 @@ pq_py_library(
 )
 
 pq_py_library(
-    name = "prismaquant/joint_forward_campaign",
-    srcs = [
-        "prismaquant/joint_forward_campaign.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/cost_stage_checkpoint",
-        ":prismaquant/digests",
-        ":prismaquant/joint_campaign_ledger",
-        ":prismaquant/schemas",
-        ":prismaquant/staged_manifest",
-    ],
-)
-
-pq_py_library(
     name = "prismaquant/pqx_dsv41_contract",
     srcs = [
         "prismaquant/pqx_dsv41_contract.py",
@@ -5555,38 +4857,6 @@ pq_py_library(
 )
 
 pq_py_library(
-    name = "prismaquant/joint_adjoint_checkpoints",
-    srcs = [
-        "prismaquant/joint_adjoint_checkpoints.py",
-    ],
-    data = [
-        "prismaquant/joint_adjoint_checkpoints.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/aura_cost",
-        ":prismaquant/cost_stage_checkpoint",
-        ":prismaquant/dev_mode",
-        ":prismaquant/digests",
-        ":prismaquant/file_identity",
-        ":prismaquant/io_spans",
-        ":prismaquant/joint_adjoint_slices",
-        ":prismaquant/joint_checkpoint_records",
-        ":prismaquant/joint_incoming_plane",
-        ":prismaquant/joint_replay_spill",
-        ":prismaquant/perturbed_x_cache",
-        ":prismaquant/residency_map",
-        ":prismaquant/residency_shard_reader",
-        ":prismaquant/staged_lease",
-        ":prismaquant/staged_manifest",
-        ":prismaquant/staged_tier_policy",
-        ":prismaquant/staged_whole_file",
-        ":prismaquant/streamed_boundary_artifacts",
-        "@pq_pip//torch",
-    ],
-)
-
-pq_py_library(
     name = "prismaquant/aura_cost",
     srcs = [
         "prismaquant/aura_cost.py",
@@ -5608,13 +4878,10 @@ pq_py_library(
         ":prismaquant/io_spans",
         ":prismaquant/joint_aura",
         ":prismaquant/joint_aura_rows",
-        ":prismaquant/joint_eval_observation",
         ":prismaquant/joint_price_step",
         ":prismaquant/joint_projection_backend",
-        ":prismaquant/joint_retained_window_plan",
         ":prismaquant/joint_run_progress",
         ":prismaquant/joint_served_activation",
-        ":prismaquant/joint_statistics_replay",
         ":prismaquant/kl_fisher",
         ":prismaquant/lane_spec",
         ":prismaquant/memory_management",
@@ -5691,16 +4958,6 @@ pq_py_library(
 )
 
 pq_py_library(
-    name = "experiments/pq_joint_profile_entry",
-    srcs = [
-        "experiments/pq_joint_profile_entry.py",
-    ],
-    deps = [
-        ":experiments/profile_command",
-    ],
-)
-
-pq_py_library(
     name = "prismaquant/mtp_draft",
     srcs = [
         "prismaquant/mtp_draft.py",
@@ -5756,43 +5013,6 @@ pq_py_library(
     ],
     deps = [
         "@pq_pip//safetensors",
-        "@pq_pip//torch",
-    ],
-)
-
-pq_py_library(
-    name = "prismaquant/joint_dispatch_pilot",
-    srcs = [
-        "prismaquant/joint_dispatch_pilot.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/digests",
-        ":prismaquant/flux_jobs",
-        ":prismaquant/io_spans",
-        ":prismaquant/joint_replay_regime",
-        ":prismaquant/native_results",
-        ":prismaquant/stage_inputs",
-        ":prismaquant/staged_manifest",
-    ],
-)
-
-pq_py_library(
-    name = "prismaquant/stage_a_chain_resume",
-    srcs = [
-        "prismaquant/stage_a_chain_resume.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/cost_stage_checkpoint",
-        ":prismaquant/dev_mode",
-        ":prismaquant/digests",
-        ":prismaquant/flux_jobs",
-        ":prismaquant/joint_adjoint_checkpoints",
-        ":prismaquant/joint_adjoint_slices",
-        ":prismaquant/matmul_arithmetic",
-        ":prismaquant/stage_a_checkpoint_files",
-        ":prismaquant/streamed_boundary_artifacts",
         "@pq_pip//torch",
     ],
 )
@@ -6562,17 +5782,6 @@ pq_py_library(
 )
 
 pq_py_library(
-    name = "prismaquant/qname_layers",
-    srcs = [
-        "prismaquant/qname_layers.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/qnames",
-    ],
-)
-
-pq_py_library(
     name = "prismaquant/vendored/transformers_deepseek_v41/__init__",
     srcs = [
         "prismaquant/vendored/transformers_deepseek_v41/__init__.py",
@@ -6586,25 +5795,6 @@ pq_py_library(
     ],
     deps = [
         "@pq_pip//transformers",
-    ],
-)
-
-pq_py_library(
-    name = "prismaquant/stage_a_chain_seed",
-    srcs = [
-        "prismaquant/stage_a_chain_seed.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/cost_stage_checkpoint",
-        ":prismaquant/dev_mode",
-        ":prismaquant/digests",
-        ":prismaquant/joint_adjoint_checkpoints",
-        ":prismaquant/joint_adjoint_slices",
-        ":prismaquant/joint_forward_resume",
-        ":prismaquant/stage_a_chain_resume",
-        ":prismaquant/stage_a_checkpoint_files",
-        "@pq_pip//torch",
     ],
 )
 
@@ -6848,22 +6038,6 @@ pq_py_library(
 )
 
 pq_py_library(
-    name = "experiments/joint_allocator_turnover_profile",
-    srcs = [
-        "experiments/joint_allocator_turnover_profile.py",
-    ],
-    deps = [
-        ":experiments/joint_operator_windows_profile",
-        ":experiments/workspace_netdata",
-        ":prismaquant/__init__",
-        ":prismaquant/autoscale",
-        ":prismaquant/joint_statistics_replay",
-        ":prismaquant/memory_management",
-        "@pq_pip//torch",
-    ],
-)
-
-pq_py_library(
     name = "archive/entmoot_2026-05-03/source/tests/test_expert_calibration_survey",
     srcs = [
         "archive/entmoot_2026-05-03/source/tests/test_expert_calibration_survey.py",
@@ -6926,27 +6100,6 @@ pq_py_library(
         ":prismaquant/io_engine",
         ":prismaquant/memory_management",
         ":prismaquant/staged_launch",
-    ],
-)
-
-pq_py_library(
-    name = "tools/render_window_bench",
-    srcs = [
-        "tools/render_window_bench.py",
-    ],
-    data = [
-        "tools/render_window_bench.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/digests",
-        ":prismaquant/format_registry",
-        ":prismaquant/io_spans",
-        ":prismaquant/joint_retained_window_plan",
-        ":prismaquant/joint_statistics_plan",
-        ":prismaquant/joint_statistics_replay",
-        ":prismaquant/production_weight_cache",
-        "@pq_pip//torch",
     ],
 )
 
@@ -7088,11 +6241,10 @@ pq_py_library(
     ],
     deps = [
         ":experiments/glm_original_graph_source",
-        ":experiments/joint_allocator_turnover_profile",
-        ":experiments/joint_operator_windows_profile",
         ":experiments/workspace_netdata",
         ":prismaquant/__init__",
         ":prismaquant/autoscale",
+        ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/cost_streaming",
         ":prismaquant/glm_source_derivative",
         ":prismaquant/joint_aura",
@@ -7290,19 +6442,6 @@ pq_py_library(
 )
 
 pq_py_library(
-    name = "prismaquant/stage_a_checkpoint_files",
-    srcs = [
-        "prismaquant/stage_a_checkpoint_files.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/digests",
-        ":prismaquant/joint_adjoint_slices",
-        ":prismaquant/joint_checkpoint_records",
-    ],
-)
-
-pq_py_library(
     name = "prismaquant/mxfp4_widen",
     srcs = [
         "prismaquant/mxfp4_widen.py",
@@ -7364,18 +6503,6 @@ pq_py_library(
     ],
 )
 
-pq_py_library(
-    name = "prismaquant/joint_adjoint_slices",
-    srcs = [
-        "prismaquant/joint_adjoint_slices.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/cost_stage_checkpoint",
-        ":prismaquant/digests",
-    ],
-)
-
 filegroup(
     name = "files/prismaquant/kernels",
     srcs = glob(["prismaquant/kernels/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
@@ -7393,21 +6520,6 @@ pq_py_library(
 )
 
 pq_py_library(
-    name = "experiments/stage_b_kda_capture_bench",
-    srcs = [
-        "experiments/stage_b_kda_capture_bench.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/kernels/__init__",
-        ":prismaquant/kernels/kda_chunk",
-        ":prismaquant/layer_streaming",
-        "@pq_pip//torch",
-        "@pq_pip//transformers",
-    ],
-)
-
-pq_py_library(
     name = "archive/foldscale_orthog_2026-05-13/prismaquant/joint_smoothquant_format_search",
     srcs = [
         "archive/foldscale_orthog_2026-05-13/prismaquant/joint_smoothquant_format_search.py",
@@ -7418,21 +6530,6 @@ pq_py_library(
         ":prismaquant/sensitivity_probe",
         "@pq_pip//torch",
         "@pq_pip//transformers",
-    ],
-)
-
-pq_py_library(
-    name = "prismaquant/stage_a_head",
-    srcs = [
-        "prismaquant/stage_a_head.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/digests",
-        ":prismaquant/joint_forward_campaign",
-        ":prismaquant/joint_forward_resume",
-        ":prismaquant/joint_head_walk_quanta",
-        ":prismaquant/stage_inputs",
     ],
 )
 
@@ -7461,28 +6558,6 @@ pq_py_library(
 )
 
 pq_py_library(
-    name = "prismaquant/stage_b_prep_io",
-    srcs = [
-        "prismaquant/stage_b_prep_io.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/cost_stage_checkpoint",
-        ":prismaquant/digests",
-        ":prismaquant/file_identity",
-        ":prismaquant/io_engine",
-        ":prismaquant/joint_layer_quanta",
-        ":prismaquant/residency_map",
-        ":prismaquant/stage_a_produced_output",
-        ":prismaquant/stage_inputs",
-        ":prismaquant/staged_manifest",
-        ":prismaquant/staged_tier_policy",
-        ":prismaquant/staged_whole_file",
-        ":prismaquant/streamed_boundary_artifacts",
-    ],
-)
-
-pq_py_library(
     name = "archive/hdq_2026-05-14/prismaquant/hadamard_duquant_export",
     srcs = [
         "archive/hdq_2026-05-14/prismaquant/hadamard_duquant_export.py",
@@ -7490,39 +6565,6 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         "@pq_pip//torch",
-    ],
-)
-
-pq_py_library(
-    name = "prismaquant/joint_stage_b_head",
-    srcs = [
-        "prismaquant/joint_stage_b_head.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/calibration_data",
-        ":prismaquant/cost_stage_checkpoint",
-        ":prismaquant/dev_mode",
-        ":prismaquant/digests",
-        ":prismaquant/exact_activation_contract",
-        ":prismaquant/file_identity",
-        ":prismaquant/glm_source_derivative",
-        ":prismaquant/interned_json",
-        ":prismaquant/joint_catalog_extension",
-        ":prismaquant/joint_eval_panel",
-        ":prismaquant/joint_head_walk_quanta",
-        ":prismaquant/joint_layer_quanta",
-        ":prismaquant/joint_projection_backend",
-        ":prismaquant/joint_run_progress",
-        ":prismaquant/joint_served_activation",
-        ":prismaquant/joint_stageb_resources",
-        ":prismaquant/joint_statistics_replay",
-        ":prismaquant/production_weight_cache",
-        ":prismaquant/render_cache_paths",
-        ":prismaquant/stage_inputs",
-        ":prismaquant/staged_tier_policy",
-        ":prismaquant/staged_whole_file",
-        ":prismaquant/streamed_boundary_artifacts",
     ],
 )
 
@@ -7593,19 +6635,6 @@ pq_py_library(
 )
 
 pq_py_library(
-    name = "prismaquant/joint_head_walk_quanta",
-    srcs = [
-        "prismaquant/joint_head_walk_quanta.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/cost_stage_checkpoint",
-        ":prismaquant/digests",
-        ":prismaquant/schemas",
-    ],
-)
-
-pq_py_library(
     name = "archive/pq_experiments_2026-11-09/tests/test_pq87_physical_ab",
     srcs = [
         "archive/pq_experiments_2026-11-09/tests/test_pq87_physical_ab.py",
@@ -7652,13 +6681,6 @@ pq_py_library(
 )
 
 pq_py_library(
-    name = "prismaquant/produced_stager",
-    srcs = [
-        "prismaquant/produced_stager.py",
-    ],
-)
-
-pq_py_library(
     name = "prismaquant/pact_embedding",
     srcs = [
         "prismaquant/pact_embedding.py",
@@ -7678,75 +6700,12 @@ pq_py_library(
 )
 
 pq_py_library(
-    name = "experiments/alloc_lead_asd/tiny_glm_control",
-    srcs = [
-        "experiments/alloc_lead_asd/tiny_glm_control.py",
-    ],
-    deps = [
-        ":experiments/alloc_lead_asd/glm_row_binding",
-        ":experiments/alloc_lead_asd/qualify_tiny_glm",
-        ":experiments/alloc_lead_asd/run_pair",
-        ":prismaquant/__init__",
-        ":prismaquant/aura_cost",
-        ":prismaquant/aura_provenance",
-        ":prismaquant/format_registry",
-        ":prismaquant/glm_source_derivative",
-        ":prismaquant/joint_aura",
-        ":prismaquant/joint_cost_stage_a",
-        ":prismaquant/joint_replay_spill",
-        ":prismaquant/joint_run_progress",
-        ":prismaquant/kl_fisher",
-        ":prismaquant/model_profiles/__init__",
-        ":prismaquant/model_profiles/glm5_next",
-        ":prismaquant/perturbed_x_cache",
-        ":prismaquant/residency_map",
-        ":prismaquant/routed_experts",
-        ":prismaquant/stage_a_produced_output",
-        ":prismaquant/staged_tier_policy",
-        ":prismaquant/staged_whole_file",
-        "@pq_pip//safetensors",
-        "@pq_pip//torch",
-        "@pq_pip//transformers",
-        "@pq_pip//xxhash",
-    ],
-)
-
-pq_py_library(
     name = "calib-study/calibration_stability",
     srcs = [
         "calib-study/calibration_stability.py",
     ],
     deps = [
         "@pq_pip//numpy",
-        "@pq_pip//torch",
-    ],
-)
-
-pq_py_library(
-    name = "tools/band_serial_handoff_live_pair",
-    srcs = [
-        "tools/band_serial_handoff_live_pair.py",
-    ],
-    data = [
-        "tools/band_serial_handoff_live_pair.py",
-    ],
-    deps = [
-        "//tests:test_quantum_executable_readset_lib",
-        ":prismaquant/__init__",
-        ":prismaquant/calibration_data",
-        ":prismaquant/digests",
-        ":prismaquant/joint_adjoint_checkpoints",
-        ":prismaquant/joint_adjoint_slices",
-        ":prismaquant/joint_layer_quanta",
-        ":prismaquant/joint_quantum_handoff",
-        ":prismaquant/joint_quantum_row",
-        ":prismaquant/joint_replay_regime",
-        ":prismaquant/native_results",
-        ":prismaquant/residency_map",
-        ":prismaquant/stage_a_produced_output",
-        ":prismaquant/staged_tier_policy",
-        ":prismaquant/streamed_boundary_artifacts",
-        ":tools/dispatch_joint_quanta",
         "@pq_pip//torch",
     ],
 )
@@ -7776,21 +6735,6 @@ pq_py_library(
         ":prismaquant/walk_claims",
         "@pq_pip//torch",
         "@pq_pip//transformers",
-    ],
-)
-
-pq_py_library(
-    name = "tools/retire_stage_a_run",
-    srcs = [
-        "tools/retire_stage_a_run.py",
-    ],
-    data = [
-        "tools/retire_stage_a_run.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/digests",
-        ":prismaquant/stage_a_retirement",
     ],
 )
 
@@ -8024,37 +6968,9 @@ pq_py_library(
 )
 
 pq_py_library(
-    name = "prismaquant/produced_render_publication",
-    srcs = [
-        "prismaquant/produced_render_publication.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/digests",
-        ":prismaquant/format_registry",
-        ":prismaquant/render_cache_paths",
-        ":prismaquant/stage_a_produced_output",
-    ],
-)
-
-pq_py_library(
     name = "experiments/glm_recipe_intake_sizes",
     srcs = [
         "experiments/glm_recipe_intake_sizes.py",
-    ],
-)
-
-pq_py_library(
-    name = "experiments/glm_retained_window_forecast",
-    srcs = [
-        "experiments/glm_retained_window_forecast.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/format_registry",
-        ":prismaquant/joint_retained_window_plan",
-        ":prismaquant/joint_statistics_plan",
-        "@pq_pip//torch",
     ],
 )
 
@@ -8169,16 +7085,6 @@ pq_py_library(
 )
 
 pq_py_library(
-    name = "prismaquant/stage_b_pass_profile",
-    srcs = [
-        "prismaquant/stage_b_pass_profile.py",
-    ],
-    deps = [
-        "@pq_pip//torch",
-    ],
-)
-
-pq_py_library(
     name = "prismaquant/gguf_iq_formats",
     srcs = [
         "prismaquant/gguf_iq_formats.py",
@@ -8196,29 +7102,6 @@ pq_py_library(
     name = "experiments/original_cuda_pack_dependencies",
     srcs = [
         "experiments/original_cuda_pack_dependencies.py",
-    ],
-)
-
-pq_py_library(
-    name = "prismaquant/stage_a_selected_row_diagnostic",
-    srcs = [
-        "prismaquant/stage_a_selected_row_diagnostic.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/aura_provenance",
-        ":prismaquant/calibration_capture_cache",
-        ":prismaquant/calibration_data",
-        ":prismaquant/cost_stage_checkpoint",
-        ":prismaquant/dev_mode",
-        ":prismaquant/digests",
-        ":prismaquant/joint_adjoint_checkpoints",
-        ":prismaquant/schemas",
-        ":prismaquant/stage_a_chain_seed",
-        ":prismaquant/stage_a_diagnostic_context",
-        ":prismaquant/stage_b_prep_io",
-        ":prismaquant/stage_inputs",
-        ":prismaquant/streamed_boundary_artifacts",
     ],
 )
 
@@ -8250,46 +7133,9 @@ pq_py_library(
 )
 
 pq_py_library(
-    name = "prismaquant/joint_adjoint_band",
-    srcs = [
-        "prismaquant/joint_adjoint_band.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/calibration_data",
-        ":prismaquant/cost_stage_checkpoint",
-        ":prismaquant/digests",
-        ":prismaquant/exact_activation_contract",
-        ":prismaquant/joint_adjoint_checkpoints",
-        ":prismaquant/joint_eval_panel",
-        ":prismaquant/joint_forward_resume",
-        ":prismaquant/matmul_arithmetic",
-        ":prismaquant/stage_a_chain_resume",
-        ":prismaquant/stage_a_chain_seed",
-        ":prismaquant/stage_a_checkpoint_files",
-        ":prismaquant/stage_a_selected_row_diagnostic",
-        ":prismaquant/streamed_model_identity",
-        "@pq_pip//torch",
-    ],
-)
-
-pq_py_library(
     name = "prismaquant/trace_disjointness",
     srcs = [
         "prismaquant/trace_disjointness.py",
-    ],
-)
-
-pq_py_library(
-    name = "experiments/spill_readplan_metadata",
-    srcs = [
-        "experiments/spill_readplan_metadata.py",
-    ],
-    deps = [
-        ":experiments/workspace_netdata",
-        ":prismaquant/__init__",
-        ":prismaquant/io_spans",
-        ":prismaquant/joint_replay_spill",
     ],
 )
 
@@ -8320,35 +7166,6 @@ pq_py_library(
 )
 
 pq_py_library(
-    name = "tools/chain_roll_bench",
-    srcs = [
-        "tools/chain_roll_bench.py",
-    ],
-    data = [
-        "tools/chain_roll_bench.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/calibration_data",
-        ":prismaquant/cost_streaming",
-        ":prismaquant/digests",
-        ":prismaquant/io_spans",
-        ":prismaquant/joint_adjoint_checkpoints",
-        ":prismaquant/joint_cost_quantum",
-        ":prismaquant/model_profiles/__init__",
-        ":prismaquant/model_profiles/registry",
-        ":prismaquant/produced_output_spool",
-        ":prismaquant/residency_map",
-        ":prismaquant/sensitivity_probe",
-        ":prismaquant/source_read_plan",
-        ":prismaquant/stage_a_chain_seed",
-        ":prismaquant/staged_tier_policy",
-        ":prismaquant/streamed_boundary_artifacts",
-        "@pq_pip//torch",
-    ],
-)
-
-pq_py_library(
     name = "tools/build_platform_wheel",
     srcs = [
         "tools/build_platform_wheel.py",
@@ -8362,25 +7179,6 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/digests",
         ":prismaquant/rust_engines",
-    ],
-)
-
-pq_py_library(
-    name = "tools/build_stagea_forward_recovery_package",
-    srcs = [
-        "tools/build_stagea_forward_recovery_package.py",
-    ],
-    data = [
-        ":files/tools/templates",
-        "tools/build_stagea_forward_recovery_package.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/data_manifest_contract",
-        ":prismaquant/digests",
-        ":prismaquant/joint_forward_resume",
-        ":prismaquant/stage_a_head",
-        ":prismaquant/stage_a_produced_output",
     ],
 )
 
@@ -8442,22 +7240,6 @@ pq_py_library(
 )
 
 pq_py_library(
-    name = "prismaquant/stage_a_chain_split",
-    srcs = [
-        "prismaquant/stage_a_chain_split.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/chain_range_split",
-        ":prismaquant/cost_stage_checkpoint",
-        ":prismaquant/digests",
-        ":prismaquant/joint_adjoint_checkpoints",
-        ":prismaquant/joint_adjoint_slices",
-        ":prismaquant/stage_a_chain_resume",
-    ],
-)
-
-pq_py_library(
     name = "archive/foldscale_orthog_2026-05-13/tests/test_block_rotation_export",
     srcs = [
         "archive/foldscale_orthog_2026-05-13/tests/test_block_rotation_export.py",
@@ -8512,32 +7294,6 @@ pq_py_library(
 )
 
 pq_py_library(
-    name = "prismaquant/joint_checkpoint_publication",
-    srcs = [
-        "prismaquant/joint_checkpoint_publication.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/bounded_publication",
-        ":prismaquant/io_engine",
-    ],
-)
-
-pq_py_library(
-    name = "tools/stagea_produced_live_cycle",
-    srcs = [
-        "tools/stagea_produced_live_cycle.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/digests",
-        ":prismaquant/stage_a_produced_output",
-        ":prismaquant/streamed_boundary_artifacts",
-        "@pq_pip//torch",
-    ],
-)
-
-pq_py_library(
     name = "archive/entmoot_2026-05-03/source/prismaquant/expert_calibration_survey",
     srcs = [
         "archive/entmoot_2026-05-03/source/prismaquant/expert_calibration_survey.py",
@@ -8584,26 +7340,6 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         "@pq_pip//pytest",
-        "@pq_pip//torch",
-    ],
-)
-
-pq_py_library(
-    name = "tools/derive_retained_window_budget",
-    srcs = [
-        "tools/derive_retained_window_budget.py",
-    ],
-    data = [
-        "tools/derive_retained_window_budget.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/aura_cost",
-        ":prismaquant/digests",
-        ":prismaquant/format_registry",
-        ":prismaquant/joint_retained_window_plan",
-        ":prismaquant/joint_statistics_plan",
-        ":prismaquant/qnames",
         "@pq_pip//torch",
     ],
 )
@@ -8690,62 +7426,6 @@ pq_py_library(
         ":tools/ci/graph_impact",
         ":tools/ci/graph_impact_imports",
         ":tools/duplication_inventory",
-    ],
-)
-
-pq_py_library(
-    name = "prismaquant/joint_cost_stage_a",
-    srcs = [
-        "prismaquant/joint_cost_stage_a.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/aura_provenance",
-        ":prismaquant/autoscale",
-        ":prismaquant/calibration_data",
-        ":prismaquant/cost_stage_checkpoint",
-        ":prismaquant/cost_streaming",
-        ":prismaquant/dev_mode",
-        ":prismaquant/digests",
-        ":prismaquant/file_identity",
-        ":prismaquant/glm_capture_compatibility",
-        ":prismaquant/gpu_guard",
-        ":prismaquant/io_spans",
-        ":prismaquant/joint_adjoint_checkpoints",
-        ":prismaquant/joint_aura",
-        ":prismaquant/joint_cost_quantum",
-        ":prismaquant/joint_eval_panel",
-        ":prismaquant/joint_forward_resume",
-        ":prismaquant/joint_head_walk_quanta",
-        ":prismaquant/joint_projection_backend",
-        ":prismaquant/joint_quantum_row",
-        ":prismaquant/joint_run_progress",
-        ":prismaquant/joint_stage_b_head",
-        ":prismaquant/joint_statistics_replay",
-        ":prismaquant/kl_fisher",
-        ":prismaquant/layer_streaming",
-        ":prismaquant/matmul_arithmetic",
-        ":prismaquant/memory_management",
-        ":prismaquant/model_profiles/__init__",
-        ":prismaquant/model_profiles/registry",
-        ":prismaquant/produced_output_spool",
-        ":prismaquant/residency_map",
-        ":prismaquant/sensitivity_probe",
-        ":prismaquant/source_generation",
-        ":prismaquant/source_read_plan",
-        ":prismaquant/stage_a_chain_resume",
-        ":prismaquant/stage_a_chain_seed",
-        ":prismaquant/stage_a_chain_split",
-        ":prismaquant/stage_a_forward_split",
-        ":prismaquant/stage_a_head",
-        ":prismaquant/stage_a_produced_output",
-        ":prismaquant/stage_a_selected_row_diagnostic",
-        ":prismaquant/stage_inputs",
-        ":prismaquant/staged_lease",
-        ":prismaquant/streamed_boundary_artifacts",
-        ":prismaquant/streamed_model_identity",
-        ":prismaquant/streaming_model",
-        "@pq_pip//torch",
     ],
 )
 
@@ -8861,31 +7541,6 @@ pq_py_library(
 )
 
 pq_py_library(
-    name = "prismaquant/glm_mtp_quantum",
-    srcs = [
-        "prismaquant/glm_mtp_quantum.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/activation_operators",
-        ":prismaquant/aura_cost",
-        ":prismaquant/aura_provenance",
-        ":prismaquant/calibration_capture_cache",
-        ":prismaquant/format_registry",
-        ":prismaquant/glm_mtp",
-        ":prismaquant/glm_mtp_final_hidden",
-        ":prismaquant/joint_aura",
-        ":prismaquant/joint_aura_rows",
-        ":prismaquant/joint_served_activation",
-        ":prismaquant/joint_statistics_replay",
-        ":prismaquant/kl_fisher",
-        ":prismaquant/production_weight_cache",
-        ":prismaquant/routed_experts",
-        "@pq_pip//torch",
-    ],
-)
-
-pq_py_library(
     name = "prismaquant/kernels/__init__",
     srcs = [
         "prismaquant/kernels/__init__.py",
@@ -8908,12 +7563,11 @@ pq_py_library(
         ":prismaquant/glm_census_inputs",
         ":prismaquant/glm_mtp",
         ":prismaquant/glm_mtp_final_hidden",
-        ":prismaquant/joint_adjoint_checkpoints",
+        ":prismaquant/joint_checkpoint_records",
         ":prismaquant/layer_streaming",
         ":prismaquant/perturbed_x_cache",
         ":prismaquant/routed_experts",
         ":prismaquant/source_load_contract",
-        ":prismaquant/stage_a_chain_seed",
         ":prismaquant/streamed_boundary_artifacts",
         ":prismaquant/streaming_initialization",
         "@pq_pip//torch",
@@ -9043,9 +7697,9 @@ pq_py_library(
         ":prismaquant/digests",
         ":prismaquant/glm_routing_replay",
         ":prismaquant/joint_aura",
+        ":prismaquant/joint_checkpoint_records",
         ":prismaquant/native_moe_panel",
         ":prismaquant/source_generation",
-        ":prismaquant/stage_a_chain_seed",
         ":prismaquant/stage_inputs",
         ":prismaquant/streamed_boundary_artifacts",
         ":prismaquant/streamed_model_identity",
@@ -9068,23 +7722,6 @@ pq_py_library(
         ":prismaquant/safetensors_header",
         ":prismaquant/urtq_spec",
         "@pq_pip//safetensors",
-    ],
-)
-
-pq_py_library(
-    name = "prismaquant/stage_b_workspace_profile",
-    srcs = [
-        "prismaquant/stage_b_workspace_profile.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/cost_stage_checkpoint",
-        ":prismaquant/digests",
-        ":prismaquant/io_spans",
-        ":prismaquant/joint_stageb_resources",
-        ":prismaquant/memory_management",
-        ":prismaquant/streamed_boundary_artifacts",
-        "@pq_pip//torch",
     ],
 )
 
@@ -9115,18 +7752,12 @@ pq_py_library(
         ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/dev_mode",
         ":prismaquant/digests",
-        ":prismaquant/file_identity",
-        ":prismaquant/joint_adjoint_slices",
-        ":prismaquant/joint_checkpoint_records",
-        ":prismaquant/joint_forward_resume",
-        ":prismaquant/joint_stageb_resources",
-        ":prismaquant/native_results",
         ":prismaquant/perturbed_x_cache",
-        ":prismaquant/produced_output_spool",
-        ":prismaquant/produced_stager",
+        ":prismaquant/residency_map",
         ":prismaquant/schemas",
-        ":prismaquant/stage_a_produced_output",
+        ":prismaquant/staged_lease",
         ":prismaquant/staged_manifest",
+        ":prismaquant/staged_tier_policy",
         "@pq_pip//torch",
     ],
 )
@@ -9334,7 +7965,7 @@ pq_py_library(
         ":prismaquant/digests",
         ":prismaquant/exact_activation_contract",
         ":prismaquant/io_spans",
-        ":prismaquant/joint_adjoint_checkpoints",
+        ":prismaquant/joint_checkpoint_records",
         ":prismaquant/perturbed_x_cache",
         ":prismaquant/qnames",
         ":prismaquant/streamed_boundary_artifacts",
@@ -9807,28 +8438,6 @@ pq_py_library(
 )
 
 pq_py_library(
-    name = "tools/build_stagea_split_package",
-    srcs = [
-        "tools/build_stagea_split_package.py",
-    ],
-    data = [
-        "tools/build_stagea_split_package.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/digests",
-        ":prismaquant/joint_adjoint_checkpoints",
-        ":prismaquant/joint_adjoint_slices",
-        ":prismaquant/joint_quantum_row",
-        ":prismaquant/stage_a_chain_resume",
-        ":prismaquant/stage_a_chain_split",
-        ":prismaquant/stage_a_head",
-        ":tools/__init__",
-        ":tools/build_stagea_seed_package",
-    ],
-)
-
-pq_py_library(
     name = "prismaquant/allocator_contracts",
     srcs = [
         "prismaquant/allocator_contracts.py",
@@ -10282,28 +8891,6 @@ pq_py_library(
 )
 
 pq_py_library(
-    name = "prismaquant/stage_a_retirement",
-    srcs = [
-        "prismaquant/stage_a_retirement.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/cost_stage_checkpoint",
-        ":prismaquant/digests",
-        ":prismaquant/file_identity",
-        ":prismaquant/flux_jobs",
-        ":prismaquant/joint_adjoint_checkpoints",
-        ":prismaquant/joint_adjoint_slices",
-        ":prismaquant/perturbed_x_cache",
-        ":prismaquant/schemas",
-        ":prismaquant/stage_a_chain_resume",
-        ":prismaquant/stage_a_checkpoint_files",
-        ":prismaquant/stage_a_produced_output",
-        ":prismaquant/staged_manifest",
-    ],
-)
-
-pq_py_library(
     name = "prismaquant/source_load_contract",
     srcs = [
         "prismaquant/source_load_contract.py",
@@ -10420,21 +9007,6 @@ pq_py_library(
         ":prismaquant/urtq_spec",
         "@pq_pip//safetensors",
         "@pq_pip//torch",
-    ],
-)
-
-pq_py_library(
-    name = "prismaquant/stage_a_forward_split",
-    srcs = [
-        "prismaquant/stage_a_forward_split.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/cost_stage_checkpoint",
-        ":prismaquant/digests",
-        ":prismaquant/joint_adjoint_checkpoints",
-        ":prismaquant/stage_a_chain_resume",
-        ":prismaquant/stage_a_chain_split",
     ],
 )
 
@@ -10606,31 +9178,6 @@ pq_py_library(
 )
 
 pq_py_library(
-    name = "prismaquant/joint_statistics_replay",
-    srcs = [
-        "prismaquant/joint_statistics_replay.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/autoscale",
-        ":prismaquant/cost_stage_checkpoint",
-        ":prismaquant/digests",
-        ":prismaquant/format_registry",
-        ":prismaquant/io_engine",
-        ":prismaquant/io_spans",
-        ":prismaquant/joint_aura",
-        ":prismaquant/joint_retained_window_plan",
-        ":prismaquant/joint_served_activation",
-        ":prismaquant/joint_statistics_plan",
-        ":prismaquant/memory_management",
-        ":prismaquant/production_weight_cache",
-        ":prismaquant/stage_inputs",
-        ":prismaquant/streamed_model_identity",
-        "@pq_pip//torch",
-    ],
-)
-
-pq_py_library(
     name = "archive/l3_propagated_2026-07-30/prismaquant/sensitivity_response",
     srcs = [
         "archive/l3_propagated_2026-07-30/prismaquant/sensitivity_response.py",
@@ -10652,7 +9199,6 @@ pq_py_library(
         ":prismaquant/dev_mode",
         ":prismaquant/digests",
         ":prismaquant/joint_projection_contract",
-        ":prismaquant/joint_replay_regime",
         ":prismaquant/matmul_arithmetic",
         ":prismaquant/streamed_model_identity",
     ],
@@ -10740,26 +9286,6 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/production_recache",
         ":prismaquant/production_weight_cache",
-        "@pq_pip//torch",
-    ],
-)
-
-pq_py_library(
-    name = "tools/check_stageb_a4_group_quantizer",
-    srcs = [
-        "tools/check_stageb_a4_group_quantizer.py",
-    ],
-    data = [
-        "tools/check_stageb_a4_group_quantizer.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/digests",
-        ":prismaquant/format_registry",
-        ":prismaquant/joint_aura",
-        ":prismaquant/joint_cost_quantum",
-        ":prismaquant/joint_served_activation",
-        ":prismaquant/perturbed_x_cache",
         "@pq_pip//torch",
     ],
 )
@@ -10962,71 +9488,9 @@ pq_py_library(
 )
 
 pq_py_library(
-    name = "prismaquant/stage_a_produced_output",
-    srcs = [
-        "prismaquant/stage_a_produced_output.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/contract_checks",
-        ":prismaquant/digests",
-        ":prismaquant/file_identity",
-        ":prismaquant/native_results",
-        ":prismaquant/staged_manifest",
-    ],
-)
-
-pq_py_library(
-    name = "prismaquant/joint_eval_panel",
-    srcs = [
-        "prismaquant/joint_eval_panel.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/calibration_data",
-        ":prismaquant/dev_mode",
-        ":prismaquant/digests",
-        ":prismaquant/joint_eval_observation",
-        ":prismaquant/source_generation",
-    ],
-)
-
-pq_py_library(
     name = "archive/reap_2026-05-15/prismaquant/allocator_prune",
     srcs = [
         "archive/reap_2026-05-15/prismaquant/allocator_prune.py",
-    ],
-)
-
-pq_py_library(
-    name = "tools/check_t4_overlay_prepare",
-    srcs = [
-        "tools/check_t4_overlay_prepare.py",
-    ],
-    data = [
-        "tools/check_t4_overlay_prepare.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/digests",
-        ":prismaquant/joint_catalog_extension",
-        ":prismaquant/joint_head_walk_quanta",
-        ":prismaquant/joint_stage_b_head",
-        ":prismaquant/production_weight_cache",
-    ],
-)
-
-pq_py_library(
-    name = "prismaquant/joint_cost_read_schedule",
-    srcs = [
-        "prismaquant/joint_cost_read_schedule.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/digests",
-        ":prismaquant/joint_retained_window_plan",
-        ":prismaquant/qnames",
-        ":prismaquant/schemas",
     ],
 )
 
@@ -11134,8 +9598,8 @@ pq_py_library(
         ":prismaquant/campaign_rows",
         ":prismaquant/capture_layer_chain",
         ":prismaquant/digests",
+        ":prismaquant/flux_jobs",
         ":prismaquant/streamed_boundary_artifacts",
-        ":tools/dispatch_stage_a_split",
     ],
 )
 
@@ -11162,25 +9626,6 @@ pq_py_library(
         ":prismaquant/trace_disjointness",
         "@pq_pip//safetensors",
         "@pq_pip//torch",
-    ],
-)
-
-pq_py_library(
-    name = "tools/build_t4_overlay_catalog",
-    srcs = [
-        "tools/build_t4_overlay_catalog.py",
-    ],
-    data = [
-        "tools/build_t4_overlay_catalog.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/cost_stage_checkpoint",
-        ":prismaquant/digests",
-        ":prismaquant/format_registry",
-        ":prismaquant/joint_aura",
-        ":prismaquant/joint_catalog_extension",
-        ":prismaquant/joint_stage_b_head",
     ],
 )
 
@@ -11387,7 +9832,7 @@ pq_py_library(
         ":prismaquant/calibration_capture_cache",
         ":prismaquant/dev_mode",
         ":prismaquant/glm_census_inputs",
-        ":prismaquant/joint_adjoint_checkpoints",
+        ":prismaquant/joint_checkpoint_records",
     ],
 )
 
@@ -11398,19 +9843,6 @@ pq_py_library(
     ],
     deps = [
         "@pq_pip//torch",
-    ],
-)
-
-pq_py_library(
-    name = "prismaquant/joint_statistics_plan",
-    srcs = [
-        "prismaquant/joint_statistics_plan.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/digests",
-        ":prismaquant/joint_aura",
-        ":prismaquant/joint_aura_rows",
     ],
 )
 
@@ -11546,48 +9978,9 @@ pq_py_library(
 )
 
 pq_py_library(
-    name = "experiments/kda_kernel_microbench",
-    srcs = [
-        "experiments/kda_kernel_microbench.py",
-    ],
-    deps = [
-        ":experiments/stage_b_kda_capture_bench",
-        ":prismaquant/__init__",
-        ":prismaquant/kernels/__init__",
-        ":prismaquant/kernels/kda_chunk",
-        ":prismaquant/matmul_arithmetic",
-        "@pq_pip//torch",
-        "@pq_pip//transformers",
-    ],
-)
-
-pq_py_library(
     name = "tools/freeze_refactor_checkout",
     srcs = [
         "tools/freeze_refactor_checkout.py",
-    ],
-)
-
-pq_py_library(
-    name = "tools/profile_stage_b_head",
-    srcs = [
-        "tools/profile_stage_b_head.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/aura_provenance",
-        ":prismaquant/calibration_data",
-        ":prismaquant/cost_stage_checkpoint",
-        ":prismaquant/digests",
-        ":prismaquant/file_identity",
-        ":prismaquant/io_spans",
-        ":prismaquant/joint_served_activation",
-        ":prismaquant/joint_stage_b_head",
-        ":prismaquant/joint_stageb_resources",
-        ":prismaquant/joint_statistics_replay",
-        ":prismaquant/production_weight_cache",
-        ":prismaquant/stage_inputs",
-        ":prismaquant/staged_tier_policy",
     ],
 )
 
@@ -11615,18 +10008,6 @@ pq_py_library(
 )
 
 pq_py_library(
-    name = "experiments/build_kda_kernel_qualification",
-    srcs = [
-        "experiments/build_kda_kernel_qualification.py",
-    ],
-    data = [
-        "experiments/build_kda_kernel_qualification.py",
-        "experiments/kda_kernel_numerics.py",
-        "prismaquant/kernels/kda_chunk.py",
-    ],
-)
-
-pq_py_library(
     name = "prismaquant/model_profiles/minimax_m2",
     srcs = [
         "prismaquant/model_profiles/minimax_m2.py",
@@ -11643,25 +10024,6 @@ pq_py_library(
     name = "prismaquant/recipe_names",
     srcs = [
         "prismaquant/recipe_names.py",
-    ],
-)
-
-pq_py_library(
-    name = "tools/check_stageb_a4_quantizer",
-    srcs = [
-        "tools/check_stageb_a4_quantizer.py",
-    ],
-    data = [
-        "tools/check_stageb_a4_quantizer.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/digests",
-        ":prismaquant/format_registry",
-        ":prismaquant/joint_cost_quantum",
-        ":prismaquant/nvfp4_activation_contract",
-        ":prismaquant/perturbed_x_cache",
-        "@pq_pip//torch",
     ],
 )
 
@@ -11683,23 +10045,6 @@ pq_py_library(
         ":prismaquant/dag_protocol",
         ":prismaquant/digests",
         ":prismaquant/staged_manifest",
-    ],
-)
-
-pq_py_library(
-    name = "tools/compare_stage_a_checkpoints",
-    srcs = [
-        "tools/compare_stage_a_checkpoints.py",
-    ],
-    data = [
-        "tools/compare_stage_a_checkpoints.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/cost_stage_checkpoint",
-        ":prismaquant/digests",
-        ":prismaquant/stage_a_chain_seed",
-        "@pq_pip//torch",
     ],
 )
 
@@ -11777,30 +10122,6 @@ pq_py_library(
 )
 
 pq_py_library(
-    name = "tools/dispatch_stage_a_split",
-    srcs = [
-        "tools/dispatch_stage_a_split.py",
-    ],
-    data = [
-        ":files/tools/templates",
-        "tools/dispatch_stage_a_split.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/campaign_rows",
-        ":prismaquant/digests",
-        ":prismaquant/flux_jobs",
-        ":prismaquant/joint_adjoint_checkpoints",
-        ":prismaquant/joint_adjoint_slices",
-        ":prismaquant/production_weight_cache",
-        ":prismaquant/stage_a_chain_resume",
-        ":prismaquant/stage_a_chain_split",
-        ":prismaquant/stage_a_forward_split",
-        ":tools/dispatch_joint_quanta",
-    ],
-)
-
-pq_py_library(
     name = "prismaquant/glm_fused_ownership",
     srcs = [
         "prismaquant/glm_fused_ownership.py",
@@ -11849,11 +10170,6 @@ pq_py_library(
         "@pq_pip//torch",
         "@pq_pip//transformers",
     ],
-)
-
-filegroup(
-    name = "files/tools/templates",
-    srcs = glob(["tools/templates/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
 )
 
 pq_py_library(
@@ -11907,17 +10223,6 @@ pq_py_library(
         ":prismaquant/lane_declarations",
         ":prismaquant/lane_eligibility",
         ":prismaquant/schemas",
-    ],
-)
-
-pq_py_library(
-    name = "tools/rebind_t4_qualified_results",
-    srcs = [
-        "tools/rebind_t4_qualified_results.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/digests",
     ],
 )
 
@@ -12125,7 +10430,6 @@ pq_py_library(
         ":prismaquant/digests",
         ":prismaquant/joint_aura",
         ":prismaquant/joint_aura_rows",
-        ":prismaquant/joint_head_walk_quanta",
         ":prismaquant/measured_runtime_prices",
         ":prismaquant/memory_management",
         ":prismaquant/native_execution_contract",
@@ -12243,13 +10547,6 @@ pq_py_library(
 )
 
 pq_py_library(
-    name = "prismaquant/joint_replay_metadata",
-    srcs = [
-        "prismaquant/joint_replay_metadata.py",
-    ],
-)
-
-pq_py_library(
     name = "archive/reap_2026-05-15/tests/test_exporter_prune",
     srcs = [
         "archive/reap_2026-05-15/tests/test_exporter_prune.py",
@@ -12279,30 +10576,6 @@ pq_py_library(
         ":prismaquant/model_profiles/registry",
         ":prismaquant/name_projection",
         ":prismaquant/source_format_contracts",
-    ],
-)
-
-pq_py_library(
-    name = "prismaquant/joint_quantum_handoff",
-    srcs = [
-        "prismaquant/joint_quantum_handoff.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/cost_stage_checkpoint",
-        ":prismaquant/digests",
-        ":prismaquant/glm_kda_capture_kernel",
-        ":prismaquant/io_spans",
-        ":prismaquant/joint_adjoint_checkpoints",
-        ":prismaquant/joint_adjoint_slices",
-        ":prismaquant/joint_campaign_ledger",
-        ":prismaquant/joint_incoming_plane",
-        ":prismaquant/joint_layer_quanta",
-        ":prismaquant/joint_quantum_row",
-        ":prismaquant/perturbed_x_cache",
-        ":prismaquant/staged_tier_policy",
-        ":prismaquant/staged_whole_file",
-        ":prismaquant/streamed_boundary_artifacts",
     ],
 )
 
@@ -12519,13 +10792,6 @@ filegroup(
 )
 
 pq_py_library(
-    name = "prismaquant/joint_retained_window_plan",
-    srcs = [
-        "prismaquant/joint_retained_window_plan.py",
-    ],
-)
-
-pq_py_library(
     name = "experiments/glm_tr3_full_vocab",
     srcs = [
         "experiments/glm_tr3_full_vocab.py",
@@ -12670,30 +10936,6 @@ pq_py_library(
 )
 
 pq_py_library(
-    name = "prismaquant/joint_stageb_resources",
-    srcs = [
-        "prismaquant/joint_stageb_resources.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/cost_stage_checkpoint",
-        ":prismaquant/dev_mode",
-        ":prismaquant/digests",
-        ":prismaquant/format_registry",
-        ":prismaquant/joint_adjoint_slices",
-        ":prismaquant/joint_catalog_schema",
-        ":prismaquant/joint_retained_window_plan",
-        ":prismaquant/joint_served_activation",
-        ":prismaquant/joint_statistics_plan",
-        ":prismaquant/memory_management",
-        ":prismaquant/qname_layers",
-        ":prismaquant/schemas",
-        ":prismaquant/stage_inputs",
-        "@pq_pip//torch",
-    ],
-)
-
-pq_py_library(
     name = "prismaquant/model_profiles/structure/__init__",
     srcs = [
         "prismaquant/model_profiles/structure/__init__.py",
@@ -12706,49 +10948,6 @@ pq_py_library(
         ":prismaquant/model_structure_metadata",
         ":prismaquant/recipe_names",
         "@pq_pip//torch",
-    ],
-)
-
-pq_py_library(
-    name = "tools/check_readset_coverage",
-    srcs = [
-        "tools/check_readset_coverage.py",
-    ],
-    data = [
-        "tools/check_readset_coverage.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/digests",
-        ":prismaquant/readset_coverage",
-        ":prismaquant/source_read_plan",
-    ],
-)
-
-pq_py_library(
-    name = "prismaquant/joint_catalog_extension",
-    srcs = [
-        "prismaquant/joint_catalog_extension.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/activation_operators",
-        ":prismaquant/calibration_capture_cache",
-        ":prismaquant/contract_checks",
-        ":prismaquant/cost_stage_checkpoint",
-        ":prismaquant/dev_mode",
-        ":prismaquant/digests",
-        ":prismaquant/file_identity",
-        ":prismaquant/io_engine",
-        ":prismaquant/joint_adjoint_slices",
-        ":prismaquant/joint_campaign_ledger",
-        ":prismaquant/joint_catalog_schema",
-        ":prismaquant/joint_head_walk_quanta",
-        ":prismaquant/joint_served_activation",
-        ":prismaquant/joint_stageb_resources",
-        ":prismaquant/production_weight_cache",
-        ":prismaquant/qname_layers",
-        ":prismaquant/stage_inputs",
     ],
 )
 
@@ -12923,33 +11122,6 @@ pq_py_library(
         ":prismaquant/artifact_store",
         ":prismaquant/digests",
         ":prismaquant/pact_wire_catalog",
-    ],
-)
-
-pq_py_library(
-    name = "prismaquant/kernels/kda_chunk",
-    srcs = [
-        "prismaquant/kernels/kda_chunk.py",
-    ],
-    data = [
-        "prismaquant/kernels/kda_chunk.py",
-    ],
-    deps = [
-        "@pq_pip//torch",
-    ],
-)
-
-pq_py_library(
-    name = "experiments/joint_operator_statistics_profile",
-    srcs = [
-        "experiments/joint_operator_statistics_profile.py",
-    ],
-    deps = [
-        ":experiments/workspace_netdata",
-        ":prismaquant/__init__",
-        ":prismaquant/format_registry",
-        ":prismaquant/joint_aura",
-        "@pq_pip//torch",
     ],
 )
 
@@ -13305,6 +11477,7 @@ pq_py_library(
         ":prismaquant/residency_map",
         ":prismaquant/residency_shard_reader",
         ":prismaquant/staged_tier_policy",
+        "@pq_pip//torch",
     ],
 )
 
@@ -13330,21 +11503,6 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/residency_map",
-    ],
-)
-
-pq_py_library(
-    name = "tools/stagea_produced_byte_cycle",
-    srcs = [
-        "tools/stagea_produced_byte_cycle.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/digests",
-        ":prismaquant/file_identity",
-        ":prismaquant/io_buffers",
-        ":prismaquant/produced_output_spool",
-        ":prismaquant/stage_a_produced_output",
     ],
 )
 
@@ -13617,39 +11775,6 @@ pq_py_library(
 )
 
 pq_py_library(
-    name = "tools/regenerate_joint_quanta",
-    srcs = [
-        "tools/regenerate_joint_quanta.py",
-    ],
-    data = [
-        "tools/regenerate_joint_quanta.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/aura_provenance",
-        ":prismaquant/dev_mode",
-        ":prismaquant/digests",
-        ":prismaquant/joint_adjoint_slices",
-        ":prismaquant/joint_campaign_ledger",
-        ":prismaquant/joint_cost_quantum",
-        ":prismaquant/joint_eval_panel",
-        ":prismaquant/joint_layer_quanta",
-        ":prismaquant/joint_replay_spill",
-        ":prismaquant/joint_served_activation",
-        ":prismaquant/joint_stage_b_head",
-        ":prismaquant/joint_stageb_resources",
-        ":prismaquant/layer_streaming",
-        ":prismaquant/model_profiles/__init__",
-        ":prismaquant/model_profiles/registry",
-        ":prismaquant/production_weight_cache",
-        ":prismaquant/source_read_plan",
-        ":prismaquant/stage_a_produced_output",
-        ":prismaquant/stage_b_prep_io",
-        ":prismaquant/staged_tier_policy",
-    ],
-)
-
-pq_py_library(
     name = "docs/experiments/3215-native-qualification/summarize",
     srcs = [
         "docs/experiments/3215-native-qualification/summarize.py",
@@ -13673,18 +11798,18 @@ pq_py_library(
         ":prismaquant/calibration_capture_cache",
         ":prismaquant/calibration_data",
         ":prismaquant/cost_stage_checkpoint",
+        ":prismaquant/cost_streaming",
         ":prismaquant/dev_mode",
         ":prismaquant/digests",
         ":prismaquant/glm_routing_capture",
-        ":prismaquant/joint_adjoint_checkpoints",
         ":prismaquant/joint_aura",
-        ":prismaquant/joint_cost_quantum",
+        ":prismaquant/joint_checkpoint_records",
         ":prismaquant/joint_run_progress",
         ":prismaquant/matmul_arithmetic",
         ":prismaquant/memory_management",
         ":prismaquant/native_moe_panel",
         ":prismaquant/source_generation",
-        ":prismaquant/stage_a_selected_row_diagnostic",
+        ":prismaquant/stage_a_diagnostic_context",
         ":prismaquant/stage_inputs",
         ":prismaquant/streamed_boundary_artifacts",
         ":prismaquant/streamed_model_identity",
@@ -14361,27 +12486,6 @@ pq_py_library(
 )
 
 pq_py_library(
-    name = "tools/stage_b_preparation_submission",
-    srcs = [
-        "tools/stage_b_preparation_submission.py",
-    ],
-    data = [
-        "tools/stage_b_preparation_submission.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/digests",
-        ":prismaquant/joint_catalog_extension",
-        ":prismaquant/joint_layer_quanta",
-        ":prismaquant/layer_streaming",
-        ":prismaquant/stage_b_prep_io",
-        ":tools/__init__",
-        ":tools/prepare_extended_joint_quanta",
-        ":tools/regenerate_joint_quanta",
-    ],
-)
-
-pq_py_library(
     name = "prismaquant/fused_tuple_pruner",
     srcs = [
         "prismaquant/fused_tuple_pruner.py",
@@ -14417,21 +12521,6 @@ pq_py_library(
         ":prismaquant/model_profiles/registry",
         ":prismaquant/production_weight_cache",
         "@pq_pip//torch",
-    ],
-)
-
-pq_py_library(
-    name = "tools/profile_produced_group_lookup",
-    srcs = [
-        "tools/profile_produced_group_lookup.py",
-    ],
-    data = [
-        "tools/profile_produced_group_lookup.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/digests",
-        ":prismaquant/streamed_boundary_artifacts",
     ],
 )
 
@@ -14711,74 +12800,6 @@ pq_py_library(
 )
 
 pq_py_library(
-    name = "prismaquant/joint_cost_quantum",
-    srcs = [
-        "prismaquant/joint_cost_quantum.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/activation_operators",
-        ":prismaquant/aura_checkpoint_journal",
-        ":prismaquant/aura_cost",
-        ":prismaquant/aura_provenance",
-        ":prismaquant/autoscale",
-        ":prismaquant/cost_stage_checkpoint",
-        ":prismaquant/cost_streaming",
-        ":prismaquant/dev_mode",
-        ":prismaquant/digests",
-        ":prismaquant/format_registry",
-        ":prismaquant/glm_kda_capture_kernel",
-        ":prismaquant/gpu_guard",
-        ":prismaquant/io_engine",
-        ":prismaquant/io_spans",
-        ":prismaquant/joint_adjoint_checkpoints",
-        ":prismaquant/joint_adjoint_slices",
-        ":prismaquant/joint_aura",
-        ":prismaquant/joint_aura_rows",
-        ":prismaquant/joint_campaign_ledger",
-        ":prismaquant/joint_checkpoint_publication",
-        ":prismaquant/joint_dispatch_pilot",
-        ":prismaquant/joint_eval_observation",
-        ":prismaquant/joint_eval_panel",
-        ":prismaquant/joint_layer_quanta",
-        ":prismaquant/joint_prewarm_phases",
-        ":prismaquant/joint_price_step",
-        ":prismaquant/joint_projection_backend",
-        ":prismaquant/joint_quantum_handoff",
-        ":prismaquant/joint_quantum_row",
-        ":prismaquant/joint_replay_regime",
-        ":prismaquant/joint_replay_spill",
-        ":prismaquant/joint_retained_window_plan",
-        ":prismaquant/joint_run_progress",
-        ":prismaquant/joint_served_activation",
-        ":prismaquant/joint_stage_b_head",
-        ":prismaquant/joint_stageb_resources",
-        ":prismaquant/joint_statistics_replay",
-        ":prismaquant/kl_fisher",
-        ":prismaquant/layer_streaming",
-        ":prismaquant/matmul_arithmetic",
-        ":prismaquant/model_profiles/__init__",
-        ":prismaquant/model_profiles/registry",
-        ":prismaquant/perturbed_x_cache",
-        ":prismaquant/production_weight_cache",
-        ":prismaquant/residency_map",
-        ":prismaquant/residency_shard_reader",
-        ":prismaquant/routed_experts",
-        ":prismaquant/sensitivity_probe",
-        ":prismaquant/source_read_plan",
-        ":prismaquant/stage_a_produced_output",
-        ":prismaquant/stage_b_pass_profile",
-        ":prismaquant/stage_b_workspace_profile",
-        ":prismaquant/stage_inputs",
-        ":prismaquant/staged_lease",
-        ":prismaquant/staged_tier_policy",
-        ":prismaquant/streamed_boundary_artifacts",
-        ":prismaquant/streamed_model_identity",
-        "@pq_pip//torch",
-    ],
-)
-
-pq_py_library(
     name = "prismaquant/student_t",
     srcs = [
         "prismaquant/student_t.py",
@@ -14792,13 +12813,6 @@ pq_py_library(
     ],
     data = [
         "tools/gold_headless_peer.py",
-    ],
-)
-
-pq_py_library(
-    name = "prismaquant/interned_json",
-    srcs = [
-        "prismaquant/interned_json.py",
     ],
 )
 
@@ -15026,27 +13040,6 @@ pq_py_library(
     ],
 )
 
-pq_py_library(
-    name = "experiments/kda_kernel_numerics",
-    srcs = [
-        "experiments/kda_kernel_numerics.py",
-    ],
-    data = [
-        "experiments/kda_kernel_numerics.py",
-        "experiments/measurements/glm-kda-backward-source-repro-20260908/pinned-functions.json",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/glm_kda_capture_kernel",
-        ":prismaquant/glm_source_derivative",
-        ":prismaquant/kernels/__init__",
-        ":prismaquant/kernels/kda_chunk",
-        ":prismaquant/matmul_arithmetic",
-        "@pq_pip//torch",
-        "@pq_pip//transformers",
-    ],
-)
-
 filegroup(
     name = "files/archive/polish_2026-05-15",
     srcs = glob(["archive/polish_2026-05-15/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
@@ -15093,19 +13086,6 @@ pq_py_library(
     ],
     deps = [
         "@pq_pip//torch",
-    ],
-)
-
-pq_py_library(
-    name = "experiments/stageb_spill_record_memory",
-    srcs = [
-        "experiments/stageb_spill_record_memory.py",
-    ],
-    deps = [
-        ":experiments/workspace_netdata",
-        ":prismaquant/__init__",
-        ":prismaquant/io_spans",
-        ":prismaquant/joint_replay_spill",
     ],
 )
 
@@ -15168,20 +13148,6 @@ pq_py_library(
         ":prismaquant/__init__",
         ":tools/__init__",
         "@pq_pip//safetensors",
-        "@pq_pip//torch",
-    ],
-)
-
-pq_py_library(
-    name = "experiments/roll_host_reuse_profile",
-    srcs = [
-        "experiments/roll_host_reuse_profile.py",
-    ],
-    deps = [
-        ":experiments/workspace_netdata",
-        ":prismaquant/__init__",
-        ":prismaquant/joint_adjoint_checkpoints",
-        "@pq_pip//pytest",
         "@pq_pip//torch",
     ],
 )

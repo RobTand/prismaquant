@@ -569,7 +569,7 @@ def _runner(env, *, source_authentication=None, name="offload"):
 
 def _write_boundaries(env, activations):
     """Stage A's layer-input entries, as the shared boundary manifest lists them."""
-    from prismaquant.joint_adjoint_checkpoints import exact_entry_record
+    from prismaquant.joint_checkpoint_records import exact_entry_record
     from prismaquant.perturbed_x_cache import write_exact_activation_cache_entry
 
     session = {"generation": "stage-a", "run_identity_sha256": "f" * 64}
@@ -892,7 +892,7 @@ def test_derived_census_must_name_the_canonical_source(mtp_source, tmp_path):
 def test_cli_runs_both_phases_from_the_body_plan(mtp_source, monkeypatch):
     """``tools/glm_mtp_capture`` reads the body's plan, its boundary entries
     and its prepared dispatch, and publishes a capture a consumer accepts."""
-    from prismaquant import joint_cost_quantum
+    from prismaquant import cost_streaming as joint_cost_quantum
     from prismaquant import calibration_capture_cache as cc
     from tools import glm_mtp_capture as cli
 
@@ -931,7 +931,7 @@ def test_cli_runs_both_phases_from_the_body_plan(mtp_source, monkeypatch):
         built.append(offload_folder)
         return _runner(env, source_authentication=source_authentication, name="offload-cli")
 
-    monkeypatch.setattr(joint_cost_quantum, "build_quantum_source_runner", runner)
+    monkeypatch.setattr(joint_cost_quantum, "build_streamed_source_runner", runner)
     phase1 = env.root / "cli-final-hidden"
     assert cli.main(["--phase", "final-hidden", "--plan", str(plan_path),
                      "--plan-sha256", _sha(plan_path), "--boundaries", str(boundary_path),

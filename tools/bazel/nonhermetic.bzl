@@ -8,30 +8,6 @@ adds an entry says why the test can't use a declared input instead.
 """
 
 NONHERMETIC = {
-    "//tests:test_band_serial_batched_regime": struct(
-        tags = ["gpu", "hosted-arm64"],
-        reason = "1 of its test functions (1 nodes) skip on CPU for CUDA, Triton or vLLM (notes/inventory control run); the rest run on CPU. Stage B spill requires local ext4/xfs/btrfs; arm64 executors use tmpfs with 0 free bytes, so hosted arm64 runs this file.",
-    ),
-    "//tests:test_band_serial_handoff_disposal_real_pb": struct(
-        tags = ["hosted-arm64"],
-        reason = "A disk-space guard (prismaquant/produced_output_spool.py:109) refuses on arm64 executors whose tmpfs execroot reports 0 free bytes, so hosted arm64 runs this file (forced-zero scan, 2026-11-16).",
-    ),
-    "//tests:test_band_serial_handoff_produced": struct(
-        tags = ["hosted-arm64"],
-        reason = "A disk-space guard (prismaquant/produced_output_spool.py:109) refuses on arm64 executors whose tmpfs execroot reports 0 free bytes, so hosted arm64 runs this file (forced-zero scan, 2026-11-16).",
-    ),
-    "//tests:test_band_serial_handoff_spool_real_pb": struct(
-        tags = ["hosted-arm64"],
-        reason = "A disk-space guard (prismaquant/produced_output_spool.py:109) refuses on arm64 executors whose tmpfs execroot reports 0 free bytes, so hosted arm64 runs this file (forced-zero scan, 2026-11-16).",
-    ),
-    "//tests:test_band_serial_scratch_plane": struct(
-        tags = ["hosted-arm64"],
-        reason = "Cotangent scratch requires local disk; arm64 executors use tmpfs with 0 free bytes, so hosted arm64 runs this file.",
-    ),
-    "//tests:test_campaign_recovery_scratch_seam": struct(
-        tags = ["hosted-arm64"],
-        reason = "Cotangent scratch requires local disk; arm64 executors use tmpfs with 0 free bytes, so hosted arm64 runs this file.",
-    ),
     "//tests:test_campaign_tier_store": struct(
         tags = ["hosted-arm64"],
         reason = "ExactCotangentScratch via hardware_tiers.planes requires local disk (prismaquant/perturbed_x_cache.py); arm64 executors use tmpfs with 0 free bytes, so hosted arm64 runs this file.",
@@ -48,14 +24,6 @@ NONHERMETIC = {
         tags = ["gpu", "hosted-arm64"],
         reason = "1 of its test functions (2 nodes) skip on CPU for CUDA, Triton or vLLM (notes/inventory control run); the rest run on CPU. CaptureWriter free-space check sees 0 bytes on arm64 tmpfs; hosted arm64 has a real disk.",
     ),
-    "//tests:test_chain_roll_overlap": struct(
-        tags = ["gpu"],
-        reason = "3 of its test functions (6 nodes) skip on CPU for CUDA, Triton or vLLM (notes/inventory control run); the rest run on CPU.",
-    ),
-    "//tests:test_checkpoint_staged_readset_1366": struct(
-        tags = ["hosted-arm64"],
-        reason = "Stage B spill requires local ext4/xfs/btrfs; arm64 executors use tmpfs with 0 free bytes, so hosted arm64 runs this file.",
-    ),
     "//tests:test_derive_per_expert_routing_1931": struct(
         tags = ["gpu"],
         reason = "1 of its test functions (1 nodes) skip on CPU for CUDA, Triton or vLLM (notes/inventory control run); the rest run on CPU.",
@@ -67,10 +35,6 @@ NONHERMETIC = {
     "//tests:test_export_inline_expert_gptq": struct(
         tags = ["gpu"],
         reason = "1 of its test functions (1 nodes) skip on CPU for CUDA, Triton or vLLM (notes/inventory control run); the rest run on CPU.",
-    ),
-    "//tests:test_fleet_acceptance_level1": struct(
-        tags = ["runner"],
-        reason = "Its helper CLI qualifies the real checkout through fleet_acceptance_runner and record_snapshots, which require git; remote runfiles have no .git. Existing absent-PB-bundle skips remain. The amd64 runner covers it; arm64 action coverage is excluded.",
     ),
     "//tests:test_fp8_batched_midpoint_parity_audit": struct(
         tags = ["gpu"],
@@ -136,25 +100,9 @@ NONHERMETIC = {
         tags = ["runner"],
         reason = "it resolves the source identity with git (rev-parse or ls-files) in the checkout; remote runfiles have no .git.",
     ),
-    "//tests:test_joint_operator_statistics": struct(
-        tags = ["gpu"],
-        reason = "1 of its test functions (2 nodes) skip on CPU for CUDA, Triton or vLLM (notes/inventory control run); the rest run on CPU.",
-    ),
     "//tests:test_joint_projection_reduce": struct(
         tags = ["gpu"],
         reason = "6 of its test functions (21 nodes) skip on CPU for CUDA, Triton or vLLM (notes/inventory control run); the rest run on CPU.",
-    ),
-    "//tests:test_kda_capture_kernel": struct(
-        tags = ["gpu"],
-        reason = "10 of its test functions (10 nodes) skip on CPU for CUDA, Triton or vLLM (notes/inventory control run); the rest run on CPU.",
-    ),
-    "//tests:test_kda_kernel_default_1252": struct(
-        tags = ["gpu"],
-        reason = "4 of its test functions (4 nodes) skip on CPU for CUDA, Triton or vLLM (notes/inventory control run); the rest run on CPU.",
-    ),
-    "//tests:test_kda_kernel_mode": struct(
-        tags = ["gpu"],
-        reason = "5 of its test functions (7 nodes) skip on CPU for CUDA, Triton or vLLM (notes/inventory control run); the rest run on CPU.",
     ),
     "//tests:test_layer_major_boundary_capture": struct(
         tags = ["gpu"],
@@ -252,26 +200,6 @@ NONHERMETIC = {
         tags = ["gpu"],
         reason = "1 of its test functions (2 nodes) skip on CPU for CUDA, Triton or vLLM (notes/inventory control run); the rest run on CPU.",
     ),
-    "//tests:test_pb905_real_produced_lifecycle": struct(
-        tags = ["hosted-arm64"],
-        reason = "A disk-space guard (prismaquant/produced_output_spool.py:109) refuses on arm64 executors whose tmpfs execroot reports 0 free bytes, so hosted arm64 runs this file (forced-zero scan, 2026-11-16).",
-    ),
-    "//tests:test_pilot_verified_result_1293": struct(
-        tags = ["hosted"],
-        reason = "needs os.pidfd_open/P_PIDFD/signal.pidfd_send_signal, absent from python-build-standalone 3.12 (rules_python 2.4.6) on amd64; arm64 standalone has pidfd and is excluded only for table simplicity. Hosted setup-python retains amd64 coverage.",
-    ),
-    "//tests:test_produced_native_lifecycle": struct(
-        tags = ["hosted-arm64"],
-        reason = "A disk-space guard (prismaquant/produced_output_spool.py:109 and prismaquant/streamed_boundary_artifacts.py:2178) refuses on arm64 executors whose tmpfs execroot reports 0 free bytes, so hosted arm64 runs this file (forced-zero scan, 2026-11-16).",
-    ),
-    "//tests:test_produced_output_spool": struct(
-        tags = ["hosted-arm64"],
-        reason = "A disk-space guard (prismaquant/produced_output_spool.py:109 and prismaquant/streamed_boundary_artifacts.py:2178) refuses on arm64 executors whose tmpfs execroot reports 0 free bytes, so hosted arm64 runs this file (forced-zero scan, 2026-11-16).",
-    ),
-    "//tests:test_produced_output_spool_real_pb": struct(
-        tags = ["hosted-arm64"],
-        reason = "A disk-space guard (prismaquant/streamed_boundary_artifacts.py:2178) refuses on arm64 executors whose tmpfs execroot reports 0 free bytes, so hosted arm64 runs this file (forced-zero scan, 2026-11-16).",
-    ),
     "//tests:test_production_cache_source_model_binding": struct(
         tags = ["runner"],
         reason = "it resolves the source identity with git (rev-parse or ls-files) in the checkout; remote runfiles have no .git.",
@@ -295,118 +223,6 @@ NONHERMETIC = {
     "//tests:test_spaced_lax_tools_routing_1301": struct(
         tags = ["gpu"],
         reason = "1 of its test functions (2 nodes) skip on CPU for CUDA, Triton or vLLM (notes/inventory control run); the rest run on CPU.",
-    ),
-    "//tests:test_spill_readplan_metadata_2115": struct(
-        tags = ["hosted-arm64"],
-        reason = "Stage B spill requires local ext4/xfs/btrfs; arm64 executors use tmpfs with 0 free bytes, so hosted arm64 runs this file.",
-    ),
-    "//tests:test_stage_a_io_overlap_1128": struct(
-        tags = ["hosted-arm64"],
-        reason = "A disk-space guard (prismaquant/streamed_boundary_artifacts.py:2178) refuses on arm64 executors whose tmpfs execroot reports 0 free bytes, so hosted arm64 runs this file (forced-zero scan, 2026-11-16).",
-    ),
-    "//tests:test_stage_a_plane_window_1121": struct(
-        tags = ["hosted-arm64"],
-        reason = "The produced-output two-plane window reads statvfs free space; arm64 tmpfs reports 0 bytes. The forced-zero probe reproduced ProducedWindowRefused at its real bind.",
-    ),
-    "//tests:test_stage_a_produced_boundary_chain": struct(
-        tags = ["hosted-arm64"],
-        reason = "A disk-space guard (prismaquant/streamed_boundary_artifacts.py:2178) refuses on arm64 executors whose tmpfs execroot reports 0 free bytes, so hosted arm64 runs this file (forced-zero scan, 2026-11-16).",
-    ),
-    "//tests:test_stage_a_produced_failfast": struct(
-        tags = ["hosted-arm64"],
-        reason = "A disk-space guard (prismaquant/streamed_boundary_artifacts.py:2178) refuses on arm64 executors whose tmpfs execroot reports 0 free bytes, so hosted arm64 runs this file (forced-zero scan, 2026-11-16).",
-    ),
-    "//tests:test_stage_a_produced_fused_windows": struct(
-        tags = ["hosted-arm64"],
-        reason = "A disk-space guard (prismaquant/streamed_boundary_artifacts.py:2178) refuses on arm64 executors whose tmpfs execroot reports 0 free bytes, so hosted arm64 runs this file (forced-zero scan, 2026-11-16).",
-    ),
-    "//tests:test_stage_a_produced_lookahead": struct(
-        tags = ["hosted-arm64"],
-        reason = "A disk-space guard (prismaquant/streamed_boundary_artifacts.py:2178) refuses on arm64 executors whose tmpfs execroot reports 0 free bytes, so hosted arm64 runs this file (forced-zero scan, 2026-11-16).",
-    ),
-    "//tests:test_stage_a_produced_ownership": struct(
-        tags = ["hosted-arm64"],
-        reason = "A disk-space guard (prismaquant/streamed_boundary_artifacts.py:2178) refuses on arm64 executors whose tmpfs execroot reports 0 free bytes, so hosted arm64 runs this file (forced-zero scan, 2026-11-16).",
-    ),
-    "//tests:test_stage_a_produced_readahead": struct(
-        tags = ["hosted-arm64"],
-        reason = "A disk-space guard (prismaquant/streamed_boundary_artifacts.py:2178) refuses on arm64 executors whose tmpfs execroot reports 0 free bytes, so hosted arm64 runs this file (forced-zero scan, 2026-11-16).",
-    ),
-    "//tests:test_stage_a_resume_local_readback": struct(
-        tags = ["hosted-arm64"],
-        reason = "A disk-space guard (prismaquant/streamed_boundary_artifacts.py:2178) refuses on arm64 executors whose tmpfs execroot reports 0 free bytes, so hosted arm64 runs this file (forced-zero scan, 2026-11-16).",
-    ),
-    "//tests:test_stage_a_retirement_1073": struct(
-        tags = ["hosted-arm64"],
-        reason = "A disk-space guard (prismaquant/streamed_boundary_artifacts.py:2178) refuses on arm64 executors whose tmpfs execroot reports 0 free bytes, so hosted arm64 runs this file (forced-zero scan, 2026-11-16).",
-    ),
-    "//tests:test_stage_a_retirement_forward_1088": struct(
-        tags = ["hosted-arm64"],
-        reason = "A disk-space guard (prismaquant/streamed_boundary_artifacts.py:2178) refuses on arm64 executors whose tmpfs execroot reports 0 free bytes, so hosted arm64 runs this file (forced-zero scan, 2026-11-16).",
-    ),
-    "//tests:test_stage_a_retirement_pb_1073": struct(
-        tags = ["hosted-arm64"],
-        reason = "A disk-space guard (prismaquant/streamed_boundary_artifacts.py:2178) refuses on arm64 executors whose tmpfs execroot reports 0 free bytes, so hosted arm64 runs this file (forced-zero scan, 2026-11-16).",
-    ),
-    "//tests:test_stage_a_same_box_readback": struct(
-        tags = ["hosted-arm64"],
-        reason = "A disk-space guard (prismaquant/streamed_boundary_artifacts.py:2178) refuses on arm64 executors whose tmpfs execroot reports 0 free bytes, so hosted arm64 runs this file (forced-zero scan, 2026-11-16).",
-    ),
-    "//tests:test_stage_a_split_produced_range": struct(
-        tags = ["hosted-arm64"],
-        reason = "A disk-space guard (prismaquant/streamed_boundary_artifacts.py:2178) refuses on arm64 executors whose tmpfs execroot reports 0 free bytes, so hosted arm64 runs this file (forced-zero scan, 2026-11-16).",
-    ),
-    "//tests:test_stage_b_pass_profile": struct(
-        tags = ["gpu"],
-        reason = "1 of its test functions (1 nodes) skip on CPU for CUDA, Triton or vLLM (notes/inventory control run); the rest run on CPU.",
-    ),
-    "//tests:test_stage_b_streamed_handoff": struct(
-        tags = ["hosted-arm64"],
-        reason = "Cotangent scratch requires local disk; arm64 executors use tmpfs with 0 free bytes, so hosted arm64 runs this file.",
-    ),
-    "//tests:test_stage_b_streamed_incoming_1143": struct(
-        tags = ["hosted-arm64"],
-        reason = "Its staging tests construct ExactCotangentScratch on tmp_path; that real disk guard refuses arm64 tmpfs. Static audit; fresh runtime validation pending.",
-    ),
-    "//tests:test_stage_b_workspace_profile": struct(
-        tags = ["gpu"],
-        reason = "2 of its test functions (2 nodes) skip on CPU for CUDA, Triton or vLLM (notes/inventory control run); the rest run on CPU.",
-    ),
-    "//tests:test_stagea_byte_cycle_ownership": struct(
-        tags = ["hosted-arm64"],
-        reason = "A disk-space guard (prismaquant/produced_output_spool.py:109) refuses on arm64 executors whose tmpfs execroot reports 0 free bytes, so hosted arm64 runs this file (forced-zero scan, 2026-11-16).",
-    ),
-    "//tests:test_stageb_checkpoint_incoming_1802": struct(
-        tags = ["hosted-arm64"],
-        reason = "Stage B spill requires local ext4/xfs/btrfs; arm64 executors use tmpfs with 0 free bytes, so hosted arm64 runs this file.",
-    ),
-    "//tests:test_stageb_cotangent_scratch": struct(
-        tags = ["hosted-arm64"],
-        reason = "Cotangent scratch requires local disk; arm64 executors use tmpfs with 0 free bytes, so hosted arm64 runs this file.",
-    ),
-    "//tests:test_stageb_host_staging_1246": struct(
-        tags = ["gpu", "hosted-arm64"],
-        reason = "1 of its test functions (2 nodes) skip on CPU for CUDA, Triton or vLLM (notes/inventory control run); the rest run on CPU. Cotangent scratch requires local disk; arm64 executors use tmpfs with 0 free bytes, so hosted arm64 runs this file.",
-    ),
-    "//tests:test_stageb_one_pass_spill": struct(
-        tags = ["gpu", "hosted-arm64"],
-        reason = "1 of its test functions (1 nodes) skip on CPU for CUDA, Triton or vLLM (notes/inventory control run); the rest run on CPU. Stage B spill requires local ext4/xfs/btrfs; arm64 executors use tmpfs with 0 free bytes, so hosted arm64 runs this file.",
-    ),
-    "//tests:test_stageb_scatter_reads_1794": struct(
-        tags = ["hosted-arm64"],
-        reason = "Stage B spill requires local ext4/xfs/btrfs; arm64 executors use tmpfs with 0 free bytes, so hosted arm64 runs this file.",
-    ),
-    "//tests:test_stageb_spill_input_digest": struct(
-        tags = ["gpu"],
-        reason = "1 of its test functions (1 nodes) skip on CPU for CUDA, Triton or vLLM (notes/inventory control run); the rest run on CPU.",
-    ),
-    "//tests:test_stageb_spill_integrity_1369": struct(
-        tags = ["hosted-arm64"],
-        reason = "Stage B spill requires local ext4/xfs/btrfs; arm64 executors use tmpfs with 0 free bytes, so hosted arm64 runs this file.",
-    ),
-    "//tests:test_stageb_spill_records_1086": struct(
-        tags = ["hosted-arm64"],
-        reason = "Stage B spill requires local ext4/xfs/btrfs; arm64 executors use tmpfs with 0 free bytes, so hosted arm64 runs this file.",
     ),
     "//tests:test_streamed_cost_checkpoints": struct(
         tags = ["runner"],

@@ -25,7 +25,7 @@ staged range that contains it whole (``residency_shard_reader``). A span that
 two ranges cover together is not covered, and neither is a span no range
 covers. :func:`uncovered_spans` applies that rule.
 
-This module is standard-library only, like ``joint_layer_quanta``, so the
+This module is standard-library only so the
 readset builders and the pre-submission coverage check can import it
 without torch. The profile-aware composition, which maps checkpoint names
 to live names, is ``layer_streaming.streaming_source_plan``.
@@ -398,9 +398,8 @@ def read_safetensors_header(path: str, *, source_reads=None, loads=json.loads) -
     """``(header, payload base, file size)`` of one shard.
 
     ``source_reads`` reads the header from somewhere other than the shard's
-    own path: an object with ``prefix(path, nbytes=, where=)``, the Stage B
-    preparation's staged reads (``stage_b_prep_io.StagedPreparationReads``,
-    PQ #1092). None opens the file.
+    own path: an object with ``prefix(path, nbytes=, where=)`` for staged
+    reads (PQ #1092). None opens the file.
     """
     if source_reads is None:
         from .checkpoint_read_scope import bound_checkpoint_for

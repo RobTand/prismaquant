@@ -23,15 +23,13 @@ pytestmark = pytest.mark.own_process
 
 @pytest.fixture(autouse=True)
 def _forget_state(monkeypatch):
-    from prismaquant import residency_map, staged_tier_policy, stage_b_prep_io
+    from prismaquant import residency_map, staged_tier_policy
     monkeypatch.setattr(staged_tier_policy, '_ACTIVE', None)
     monkeypatch.setattr(staged_tier_policy, '_OWNER', None)
     monkeypatch.setattr(staged_tier_policy, '_STACK', [])
     residency_map.reset_residency_resolver_for_tests()
-    stage_b_prep_io.reset_staged_reads_for_tests()
     yield
     residency_map.reset_residency_resolver_for_tests()
-    stage_b_prep_io.reset_staged_reads_for_tests()
 
 
 @pytest.fixture

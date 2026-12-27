@@ -586,15 +586,10 @@ def test_failed_reverse_releases_windows_shared_state_and_hooks(tmp_path, monkey
     assert record["telemetry"]["resident_tensor_bytes"] == 0
 
 
-@pytest.mark.parametrize("mode", ["working", "published", "produced"])
+@pytest.mark.parametrize("mode", ["working", "published"])
 def test_entry_syncs_before_publication(tmp_path, monkeypatch, mode):
     owner = StreamedBoundaryArtifacts(_policy(tmp_path))
     owner.bind({"fixture": "sync"}, n_probes=1, published=mode == "published")
-    if mode == "produced":
-        # Keep the group open so the manifest cannot add unrelated syncs.
-        geometry = dict(group_size=3, max_entry_tensor_bytes=64)
-        publication = Mock(write_only=False, declaration=dict(**geometry, window_groups=2, spool=None))
-        owner.bind_produced_output(publication, n_batches=3, **geometry)
     synced = []
     fsync = os.fsync
 

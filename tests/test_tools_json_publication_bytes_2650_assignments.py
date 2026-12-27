@@ -17,7 +17,6 @@ sys.path.insert(0, str(ROOT / "tools"))
 
 from prismaquant.digests import JsonProfile, bytes_sha256hex as sha  # noqa: E402
 from tools import build_sensitivity_ablation_assignments as ablation  # noqa: E402
-from tools import compare_joint_layer_gate as gate  # noqa: E402
 from tools import make_uniform_assignment as uniform  # noqa: E402
 
 NAME = "direct-ascii-indent2-lax"
@@ -67,19 +66,7 @@ def _uniform(monkeypatch, root, bad):
     return {"layer_config": Path("out/layer_config.json"), "report": Path("out/report.json")}
 
 
-def _gate(monkeypatch, root, bad):
-    (root / "out").mkdir(parents=True)
-    monkeypatch.chdir(root)
-    verdict = {"layer": 44, "verdict": "match", "matched": 1, "units_shared": 1, "units_single": 1,
-               "units_quantum": 1, "pending": [], "differed": [], "differed_paths": bad or EDGE}
-    monkeypatch.setattr(gate, "_journal_identity", lambda path: {"identity_sha256": "0" * 64, "units": {"u"}})
-    monkeypatch.setattr(gate, "compare_layer", lambda *a, **k: verdict)
-    gate.main(["--single-run", "single-caf\u00e9", "--quantum", "quantum", "--layers", "44",
-               "--json", "out/gate.json"])
-    return {"gate": Path("out/gate.json")}
-
-
-RUNNERS = {"ablation": _ablation, "uniform": _uniform, "gate": _gate}
+RUNNERS = {"ablation": _ablation, "uniform": _uniform}
 EXPECTED = {
     "overlay": (
         b'{\n  "model.layers.0.self_attn.caf\\u00e9": "BF16",\n  "model.layers.0.self_attn.q_proj": "BF16"\n}\n',
@@ -99,7 +86,7 @@ EXPECTED = {
 }
 MSG = "'<' not supported between instances of 'int' and 'str'"
 REFUSALS = {"ablation": (MSG, ["baseline.json", "promote_all_self_attn_to_bf16.json"]),
-            "uniform": (MSG, ["layer_config.json"]), "gate": (MSG, [])}
+            "uniform": (MSG, ["layer_config.json"])}
 
 
 def test_assignments_bytes(tmp_path, monkeypatch):
@@ -134,7 +121,7 @@ def test_assignments_profile_calls(tmp_path, monkeypatch):
         run(monkeypatch, tmp_path / label, None)
         seen[label] = list(calls)
     assert {label: [name for name, _ in rows] for label, rows in seen.items()} == {
-        "ablation": [NAME] * 2, "uniform": [NAME] * 2, "gate": [NAME]}
+        "ablation": [NAME] * 2, "uniform": [NAME] * 2}
     assert seen["ablation"][0][1] == dict.fromkeys(sorted(QNAMES), "BF16")
     bpp = {"bpp_base": 2.5, "bpp_after_promotion": 2.5, "bpp_delta": 0.0, "predicted_dloss_saved": 0.0}
     assert seen["ablation"][1][1] == {
@@ -163,9 +150,3 @@ def test_assignments_profile_calls(tmp_path, monkeypatch):
         "meta": meta, "unit_count": float("inf"), "assigned": 2,
         "format_counts": {"NVFP4": 1, "BF16": 1}, "params_by_format": {"BF16": 4, "NVFP4": NAN},
         "achieved_bits": NAN, "demoted_units": ["u\u2603"], "excluded": {"caf\u00e9": "tied (detail)"}}
-    assert seen["gate"][0][1] == {
-        "schema": "prismaquant.joint_layer_gate_comparison.v1", "single_run": "single-caf\u00e9",
-        "quantum": "quantum", "all_match": True,
-        "layers": [{"layer": 44, "verdict": "match", "matched": 1, "units_shared": 1,
-                    "units_single": 1, "units_quantum": 1, "pending": [], "differed": [],
-                    "differed_paths": EDGE}]}
