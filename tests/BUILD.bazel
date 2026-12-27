@@ -29943,6 +29943,7 @@ pq_py_library(
         "//:prismaquant/urtq_spec",
         ":dag_fixtures/__init__",
         ":dag_fixtures/pqx_dsv41_dag",
+        "@pq_pip//numpy",
         "@pq_pip//pytest",
         "@pq_pip//torch",
     ],
