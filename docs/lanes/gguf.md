@@ -255,8 +255,4 @@ answer. No public quality claim until both land and repeat.
 ## Hardware targets — Strix Halo canceled 2026-07-31
 
 Access to the only gfx1151 system was lost, so all Strix validation and ROCm
-kernel work is canceled. The unqualified Gridbook HIP prototype was removed;
-there is no supported or passively tracked Gridbook-on-Strix lane. Earlier
-measurements remain in dated audit/history documents only. Reopening this target
-requires new hardware and a fresh qualification plan; it is not part of the
-current GGUF or CB release backlog.
+kernel work is canceled. Earlier measurements remain in dated records.

@@ -1,12 +1,7 @@
 """Contracts for the versioned native/full-engine transient charge boundary (D37).
 
-Every fixture here is synthetic and says so, except the last test, which reads
-the 2026-09-18 full-engine report by reference. A positive fixture proves that
-the boundary's own refusals are lifted and nothing else: the fixed charge is
-still not admitted from any v1 fixture, because the four observations v1 owes
-stay null, and the gate keeps naming them. Each negative test is a
-discrimination: the refusal it names is absent from the agreeing baseline and
-appears only when its property is broken.
+All reports are synthetic. They test how the boundary identifies missing evidence.
+The fixed charge remains inadmissible while observations are missing.
 """
 import copy
 import json
@@ -16,8 +11,6 @@ from types import SimpleNamespace
 import pytest
 
 from prismaquant import allocator_solver as solver
-from prismaquant import full_engine_resource_report as resource_report
-from prismaquant.digests import file_sha256hex
 from prismaquant.full_engine_resource_report import (
     REPORT_SCHEMA_V2, consume_full_engine_resource_report, read_full_engine_resource_report,
 )
@@ -32,7 +25,7 @@ from prismaquant.transient_charge_boundary import (
     BOUNDARIES, BOUNDARY_V1, FULL_ENGINE_PARTITION_SCHEMA, KV_CAPACITY_PIN_FIELDS,
     NATIVE_BOUND_COMPOSITION, require_boundary, reservation_slack_bytes,
 )
-from test_full_engine_resource_report import CLOSED_STEPS, closed_report, kv_record, written
+from full_engine_resource_report_fixtures import CLOSED_STEPS, _v2_with_admission, closed_report, kv_record, written
 from test_runtime_fixed_resource_admission import (
     CALIBRATION_SHA, CONFIGURATION_SHA, GPU_IDENTITY, PREFIX, RELATION, ROW_RESIDENT_BYTES,
     RUNTIME_MANIFEST_SHA, SOURCE_SHA, agreeing_resources, context_payload,
@@ -53,7 +46,7 @@ UNIT_OUTPUT = {"unit.a": 500, "unit.b": 900}
 FIXED_IN_UNIT_A = ("0:2000:1", "0:3000:1", "0:4000:1")
 
 
-def v1_report(*, selected=(("unit.a", "NVFP4"), ("unit.b", "NVFP4"))):
+def v1_report(*, rows=(), selected=(("unit.a", "NVFP4"), ("unit.b", "NVFP4"))):
     """`closed_report` re-identified as the table's own run and made v1-clean.
 
     `CLOSED_ROWS` allocates its fixed scratch inside unit.a's interval, which
@@ -61,7 +54,7 @@ def v1_report(*, selected=(("unit.a", "NVFP4"), ("unit.b", "NVFP4"))):
     interval and classified by the declared steps instead, so the fixture's
     numbers (`CLOSED_FIXED_SCRATCH` 5000, the per-unit scratch) are unchanged.
     """
-    report = closed_report(steps=CLOSED_STEPS)
+    report = closed_report(steps=CLOSED_STEPS, rows=rows)
     identity = dict(report["identity"]["run"])
     identity.update(model_sha256=SOURCE_SHA, configuration_sha256=CONFIGURATION_SHA,
                     runtime_manifest_sha256=RUNTIME_MANIFEST_SHA, device_uuid=GPU_IDENTITY)
@@ -165,8 +158,8 @@ def test_v1_pairs_the_two_producer_rules_and_charges_the_allocated_composition()
     (None, FULL_ENGINE_PARTITION_SCHEMA, None, NO_BOUNDARY),
     ("prismaquant.transient_charge_boundary.v0", FULL_ENGINE_PARTITION_SCHEMA, None,
      "is not a registered boundary"),
-    (BOUNDARY_V1, "tessera.full_engine_resource_partition.v2", None,
-     "the partition declares schema 'tessera.full_engine_resource_partition.v2'"),
+    (BOUNDARY_V1, "pqx.full_engine_resource_partition.v2", None,
+     "the partition declares schema 'pqx.full_engine_resource_partition.v2'"),
     (BOUNDARY_V1, FULL_ENGINE_PARTITION_SCHEMA, "prismaquant.transient_charge_boundary.v0",
      "one assignment is priced under one owner map"),
 ])
@@ -493,79 +486,64 @@ def test_row_resources_round_trip_the_returned_output():
                          peak_scratch_bytes=3, activation_bytes=4, output_bytes={})
 
 
-# --------------------------------------------------------------------------
-# The real report, by reference: v2 reads, the versioned boundary is admitted,
-# the unversioned one still refuses, and what remains is named.
-# --------------------------------------------------------------------------
-
-REAL_REPORT_ROOT = Path("/mnt/shared/tessera-runs/receipts/frontier-qwen3-0.6b-20260918-399/"
-                        "report-resources")
-REAL_FORMATS = ("TESSERA_BF16", "TESSERA_FP8", "TESSERA_NVFP4")
-
-
-@pytest.fixture(scope="module")
-def real_report():
-    path = REAL_REPORT_ROOT / "report.json"
-    if not path.exists():
-        pytest.skip(f"the 2026-09-18 full-engine report is not mounted at {path}; this test "
-                    "certifies nothing when skipped")
-    reference = {"path": str(path), "sha256": file_sha256hex(path)}
-    return reference, read_full_engine_resource_report(reference, root=REAL_REPORT_ROOT)
+PACT_FORMATS = ("PQ_BF16", "PQ_FP4", "PQ_FP8")
 
 
 @pytest.fixture
-def replay_real_report(real_report, monkeypatch):
-    """Reuse the validated report for every replay of the same artifact."""
-    reference, report = real_report
+def v2_report(tmp_path):
+    """Exercise all three route classes without a mounted capture."""
+    units = ["unit.a", "unit.b", "unit.c"]
+    rows = [("0:9300:1", 32, 41, 400, "escapes_unit", "candidate", "activation", "unit.c")]
+    report = _v2_with_admission(v1_report(rows=rows, selected=zip(units, PACT_FORMATS)))
+    report["reference"]["canonical_census"]["units"] = units
+    partition = report["partition"]
+    partition["units"] = units
+    for block in (partition, report["derived"]):
+        block["terms"]["candidate_scratch"]["unit.c"] = 0
+    obs = report["observations"]
+    del obs["reservation_slack"]
+    for allocation in obs["torch_allocations"]:
+        if allocation["unit_invocation"]:
+            allocation["allocator_block_bytes_observed"] = []
+    # The producer uses its owner view to classify a backing that the raw history calls KV.
+    obs["torch_allocations"][0]["observed_categories"] = ["kv"]
+    obs["owner_views"] = {"schema": "pqx.full_engine_ownership_observation.v1", "views": {
+        "rules": ["synthetic"], "views": [{"allocation_id": "0:1000:1", "class": "fixed"}]}}
+    for name, evidence in (("provenance_admission", "runtime_provenance_relation"),
+                           ("timing_partition", "timing_captures")):
+        obs[evidence] = {"schema": f"pqx.synthetic_{evidence}.v1", "synthetic": True}
+        partition["domains"][name] = {"state": "closed", "evidence": [evidence], "reason": None}
+    admission = report["derived"]["admission"]
+    states = {name: domain["state"] for name, domain in partition["domains"].items()}
+    admission.update(domains=states, unclassified_allocation_count=0,
+                     closed=[n for n in states if states[n] == "closed"],
+                     open=[n for n in states if states[n] == "open"])
+    reference = written(tmp_path, report)
+    return reference, read_full_engine_resource_report(reference, root=tmp_path)
 
-    def read(request, *, root):
-        assert request == reference and root == REAL_REPORT_ROOT
-        return report
 
-    monkeypatch.setattr(resource_report, "read_full_engine_resource_report", read)
-    return real_report
+def _v2_refusals(reference, boundary, rows):
+    from prismaquant.runtime_provenance import _fixed_resource_refusals
 
-
-def _real_table(report, boundary, rows):
-    identity = report["identity"]["run"]
-    payload = context_payload(gpu_identity=identity["device_uuid"],
-                              source_sha256=identity["model_sha256"],
-                              calibration_sha256=report["workload"]["calibration"]["sha256"])
+    payload = context_payload()
     if boundary is not None:
         payload["transient_charge_boundary"] = boundary
-
-    def resources():
-        return RuntimeResources(prefill_ms=1.0, decode_ms=0.5, serialized_bytes=0,
-                                resident_bytes=0, peak_scratch_bytes=0, activation_bytes=0)
-    return SimpleNamespace(
-        source_path="synthetic-table-over-the-real-report.json",
-        fixed_resources_receipt_path=str(REAL_REPORT_ROOT / "unused.json"),
-        fixed_resources_receipt_sha256="0" * 64,
-        context=parse_runtime_context(payload),
-        rows=tuple(SimpleNamespace(unit=unit, fmt=fmt, resources=resources(),
+    zero = RuntimeResources(prefill_ms=0.0, decode_ms=0.0, serialized_bytes=0,
+                            resident_bytes=0, peak_scratch_bytes=0, activation_bytes=0)
+    priced = RuntimeResources(prefill_ms=1.0, decode_ms=0.5, serialized_bytes=0,
+                              resident_bytes=0, peak_scratch_bytes=0, activation_bytes=0)
+    built = SimpleNamespace(context=parse_runtime_context(payload), fixed_resources=zero, fixed_assignment={},
+        rows=tuple(SimpleNamespace(unit=unit, fmt=fmt, resources=priced,
                                    binding=SimpleNamespace(operator_route=f"route:{fmt}"))
-                   for unit, fmt in rows),
-        fixed_resources=RuntimeResources(prefill_ms=0.0, decode_ms=0.0, serialized_bytes=0,
-                                         resident_bytes=0, peak_scratch_bytes=0,
-                                         activation_bytes=0),
-        fixed_assignment={})
+                   for unit, fmt in rows))
+    return _fixed_resource_refusals(built, RELATION, reference, root=Path(reference["path"]).parent)
 
 
-def _real_refusals(reference, report, boundary, rows):
-    import prismaquant.runtime_provenance as rp
-    identity = report["identity"]["run"]
-    relation = {"runs": {"engine": {"sha256": identity["runtime_manifest_sha256"]}},
-                "full_engine_run_id": "engine",
-                "configuration_sha256": identity["configuration_sha256"]}
-    return rp._fixed_resource_refusals(_real_table(report, boundary, rows), relation, reference,
-                                       root=REAL_REPORT_ROOT)
-
-
-def test_the_real_v2_report_reads_and_names_what_this_consumer_does_not_recompute(replay_real_report):
-    reference, report = replay_real_report
-    assert report["schema"] == REPORT_SCHEMA_V2
+def test_the_v2_report_reads_and_names_what_this_consumer_does_not_recompute(v2_report):
+    reference, report = v2_report
+    assert report["schema"] == REPORT_SCHEMA_V2 == "pqx.full_engine_resource_report.v2"
     assert report["partition"]["schema"] == FULL_ENGINE_PARTITION_SCHEMA
-    verdict = consume_full_engine_resource_report(reference, root=REAL_REPORT_ROOT)
+    verdict = consume_full_engine_resource_report(reference, root=Path(reference["path"]).parent)
     assert verdict.schema == REPORT_SCHEMA_V2
     assert "worker_startup" in verdict.open_domains
     for name in ("provenance_admission", "timing_partition"):
@@ -575,12 +553,12 @@ def test_the_real_v2_report_reads_and_names_what_this_consumer_does_not_recomput
                for reason in verdict.blocking)
 
 
-def test_the_real_report_admits_the_versioned_boundary_and_refuses_the_unversioned(replay_real_report):
-    reference, report = replay_real_report
+def test_the_v2_report_admits_the_versioned_boundary_and_refuses_the_unversioned(v2_report):
+    reference, report = v2_report
     selected = [(item["unit"], item["format"]) for item in report["reference"]["selected_rows"]]
-    assert sorted({fmt for _, fmt in selected}) == list(REAL_FORMATS)
-    unversioned = _real_refusals(reference, report, None, selected)
-    versioned = _real_refusals(reference, report, BOUNDARY_V1, selected)
+    assert sorted({fmt for _, fmt in selected}) == list(PACT_FORMATS)
+    unversioned = _v2_refusals(reference, None, selected)
+    versioned = _v2_refusals(reference, BOUNDARY_V1, selected)
     assert NO_BOUNDARY in unversioned and NO_BOUNDARY not in versioned
     assert not any("registered boundary" in r or "partition declares schema" in r for r in versioned)
     assert set(unversioned) - set(versioned) == {NO_BOUNDARY}
@@ -595,6 +573,8 @@ def test_the_real_report_admits_the_versioned_boundary_and_refuses_the_unversion
             "resident candidate bytes the priced row does not price")
     unexpected = [r for r in only_versioned if not any(marker in r for marker in owed)]
     assert unexpected == [], unexpected[:5]
+    assert any("carries no output_bytes" in r for r in only_versioned)
+    assert any("resident candidate bytes the priced row does not price" in r for r in only_versioned)
     assert any("observed no allocator block extent" in r for r in only_versioned)
     assert any("reservation_slack" in r for r in only_versioned)
     assert not any("route class" in r for r in versioned)
@@ -605,13 +585,11 @@ def test_the_real_report_admits_the_versioned_boundary_and_refuses_the_unversion
                for r in versioned)
 
 
-def test_the_real_report_prices_every_pact_format_in_its_route_classes(replay_real_report):
-    reference, report = replay_real_report
+def test_the_v2_report_prices_every_pact_format_in_its_route_classes(v2_report):
+    reference, report = v2_report
     units = [item["unit"] for item in report["reference"]["selected_rows"]]
-    rows = [(unit, fmt) for unit in units for fmt in REAL_FORMATS]
-    reasons = _real_refusals(reference, report, BOUNDARY_V1, rows)
+    rows = [(unit, fmt) for unit in units for fmt in PACT_FORMATS]
+    reasons = _v2_refusals(reference, BOUNDARY_V1, rows)
     assert not any("route class" in r or "prices more than one format" in r for r in reasons)
-    narrowed = _real_refusals(reference, report, BOUNDARY_V1,
-                              [(unit, fmt) for unit in units for fmt in REAL_FORMATS
-                               if fmt != "TESSERA_BF16"])
+    narrowed = _v2_refusals(reference, BOUNDARY_V1, [row for row in rows if row[1] != "PQ_BF16"])
     assert not any("route class" in r for r in narrowed)

@@ -35,7 +35,7 @@ def test_each_byte_hash_routes_and_retains_its_refusal(tmp_path, monkeypatch, ra
     monkeypatch.setattr(compatibility, "cas_receipt_self_check", lambda receipt: None)
     capture = dict(path="fixture-capture", sha256="c" * 64)
     output = ("[campaign] complete streamed calibration capture: " + repr(capture) + "\n" +
-              json.dumps(dict(schema="prismaquant.tessera_campaign_container.v1",
+              json.dumps(dict(schema="prismaquant.pact_campaign_container.v1",
                               image_content_sha256=compatibility.ORIGINAL_IMAGE_CONTENT_SHA256,
                               image_id="fixture-image")) + "\n").encode()
     output_path = tmp_path / "output.log"
@@ -49,7 +49,7 @@ def test_each_byte_hash_routes_and_retains_its_refusal(tmp_path, monkeypatch, ra
     config_binding = dict(path=str(config), sha256="d" * 64)
     records = dict(
         request=dict(action_key=compatibility.CAPTURE_ACTION, params=dict(
-            checkout_snapshot=snapshot, command=["python3", "-m", "tools.tessera_campaign_container",
+            checkout_snapshot=snapshot, command=["python3", "-m", "prismaquant.pact_campaign_container",
                 "--spec", json.dumps(dict(container=dict(
                     content_sha256=compatibility.ORIGINAL_IMAGE_CONTENT_SHA256)))])),
         terminal=dict(action_key=compatibility.CAPTURE_ACTION, schema=compatibility.POOL_OUTCOME_SCHEMA,

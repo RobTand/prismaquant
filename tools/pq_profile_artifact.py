@@ -9,12 +9,17 @@ from tools.pq_profile_records import (
 )
 
 
+NAMESPACE_LAUNCHER = "tools.pact_campaign_container"
+PACT_CONTAINER_MODULES = ("prismaquant.pact_campaign_container", NAMESPACE_LAUNCHER)
+
+
 def profile_row_parts(command):
     """Locate the existing row boundary without changing command operands."""
     boundary = 0
-    if 'tools.tessera_campaign_container' in command:
-        module = command.index('tools.tessera_campaign_container')
-        boundary = command.index('--', module) + 1
+    if '-m' in command:
+        module = command.index('-m') + 1
+        if module < len(command) and command[module] in PACT_CONTAINER_MODULES:
+            boundary = command.index('--', module) + 1
     inner = command[boundary:]
     if not inner or not Path(inner[0]).name.startswith('python'):
         raise ValueError('profiling requires the original Python row argv')

@@ -36,10 +36,7 @@ from prismaquant.sample_parallel_probe_merge import (
     validate_merged_activation_cache_output,
     validate_worker_sample_cover,
 )
-# The producer profile that minted these censuses retired 2026-09-02 with the
-# Gridbook lane (archive/gridbook_lane_2026-09-02/).  Its two identity strings
-# are inlined here verbatim because they are the values recorded in every run
-# contract on disk, and these fixtures replay recorded contracts.
+# These two values must match the profile identities in recorded run contracts.
 RTX4090_QWEN38_POLICY_SCHEMA = "prismaquant.rtx4090_qwen38_fp8_policy.v1"
 RTX4090_QWEN38_POLICY_ID = "qwen38_27b_rtx4090_fp8_cb"
 

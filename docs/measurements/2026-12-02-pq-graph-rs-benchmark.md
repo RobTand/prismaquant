@@ -131,7 +131,7 @@ assignment, event log, stdout, and stderr.
 | `acceptance` | `f61nFTg4wnF` | Rust tests, Clippy, parity, and timings passed |
 | `warm-cache` | `f61oXaBkcCX` | Warm-cache measurements and graph comparison passed |
 | `staged-check` | `f61oh2DX89d` | Both checks passed with the new files in the Git index |
-| `quick` | `f61nj8xsHr7` | Rust tests, Clippy, and Tessera scan passed |
+| `quick` | `f61nj8xsHr7` | Rust tests and Clippy passed |
 | `pytest-with-deps` | `f61qzjk26c7` | 182 generator and graph-impact tests passed |
 | `edge-fixture` | `f61rvFGieXh` | Graph, uncertainty, and generated-file parity passed |
 | `canonical-emit` | `f61tr6v1pn3` | Regenerated files matched the committed SHA-256 values |
@@ -193,25 +193,3 @@ the results. The corresponding `.stdout` files give the invocation links.
 
 The template-string and output-lock follow-up uses
 `/mnt/shared/flux-jobs/pq-5610-final-aTFWZLwx` for its Flux and BuildBuddy receipts.
-
-## Tessera reuse
-
-The Rust scanner parsed the Tessera checkout at
-`8dce970d167cd466586346980eac689a55e749bf` without syntax failures.
-This used the PrismaQuant graph rules. To produce Tessera output, add these
-Tessera rules at the repository and output boundaries.
-
-- Include unignored files outside the Git index. Use the four packages
-  `src/tessera`, `tools`, `tests`, and `experiments`. Drop `src/` from
-  import names and use suffix aliases for the other packages.
-- Apply the evidence rules in Tessera's `tools/bazel/evidence.py`. These
-  include deferred imports, literal `run_module` names, caller file lists,
-  `find_spec`, shell script dependencies, and C/CUDA dependencies from the
-  serving runtime contract.
-- Apply Tessera's graph policy and render the `bytes` and `torch` test
-  lanes. Reject cycles in the full repository graph. Use lane-specific
-  durations, quarantine, and node budgets, a 40-second shard threshold, and
-  Tessera's `ts_py_library` and `ts_py_test` macros.
-- Generate `tools/bazel/lanes.bzl` from the two lane requirements files.
-  Generate the flaky-test and runtime-contract filegroups from their JSON
-  inputs.

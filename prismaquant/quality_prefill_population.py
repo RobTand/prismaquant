@@ -1,8 +1,5 @@
 """Deterministic population selection and the mandatory-rate set.
 
-Work package C of the Tessera quality-prefill experiment
-(``docs/design/tessera_quality_prefill_experiment.md`` §5.1 and §5.3).
-
 Three facts govern every draw in this module.
 
 *The mechanism is a hash, not a generator.* A candidate's rank is the SHA-256
@@ -38,6 +35,8 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 import re
+from math import isfinite, sqrt
+from statistics import mean, stdev
 
 from prismaquant.cost_stage_checkpoint import canonical_json, canonical_json_sha256
 from .digests import bytes_sha256hex
@@ -882,15 +881,6 @@ def population_freeze_digest(selection: PopulationSelection) -> str:
 class RateDomain:
     """The legal rate domain of one family: the single definition of it.
 
-    Work package A owns the *derivation*: ``tessera_legal_domain.
-    legal_rate_domain`` walks the frozen producer grammar and packaged reader
-    contract (§2.1) and returns this class. Work package C consumes it
-    through :data:`LegalRateDomainProvider` and never re-derives it. Owning the
-    derivation is not owning the type, so the type lives here, in the package
-    that has no Tessera dependency: ``tessera_formats`` refuses to import
-    without the ``tessera`` package, and a duplicate class in A was the price
-    of keeping C importable without it. A imports this one instead.
-
     ``rates`` and ``transition_rates`` are tuples, refused when they are not.
     A domain rebuilt from JSON arrives carrying lists, and a list-valued copy
     compares unequal to the derived domain while passing every other check —
@@ -1086,3 +1076,151 @@ def load_census_counts(path, *, expected_sha256: str) -> dict[str, int]:
     if not isinstance(counts, Mapping) or not counts:
         raise PopulationSelectionError(f"census at {path} carries no counts map")
     return {str(key): int(value) for key, value in counts.items()}
+
+
+DOMAIN_ACQUISITION_SCHEMA = "prismaquant.domain_acquisition.v1"
+
+
+def audit_joint_allocation_regret(
+    allocator_pick: str,
+    byte_budget: int,
+    roster: Mapping[str, Mapping],
+    *,
+    roster_limit: int,
+) -> dict:
+    """Compare the allocator pick with all measured assignments that fit.
+
+    Supply the complete roster from before surrogate pruning.
+    Include each charged payload once in each assignment.
+    Align the loss samples by position across assignments.
+    Use this audit for research only.
+    """
+    if not roster:
+        raise ValueError("The audit cannot use an empty roster.")
+    if type(roster_limit) is not int or len(roster) > roster_limit:
+        raise ValueError("The roster limit must be an integer that covers the roster.")
+    if type(byte_budget) is not int or byte_budget < 0:
+        raise ValueError("The byte budget must be a nonnegative integer.")
+    if allocator_pick not in roster:
+        raise ValueError("The allocator pick is not in the roster.")
+
+    feasible = {}
+    sample_count = None
+    for assignment_id, entry in roster.items():
+        payloads = tuple(entry["wire_payloads"])
+        if not all(isinstance(payload, bytes) for payload in payloads):
+            raise ValueError("Use byte strings for wire payloads.")
+        actual_bytes = sum(map(len, payloads))
+        stamp = entry["total_bytes"]
+        if type(stamp) is not int or stamp != actual_bytes:
+            raise ValueError("The byte stamp does not match the actual byte total.")
+        samples = tuple(entry["loss_samples"])
+        if not samples:
+            raise ValueError("The sample list is empty.")
+        if sample_count is not None and len(samples) != sample_count:
+            raise ValueError("The sample counts differ.")
+        if not all(map(isfinite, samples)):
+            raise ValueError("A loss sample is not finite.")
+        sample_count = len(samples)
+        if actual_bytes <= byte_budget:
+            feasible[assignment_id] = (mean(samples), actual_bytes, assignment_id, samples)
+
+    if allocator_pick not in feasible:
+        raise ValueError("The allocator pick exceeds the byte budget.")
+    pick_mean, pick_bytes, _, pick_samples = feasible[allocator_pick]
+    winner_mean, winner_bytes, winner_id, winner_samples = min(feasible.values())
+    paired = tuple(a - b for a, b in zip(pick_samples, winner_samples, strict=True))
+    return {
+        "allocator_pick": {"assignment_id": allocator_pick, "actual_bytes": pick_bytes, "mean_loss": pick_mean},
+        "measured_winner": {"assignment_id": winner_id, "actual_bytes": winner_bytes, "mean_loss": winner_mean},
+        "paired_differences": paired,
+        "mean_regret": mean(paired),
+        "standard_error": stdev(paired) / sqrt(len(paired)) if len(paired) > 1 else None,
+        "feasible_count": len(feasible),
+        "ranking_available": len(feasible) > 1,
+    }
+
+
+def propose_full_domain_acquisition(
+    domain: RateDomain,
+    measured_q256: Sequence[int],
+    *,
+    max_new_points: int,
+    boundary_policy: str = "seed",
+    refine: Callable[[int], Sequence[int]] | None = None,
+) -> dict:
+    """Publish a bounded next-step roster while retaining every legal rate.
+
+    Measure endpoints and transition rates first. The optional refiner can
+    select interior measurements after these rates or defer the boundaries.
+    Retain all legal rates, including rates outside the current hull.
+    """
+    if not isinstance(domain, RateDomain):
+        raise ValueError('domain must be the existing RateDomain contract')
+    if type(max_new_points) is not int or max_new_points < 0:
+        raise ValueError('max_new_points must be a nonnegative integer')
+    if boundary_policy not in ('seed', 'defer'):
+        raise ValueError('boundary_policy must be seed or defer')
+    measured = tuple(measured_q256)
+    if any(type(q) is not int for q in measured) or len(set(measured)) != len(measured):
+        raise ValueError('measured rates must be distinct integers')
+    legal = set(domain.rates)
+    if not set(measured) <= legal:
+        raise ValueError('measured rate outside legal domain')
+    observed = set(measured)
+    endpoints = (domain.rates[0], domain.rates[-1])
+    boundary_queue = list(dict.fromkeys((*endpoints, *domain.transition_rates)))
+    missing_boundaries = [q for q in boundary_queue if q not in observed]
+    pending_boundaries = missing_boundaries if boundary_policy == 'seed' else []
+    chosen = pending_boundaries[:max_new_points]
+    reasons = {str(q): ('missing_domain_endpoint' if q in endpoints else 'missing_recipe_boundary')
+               for q in chosen}
+    if not pending_boundaries and refine is not None and max_new_points:
+        refined = tuple(refine(max_new_points))
+        if len(refined) > max_new_points or len(set(refined)) != len(refined):
+            raise ValueError('decision refiner exceeded cap or repeated work')
+        if any(type(q) is not int or q not in legal for q in refined):
+            raise ValueError('decision refiner proposed a rate outside legal domain')
+        if set(refined) & observed:
+            raise ValueError('decision refiner repeated measured work')
+        chosen.extend(refined)
+        reasons.update({str(q): 'decision_focused_interior' for q in refined})
+    remaining = len(legal - observed)
+    if chosen:
+        dependency = 'exact_measurements_for_proposed_rates'
+    elif not remaining:
+        dependency = None
+    elif max_new_points == 0:
+        dependency = 'measurement_budget'
+    elif boundary_policy == 'defer' and missing_boundaries and refine is not None:
+        dependency = 'decision_bound_for_deferred_boundary'
+    elif refine is None:
+        dependency = 'decision_refiner'
+    else:
+        dependency = 'selection_validation_or_new_refinement_policy'
+    return {
+        'schema': DOMAIN_ACQUISITION_SCHEMA,
+        'family': domain.family,
+        'legal_q256': list(domain.rates),
+        'legal_rate_count': len(domain.rates),
+        'all_legal_rates_retained': True,
+        'measured_q256': sorted(observed),
+        'measured_envelope_q256': [min(observed), max(observed)] if observed else None,
+        'missing_legal_rate_count': remaining,
+        'required_boundary_q256': boundary_queue,
+        'missing_boundary_q256': missing_boundaries,
+        'boundary_policy': boundary_policy,
+        'deferred_boundary_q256': missing_boundaries if boundary_policy == 'defer' else [],
+        'proposed_q256': chosen,
+        'proposal_reasons': reasons,
+        'max_new_points': max_new_points,
+        'next_dependency': dependency,
+        'full_domain_measured': not remaining,
+        'adaptive_converged': None,
+        'full_grid_measurement_required_for_proposal': False,
+        'prices': None,
+        'interpolation_error_bound': None,
+        'allocator_payload': False,
+        'research_only': True,
+        'production_qualified': False,
+    }

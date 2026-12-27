@@ -32,6 +32,6 @@
     "n_group": 8, "topk_group": 4, "routed_scaling_factor": 2.5,
     "scoring_func": "sigmoid", "norm_topk_prob": true, "topk_method": "noaux_tc",
     "mla": ["q_a_proj", "q_b_proj", "kv_a_proj_with_mqa", "kv_b_proj", "o_proj"],
-    "scope": "vLLM v0.14.0 deepseek_v2.py defines the fusion order. Tessera serving requires a construction census."
+    "scope": "vLLM v0.14.0 deepseek_v2.py defines the fusion order. Check fusion against a construction census before serving."
   }
 }

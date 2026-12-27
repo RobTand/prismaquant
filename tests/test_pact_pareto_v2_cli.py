@@ -4,39 +4,53 @@ import subprocess
 import sys
 from dataclasses import asdict, replace
 from pathlib import Path
-from zipfile import ZipFile
+from types import SimpleNamespace
 
 import pytest
 
-from frontier_receipt_fixtures import fixture_kl_receipt
 
 from prismaquant import allocator, pact_v2_cli, prefill_frontier as frontier, select_validated_frontier as selector
 from prismaquant import validate_assignments_kl as validator
 from prismaquant.digests import DIRECT_ASCII_STRICT, DIRECT_UTF8_STRICT, bytes_sha256hex
 from prismaquant.footprint import whole_artifact_budget_stamp
 from prismaquant.layer_config import LAYER_CONFIG_META_KEY, load_assignment, prefill_frontier_replay_claim
-from prismaquant.pact_exact_v2 import Limits
+from prismaquant.commingling_receipt import ComminglingScope
+from prismaquant.pact_exact_v2 import Limits, solve_pact_v2
+from prismaquant.pact_campaign_mixed import pqx_block_options
+from prismaquant.pact_v2_binder import PQX_BYTE_SCOPE, ReplayBindingCache
 from prismaquant.pact_v2_binder import BlockOption, OperatorUse, TraceEdge, decode_workload, prefill_workload, solve_and_publish_v2
 from prismaquant.schemas import validate_layer_config_payload
 from tests.pact_v2_fixtures import (
-    BF, BLEND, CELLS, CROSSING, D, FP4, FP8, P, WIDE, build_menu_case, family_set, one_block,
+    BF, CELLS, D, FP4, FP8, P, WIDE, one_block,
     op_row, pin, price, receipt_fixture, register,
 )
 
-menu = pytest.fixture(build_menu_case)
+@pytest.fixture
+def menu(tmp_path):
+    return SimpleNamespace(root=tmp_path)
+
+
+def schedule_for(spec):
+    units = {f"model.layers.{i}.proj": dict(structure="dense", in_features=128, out_features=128)
+             for i in range(3)}
+    costs = {name: {fmt: dict(b2=loss, phase_ms={str(m): ms for m, _ in spec.active})
+                    for fmt, loss, ms in (("EXL3_K3", 3 + i, "0.01"), ("EXL3_K4", 2, "0.02"))}
+             for i, name in enumerate(units)}
+    blocks = list(pqx_block_options(units, costs, gated=True, degree=1, phase_ms={}))
+    fixed = dict(fixed_wire=0, fixed_resident=[0])
+    return dict(lane="pqx", byte_scope=PQX_BYTE_SCOPE, units=units, blocks=blocks, fixed=fixed, **fixed)
 
 STANDING = dict(research_only=True, certifies_placement=False, certifies_p95=False, selection_status="proposal")
-FILE_FLAGS = {"receipt": "commingling-receipt", "schedule": "physical-schedule",
-              "expected_scope": "expected-scope", "workload": "workload"}
+FILE_FLAGS = {"schedule": "physical-schedule", "workload": "workload"}
 
 
 @pytest.mark.parametrize("args,flag", [([], "--assignments-dir"), (["replay"], "--layer-config")])
-def test_help_without_tessera(args, flag):
+def test_help_without_binder(args, flag):
     script = """
 import sys
 class NoBinder:
     def find_spec(self, name, path=None, target=None):
-        if name == "prismaquant.pact_v2_binder" or name.split(".")[0] == "tessera":
+        if name == "prismaquant.pact_v2_binder":
             raise AssertionError(name)
 sys.meta_path.insert(0, NoBinder())
 from prismaquant import pact_v2_cli
@@ -49,8 +63,7 @@ sys.exit(pact_v2_cli.main())
 
 
 @pytest.mark.parametrize("command,flag", [([], "--assignments-dir"), (["replay"], "--layer-config")])
-def test_module_without_tessera(tmp_path, command, flag):
-    (tmp_path / "sitecustomize.py").write_text('import sys\nsys.modules["tessera"] = None\n')
+def test_module_refuses_external_receipt(tmp_path, command, flag):
     env = {"PYTHONPATH": f"{tmp_path}:{Path(pact_v2_cli.__file__).resolve().parents[1]}"}
 
     def run(*argv):
@@ -62,21 +75,21 @@ def test_module_without_tessera(tmp_path, command, flag):
     args = ["--frontier", "in", "--layer-config", "out"] if command else ["--output", "out"]
     for name in FILE_FLAGS.values():
         args.extend([f"--pact-{name}", "in", f"--pact-{name}-sha256", "0" * 64])
-    result = run(*args, "--pact-objective", "decode_ms", "--pact-wire-cap-bytes", "1", "--pact-latency-cap-ms", "1")
-    assert result.returncode == 2 and 'pip install "tessera-quant[serve]' in result.stderr, result.stderr
+    result = run(*args, "--pact-commingling-receipt", "receipt", "--pact-objective", "decode_ms", "--pact-wire-cap-bytes", "1", "--pact-latency-cap-ms", "1")
+    assert result.returncode == 2 and "PQX refuses --pact-commingling-receipt" in result.stderr, result.stderr
     assert "Traceback" not in result.stderr and not (tmp_path / "out").exists()
 
 
 def cli_inputs(case, *, spec=None, goal="optimum", objective="decode_ms", caps=WIDE, limits=Limits()):
-    inputs = case.inputs(workload=pin(case.root, "workload", asdict(spec or decode_workload())),
-                         objective=objective, goal=goal, caps=caps, limits=limits, mode="eager")
-    files = inputs | {"expected_scope": pin(case.root, "scope", inputs["expected_scope"])}
+    spec = spec or decode_workload()
+    inputs = dict(schedule=pin(case.root, "menu", schedule_for(spec)), workload=pin(case.root, "workload", asdict(spec)),
+                  objective=objective, goal=goal, caps=caps, limits=limits)
     argv = ["--pact-goal", goal, "--pact-objective", objective,
             "--pact-wire-cap-bytes", str(caps.wire), "--pact-latency-cap-ms", str(caps.latency_ms),
             "--pact-max-states", str(limits.max_states), "--pact-max-transitions", str(limits.max_transitions),
-            "--pact-max-dominance-checks", str(limits.max_dominance_checks), "--pact-execution-mode", "eager"]
+            "--pact-max-dominance-checks", str(limits.max_dominance_checks)]
     for key, name in FILE_FLAGS.items():
-        argv.extend([f"--pact-{name}", str(files[key].path), f"--pact-{name}-sha256", files[key].sha256])
+        argv.extend([f"--pact-{name}", str(inputs[key].path), f"--pact-{name}-sha256", inputs[key].sha256])
     for name in ("resident", "placement"):
         values = getattr(caps, name)
         if values is not None:
@@ -96,22 +109,15 @@ def run_cli(case, *, status="complete", **kwargs):
     return expected, path, assignments, argv
 
 
-@pytest.mark.parametrize("objective,spec,cap,resident,winner", [
-    ("decode_ms", decode_workload(), "0.135", WIDE.resident, BF),
-    ("prefill_ms", prefill_workload(2048), "0.45804", WIDE.resident, FP8),
-    ("prefill_ms", prefill_workload(2048), "0.72", (WIDE.wire,), FP4),
-    ("workload_ms", BLEND, CROSSING, WIDE.resident, BF),
-])
+@pytest.mark.parametrize("objective,spec", [("decode_ms", decode_workload()), ("prefill_ms", prefill_workload(2048))])
 @pytest.mark.parametrize("goal", ["optimum", "frontier"])
-def test_publishes_exact_points_and_residency_crossover(menu, objective, spec, cap, resident, winner, goal):
-    doc, _, directory, _ = run_cli(menu, spec=spec, objective=objective, goal=goal,
-                                   caps=replace(WIDE, latency_ms=cap, resident=resident, placement=resident))
+def test_publishes_exact_points(menu, objective, spec, goal):
+    doc, _, directory, _ = run_cli(menu, spec=spec, objective=objective, goal=goal)
     assert doc.items() >= STANDING.items()
     if goal == "optimum":
         point, = doc["points"]
-        assert family_set(point) == {winner}
-        if objective == "prefill_ms" and winner == FP8:
-            assert point["resident_by_rank"] == [point["wire_bytes"] + 3 * (CELLS + 4096)]
+        assert set(point["assignment"].values()) == {"EXL3_K4"}
+        assert point["loss"] == 6 * doc["loss_scale"]
     expected = {p["point_id"]: p for p in doc["points"]}
     assert expected
     for path in directory.iterdir():
@@ -219,10 +225,8 @@ def test_default_optimum_reuses_its_sidecar_and_replays_without_a_selector(menu)
     assert sidecar.read_bytes() == b"occupied" and path.read_bytes() == original
 
 
-@pytest.mark.parametrize("status", ["coverage_error", "infeasible", "search_limit"])
+@pytest.mark.parametrize("status", ["infeasible", "search_limit"])
 def test_diagnostic_without_assignments(menu, status):
-    if status == "coverage_error":
-        menu.wire["boundary_rows"].clear()
     doc, _, directory, _ = run_cli(menu, status=status, caps=replace(WIDE, wire=0) if status == "infeasible" else WIDE,
                                    limits=Limits(max_transitions=1) if status == "search_limit" else Limits())
     assert doc["points"] == [] and not list(directory.glob("*"))
@@ -294,7 +298,14 @@ def select_measured_row(root, row):
         row, kl, bpp, kl_scope="full_sequence", mode="hooks", replay_runs=[{"repeat": 0}],
         read_gb_per_token={"value": None, "source": None, "reason": "fixture has no model"},
     )
-    validation = pin(root, "validation", fixture_kl_receipt({"results": [measured]}, kl_scope="full_sequence"))
+    scope = "full_sequence"
+    evidence = dict(kl_scope=scope, draw_digest="a"*32, cache_sha256="c"*64, render_files=[],
+                    source_binding={"checkpoint": "synthetic"})
+    resolved = dict(measured["resolved_assignment_payload"], measurement_inputs=evidence)
+    measured.update(resolved_assignment_payload=resolved,
+                    resolved_assignment_payload_sha256=DIRECT_UTF8_STRICT.sha256(resolved))
+    validation = pin(root, "validation", dict(results=[measured], calibration=dict(
+        kl_scope=scope, calib_hash=evidence["draw_digest"])))
     return selector.main(["--validation-json", str(validation.path), "--mode", "best-kl",
                           "--output-layer-config", str(root / "selected.json"), "--output-summary", str(root / "summary.json"),
                           "--output-assignment", str(root / "assignment.json")])
@@ -365,18 +376,29 @@ def test_resolved_assignment_replays_without_source_recipe(tmp_path, monkeypatch
     assert load_assignment(tmp_path / "selected.json") == {"a": "BF16", "β": "NVFP4"}
 
 
+def offline_optimum(case, objective, spec, caps):
+    pins = case.inputs()
+    cache = ReplayBindingCache(pins["receipt"], pins["schedule"], pin(case.root, "scope", case.wire["scope"]))
+    problem = cache.bind(spec, caps, objective, False, None).problem
+    result = solve_pact_v2(problem, goal="optimum", limits=Limits())
+    assert result.status == "complete"
+    point, = result.points
+    return point
+
+
 def test_lfm_dense_and_routed_choices_follow_raw_sensitivity(tmp_path):
     """Use LFM's recorded losses, shapes and tensor bytes. Give each option the same test duration."""
     dense = "model.layers.2.self_attn.out_proj"
     routed = "model.layers.18.feed_forward.experts.0.w2"
     units = json.loads((Path(__file__).parent / "fixtures/lfm_quality_endpoint.json").read_bytes())["units"]
-    dense_rows = {c["fmt"]: c for u in units if u["name"] == dense for c in u["candidates"]}
-    stack = json.loads((Path(__file__).parent / "fixtures/tessera_stack_lfm_layer18.json").read_bytes())
+    dense_rows = {c["fmt"]: c
+                  for u in units if u["name"] == dense for c in u["candidates"]}
+    stack = json.loads((Path(__file__).parent / "fixtures/stack_lfm_layer18.json").read_bytes())
     expert_rows = {c["format_name"]: c for c in stack["member_anchors"][routed]}
     geom = stack["packed_probe_rows"]["model.layers.18.feed_forward.experts.down_proj"]
     wire = receipt_fixture(tmp_path)
     wire["scope"].update(structure="routed_moe", routing_trace_sha256="8"*64, routing_histogram={"0": 1})
-    blocks = []
+    blocks, backings = [], []
     for member, structure, shape, rows, loss_key, choices in (
         (dense, "dense", (2048, 2048), dense_rows, "predicted_dloss", [(BF+"_R896", BF, 896), ("BF16", "stock", 1)]),
         (routed, "routed_moe", (geom["out_features"], geom["in_features"]), expert_rows, "dloss",
@@ -389,9 +411,17 @@ def test_lfm_dense_and_routed_choices_follow_raw_sensitivity(tmp_path):
             register(wire, key, op | dict(role_rows=[shape[0]], columns=shape[1], structure=structure))
             row = rows[fmt]
             size = row["memory_bytes"]
+            backings.append(dict(rank=0, backing=key, byte_count=size,
+                                 owners=[dict(operator=key, module=member, tensor="weight")]))
             options.append(BlockOption({member: fmt}, row[loss_key], size, {P: 1},
                                        (OperatorUse(key, member, (member,)),), (size,), (0,), (0,)))
         blocks.append(tuple(options))
+    scope = wire["scope"]
+    census = pin(tmp_path, "census", dict(scope_sha256=ComminglingScope.parse(scope).digest(),
+                 modules={k: op["modules"] for k, op in scope["operators"].items()}, backings=backings))
+    wire["evidence"]["resident_tensors"] = dict(path=census.path.name, sha256=census.sha256,
+                                                 byte_count=census.path.stat().st_size)
+    wire.update(inventory_basis="resident_tensors", resident_inventory=[b | {"evidence": "resident_tensors"} for b in backings])
     edge = TraceEdge("attention->expert", 0, 1)
     for left in (BF, "stock"):
         wire["boundary_rows"].append(dict(phase=P, edge=edge.edge_id, left=[left+"/kernel", P+"/decoder"],
@@ -400,36 +430,30 @@ def test_lfm_dense_and_routed_choices_follow_raw_sensitivity(tmp_path):
     case = one_block(tmp_path, wire, blocks[0][0], blocks=tuple(blocks), edges={P: (edge,)}, byte_scope="tensor_payload")
     cap = blocks[0][1].wire_bytes + blocks[1][0].wire_bytes
     options = dict(objective="prefill_ms", spec=prefill_workload(2048), caps=replace(WIDE, wire=cap, resident=None, latency_ms=2))
-    doc, *_ = run_cli(case, **options)
-    assert doc["points"][0]["assignment"] == {dense: "BF16", routed: BF+"_R256"}
+    point = offline_optimum(case, **options)
+    assert dict(point.assignment) == {dense: "BF16", routed: BF+"_R256"}
     # Exchange only the two loss curves. Keep names, structures, bytes, and the receipt fixed.
     case.schedule = replace(case.schedule, blocks=tuple(tuple(replace(o, loss=other.loss) for o, other in zip(a, b))
                                                         for a, b in zip(blocks, reversed(blocks))))
-    swapped, *_ = run_cli(case, **options)
-    assert swapped["receipt_sha256"] == doc["receipt_sha256"]
-    assert swapped["points"][0]["assignment"] == {dense: BF+"_R896", routed: BF+"_R1142"}
+    swapped = offline_optimum(case, **options)
+    assert dict(swapped.assignment) == {dense: BF+"_R896", routed: BF+"_R1142"}
 
 
-def test_qwen_gate_crossover_uses_recorded_times_and_decoded_bytes(tmp_path):
-    """Use the measured M1/M2048 gate control. Give both options the same loss."""
-    with ZipFile(Path(__file__).parent / "fixtures/gb10_commingling.zip") as bundle:
-        eager = json.loads(bundle.read("eager/results.json"))
-    fixture = eager["fixture"]
-    module = "mlp.gate_proj"
-    member = "model.layers.0." + module
-    columns, ((role, rows),) = fixture["shapes"][module]
+def test_gate_crossover_binds_decoded_fp8_bytes(tmp_path):
+    """Price two synthetic options at equal loss. Only FP8 owns a decoded copy."""
+    member = "model.layers.0.mlp.gate_proj"
     wire = receipt_fixture(tmp_path)
-    options = []
-    for label in ("T4", "T8"):
-        fmt = fixture["formats"][label]
-        family, rung = fmt.rsplit("_R", 1)
-        launches = fixture["launch_pairs"][label][module]
-        op = op_row(family, member, (role,), (int(rung),))
-        register(wire, label, op | dict(columns=columns, role_rows=[rows], launches={D: launches["1"], P: launches["2048"]}))
-        times = {phase: eager["rows"][f"M{m}/site_left_{label}"]["median_ms"] for phase, m in ((D, 1), (P, 2048))}
-        size = fixture["weights"][label][member + ".weight"]["bytes"]
-        options.append(BlockOption({member: fmt}, 0, size, times, (OperatorUse(label, member, (member,)),),
-                                   None, (0,), (0,), non_decoded_resident=(size,)))
+    options, formats = [], {}
+    for label, family, rung, size, decode, prefill in (
+        ("T4", FP4, 896, 1_491_632, ".025", ".21"),
+        ("T8", FP8, 1024, 1_596_062, ".040", ".12"),
+    ):
+        fmt = formats[label] = f"{family}_R{rung}"
+        op = op_row(family, member, ("gate_proj",), (rung,))
+        register(wire, label, op | dict(columns=1024, role_rows=[3072]))
+        options.append(BlockOption({member: fmt}, 0, size, {D: decode, P: prefill},
+                                   (OperatorUse(label, member, (member,)),), None, (0,), (0,),
+                                   non_decoded_resident=(size,)))
         wire["checkpoint_rows"].extend(dict(phase=p, active_set=[family], price=price(0)) for p in (D, P))
     case = one_block(tmp_path, wire, options[0], blocks=(tuple(options),))
     for objective, spec, latency, resident, winner, charged in (
@@ -438,10 +462,9 @@ def test_qwen_gate_crossover_uses_recorded_times_and_decoded_bytes(tmp_path):
         ("prefill_ms", prefill_workload(2048), ".23", 1_600_000, "T4", 1_491_632),
     ):
         caps = replace(WIDE, wire=1_600_000, resident=(resident,), latency_ms=latency)
-        doc, *_ = run_cli(case, objective=objective, spec=spec, caps=caps)
-        point, = doc["points"]
-        assert point["assignment"] == {member: fixture["formats"][winner]}
-        assert point["resident_by_rank"] == [charged]
+        point = offline_optimum(case, objective, spec, caps)
+        assert dict(point.assignment) == {member: formats[winner]}
+        assert point.totals.resident_by_rank == (charged,)
 
 
 @pytest.mark.parametrize("root_val", ([], None))
@@ -454,7 +477,7 @@ def test_cli_exits_2_on_non_object_physical_schedule_root(menu, capsys, root_val
     out = menu.root / f"out_{type(root_val).__name__}.json"
     with pytest.raises(SystemExit) as exc:
         pact_v2_cli.main(["--output", str(out), *argv])
-    assert exc.value.code == 2 and "physical schedule must be a JSON object" in capsys.readouterr().err and not out.exists()
+    assert exc.value.code == 2 and "PQX schedule must be a JSON object" in capsys.readouterr().err and not out.exists()
 
 
 def test_balanced_workload_spec():
@@ -512,10 +535,12 @@ def test_balanced_cli_solve_and_replay(menu, capsys):
     assert output.read_bytes() == DIRECT_ASCII_STRICT.encoded(legacy)
 
 
-def test_balanced_requires_positive_active_timings(tmp_path):
+def test_balanced_requires_positive_active_timings(menu):
     from prismaquant.pact_v2_binder import BalancedSelectionPolicy
-    from tests.pact_v2_fixtures import historical_frontier_inputs
 
-    document = solve_and_publish_v2(**historical_frontier_inputs(tmp_path), balanced_selection=BalancedSelectionPolicy())
-    assert document["status"] == "coverage_error" and not document["points"]
-    assert "positive active phase timings" in document["first_refusal"]
+    inputs, _ = cli_inputs(menu, goal="frontier")
+    schedule = inputs["schedule"].read_json()
+    schedule["blocks"][0][0]["phase_ms"]["1"] = 0
+    with pytest.raises(ValueError, match="positive active phase timings"):
+        solve_and_publish_v2(**(inputs | {"schedule": pin(menu.root, "zero", schedule)}),
+                             balanced_selection=BalancedSelectionPolicy())

@@ -117,8 +117,7 @@ folded into a shared producer. Materializing `Dv * Q * Du` and quantizing it
 again to NVFP4 is legal, but it is a second lossy quantization and is not the EN
 terminal whose diagonal gain was measured. GGUF has the same distinction.
 
-The AMD wording has a related serving gap. The current Gridbook lane is
-CUDA/CUTLASS-only (`docs/ARCHITECTURE.md:1120-1126`, `:6567-6576`). AITER's
+The AMD wording has a related serving gap. AITER's
 standard MXFP4 path on gfx950 does not by itself consume EN bytes or apply EN
 diagonals. Thus T-portable is representable in native operand types on CDNA4,
 but is not yet a served EN lane there.
@@ -242,7 +241,7 @@ The next review should receive one folded document that includes:
 
 1. an executable refinement grammar with exact payload accounting;
 2. the full stored branch DAG and separate bundle/selected/resident byte metrics;
-3. honest CT, GGUF, Gridbook-CUDA, and CDNA4 terminal semantics;
+3. honest CT, GGUF, CUDA, and CDNA4 terminal semantics;
 4. one legal-prefix/event-order definition;
 5. an implementable multi-prefix optimization algorithm;
 6. one guideline-bar measurement matrix; and

@@ -1,10 +1,10 @@
 """Re-stamp a cost table's missing per-unit topology from the profile grammar.
 
-A scoped Tessera allocation classifies every unit from facts its stats row
-carries (``tessera_serving_scope.unit_structure_from_stats``). AURA tables
+A scoped allocation classifies every unit from facts its stats row
+carries (``serving_scope.unit_structure_from_stats``). AURA tables
 built before PQ #1278 carry none, so the scope refuses them. This tool reads
 such a table by path and SHA-256, stamps each row without producer topology
-with ``unit_structure`` from ``tessera_serving_scope.unit_structure_from_profile``
+with ``unit_structure`` from ``serving_scope.unit_structure_from_profile``
 and ``unit_topology_source="profile_grammar"``, and publishes the result as a
 new table next to a receipt. The input table is never modified, and a row
 whose producer recorded topology keeps it unchanged.

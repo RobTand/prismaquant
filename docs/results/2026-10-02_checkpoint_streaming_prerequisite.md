@@ -3,7 +3,7 @@
 PQ #2118 implements the bounded executable integration under #1366. The work is
 stacked on frozen PR #2110 (`0ad5fe714ca38e4bdae3e39139ba2e303b32ee57`). Root owns
 review, integration and the original GLM GPU comparison. No GPU workload,
-default promotion, PB/Tessera pin change or runtime deployment occurred.
+default promotion, PB and producer pin change or runtime deployment occurred.
 
 The existing incoming adapter now has an explicit immutable readset selection.
 It moves original checkpoint rows to their consuming phases, binds that selection
@@ -18,7 +18,7 @@ records supported regimes and the remaining original-row gates.
 All tests used Python3.14.4, CPU torch2.11.0, transformers5.17.0, pytest9.1.1 on
 `dl380g10`, admitted CPU1/memory4 GiB per shard and native threads1, priority -10,
 300-second action ceilings. PB chose placement. Every shard verified noneditable
-PB Git/RECORD `dc4803daaf09b6426083d2d36bd2a2da3d6832fe` and unchanged Tessera
+PB Git/RECORD `dc4803daaf09b6426083d2d36bd2a2da3d6832fe` and unchanged producer
 `b40c93cb73745097e57a1ba4cf5b9eee166c759a` before pytest.
 
 | Scoped checks | Passed / skipped | Action(s) |
@@ -106,6 +106,8 @@ source differences. Those bounded records and the previous prerequisite's frozen
 artifacts are retained; no other worker's branch, cache or scratch was changed.
 
 Each test command used the published `pbtest.py --checkout <checkpoint-worktree>
---python /home/rob/venvs/pq-pbdc4803da-tessera-b40c93cb/bin/python --priority -10
+--python "$PYTHON" --priority -10
 --mem-gb 4 --cpus-per-shard 1 --threads-per-shard 1 --timeout-s 300 --json <ledger>`
 with the file sets listed above. No full suite or GPU performance claim is implied.
+
+`$PYTHON` is the interpreter from the run with build pins `dc4803da` and `b40c93cb`.

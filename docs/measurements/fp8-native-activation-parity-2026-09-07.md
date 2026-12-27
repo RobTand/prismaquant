@@ -13,7 +13,7 @@ format, change a tolerance, or establish full-model quality or speed.
 ## Actual failure and arithmetic diagnosis
 
 The frozen native dataset is
-`/mnt/shared/tessera-native376-resource/native-moe-original-r1024/activation-diagnostic-01/diagnostic.safetensors`,
+`native-moe-original-r1024/activation-diagnostic-01/diagnostic.safetensors`,
 SHA256 `8452ec28f9b325e52fcc6745ee4aa16d6828374e45650380b3e56ade770fffb2`.
 It contains actual BF16 prefill `[512,2048]` and decode `[1,2048]` inputs,
 native scales, native FP8 bytes, native QDQ and the old PQ references. Native
@@ -54,7 +54,7 @@ activation route invokes compressed-tensors.
 
 ## Validation and retained receipts
 
-Evidence root: `/mnt/shared/tessera-measurements/pq-fp8-native-parity-20260907`.
+Evidence root: `pq-fp8-native-parity-20260907`.
 All execution below ran through PrismaBuild. Terminal JSONs live under
 `/mnt/shared/prismabuild-fleet/pb-queue/{done,failed}/<action-key>.json` and carry
 exact commands, checkout snapshots, worker identity, stdout, CAS receipt and

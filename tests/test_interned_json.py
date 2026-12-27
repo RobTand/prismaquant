@@ -249,7 +249,7 @@ def test_sharing_removes_the_duplicate_menu_objects(tmp_path):
     # The defect in one case: the plain parse holds one object per occurrence,
     # the sharing parse holds one per distinct string. Nothing else moves.
     units, width = 40, 8
-    text = json.dumps(_menu_document(units, "TESSERA_E4M3_K2", width=width))
+    text = json.dumps(_menu_document(units, "PQ_FP8", width=width))
     plain = json.loads(text)
     shared = load_json_file(_write(tmp_path, text))
     assert shared == plain
@@ -261,7 +261,7 @@ def test_sharing_removes_the_duplicate_menu_objects(tmp_path):
 
 def test_sharing_never_hands_two_units_the_same_list(tmp_path):
     units, width = 6, 5
-    text = json.dumps(_menu_document(units, "TESSERA_E4M3_K2", width=width))
+    text = json.dumps(_menu_document(units, "PQ_FP8", width=width))
     shared = load_json_file(_write(tmp_path, text))
     first, second = list(shared["identity"]["units"].values())[:2]
     assert first["menu"] is not second["menu"]
@@ -273,7 +273,7 @@ def test_sharing_never_hands_two_units_the_same_list(tmp_path):
 
 def test_a_menu_that_differs_stays_a_different_menu(tmp_path):
     units, width = 5, 4
-    text = json.dumps(_menu_document(units, "TESSERA_E4M3_K2", width=width))
+    text = json.dumps(_menu_document(units, "PQ_FP8", width=width))
     shared = load_json_file(_write(tmp_path, text))
     *same, different = list(shared["identity"]["units"].values())
     assert different["menu"] == list(reversed(same[0]["menu"]))
@@ -285,7 +285,7 @@ def test_a_menu_that_differs_stays_a_different_menu(tmp_path):
 
 def test_interning_can_be_turned_off_and_changes_only_identity(tmp_path):
     units, width = 5, 4
-    text = json.dumps(_menu_document(units, "TESSERA_E4M3_K2", width=width))
+    text = json.dumps(_menu_document(units, "PQ_FP8", width=width))
     path = _write(tmp_path, text)
     plain = load_json_file(path, intern_strings=False)
     shared = load_json_file(path)
@@ -305,7 +305,7 @@ def test_the_memos_are_bounded_so_all_distinct_strings_do_not_grow_a_copy(tmp_pa
 
 
 def test_the_reader_reports_what_it_shared(tmp_path):
-    text = json.dumps(_menu_document(20, "TESSERA_E4M3_K2", width=6))
+    text = json.dumps(_menu_document(20, "PQ_FP8", width=6))
     stats = {}
     found = load_json_file(_write(tmp_path, text), stats=stats)
     assert found == json.loads(text)
@@ -322,7 +322,7 @@ def test_the_published_hook_is_the_whole_reader(tmp_path):
     # ``object_pairs_hook=interning_pairs_hook()`` already removes the
     # duplicate menu objects, so the reader is stdlib plus this hook.
     units, width = 6, 5
-    path = _write(tmp_path, json.dumps(_menu_document(units, "TESSERA_E4M3_K2", width=width)))
+    path = _write(tmp_path, json.dumps(_menu_document(units, "PQ_FP8", width=width)))
     with path.open("r", encoding="utf-8") as handle:
         found = json.load(handle, object_pairs_hook=interning_pairs_hook())
     assert len(_distinct_menu_strings(found)) == width

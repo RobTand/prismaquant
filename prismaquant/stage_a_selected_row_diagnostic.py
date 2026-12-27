@@ -87,7 +87,7 @@ def bind_diagnostic_draw(spec, calib_ids, *, execution, num_layers) -> dict:
 
 def require_diagnostic_original_owner(owner, *, device, model=None) -> None:
     """Use the existing authority and device gate; never fabricate a provider."""
-    from .tessera_calibration_cache import CaptureSourceAuthentication
+    from .calibration_capture_cache import CaptureSourceAuthentication
 
     _contract.require(isinstance(owner, CaptureSourceAuthentication)
                       and owner.is_qualified_original_material,

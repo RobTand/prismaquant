@@ -721,27 +721,17 @@ def _build_head_slices(plan: dict, *, plan_sha256: str, prepared: dict,
                        output_root: str, metadata_root) -> dict:
     """Run the Stage B head intake ONCE and seal one slice per layer (PQ #1010).
 
-    The walk is the one every quantum used to repeat -- the plan's inputs,
-    existing renders required, payloads unverified, the plan's historical
-    encoder allowance -- with no head journal: it runs here, in the metadata
-    producer, and nothing it reads is re-read by a quantum. Returns
-    ``{layer: {"bytes", "binding"}}``; nothing is written.
+    Verify the measured roster against the prepared cache once. Return
+    each layer's serialized slice and binding without writing any files.
     """
     from prismaquant.aura_provenance import producer_package_sha256
     from prismaquant.joint_layer_quanta import qname_layer
     from prismaquant.joint_stage_b_head import (
-        HEAD_SLICE_SCHEMA, build_head_slices, head_slice_bytes, head_slice_path)
-    from prismaquant.tessera_joint_aura import (
-        load_measured_anchor_input, resolve_file_hash_workers)
-    from prismaquant.tessera_reader import load_declared_reader
+        HEAD_SLICE_SCHEMA, build_head_slices, head_slice_bytes, head_slice_path, read_stage_renders)
+    from prismaquant.production_weight_cache import resolve_file_hash_workers
 
     started = time.monotonic()
-    data = load_measured_anchor_input(
-        plan["inputs"], reader=load_declared_reader(plan.get("reader")),
-        synthesis_device="cpu", progress_phase=None,
-        require_existing_renders=True, verify_payloads=False,
-        historical_encoder_reuse=plan.get("historical_encoder_reuse"),
-        file_hash_workers=resolve_file_hash_workers(plan))
+    data = read_stage_renders(plan["inputs"], workers=resolve_file_hash_workers(plan))
     slices = build_head_slices(
         config=plan, plan_sha256=plan_sha256, prepared=prepared_binding,
         completion=prepared, production_cache=production_cache, data=data,
@@ -1115,7 +1105,7 @@ def main(argv=None, *, finalize_publication=True) -> int:
         # knob. Refusal writes nothing.
         try:
             from prismaquant.joint_served_activation import pricing_formats
-            from prismaquant.tessera_joint_eval_panel import evaluation_execution, evaluation_formats
+            from prismaquant.joint_eval_panel import evaluation_execution, evaluation_formats
             execution = evaluation_execution(plan)
             n_probes = execution.get("n_probes") \
                 if isinstance(execution, dict) else None

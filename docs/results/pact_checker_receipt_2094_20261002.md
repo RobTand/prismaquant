@@ -2,7 +2,7 @@
 
 The retained singleton was converted, reloaded and admitted against PQ's
 independent pinned TP1 scope through the public SDK4 reader. The row is
-`dense|256x256|TESSERA_E4M3_K1|R896|M512`, with 30 original CUDA-event samples,
+`dense|256x256|PQ_FP8|R896|M512`, with 30 original CUDA-event samples,
 five warmups and original median `0.07507199794054031` ms. There are no rate
 pools. This reuses the recorded GPU measurement; the new work is CPU only.
 
@@ -11,7 +11,7 @@ The original panel remains SHA-256
 the original request remains
 `3d252977205a7938b641a0215ac59f185526ba5f400f65b7c7010f9acbbfa577`.
 Their measurement producer is `8eb3c05174c292c5c1cf1e0d32f72802e6d2c8cf`.
-The installed runtime remains Tessera `b40c93cb73745097e57a1ba4cf5b9eee166c759a`,
+The installed runtime remains producer `b40c93cb73745097e57a1ba4cf5b9eee166c759a`,
 raw contract `0869f326543374dbd26b75e1d736befed378280d9a5724c4f170bf398aefdbaa`,
 and image `f8dbe1a02e33ccb7416ab40b72a83e8c725dcb6fed3e90bae4a658cce5e1b7f5`.
 
@@ -19,7 +19,7 @@ and image `f8dbe1a02e33ccb7416ab40b72a83e8c725dcb6fed3e90bae4a658cce5e1b7f5`.
 
 | Work | PB action | Result | CAS receipt SHA-256 |
 | --- | --- | --- | --- |
-| Actual installed CPU preflight and full Tessera checker | `cf0484b46363408ced3c50c3b1f39bd7e064735f3cc2d940126a164e5d0122c4` | rc0, Sparky, no GPU attached | `a205b6544942dc696976499ca1f84528dad6ef1b95309dffcfa753da643b51c6` |
+| Actual installed CPU preflight and full producer checker | `cf0484b46363408ced3c50c3b1f39bd7e064735f3cc2d940126a164e5d0122c4` | rc0, Sparky, no GPU attached | `a205b6544942dc696976499ca1f84528dad6ef1b95309dffcfa753da643b51c6` |
 | SDK4 inspection of full snapshot and working directories | `9812f104ebbf5a21c8c7cf35cfe95633a20731a49e9014f6ee4a1b295ab7c66f` | rc0, dl380g10 | `174ece32812f09c01daf3835af758c0590677fbeac5634e5576475d00d3a59a4` |
 | Final real convert/load/admit and fully forged negative controls | `49e3447f8af8ebcc353790a9fe3ea2a80af6f405cdc6609d30b9b7230f6f57eb` | rc0, dl380g10 | `0f9beeff61a31133d518a7f60931327a19d3d49df3d685fd8836a60e7a84298a` |
 | Targeted shape prices, shared provenance and architecture controls plus compile checks | `c510916d0477d8407d4cad796fb1f2458ecf357f789ea4bad07a0aad3d8a4621` | 177 passed, dl380g10 | `6c4a5e7afa90477c73827ce4d0a96b079cc456022348ceca595fed14b4fbeb7f` |
@@ -35,7 +35,7 @@ to `7a8c58b951b0c55a4244ac97c1f24d87a9a528eb86d72b461589d5aa1cbc5e25`.
 Root retains final source acceptance and merge authority.
 
 Artifacts are retained under
-`/mnt/shared/tessera-measurements/pact-observation-bound-20261002-sol/`.
+`pact-observation-bound-20261002-sol/`.
 `r2/observation.json` is the genuine checker output;
 `sdk-final-trace/acceptance.json`, `table.json` and `checker-receipt.json`
 record the final trace. The table hashes to
@@ -62,7 +62,7 @@ The separate actual trace uses the real SDK4 reader and capture binder.
 
 The CPU tests used Python 3.14.4, CPU torch 2.11.0, Transformers 5.17.0,
 PB commit `dc4803daaf09b6426083d2d36bd2a2da3d6832fe` and unchanged installed
-Tessera b40 in `/home/rob/venvs/pq-pbdc4803da-tessera-b40c93cb/bin/python`.
+producer b40 in the Python environment with build pins `dc4803da` and `b40c93cb`.
 The final targeted command compiled the four touched Python files and ran
 `pytest -q -n 8 tests/test_shape_runtime_prices.py tests/test_runtime_provenance.py
 tests/test_architecture_doc.py tests/test_docs_staleness.py` through published

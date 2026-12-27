@@ -130,10 +130,12 @@ def source_pair(tmp_path_factory, request):
 
 
 @pytest.mark.parametrize("dev", [False, True], ids=["certified", "dev"])
-@pytest.mark.parametrize("different", [False, True], ids=["same_source", "other_source"])
-def test_real_cli_final_hidden_source_policy(source_pair, tmp_path, monkeypatch, capsys, dev, different):
+@pytest.mark.parametrize("source_case", ["same_source", "other_source", "other_projection"])
+def test_real_cli_final_hidden_source_policy(source_pair, tmp_path, monkeypatch, capsys, dev, source_case):
     pair = source_pair
-    current, selected = pair.b, pair.a if different else pair.b
+    current = pair.b
+    selected = pair.a if source_case == "other_source" else current
+    projection = pair.a.projection if source_case == "other_projection" else current.projection
     monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "1" if dev else "0")
     monkeypatch.setenv("PRISMAQUANT_TMPDIR", str(tmp_path / "staging"))
     capsys.readouterr()
@@ -144,13 +146,18 @@ def test_real_cli_final_hidden_source_policy(source_pair, tmp_path, monkeypatch,
         "--plan-sha256", _sha(current.plan_path),
         "--prepared", str(current.prepared), "--prepared-sha256", _sha(current.prepared),
         "--final-hidden", str(selected.final), "--final-hidden-sha256", _sha(selected.final),
-        "--expert-projection", str(current.projection),
-        "--expert-projection-sha256", _sha(current.projection),
+        "--expert-projection", str(projection),
+        "--expert-projection-sha256", _sha(projection),
         "--out", str(out), "--census-out", str(census), "--device", "cpu",
         "--read-ahead-mb", "1",
     ]
     try:
-        if different and not dev:
+        if source_case == "other_projection":
+            with pytest.raises(RuntimeError, match="different source checkpoints"):
+                pair.cli.main(argv)
+            assert not census.exists()
+            return
+        if source_case == "other_source" and not dev:
             with pytest.raises(RuntimeError, match="(?i)(source|model|capture)"):
                 pair.cli.main(argv)
             assert not census.exists()
@@ -162,7 +169,7 @@ def test_real_cli_final_hidden_source_policy(source_pair, tmp_path, monkeypatch,
         assert report["source_authentication"]["census_sha256"] == _sha(current.env.census_path)
         assert published["model"] == str(current.env.source)
         assert published["mtp_extension"]["final_hidden"]["sha256"] == _sha(selected.final)
-        if different:
+        if source_case == "other_source":
             lines = capsys.readouterr().out.splitlines()
             assert any("[DEV-MODE]" in line and "hidden" in line.lower()
                        and ("source" in line.lower() or "model" in line.lower()) for line in lines), lines
@@ -244,7 +251,7 @@ def test_pricing_calibration_stays_strict(source_pair, monkeypatch, dev):
 
 def test_same_source_can_have_an_independent_canonical_capture(source_pair, tmp_path):
     from prismaquant import glm_mtp_capture as cap
-    from prismaquant import tessera_calibration_cache as cc
+    from prismaquant import calibration_capture_cache as cc
 
     current = source_pair.b
     env = current.env

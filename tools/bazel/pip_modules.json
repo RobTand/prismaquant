@@ -290,9 +290,6 @@
  "tenacity": [
   "tenacity"
  ],
- "tessera": [
-  "tessera-quant"
- ],
  "threadpoolctl": [
   "threadpoolctl"
  ],

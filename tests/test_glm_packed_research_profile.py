@@ -6,70 +6,26 @@ from prismaquant import source_format_contracts
 from prismaquant import allocator_candidates as ac
 from prismaquant import format_registry as fr
 from prismaquant import serving_profiles as sp
-from prismaquant import tessera_menu as tm
 
-PROFILE = 'glm_packed_research_sm121'
-ROUTED = 'model.language_model.layers.4.mlp.experts.17.gate_proj'
-STACK = 'model.language_model.layers.4.mlp.experts.gate_up_proj'
-DENSE = 'model.language_model.layers.0.mlp.down_proj'
-E4M3 = ['TESSERA_E4M3_K1_R256', 'TESSERA_E4M3_K1_R1281', 'TESSERA_E4M3_K1_R2048']
-RESEARCH_FAMILIES = E4M3 + ['TESSERA_BF16_K1_R1024', 'TESSERA_E2M1_K2_R896']
-OTHER = ['NVFP4', 'FP8_E4M3']
+PROFILE = "research"
+ROUTED = "model.language_model.layers.4.mlp.experts.17.gate_proj"
 
 
-@pytest.fixture(autouse=True)
-def readable_menu(monkeypatch):
-    monkeypatch.setenv(tm.MENU_MODE_ENV, tm.MENU_READABLE)
+def test_research_allows_stock_candidates():
+    assert sp.load_serving_profile(None).id == PROFILE
+    for fmt in ("BF16", "NVFP4", "FP8_E4M3"):
+        assert sp.check_serving_format(PROFILE, ROUTED, fmt).legal
 
 
-def test_profile_is_explicit_research_and_inherits_only_existing_gates():
-    profile = sp.load_serving_profile(PROFILE)
-    base = sp.load_serving_profile('tessera_research_sm121')
-    assert profile.emulation_only and profile.export_lane is None
-    assert profile.target_platform == base.target_platform == 'sm_121'
-    assert profile.tensor_parallel == base.tensor_parallel
-    assert profile.tensor_parallel.world_size == 1
-    assert profile.shape_rules == base.shape_rules
-    assert not profile.supports_per_role_expert_schemes
-    assert not base.format_rules
-    assert sp.load_serving_profile(None).id == 'research'
-    with pytest.raises(ValueError, match='emulation|export|lane'):
-        sp.require_profile_export_lane(PROFILE, "tessera")
-
-
-@pytest.mark.parametrize('qname', [ROUTED, STACK, 'model.language_model.layers.4.mlp.experts',
-                                   'mlp.experts.0.down_proj'])
-@pytest.mark.parametrize('fmt', RESEARCH_FAMILIES + ['BF16'])
-def test_routed_names_accept_legal_family_rungs_and_bf16(qname, fmt):
-    assert sp.check_serving_format(PROFILE, qname, fmt).legal
-
-
-@pytest.mark.parametrize('fmt', OTHER + ['UNKNOWN', 'TESSERA_E4M3_K1_R255',
-    'TESSERA_E4M3_K1_R2049', 'TESSERA_E4M3_K0_R512', 'TESSERA_BOGUS_K1_R512',
-    'TESSERA_E4M3_K1_R*', 'TESSERA_E4M3_K1_G0', 'TESSERA_E4M3_K1_R512_suffix'])
-def test_routed_names_refuse_other_families_unknown_names_and_invalid_rungs(fmt):
-    decision = sp.check_serving_format(PROFILE, ROUTED, fmt)
-    assert not decision.legal
-    assert decision.rule == 'glm_routed_packed_research_families'
-
-
-@pytest.mark.parametrize('values', ['TESSERA_E4M3_K1', None, {}, [None],
-    ['TESSERA_BOGUS_K1'], ['TESSERA_E4M3_K0'], ['E4M3_K1'],
-    ['TESSERA_E4M3_K1_R512'], ['TESSERA_E4M3_K01'], ['TESSERA_E4M3_K1*']])
-def test_family_configuration_refuses_noncanonical_or_malformed_values(values):
-    with pytest.raises(ValueError):
-        sp.ServingFormatRule.from_dict(dict(id='bad', allow_tessera_families=values))
-
-
-def test_family_union_retains_exact_denials_and_does_not_enable_wildcards():
-    rule = sp.ServingFormatRule.from_dict(dict(id='union',
-        allow_formats=['BF16'], allow_tessera_families=['TESSERA_E4M3_K1'],
-        deny_formats=[E4M3[1]]))
-    assert rule.check(ROUTED, 'BF16').legal
-    assert rule.check(ROUTED, E4M3[0]).legal
-    assert not rule.check(ROUTED, E4M3[1]).legal
-    exact = sp.ServingFormatRule.from_dict(dict(id='exact', allow_formats=['TESSERA_E4M3_K1_R*']))
-    assert not exact.check(ROUTED, E4M3[0]).legal
+def test_packed_rule_keeps_exact_denials_and_scope():
+    rule = sp.ServingFormatRule.from_dict(dict(id="packed", scope="packed_experts",
+        allow_formats=["BF16", "FP8_E4M3"], deny_formats=["FP8_E4M3"]))
+    assert rule.check(ROUTED, "BF16", packed_expert=True).legal
+    assert not rule.check(ROUTED, "FP8_E4M3", packed_expert=True).legal
+    assert not rule.check(ROUTED, "NVFP4", packed_expert=True).legal
+    assert rule.check(ROUTED, "NVFP4", packed_expert=False) is None
+    with pytest.raises(ValueError, match="unknown scope"):
+        sp.ServingFormatRule.from_dict(dict(id="bad", scope="expert"))
 
 
 def candidate_table(names, specs, *, shape=(2048, 4096), packed=False):
@@ -83,39 +39,18 @@ def candidate_table(names, specs, *, shape=(2048, 4096), packed=False):
 
 
 def test_family_allowance_does_not_bypass_shape_refusal():
-    # R1281 does not close its quota over 4095 columns (1281 * 4095 / 256 is
-    # not a whole number of bits), so no such unit exists, and the legality
-    # gate drops it even though the research profile allows the family.  This
-    # test used to lean on the footprint's whole-superblock refusal, which
-    # raised on any 4095-column unit; #1849 removed it, because the wire holds
-    # a trailing partial superblock.
-    specs = [fr.get_format(E4M3[1]), fr.get_format('BF16')]
+    specs = [fr.get_format("NVFP4"), fr.get_format("BF16")]
     stats, costs = candidate_table([ROUTED], specs, shape=(2048, 4095))
     masks = []
     result = ac.build_candidates(stats, costs, specs, target_profile=PROFILE,
         source_manifest={ROUTED: 'bf16'}, mask_records=masks).candidates
     assert {candidate.fmt for candidate in result[ROUTED]} == {'BF16'}
     assert [(m['format'], m['reason']) for m in masks] == [
-        (E4M3[1], 'tensor_parallel_shard')]
+        ("NVFP4", "group_divisibility")]
 
 
 def test_family_allowance_does_not_bypass_source_ceiling():
-    decision = ac.check_format_applicability((2048, 4096), E4M3[-1], qname=ROUTED,
+    decision = ac.check_format_applicability((2048, 4096), "MXFP8_E4M3", qname=ROUTED,
         source_kind='fp8', target_profile=PROFILE)
     assert not decision.legal
     assert decision.reason == source_format_contracts.SOURCE_BPP_EXCEEDED_REASON
-
-
-def test_routed_allow_list_retains_the_full_research_menu_without_serving_claim():
-    """This emulation-only allocation menu must not shrink to current cells.
-
-    The full menu preserves an allocator's selection domain. A later serving
-    route decides whether a selected family can execute; profile admission is
-    deliberately not a claim that a routed cell is qualified.
-    """
-    profile = sp.load_serving_profile(PROFILE)
-    rule, = [r for r in profile.format_rules
-             if r.id == 'glm_routed_packed_research_families']
-    assert set(rule.allow_tessera_families) == {
-        'TESSERA_E4M3_K1', 'TESSERA_BF16_K1', 'TESSERA_E2M1_K2'}
-    assert profile.emulation_only and profile.export_lane is None

@@ -13,7 +13,7 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
-from prismaquant import layer_streaming, streaming_model, tessera_calibration_cache as cc
+from prismaquant import layer_streaming, streaming_model, calibration_capture_cache as cc
 from prismaquant.residency_map import bind_residency_manifest
 from prismaquant import model_profiles
 from prismaquant.model_profiles.default import DefaultProfile

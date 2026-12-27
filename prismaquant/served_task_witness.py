@@ -1,4 +1,4 @@
-"""Verify a Tessera producer's published witness for a recorded serving launch."""
+"""Verify a producer's published witness for a recorded serving launch."""
 from __future__ import annotations
 
 import argparse
@@ -6,13 +6,13 @@ from pathlib import Path
 
 from .digests import DIRECT_ASCII_SPACED_STRICT
 from .served_task_witness_core import (
+    VERDICT_SCHEMA,
     load_served_task_witness_expected,
     load_witness_evidence_json as _load_evidence_json,
     read_witness_evidence_file as _read_evidence_file,
     require_witness_integer_token_ids as _require_integer_token_ids,
     verify_witness_publication,
 )
-from .tessera_serving_runtime_pin import require_pinned_tessera_runtime
 
 
 def inspect_served_task_witness(
@@ -20,11 +20,10 @@ def inspect_served_task_witness(
     served_dir: Path | str | None = None, tokenizer_dir: Path | str | None = None,
     prove_files: bool = True,
 ) -> dict[str, object]:
-    """Verify the producer's witness against the pinned runtime and return its summary."""
+    """Verify the producer's witness and return its summary."""
     return verify_witness_publication(
         publication, expected=expected, served_dir=served_dir,
         tokenizer_dir=tokenizer_dir, prove_files=prove_files,
-        require_runtime=require_pinned_tessera_runtime,
     )
 
 
@@ -51,12 +50,12 @@ class _VerdictParser(argparse.ArgumentParser):
 
 def main(argv=None) -> int:
     parser = _VerdictParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("witness", help="Published Tessera witness JSON")
+    parser.add_argument("witness", help="Published witness JSON")
     parser.add_argument("--witness-sha256", required=True, help="Raw SHA-256 from the producer handoff")
     parser.add_argument("--expected", type=Path, required=True, help="Independent launch and byte facts JSON")
     parser.add_argument("--served-dir", type=Path, required=True)
     parser.add_argument("--tokenizer-dir", type=Path)
-    verdict = {"schema": "tessera.endpoint_witness_verdict.v1", "mode": "offline",
+    verdict = {"schema": VERDICT_SCHEMA, "mode": "offline",
                "verdict": "refused", "reason": None, "proof_scope": None,
                "current_endpoint_verified": False}
     try:

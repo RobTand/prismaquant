@@ -15,7 +15,7 @@
     "source_unit_count": 36423
   },
   "original_manifest_sha256": "ea0b9f4b7e8ca1d4224cabff6a7e8d1dad5cf7f7173cef0f5a900f50ea23a1a8",
-  "panel": "/mnt/shared/tessera-measurements/glm-campaign-takeover-20260913/allocation/joint-panel",
+  "panel": "/mnt/shared/pq-measurements/glm-campaign-takeover-20260913/allocation/joint-panel",
   "records": "stage-a-recovery-20260920/records",
   "reviewed_cpus": "10",
   "reviewed_demand": "gpu=1,mem_gb=104",

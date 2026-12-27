@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from prismaquant import tessera_campaign as campaign, layer_streaming
+from prismaquant import expert_projection as projection, layer_streaming
 
 
 class Live:
@@ -52,7 +52,7 @@ def cpu_transport(monkeypatch):
             return value.clone()
         return original_to(value, *args, **kwargs)
     monkeypatch.setattr(torch.Tensor, 'to', transfer)
-    monkeypatch.setattr(campaign, '_device_differs', lambda live, staged:
+    monkeypatch.setattr(projection, '_device_differs', lambda live, staged:
                         torch.ne(live.value, staged).any())
     events = []
     class Event:
@@ -86,14 +86,14 @@ def run_check(monkeypatch, values, *, read=None, guard=None, max_bytes=64, cance
         def read(name, unit, **kwargs):
             assert kwargs['source_authentication'] is auth
             return values[int(name[1:])].clone(), lambda:None
-    monkeypatch.setattr(campaign, '_read_projected_unit', read)
+    monkeypatch.setattr(projection, '_read_projected_unit', read)
     kwargs = dict(weights={f'u{i}':Live(v) for i,v in enumerate(values)},
         model_path='unused',source={},source_authentication=auth,
         resource_check=guard or (lambda label, **kw:None))
     # The original serial implementation is the causal RED control.
-    if 'parallel_preparation' in inspect.signature(campaign._checked_projected_units).parameters:
+    if 'parallel_preparation' in inspect.signature(projection.checked_projected_units).parameters:
         kwargs.update(parallel_preparation=True, preparation_max_bytes=max_bytes, cancel=cancel)
-    return campaign._checked_projected_units(bound, **kwargs)
+    return projection.checked_projected_units(bound, **kwargs)
 
 
 def test_preparation_reaches_second_copy_before_first_can_finish(monkeypatch, cpu_transport):
@@ -199,7 +199,7 @@ def test_partial_cuda_failure_joins_cpu_reader_before_device_fence(monkeypatch, 
     def fail_after_enqueue(live, staged):
         assert second_started.wait(2)
         raise RuntimeError('injected comparison failure after H2D enqueue')
-    monkeypatch.setattr(campaign,'_device_differs',fail_after_enqueue)
+    monkeypatch.setattr(projection,'_device_differs',fail_after_enqueue)
     values=[torch.full((2,3),i,dtype=torch.bfloat16) for i in range(2)]
     thread,done,result=_foreground(lambda:run_check(monkeypatch,values))
     try:
@@ -273,11 +273,11 @@ def test_reaped_credit_reaches_readers_during_head_wait(monkeypatch, cpu_transpo
     reads = []
     launched = []
     third_started = threading.Event()
-    original_launch = campaign._launch_prepared_projected_check
+    original_launch = projection._launch_prepared_projected_check
     def launch(check, live):
         launched.append(int(live.value[0, 0]))
         return original_launch(check, live)
-    monkeypatch.setattr(campaign, '_launch_prepared_projected_check', launch)
+    monkeypatch.setattr(projection, '_launch_prepared_projected_check', launch)
     gate = threading.Event()
     fifth = threading.Event()
     allow_new = threading.Event()
@@ -311,7 +311,7 @@ def test_reaped_credit_reaches_readers_during_head_wait(monkeypatch, cpu_transpo
         if name == 'u5':
             fifth.set()
         return values[int(name[1:])].clone(), lambda:None
-    monkeypatch.setattr(campaign, '_read_projected_unit', read)
+    monkeypatch.setattr(projection, '_read_projected_unit', read)
     thread, done, result = _foreground(lambda: run_check(monkeypatch, values, read=read))
     try:
         deadline = time.monotonic() + 5
@@ -350,7 +350,7 @@ def test_preparation_releases_once_after_source_alias_drop_on_every_exit(monkeyp
             released.append(name)
         read_done.set()
         return weight,release
-    monkeypatch.setattr(campaign,'_read_projected_unit',read)
+    monkeypatch.setattr(projection,'_read_projected_unit',read)
     if exit_kind == 'allocation':
         def bad_allocate(value,**kwargs):
             value = None
@@ -365,9 +365,9 @@ def test_preparation_releases_once_after_source_alias_drop_on_every_exit(monkeyp
     unit=dict(source_tensor='w',rows=2,cols=3)
     if exit_kind in ('allocation','copy','cancel'):
         with pytest.raises((RuntimeError,CancelledError)):
-            campaign._prepare_device_projected_check('u',unit,**kwargs)
+            projection._prepare_device_projected_check('u',unit,**kwargs)
     else:
-        check=campaign._prepare_device_projected_check('u',unit,**kwargs)
+        check=projection._prepare_device_projected_check('u',unit,**kwargs)
         assert check.differs is True if exit_kind=='mismatch' else check.pinned is not None
     assert released == ['u']
     assert source_ref[0]() is None
@@ -410,7 +410,7 @@ def cuda_preparation(monkeypatch, tmp_path):
             assert kwargs['source_authentication'] is auth
             reads.append(name)
             return values[int(name[1:])], lambda: None
-        monkeypatch.setattr(campaign, '_read_projected_unit', read)
+        monkeypatch.setattr(projection, '_read_projected_unit', read)
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
         baseline = torch.cuda.memory_reserved()
@@ -428,7 +428,7 @@ def cuda_preparation(monkeypatch, tmp_path):
         return weights, {'s': units}, baseline
 
     def check(weights, bound, guard, cap):
-        return campaign._checked_projected_units(bound, weights=weights,
+        return projection.checked_projected_units(bound, weights=weights,
             model_path='fixture', source={}, source_authentication=auth,
             resource_check=guard.check, parallel_preparation=True,
             preparation_max_bytes=cap)
@@ -572,7 +572,7 @@ def test_sticky_allocator_reset_is_refused_in_isolated_cuda_process(configuratio
 
     script = textwrap.dedent('''
         import json, os, sys, torch
-        from prismaquant import tessera_campaign as campaign
+        from prismaquant import expert_projection as projection
         from prismaquant.kernels import cuda_allocator_state
         torch.cuda.init()
         defaults = torch.cuda.memory._snapshot()['allocator_settings']
@@ -597,9 +597,9 @@ def test_sticky_allocator_reset_is_refused_in_isolated_cuda_process(configuratio
         def read(name, unit, **kwargs):
             reads.append(name)
             return source_weight, lambda: None
-        campaign._read_projected_unit = read
+        projection._read_projected_unit = read
         try:
-            campaign._checked_projected_units({'s': {'u': unit}}, weights=weights,
+            projection.checked_projected_units({'s': {'u': unit}}, weights=weights,
                 model_path='fixture', source={}, source_authentication=object(),
                 resource_check=lambda label, **kwargs: None,
                 parallel_preparation=True, preparation_max_bytes=48)

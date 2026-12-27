@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from tests.test_container_cache_charge_1091 import _layout
+from tests.test_container_cache_charge_1091 import CONTAINER_FIXTURE_ROOT, _layout
 from tests.test_container_cache_roots_1072 import _docker_env
 from tools.bazel.runtime import gate_environment
 
@@ -13,7 +13,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 @pytest.mark.parametrize("mode", ["hosted", "bazel"])
 def test_ci_temp_root_can_hold_an_explicit_charged_cache(tmp_path, mode):
-    runner_temp = tmp_path / "runner temp"
+    # The container reserves /tmp and /var/tmp for its overlay, even on a CI host.
+    runner_temp = CONTAINER_FIXTURE_ROOT / tmp_path.name / "runner temp"
     if mode == "hosted":
         workflow = yaml.safe_load((ROOT / ".github/workflows/bazel-hosted.yml").read_text())
         step = workflow["jobs"]["tests"]["steps"][0]

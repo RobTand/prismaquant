@@ -3,7 +3,7 @@ name = "pq-resource-report-rs"
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
-description = "Pure-CPU reader and recomputation engine for tessera.full_engine_resource_report v1/v2/v3."
+description = "Read and recompute PQX full-engine resource reports (v1, v2 and v3)."
 
 [workspace]
 

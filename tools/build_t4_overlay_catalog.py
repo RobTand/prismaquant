@@ -15,7 +15,7 @@ qualification results and rebindings still bind them) plus cells from one or
 more merged campaign workspaces (``--workspace COST_PKL PLAN_JSON``; the
 journal is ``cost.anchors.json`` beside the cost, and the plan's rows give
 each unit's ``dir``). A workspace contributes a cell for every priced
-Tessera format a unit does not already offer (``--formats`` narrows that).
+PQ_ format a unit does not already offer (``--formats`` narrows that).
 Each cell's recipe must be the pinned contract's
 (``joint_catalog_extension.added_format_recipe``). Workspace cells bind
 ``--proof``/``--proof-sha256``, or, with ``--no-proof``, no reseal proof
@@ -46,9 +46,9 @@ from prismaquant.joint_catalog_extension import (
     CATALOG_SCHEMA_V1, CATALOG_SCHEMA_V2, R13_ADDED_FORMAT, added_format_recipes, catalog_sources, catalog_stat_fence,
     catalog_view)
 
-BASE = Path('/mnt/shared/tessera-measurements/glm-canonical-census-20260908/activation-runtime-allocation-20260911')
-PREP = Path('/mnt/shared/tessera-measurements/glm-campaign-takeover-20260913/allocation/joint-panel/complete-512-seed237.executed-group.r607.a2v4.encoder-reuse-02/prepare/prepared.json')
-PROOF = Path('/mnt/shared/tessera-measurements/glm-canonical-census-20260908/identity-reseal-20260915/rollout-inputs/proof-bundle-9753a5b7c5-c92826fa4.json')
+BASE = Path('/mnt/shared/pq-measurements/glm-canonical-census-20260908/activation-runtime-allocation-20260911')
+PREP = Path('/mnt/shared/pq-measurements/glm-campaign-takeover-20260913/allocation/joint-panel/complete-512-seed237.executed-group.r607.a2v4.encoder-reuse-02/prepare/prepared.json')
+PROOF = Path('/mnt/shared/pq-measurements/glm-canonical-census-20260908/identity-reseal-20260915/rollout-inputs/proof-bundle-9753a5b7c5-c92826fa4.json')
 PROOF_SHA256 = '15b373db8429240ef29c0641818d1f7e705d18154a8c2d841381a00213fd86c9'
 FMT = R13_ADDED_FORMAT
 #: The R13 A4 build's one workspace and the workspace that owns its reference cells.
@@ -60,8 +60,8 @@ SCIENCE_FIELDS = ('source_model_identity', 'calibration_input', 'source_executio
                   'projection_backend')
 #: The loader's measured-row pairs (``joint_catalog_extension.attach_candidate_overlay``):
 #: scalar cost field -> journal anchor field.
-ANCHOR_FIELDS = (("output_mse", "dloss"), ("tessera_family", "family"),
-                 ("tessera_body_rate_q256", "body_rate_q256"),
+ANCHOR_FIELDS = (("output_mse", "dloss"), ("rate_family", "family"),
+                 ("body_rate_q256", "body_rate_q256"),
                  ("activation_contract", "activation_contract"),
                  ("activation_quantized", "activation_quantized"),
                  ("input_global_scale", "input_global_scale"), ("wire_bytes", "wire_bytes"))
@@ -98,8 +98,8 @@ def journal_anchor(unit_file, *, stage, qname, identity_sha256, fmt):
 def require_anchor_matches_scalar(anchor, scalar, *, qname):
     """Refuse the row ``attach_candidate_overlay`` would refuse."""
     assert (scalar.get('output_mse_measured') is True
-            and scalar.get('cost_source') == 'tessera_campaign_measured'
-            and scalar.get('tessera_provenance') == 'measured'
+            and scalar.get('cost_source') == 'campaign_measured'
+            and scalar.get('cost_provenance') == 'measured'
             and scalar.get('currency') == MEASURED_CURRENCY), (qname, 'not a measured row')
     for target, source in ANCHOR_FIELDS:
         assert scalar.get(target) == anchor.get(source), (qname, target, scalar.get(target), anchor.get(source))
@@ -126,7 +126,7 @@ def workspace_cells(prepared, formats_filter):
             assert qname in prepared['formats_by_qname'], (qname, 'not in the original roster')
             offered = set(prepared['formats_by_qname'][qname])
             for fmt in sorted(cost['costs'][qname]):
-                if not fmt.startswith('TESSERA_') or fmt in offered:
+                if not fmt.startswith('PQ_') or fmt in offered:
                     continue
                 if formats_filter is None or fmt in formats_filter:
                     rows.append((qname, fmt))
@@ -161,7 +161,7 @@ def main():
                         help='a plan whose rows own the original reference cells (repeatable; '
                              'default: the R13 extension-r1024-02 plan)')
     parser.add_argument('--formats', help='comma-separated added formats to take from the workspaces '
-                                          '(default: every priced Tessera format a unit does not offer)')
+                                          '(default: every priced PQ_ format a unit does not offer)')
     parser.add_argument('--proof', help='reseal proof bundle every workspace cell binds')
     parser.add_argument('--proof-sha256')
     parser.add_argument('--no-proof', action='store_true',
@@ -170,7 +170,7 @@ def main():
     out = Path(args.out)
     assert not out.exists(), out
     base, prep = Path(args.census_base), Path(args.prepared)
-    from prismaquant.tessera_campaign_table import STAGE
+    from prismaquant.joint_stage_b_head import RENDER_JOURNAL_STAGE
 
     legacy = not args.workspace and not args.carry
     if bool(args.proof) != bool(args.proof_sha256) or (args.proof and args.no_proof):
@@ -228,7 +228,7 @@ def main():
         del raw
         journal_path = cost_path.parent / 'cost.anchors.json'
         journal, journal_sha, journal_units = open_anchor_journal(journal_path)
-        assert journal['stage'] == STAGE, journal['stage']
+        assert journal['stage'] == RENDER_JOURNAL_STAGE, journal['stage']
         owners = plan_owners([plan_arg])
         wanted = workspace_cells(prepared, formats_filter)(cost)
         units = {qname for qname, _fmt in wanted}
@@ -260,9 +260,9 @@ def main():
                 normalized['encoder_source_sha256'] = normalization
             assert canonical_json_sha256(normalized, where='adopted old encoding identity') == verified['encoding_identity_sha256'], q
             anchor, record = journal_anchor(
-                journal_units[q], stage=STAGE, qname=q,
+                journal_units[q], stage=RENDER_JOURNAL_STAGE, qname=q,
                 identity_sha256=journal['identity_sha256'], fmt=fmt)
-            expert_record = cost.get('tessera_expert_wires', {}).get(q, {}).get(fmt)
+            expert_record = cost.get('expert_wires', {}).get(q, {}).get(fmt)
             if expert_record is not None:
                 assert record == expert_record, (q, 'journal wire record differs from the merged cost')
             for field in ('unit', 'source', 'projection', 'calibration', 'encoder_fixture_id'):

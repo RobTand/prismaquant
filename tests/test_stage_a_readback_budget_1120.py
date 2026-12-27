@@ -135,7 +135,7 @@ def _start_stage_a(tmp_path, monkeypatch):
     first step after the startup checks) raises ``_PastStartupCheck``, so a
     run that passes the occupancy check stops there, before any GPU work.
     """
-    from prismaquant import gpu_guard, joint_projection_backend, stage_inputs, tessera_joint_aura
+    from prismaquant import gpu_guard, joint_projection_backend, stage_inputs, joint_statistics_replay
     monkeypatch.setattr(gpu_guard, "require_cuda_hot_path", lambda *a, **kw: None)
 
     def gpu_work(*_args, **_kwargs):
@@ -149,7 +149,7 @@ def _start_stage_a(tmp_path, monkeypatch):
 
     monkeypatch.setattr(stage_inputs, "bound", past_check)
     # run_adjoint_capture sets this process-wide; register it for restore.
-    monkeypatch.setenv(tessera_joint_aura.ACTIVATION_SCALE_ENV, "0")
+    monkeypatch.setenv(joint_statistics_replay.ACTIVATION_SCALE_ENV, "0")
     root = tmp_path / "campaign"
     config = {"execution": {"production_act_scales": "0"}, "output_root": str(root)}
     return lambda: stage_a.run_adjoint_capture(

@@ -70,7 +70,7 @@ The immutable model is `/mnt/shared/models/GLM-5.3-Flash-BF16`.
 Config SHA-256 is `33e63ec7fe607658be712bd6dd3c16c6549960d8e7f0483d34b939881b55f943`;
 index SHA-256 is `e6007bd58fb7e07f9fe69544257ee2713f252ef5855bbf685b48c991d524ef0f`.
 Existing prefix source file manifest
-`/mnt/shared/tessera-measurements/glm-streaming-source-20260907/workspace-prefix-inputs-03/source-files.json`
+`glm-streaming-source-20260907/workspace-prefix-inputs-03/source-files.json`
 has SHA-256 `f05c8d55f091e2fa4a2663f8b983f3137e94d0f153648b35c336b8e4ecea082c`:
 21 files, 73,904,396,020 bytes, covering fixed tensors and prefix/lookahead
 shards. Every stored inode/length/mtime/ctime matched when inspected for this

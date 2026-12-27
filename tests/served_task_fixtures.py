@@ -118,16 +118,16 @@ def make_serving_artifact_and_witness(
     root: Path,
     *,
     endpoint: str = "http://127.0.0.1:8158",
-    served_alias: str = "tiny-tessera",
+    served_alias: str = "tiny-pqx",
     attempt_id: str = "listener/boot/11/100",
     ranks: tuple[int, ...] = (0, 1),
-    tessera_quant: bool = True,
+    pqx_quant: bool = True,
     split_tokenizer: bool = True,
     model_dir: Path | None = None,
     tokenizer_dir: Path | None = None,
     weight_bytes: bytes = b"abcdef",
 ) -> dict[str, object]:
-    """Build a real local checkpoint, tokenizer, and Tessera endpoint runtime witness."""
+    """Build a real local checkpoint, tokenizer, and endpoint runtime witness."""
     root.mkdir(parents=True, exist_ok=True)
     served = model_dir if model_dir is not None else root / "artifact"
     if model_dir is None:
@@ -142,8 +142,8 @@ def make_serving_artifact_and_witness(
             "num_attention_heads": 2,
             "num_key_value_heads": 2,
         }
-        if tessera_quant:
-            cfg["quantization_config"] = {"quant_method": "tessera"}
+        if pqx_quant:
+            cfg["quantization_config"] = {"quant_method": "pqx"}
         (served / "config.json").write_text(json.dumps(cfg))
         (served / "model.safetensors").write_bytes(_build_safetensors_bytes("weight", weight_bytes))
     tok_dir = tokenizer_dir if tokenizer_dir is not None else (
@@ -233,7 +233,7 @@ def make_serving_artifact_and_witness(
         "tokenizer": expected_tok,
     }
     witness = {
-        "schema": "tessera.endpoint_runtime_witness.v1",
+        "schema": "prismaquant.endpoint_runtime_witness.v1",
         "listener": {"endpoint": endpoint, "served_alias": served_alias, "owner": owner},
         "launch": {"attempt_id": attempt_id, "ranks": rank_list[:]},
         "lifetime": {"request_id": request_id, "started_unix": 4, "finished_unix": 6},
@@ -389,7 +389,7 @@ def make_serving_task_result(
         "artifacts": [artifact(raw_path), dict(witness_summary["publication"])],
         "limitations": [
             OFFLINE_WITNESS_LIMITATION,
-            "Task measurement through the serving API does not by itself establish GPU, native Tessera, or multi-host qualification.",
+            "Task measurement through the serving API does not by itself establish GPU, native PQX, or multi-host qualification.",
         ],
     }
     return result, raw_path

@@ -6,8 +6,7 @@ The first search ran on `dl380g10` in the Flux CPU test box at 03:15:01 UTC on 2
 The shared store did not contain entries named `projects` or `evidence`.
 The search read 153 files in `models` and reported no matches there.
 It also read metadata in `pq-receipts`, `prismaquant-measurements`,
-`prismaquant-runs`, `prismaquant-validation`, `tessera-measurements`,
-`tessera-runs`, `tessera-suite-receipts`, `test-evidence` and related stores.
+`prismaquant-runs`, `prismaquant-validation`, `test-evidence` and related stores.
 It found no issue or work-package identity in the names or text it checked.
 The scope matches included a resource estimate, a research plan and test selection records.
 They did not verify the named run.
@@ -22,9 +21,7 @@ The follow-up search ran in the Flux CPU test box at 03:30:31 UTC on 2026-12-01.
 It checked shared metadata for issue numbers, work-package terms and TP2 scope.
 It reported no issue-number matches in the data it checked.
 The displayed W2 matches refer to a routed intermediate, not the candidate.
-The search reached its time limit in `tessera-measurements`, `tessera-runs`,
-`test-evidence`, `astra-pq-2010-evidence-20261002`, `pq-refactor-20261014-source-capsules`,
-`prismaquant-architecture-audit`, `prismaquant-refactor-evidence` and `tessera-suite-envs`.
+The search reached its time limit in several evidence stores.
 The available results do not verify a compatible owner receipt.
 The availability of compatible evidence remains unknown.
 

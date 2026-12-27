@@ -109,13 +109,11 @@ def main():
                           '"""Profile-owned routed-expert discovery, routing and explicit replay.')
     write("prismaquant/routed_experts.py", owner)
 
-    for relative in ["prismaquant/production_weight_cache.py", "prismaquant/tessera_campaign.py"]:
-        text = (root / relative).read_text()
-        text = text.replace("from prismaquant.measure_quant_cost import (\n        derive_per_expert_activations,",
-                            "from prismaquant.routed_experts import (\n        derive_per_expert_activations,")
-        text = text.replace("from .measure_quant_cost import (\n            _packed_experts_parent_module, derive_per_expert_activations,",
-                            "from .routed_experts import (\n            _packed_experts_parent_module, derive_per_expert_activations,")
-        write(relative, rename(text))
+    relative = "prismaquant/production_weight_cache.py"
+    text = (root / relative).read_text().replace(
+        "from prismaquant.measure_quant_cost import (\n        derive_per_expert_activations,",
+        "from prismaquant.routed_experts import (\n        derive_per_expert_activations,")
+    write(relative, rename(text))
 
     relative = "prismaquant/native_moe_panel.py"
     text = (root / relative).read_text().replace(RECEIPT_OPERATION, "PRESERVED_ROUTED_RECEIPT_OPERATION")
@@ -153,12 +151,6 @@ def main():
         text = text.replace("    " + name + ",\n", "")
     text = text.replace("\n\nclass _StubHDetail", "\nfrom prismaquant.routed_experts import (\n    packed_experts_forward_with_weights,\n    packed_router_topk,\n)\n\n\nclass _StubHDetail", 1)
     write(relative, rename(text))
-
-    relative = "prismaquant/tessera_campaign.py"
-    text = (root / relative).read_text().replace(
-        "            resolve_routed_expert_profile,\n        )\n        from .routed_experts import (\n            packed_experts_parent_module, derive_per_expert_activations,",
-        "            resolve_routed_expert_profile,\n            packed_experts_parent_module,\n            derive_per_expert_activations,")
-    write(relative, text)
 
     relative = "docs/ARCHITECTURE.md"
     text = (root / relative).read_text()

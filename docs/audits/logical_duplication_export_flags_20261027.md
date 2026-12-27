@@ -25,7 +25,7 @@ exits 2. GPTQ runs first, including when both values are invalid.
 
 The parser mutates the existing `EXPORT_ARGS` array after its native command,
 paths, device, shard size, activation cache and pin arguments. Production cache
-options remain later in the same path. It launches no process. The Tessera and
+options remain later in the same path. It launches no process. The producer and
 retained GGUF branches exit before this block; bytes before and after the
 native assembly block match the base exactly.
 
@@ -98,7 +98,7 @@ is introduced. The fixture preserves old behavior as a test oracle.
 
 This is argument-parser consolidation. No model, calibration, numerical,
 artifact-byte, residency, throughput, KL, bpp or serving result is claimed.
-Existing cache/prefetch, vanilla-vLLM compressed-tensors and pinned Tessera
+Existing cache/prefetch, vanilla-vLLM compressed-tensors and the pinned producer
 plugin gates remain in their owners. No default/menu/pin or ship-gate decision
 is requested. The new source retains ordinary package provenance; no
 historical source seal is rewritten or newly admitted.

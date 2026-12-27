@@ -1,198 +1,13 @@
 # Embedded-native weight coding (EN4/EN8): sub-4-bit formats that terminate on FP4 tensor cores
 
-**Status:** proposal, revision 7. One normative text; no pointer
-supersession. **The prohibited source model is barred everywhere, for any
-reason** (owner directive, enforced by rounds 7–8): no prohibited model,
-calibration,
-tokenization, activation cache, probe, cost table, assignment, tensor
-sample, corpus result, derived identity, or mixed-source handover may be a
-Tessera input or load-bearing citation — relabeling or copying does not
-change identity. Measurement-only work is permitted under §14's GLM-only
-manifest; Tessera encoder, schema, allocator, menu, export, and serving
-implementation are gated on the round-7 conditions. Experimental flags stay
-default-off until the `design_guidelines.md` validation gate is passed.
+**Historical research proposal, 2026-08-31.** The retained sections describe
+weight coding, allocation and measurement. The original section numbers
+identify the subjects of the dated reviews. This proposal does not specify a
+supported container or authorize implementation.
 
-**Provenance:** authored 2026-08-31 (session coordinator: GLM-5.3 via
-opencode), hardened through eight review rounds — Claude rounds 1–7, Codex
-rounds 3–4 — with every load-bearing citation verified in this checkout
-before acceptance wherever the artifact was reachable. Evidence tiers used
-throughout: `[in-tree]` (verified in this checkout — PrismaQuant or
-gridbook, both repositories in this document's scope), `[branch]` (artifact
-on
-a named branch — `origin/claude/prismabuild-trellis-integration-20260831`
-unless the row says otherwise — auditable there; that branch was fetched and
-its six result artifacts verified present and content-checked at tip
-`bd5de5c`, 2026-08-31 — **presence- and content-verified, not re-derived**;
-re-derivation is the permitted reproduction work of §14 and is what promotes
-these rows), `[branch-preliminary]` (microbenchmark-measured on
-a named branch but not decision-quality under rule 13 — no in-process
-profile, no two-box Netdata), `[review-reported]` (no artifact located; downgraded
-per Codex P2-7), `[derived]`, `[arithmetic]`, `[conjecture]`, `[retracted]`.
-
-**Revision history (detail lives in the review files, not here):**
-
-- rev 0 (2026-08-31): original proposal.
-- rev 1: round-1 fixes — rank-1 diagonals (§5 assumption (c) corrected),
-  three-state pin picture, 4.5/4.25 arithmetic, floor accounting.
-- rev 2: round-2 answers — `su` joint fit, segment 3a, clip tracking,
-  bypass relabel, rotation factorial.
-- rev 3: round-3 — Codex's seven findings (root-rate forest, CDNA4 vendor
-  correction, partner completion, decode-deterministic orders, three artifact
-  layers, contract status, guideline-bar plan) + Claude's measured
-  falsifications (sidedness, residual whiteness).
-- rev 4: round-4 — the streamed prior reclassified (unfused class); post-v2
-  dating; decode-pool fix; Strix Halo.
-- rev 5: round-5 — the measured handover: fused-decode pipelining negative;
-  BlockLDLQ negative; scale-structure table; body rate cannot close the band.
-- **rev 6 (this text): the fold.** Absorbs Codex round-4 (refinement grammar
-  derived, branch DAG, honest terminal semantics, event order, encoder
-  labeled heuristic, layer consolidation, P2-7 downgrades) and Claude round-6
-  (the reopening bar is ~9.7×, not 4.7×; the alphabet refusal; the duplicate
-  §21 absorbed and deleted). Companion review records:
-  `docs/handovers/claude-findings-for-glm-2026-08-31.md`,
-  `docs/design/embedded_native_weight_coding_2026-08-31_codex_round4_review.md`.
-- **rev 6, round-7 amendments** (`claude-round7-review-2026-08-31.md`, all
-  six items accepted after verification): the three former
-  `[review-reported]` rows upgraded to `[branch]` — artifacts committed at
-  branch tip `7670867` (ls-remote verified) and `qtip_rotation_weight_side_2026-08-31.md:20`;
-  the EXL3 kernel facts promoted to `[in-tree]` (local reference checkout,
-  all five line citations verified); the rank-1 row's "exact activations"
-  corrected to "no activation model"; the 9.7× row carries its directional
-  caveat; §17.6 de-circularized; build-order reversibility note added.
-- **rev 6, post-round-7:** the whiteness rung replication landed (`bd5de5c`,
-  ls-remote verified as branch tip) — six of six cells white across
-  q256 512/768/896, both rotation states, s₁/s₂ ∈ [1.006, 1.163], rank-4
-  energy 0.73–0.91%. Segment 3a's gate rests on that evidence (scope
-  later extended by round 7: also q256 {256,384,640} and `R_in`-only;
-  "white wherever this trellis operates" is superseded by the exact
-  scope). Remaining scope: the extended rungs and states, GLM5.3-flash
-  tensors, and a second seed pair.
-- **rev 6, Codex round-5 amendments** (all accepted after verification;
-  P2-6's absence finding predates the push — the fused-decode artifact is
-  present and content-verified on the fetched branch tip): §9 rewritten as
-  the typed-planes wire contract — an interleaved event stream ordered by a
-  positional key is not uniquely decodable (P0-1); the 9.7× figure replaced
-  by the bpp-dependent feasibility function with the regime-split caveat
-  (P1-2); the scale-mantissa codec specified as §6b, with 2b and
-  T-nvfp4-class conjectural until round-trip tests land (P1-3); two-sided
-  rotation removed from serving branch identity — `R_in`-only is the only
-  algebraically local state (P1-4); segment 3b and dual-accumulate removed
-  from the normative grammar as a separately gated future proposal (P1-5);
-  the 3.75 traffic ledger row deleted; the fused-decode reproduction added
-  to the permitted set.
-- **rev 6, Kimi K3 + Codex round-6 amendments** (all accepted; Kimi
-  verified the §6/§13 arithmetic exactly and found two procedural defects;
-  Codex round-6 revalidated every round-5 fix and raised one P0): terminals
-  become **classes** — every encoder/allocator candidate gets a
-  `terminal_id` manifest record with complete per-plane count arrays, clip
-  code, exact bytes, and exact bpp (Codex P0-1); build item 1 splits into
-  1a (reviewed byte-level schema and parse algorithm) and 1b (pure
-  serializer/parser/footprint tests), with the schema moved ahead of 1b and
-  no shipping wiring before 1b passes; §6b gains the legality-contract
-  obligations and reuses the shipped two-tier scale abstraction, with
-  "parity" renamed to **wire-rate parity** (P1-2); branch identity gains a
-  content-addressed `encoder_profile_id`, and arm 8 splits into 8a/8b with
-  a numeric regret threshold and only named runtime-contract lanes
-  eligible (P1-3); the selected-prefix resident path gets an explicit
-  `ProductionWeightCache` ownership contract before any lane extension
-  (P1-4); the fused-decode row is relabeled `[branch-preliminary]` and
-  "dead" becomes "blocked by a strong negative prior" (P1-5); the whiteness
-  claim is scoped to exactly q256 {512,768,896} × {unrotated,
-  two-sided-measurement}, with {256,384,640} and `R_in`-only added to the
-  remaining work (P2-6); the projected po2 floor is corrected to ~1.25 bpp
-  (the legacy per-256 two-tier plane's floor is re-derived in the pure
-  calculator artifact before any quotation — round-8 P0-1.3); "never stores 4
-  bits" becomes "never a dense scalar 4-bit plane — released positions
-  append a 4-bit override"; the ARCHITECTURE.md carry-forward moves into
-  build step 3 per rule 12 (Kimi D1); and §18 now carries resolvable
-  pointers to every absorbed review round (Kimi D2). Kimi's follow-up
-  (F1–F3): the footprint ledger row is aligned with the
-  `[branch-preliminary]` relabel (F1); the ARCHITECTURE.md line list is
-  completed to include 352 and 367, marked illustrative (F2); the
-  whiteness scoping confirmed consistent across §5, §17.6, and the ledger
-  (F3, clean).
-- **rev 6, owner directive (fail-fast, 2026-08-31):** performance is
-  tested first — "the cheapest decisive measurements run before the work
-  they would invalidate" is now §16's ordering principle. The skeleton
-  parity measurement is decoupled from the parse tests (a stub wire layout
-  suffices for the verdict) and promoted to item 0's fail-first track
-  alongside the fused-decode reproduction and the GLM5.3-flash campaign;
-  arm 2's minimal measurement encoder becomes the first gated-work
-  request, ahead of all plumbing.
-- **Naming (owner grant, 2026-08-31):** the mechanism is named
-  **Tessera**. The EN4/EN8 families become TESSERA-4/TESSERA-8 — wire
-  spelling `TESSERA_E2M1_R{q256}` / `TESSERA_E4M3_R{q256}`, and the stream
-  schema is born at build item 1a as `prismaquant.tessera.v1`. The name
-  records the mechanism's facts: the E2M1 codes are uniform tiles; the TCQ
-  trellis is the lattice they assemble on; every declared stage of the
-  tessellation is a complete picture (the embedded property); the
-  diagonals and scale planes are the grout — the cheapest binding
-  material measured; and the terminal classes are the frames, the picture
-  finished exactly when it fits them — the vendor-native FP4/MMFP4
-  operands.   The document-wide sweep lands as one commit with 1a, where a
-  **disjoint Tessera parser** and the collision tests land in the same
-  commit — the legacy parser's accepted language and return type are
-  unchanged (round-8 P2-8) — alongside a name-novelty check. Until
-  that commit, EN4/EN8 remain this document's internal designations.
-- **rev 7 (Codex round-7):** the proposal did not pass.
-  **P0, owned by the author:** the measurement authority was contaminated
-  with a prohibited-source calibration artifact, corpus, and statistic —
-  written into the fold without checking corpus identity, the same
-  read-the-number-not-the-verdict failure class this session's reviews
-  had already caught three times, now at the corpus level, and it survived
-  eight rounds because no reviewer checked provenance until this one
-  (identities and figures live in the round-7 review file, an append-only
-  record, not an active citation). Round-7's remedy — tombstone rows and
-  "model-scoped priors" — was itself ruled a violation by round 8:
-  retaining the numbers or citations in any form is still use. All
-  GLM arms now run under content-bound measurement contracts with verified
-  transitive input closure. Six P1s
-  accepted: exact positive subnormals are legal in the scale predicate
-  (P1-2); `encoder_profile_id` is input-only with post-encode receipts
-  (P1-3); producer cache and Gridbook serving residency split at the
-  artifact boundary   (P1-4); Gridbook 0.9.1 is labeled legacy-TCQ and an
-  external Tessera release gate is added — GLM is dense-only until a
-  routed cell exists (P1-5); the fail-first stub is left
-  unauthorized — a mathematical lower bound is owed before any
-  constructive kernel counts, the full-layout skeleton is a separate
-  post-1b gate, and a post-release serving promotion arm added
-  (P1-6); the Tessera name gets persisted-identity rules — human
-  descriptor versus one normative content-bound record, disjoint parser
-  (P1-7). P2-8 mechanics applied; remaining `en-stream.v1` references
-  replaced by `tessera.v1`; the revision advances to 7.
-- **rev 8 (Codex round-8, final):** the pedantry round, and it was right
-  to be. P0-1: excision, not annotation — every prohibited-source row,
-  number, rationale, and citation deleted from the active text and
-  ledger (tombstones were still use); a CI check with content-addressed
-  ancestry guards the document and manifest. P0-2, verified in this
-  checkout: **no BF16 GLM source exists** — the identified checkpoint is
-  FP8 on every quantizable parameter (305.9 B params, 100% F8_E4M3) and
-  the driver hardcodes an absent path; a genuine BF16 checkpoint is owed
-  (rule 11), all derived artifacts regenerate from it, and every GLM arm
-  stays blocked until that closure passes a clean Docker preflight.
-  §14 is now the three-record contract (`glm53_tessera_calibration.v1`,
-  `tessera_arm_run.v1`, output receipt) with a fail-before-GPU validator
-  (P1-3); the ~140 W envelope governs headroom with GPU-board and
-  whole-system power as separate series and work per joule from
-  integrated energy — an observed maximum is never an envelope (P1-4);
-  pass-1 weights index only input `terminal_slot_id`s (P1-5); the
-  checksum stub is not a proved bound and stays unauthorized (P1-6);
-  the six-step promotion order makes a passing Arm 12 the sole gate for
-  pin, menu, architecture, or shipping (P1-7); the P2 contradictions
-  cleared. The review cycle is closed; disposition per §14 and §16.
-- **rev 7, owner notes (2026-08-31):** the prohibited source is barred
-  entirely — its rationale lives in the review records, not in this
-  document (round-8 P0-2). The GLM campaign starts from **BF16**; a
-  genuine BF16 checkpoint is owed (round-8 P0-2). Power: the **~140 W
-  envelope** governs headroom and envelope-fraction; GPU-board and
-  whole-system power are separate series, and work per joule uses actual
-  integrated energy (round-8 P1-4). **GGUF is no longer supported** as a
-  Tessera container. GLM5.3-Flash is the target model.
-
-**Reader's contract:** the claim ledger (§15) is the only load-bearing claims
-list. Everything else is specification or context.
-
----
+Exclude the prohibited model and all derived calibration, token, activation,
+cost and assignment data. Copying a record cannot change its source.
+Require an independently verified GLM BF16 source before a model experiment.
 
 ## 1. Summary
 
@@ -230,8 +45,7 @@ unit from measured surfaces, failing closed on any priced-but-absent branch.
    payload, per-16 E4M3 scales) on Blackwell including GB10/sm_121; MXFP4
    (E2M1, per-32 E8M0) on AMD CDNA4 gfx950. RDNA4 has no FP4 matrix path
    (FP8 WMMA only) and is upconvert-only; Strix Halo gfx1151 has no FP8
-   matrix either (IU8/IU4 only) — that tier points at the integer menu
-   (`mxfp4_cb_feasibility.md:16,35,169-172` `[in-tree]`).
+   matrix either (IU8/IU4 only). That tier requires integer operations.
 2. **Hypothesis, unmeasured on GLM5.3-flash:** the 3–4.25 bpp band lacks
    trellis-class encoding. It needs no prior value to motivate measurement;
    it is measured on GLM under the same source precision, calibration
@@ -257,8 +71,6 @@ unit from measured surfaces, failing closed on any priced-but-absent branch.
 | MatQuant (Nair et al., arXiv 2502.06786) | integer MSB-nested | dequant kernels | yes (inherited) | A16 |
 | MatGPTQ (Kleinegger et al., arXiv 2602.03537) | integer MSB-nested, PTQ | dequant-on-the-fly FP16 kernels, vLLM plugin | yes (inherited) | A16 |
 | Any-Precision LLM (Park et al. 2024); D2MoE (Wang et al. 2025) | nested int / MoE | dequant kernels | yes/partial | A16 |
-| PrismaQuant CB (shipped) | on-grid E2M1/E4M3 + shared books | gridbook CUTLASS expansion, native MMA | no (discrete rungs) | W4A4/W8A8 allocated |
-| PrismaQuant TCQ (gridbook v0.9.1) | on-grid E2M1/E4M3 trellis | gridbook lanes, contract-v12 cells (dense, sm_121, TP=1, R512/R1152) | no (discrete rungs) | W4A4/W8A8 lanes |
 
 The open lane is the conjunction **embedded + native-terminal +
 activation-measured + allocator-placed**; each row holds at most two.
@@ -382,8 +194,7 @@ campaign refuses shaped rates below 3
 campaign domain; shaped rates=[1, 2]` — `arm_e_quality_campaign.py`, on the
 integration branch; symbol not present in this checkout, verified
 `[branch]`). `canonical_highrate_alphabets` accepts shaped rates exactly
-`{3}`. The reviewed rate-2 fixture `(15, 13, 11, 9, 8, 2, 4, 7)` — verified
-in-tree at `gridbook/tests/test_trellis_wire.py:147` — sits at indices
+`{3}`. The historical rate-2 fixture `(15, 13, 11, 9, 8, 2, 4, 7)` sits at indices
 0,2,4,6,8,10,12,15 of the value-ordered alphabet: stride-2 Ungerboeck
 partitioning with the final slot snapped. One fixture is not a convention;
 defining the rate-1/rate-2 convention is build item 2, and it gates the
@@ -425,7 +236,7 @@ declared global/clip composition; **exact positive subnormals are legal**
 (round-7 P1-2 — the previous reject-list wording would have rejected
 them, contradicting the reused two-tier abstraction); zero, NaN,
 overflow, and inexact underflow are illegal and fail closed (`0x7F`/`0xFF`
-banned, `gridbook/trellis.py:57` `[in-tree]`). The 65,536-word
+banned). The 65,536-word
 classification freezes the legal-set digest and separately tests normal,
 subnormal, maximum-finite, duplicate/canonical, and invalid classes;
 canonical encode/decode round-trips are proven; expanded E4M3 bytes are
@@ -440,7 +251,7 @@ derived artifact with its own gate.
 
 **Branch identity** (immutable, in the manifest): (unit, root r₀, rotation
 state ρ ∈ {none, `R_in`-only} **for serving**, container-target class γ ∈
-{CT-legal, gridbook, requant-derived}). `R_in`-only is the only
+{CT-legal, encoded research target, requant-derived}). `R_in`-only is the only
 algebraically local rotation state under the current output contract;
 **two-sided is a weight-space measurement state only** — its output basis
 requires an `R_out^T` inverse or proved propagation through every consumer
@@ -486,18 +297,14 @@ branch. Sharing is permitted only where measured byte-identical.
    quoted as a checkpoint rate.
 2. **Selected-prefix bpp** — the serving artifact the DP emits. The only
    quantity the sub-4 claim ever attaches to.
-3. **Encoded-resident bpp** — wire bytes resident in the gridbook lane.
+3. **Encoded-resident bpp** counts resident selected-prefix bytes.
 4. **Expanded-resident bpp** — materialized tiles: ~4.5 single-pass (a
    two-pass figure would belong to the removed future proposal, not this
    grammar).
 
-The artifact model is three layers: the **canonical EN bundle** (source of
-record), **derived serving artifacts** (CT: materialized byte-legal NVFP4 —
-derived, not a truncation of a serving artifact; **GGUF is no longer
-supported**, owner directive 2026-08-31), and the **gridbook lane** (the
-only consumer of EN
-bytes; resident set = the selected prefix). "Three containers as truncation
-profiles of one artifact" was rev-0 language and is superseded.
+Keep the canonical bundle separate from a materialized NVFP4 export.
+A selected prefix determines the encoded memory requirement.
+A materialized export must satisfy the target container layout independently.
 
 ## 8. Scalar DNA and scale structure
 
@@ -565,16 +372,12 @@ arbitrary interleaved byte-prefixes are not terminals. Pass-1 weights and
 anticipated-completion targets are indexed **only by the stable input
 `terminal_slot_id`**; the optional rerun may use realized `terminal_id`s;
 the artifact receipt maps slot to terminal — no input profile or first
-pass requires an output ID (round-8 P1-5). `TESSERA_E2M1_R{q256}`
-is a **human-readable family/root descriptor only** (round-7 P1-7): the
-persisted assignment carries **one normative representation** — the
+pass requires an output ID (round-8 P1-5). A family name cannot identify a payload.
+The assignment persists one representation, the
 structured record of schema, `encoder_profile_id`, `terminal_id`, branch
 identity, and payload digest, with a digest computed over that record as
 its hash domain (round-8 P1-5: no "or" alternative) — parsed by a
-**disjoint Tessera record type**
-that fails closed where a concrete terminal record is required. Legacy
-`TCQ_*` names and their parser stay immutable; the legacy two-tuple parser
-never silently accepts a Tessera artifact.
+separate typed record reader. Reject an incomplete terminal record.
 
 **Plane descriptors (one per plane, not one universal shape).** Each plane
 declares its index domain (position, half-block, tensor-axis), count
@@ -599,9 +402,7 @@ byte-level schema and parse algorithm; item **1b** — pure
 serializer/parser/footprint code plus exhaustive tests that start **only
 from serialized bytes** and prove unique parse, unique decode, truncation
 at every declared quota boundary, and exact agreement between physical
-bytes and the footprint accountant. The `prismaquant.tessera.v1` schema
-moves **ahead of 1b** (formerly item 5). No menu, pipeline, or
-shipping-code wiring precedes 1b passing.
+bytes and the footprint accountant. Verify the schema before any integration.
 
 ## 10. Encoder
 
@@ -651,127 +452,38 @@ W4A8 and W4A16-bridge exist as named route variants with runtime-contract
 cells, the DP's A-side column is advisory. `su` multiplies activations
 pre-QDQ, so the diagonal fit and the A-side policy are one optimization
 (the joint objective of §7.2); a W-only fit can worsen A4 dloss — arm 8 is
-mandatory. Rotation is a **gridbook-lane-only lever** (Rᵀx is inexpressible
+mandatory. Rotation requires runtime support (Rᵀx is inexpressible
 in CT, and materialization cannot un-rotate without requantizing),
 per-group for packed units. Honest placement: sub-4 W-side traffic is the
 decode win where a decode route exists (§13); A4 buys prefill, MTP, batch
 throughput and joules, nothing at batch-1 decode.
 
-## 12. Terminals and containers
+## 12. Cache and runtime ownership
 
-- **Gridbook-CUDA** is the only consumer of EN bytes: fused expansion of
-  the selected prefix, diagonals applied around the GEMM, resident set =
-  prefix bytes per the truncation manifest. Serving-gated (§13).
-- **Residency ownership — two owners, split at the artifact boundary
-  (round-7 P1-4).** **Producer phase:** `ProductionWeightCache` (or the
-  existing streamed renderer) is extended with a typed Tessera
-  render/artifact record — probes, recache, export, exact-byte accounting,
-  and validation reuse that one producer cache; required render inputs
-  are resident-prefetched and failures close. `ProductionWeightCache`
-  does **not** own serving residency — Gridbook is the sole owner of
-  serving configuration, loader hooks, CUDA, dispatch, and runtime tests
-  (`docs/ARCHITECTURE.md:6286-6293` `[in-tree]`), and compatibility
-  crosses only through the immutable pin and packaged contract.
-  **Artifact boundary:** content-addressed payload and side tensors plus
-  the closed manifest; the pinned Gridbook runtime contract declares and
-  validates the ABI and producer profile. **Serving phase:** the external
-  Gridbook loader owns device placement, descriptors, residency
-  accounting, prefetch, and fail-closed loading — no per-forward host
-  parse or NVMe read: **Gridbook must perform neither per-forward host
-  parsing nor per-forward NVMe reads**, enforced by the
-  external gate. An installed-wheel producer/consumer interop test lands
-  with the runtime gate. This contract is a build item **before** any
-  Gridbook lane extension.
-- **compressed-tensors** branches (GGUF is **no longer supported** — owner
-  directive, 2026-08-31; no GGUF container, lane, or export path is a
-  Tessera target) are explicitly **unrotated** and
-  either diagonal-free, lawfully producer-folded, or **requantized**. `su`
-  cannot be represented by CT's contract (one per-tensor
-  `input_global_scale`, `export_native_compressed.py:980-988,2395-2413`
-  `[in-tree]`) and cannot generally fold into shared producers for routed
-  experts; `sv` folds into block scales. The requantized variant is a
-  separate derived artifact — **T-nvfp4-RQ** — with its own render, exact
-  bytes, probe/KL row, and serving gate. It is not the T-nvfp4-class
-  terminal and never carries the diagonal-gain numbers.
-- **CDNA4 gfx950**: "native-operand representable" until a released
-  consumer contract and served-speed gate exist for EN bytes plus side
-  operators — AITER's standard MXFP4 path consumes neither. vLLM-ROCm
-  exposes native W4A4/W8A8 there (`mxfp4_cb_feasibility.md:191` `[in-tree]`),
-  which is the lane an EN consumer would ride.
-- **EXL3 comparisons** must state both activation contracts in the same
-  table: EXL3 is W4A16 and pays no activation perturbation; a matched-bpp
-  loss on A4-allocated units is non-diagnostic unless the A-side dloss is
-  reported separately, and a win at A4 is larger than it looks. No sub-3.25
-  W-MSE claim versus EXL3 is made.
+Use `ProductionWeightCache` and the existing streaming prefetch path.
+Bind the selected prefix, descriptors, side planes and diagonal scales to
+the producer profile and payload digest. Require full residency before execution.
+Measure encoded storage and expanded storage separately.
 
-## 13. Serving and kernels
+## 13. Kernel qualification
 
-Two established routes plus one preliminary decomposed microbenchmark on
-the pinned lane (gridbook 0.9.1, `227420f`,
-dist-ci wheel `cb4d7ad6…`):
-
-- **Resident expansion** — ~4.5 bpp resident, 59.5 µs forward at 4096²,
-  5.20× vs bf16, 164.4 calls/J `[branch]`. Fast, no footprint win.
-- **Streamed (unfused)** — 1.10× vs bf16, 4.51× worse work/joule; its
-  residency defect was fixed by the decode-scratch pool, leaving per-call
-  decode cost `[branch]`.
-- **Fused decode-in-mainloop** — measured as a decomposed benchmark
-  (Claude's pipelining run, absorbed from the duplicate §21): decode via
-  the real hot path is **236.9 µs** per 4096² tile at q256=512; MMA is
-  50.6 µs at M=1 (launch-bound, flat 30–50 µs through M=256) to 889.4 at
-  M=8192. decode/MMA: 4.68× at M=1, 7.68× at M=64, 0.58× at M=4096;
-  **crossover M ≈ 2100–4096**, derivable in advance as M ≈ 2076
-  `[branch-preliminary]`.
-
-**The consequence is an inversion, not a threshold.** The traffic win
-exists only where compute already dominates (prefill, large batch); in the
-bandwidth-bound decode regime the decode compute exceeds the MMA it would
-hide behind, and per-K-tile pipelining cannot beat max(Σdecode, ΣMMA)
-`[derived]`. **The reopening question is bpp-dependent, not a single number** (Codex
-round-5 P1-2, accepted — correcting round-6's framing): the required
-decoder speedup is `T_decode / (((4.5 − b)·N·K/8) / B_eff)`, where `b` is
-the exact selected-prefix bpp and `B_eff` the effective read bandwidth. At
-the copy sensitivity point (214.5 GB/s, 4096², q256=512): b = 2.0
-body-only → 24.4 µs saved → 9.69×; b = 2.25 projected body+po2 → 10.77×;
-b = 2.5008 current exact wire → **12.12×**; b = 3.75 → 32.3× — the bar
-**diverges as b approaches 4.5**, so no single number gates the 3–4.25
-band `[derived on measured inputs]`. Round-6's caveat also had the algebra
-backwards in the bandwidth-limited regime: if both paths are
-bandwidth-limited at the same rate, a lower rate **increases** the saving
-and lowers the bar; the bar rises only when launch or compute hides the
-removed bytes, shrinking the saving toward zero. Copy bandwidth is a
-**sensitivity input, not a gate**. The actual parity quantity is
-`T_resident_path − T_fused_skeleton_with_encoded_reads_but_no_decode`,
-which needs a measured skeleton on the target route; until it exists, the
-decomposed result is a **strong negative prior for decode regimes, not a
-precise reopening threshold**.
-
-Therefore: every sub-4.5 **serve-time** footprint claim is blocked by a
-strong negative prior in decode regimes on this decoder generation — not
-killed by decision-quality evidence, which rule 13 says the microbenchmark
-does not yet carry (no in-process profile, no two-box Netdata; promotion
-requires the permitted reproduction's full evidence set: exact total
-bytes, resident-path baseline, profiler output, interleaved raw logs,
-synchronized power series). A second coded pass (former 3b) and
-dual-accumulate are out of the normative grammar because they are
-unspecified and separately gated — not because this artifact has completed
-their retirement gate. The CT derived-artifact story is unaffected —
-it never claimed serve-time footprint. The decoder-speedup feasibility
-read (is the state walk irreducible, and against which point on the
-bpp-dependent curve?) precedes any kernel work.
+A target kernel must consume the declared layout on representative shapes.
+Test the complete layout before evaluating a decoder. Record extra memory,
+host traffic, work per joule and end-to-end quality for each admitted target.
+No result in this proposal establishes support in a current runtime.
 
 ## 14. Measurement matrix (one table, guideline bar)
 
 **GLM measurement contracts (round-8 P0-2/P1-3; binding).** Three
 records, one validator:
 
-1. **`glm53_tessera_calibration.v1`** (immutable base): full 64-hex
+1. **Calibration record** (immutable base). Include full 64-hex
    digests for the BF16 checkpoint shard/index closure, model profile
    `glm5_next` and serving profile `vllm_glm5_next_packed_moe`, dataset
    `dq-runs/calibration/diverse-v1.jsonl`, tokenization receipt, probe
    census and payload, activation-cache manifest, checkpoint census,
    quantizable set, and calibration parameters.
-2. **`tessera_arm_run.v1`** (one per arm, immutable): references the base
+2. **Run record** (one per arm, immutable). Reference the base
    ID; binds the encoder profile, terminal slots, thresholds, seeds,
    exact code commit and source closure, Docker image digest, hardware
    targets, and commands.
@@ -818,7 +530,7 @@ checks, and downstream PPL/NLL/ToolEval gates per
 runs.
 
 **Ledger invariant:** no prohibited-source artifact participates in
-Tessera measurement, fitting, allocation, encoding, export, or
+measurement, fitting, allocation, encoding, export, or
 validation — in inputs or in citations. Retaining one as a "prior," a
 "historical note," or a "removed row" is still use.
 
@@ -872,7 +584,7 @@ exists; synthetic work launches now:**
 - Arm 4 — **two named gates** (round-7 P1-6): (a) the stub lower-bound
   screen — pending authorization, spec in the permitted list; (b) the
   **exact full-layout encoded-read skeleton, after 1b and before any
-  Tessera reader, decoder, or kernel implementation** —
+  reader, decoder, or kernel implementation** —
   completion/release/diagonal reader work cannot precede this gate.
   Dual-accumulate is off the arm list — removed from the grammar (§5).
 - Arm 12 — **post-release serving promotion**: exact wheel, pin, and
@@ -903,131 +615,7 @@ exists; synthetic work launches now:**
   {none, `R_in`-only, two-sided-as-measurement}.
 
 Per-expert truncation additionally requires the split-bank completeness
-contract (released Gridbook consumers require packed-expert uniformity,
-`docs/ARCHITECTURE.md:4278` `[in-tree]`).
-
-## 15. Claim ledger (consolidated; the only load-bearing list)
-
-| Claim | Status | Evidence |
-|---|---|---|
-| Trellis coding gain exhausts with the alphabet subset (`2^(R+1)`, `max_trellis_rate = native−1`) | measured | `trellis.py:112-113,182` `[in-tree]` |
-| Above the shaped cap: +1.85 dB/bit vs ~6 scalar; 1.26 dB behind scalar NVFP4 at 4.0042 bpp; catching it needs ~4.2 body bits > the 3.96875 ceiling | measured | `trellis_shaped_rate_ceiling_2026-08-31.md` `[branch]` |
-| v2 decoder landed (5.37×/2.46×; 5.80×/3.18× W/J); 08-29 lane numbers are post-v2 | measured | gridbook `1a57b31` release facts; git ancestry `1a57b31`→`ab80df3`, verified in `/home/rob/gridbook` `[in-tree]` |
-| Gridbook v0.9.1 ships contract-v12 cells (dense, sm_121, R512/R1152); campaign worktrees pin it; canonical branch pins 0.8.11 | measured/status | verified in `/home/rob/gridbook` + pin files `[in-tree]` |
-| E2M1 W4A4 lane exact on synthetic shapes (8/8, max abs err 0) | measured | `trellis_e2m1_lane_2026-08-29.md` (clean synthetic runtime source) `[in-tree]` |
-| Rank-1 diagonals: +0.87 dB / +0.023 bpp (W-side reconstruction only; no activation model — the joint A-side optimum is arm 8); ≈37 vs ≈17.6 vs ≈5 dB/bit | measured | `rank1_scale_structure_2026-08-31.md` `[branch]` |
-| Rotation/plane substitutability: −0.51 dB with fine plane, +4.23 without; bypass-fraction damage −0.27/−0.77/−0.72 | measured | `qtip_rotation_weight_side_2026-08-31.md` `[branch]` |
-| Clip curve unimodal, 2.5σ optimum; block/Hadamard alignment never best; block-32 net ≈ +0.7 dB (E4M3-exact; E8M0 +13.8% prior) | measured | `rank1_scale_structure` `[branch]` |
-| Fused decode: 236.9 µs real hot path; 4.68× at M=1, 7.68× at M=64, 0.58× at M=4096; crossover M≈2100; reopening bar bpp-dependent — 9.69× at 2.0 body-only, 12.12× at the 2.5008 exact wire, 32.3× at 3.75, diverging as b→4.5 | branch-preliminary | `trellis_fused_decode_pipelining_2026-08-31.md` — present and content-verified on the fetched branch tip `bd5de5c`; a measured microbenchmark, **not decision-quality under rule 13** (no in-process profile, no two-box Netdata) — promotion requires the permitted reproduction (§14) |
-| Small-M fused is decode-bound regardless of pipelining (max(Σdecode, ΣMMA)) | derived | §13 |
-| Sub-4.5 serve-time footprint in decode regimes: blocked by a strong negative prior on this decoder generation — not killed; promotion is gated on the permitted reproduction's rule-13 evidence set | status | §13; rides the `[branch-preliminary]` fused-decode row above |
-| BlockLDLQ recovers nothing under rotation (B==D, C==A; LDL block = superblock; dense `D_j` unreachable) | measured | WO-F branch, verified present |
-| Rev-2 claim "transformed diagonal factors recover the +1.26 dB" | retracted | §10 |
-| Two-sided rotation homogenizes rows 2.03×, columns 1.75× | measured | `rotation_sidedness_and_residual_spectrum_2026-08-31.md` (branch tip `7670867`, ls-remote verified) |
-| Post-trellis residual white — measured at q256 {512,768,896} × {unrotated, two-sided-measurement} (six cells; s₁/s₂ ∈ [1.006, 1.163]; rank-4 energy 0.73–0.91%) | measured | `rotation_sidedness_and_residual_spectrum_2026-08-31.md` + rung replication at `bd5de5c`; remaining scope: q256 {256,384,640}, `R_in`-only, GLM5.3-flash tensors, a second seed pair |
-| Per-position weighting worth +1.26 dB at 3.0 bits (+0.60 dB at 3.5) | measured | `qtip_rotation_weight_side_2026-08-31.md:20` (round-7 correction: this row's P2-7 downgrade was factually wrong — the number was committed all along) |
-| Alphabet campaign refuses shaped rates {1,2} (exact ValueError); rate-2 fixture verified in-tree at `gridbook/tests/test_trellis_wire.py:147` | measured | `arm_e_quality_campaign.py` `[branch]`; fixture `[in-tree]` |
-| Native MXFP4 MMA: sm_100/120/121 + CDNA4 gfx950 only; RDNA4 FP8-WMMA-only; Strix Halo no FP8 matrix | measured | `mxfp4_cb_feasibility.md:16,35,169-172` `[in-tree]` |
-| A-side separable pricing; A-term dominates post-render; per-Linear κ licensed, global refused | measured | `aqua_activation_cost.py`; currency campaign `[in-tree]` |
-| `allocation_regret` is a diagnostic, not a gate — observed surfaces are explicitly non-convex | status | `trellis_rate_surface.py:801` `[in-tree]` |
-| Mantissa/partner algebra; completion capacities (3−R); four byte quantities | arithmetic | §6, §7 |
-| Refinement planes interpolate quality; path-following ≈ per-prefix refits; joint `su` retains the gain; `R_in`-only preserves `sv` at half cost; optimal release decay | conjecture | arms 2, 10, 8, 5, 11 |
-| MatQuant/MatGPTQ integer nesting, dequant serving | literature | arXiv 2502.06786, 2602.03537 |
-| EXL3 is W4A16 and ships `su`/`sv` channel diagonals around its GEMM | measured | `/home/rob/dq-runs/exl3-reference-20260830`: `exl3_gemm.cu:26,132` (A float16; `TORCH_CHECK_DTYPE(A, kHalf)`); `quantize.py:1208-1212` (`in_channel_scales`/`block_rms`, `weight /= su`); `exl3_gemm_kernel.cuh:25,66` (`suh`/`svh`) `[in-tree]` |
-| No published float-grid embedded format with native terminals | literature-gap | search-scoped (one structured search, 2026-08-31) |
-
-## 16. Build order
-
-Items 1–3 are reversible (schema, tests, definitions, cache abstraction);
-**item 4 is the first irreversible step** — it touches shipping code, and
-its `docs/ARCHITECTURE.md` carry-forward travels **in the same commit**
-(rule 12: ARCHITECTURE.md carries pin-version prose at lines 8, 322, 329,
-337, 352, and 367 `[in-tree]` — the list is illustrative; re-grep the pin
-version at bump time — so a pin bump without the update is a violation by
-the letter; Kimi K3 D1 and F2).
-
-**Ordering principle (owner directive, 2026-08-31): the cheapest decisive
-measurements run before the work they would invalidate.** The performance
-track (item 0) runs first and in parallel with the wire-spec track; arm 2's
-minimal measurement encoder is the first gated ask, ahead of DP, menu,
-export, or serving plumbing.
-
-0. **Fail-first performance track:** the fused-decode reproduction (§14,
-   permitted, synthetic); the **stub lower-bound screen** (§14 — pending
-   explicit authorization and its anti-elision/shape/sweep spec; an
-   optimistic necessary-condition screen, not a verdict — a
-   proved-optimistic miss may kill a shape and regime, a pass validates
-   nothing); and the GLM5.3-flash campaign — corpus, arm 1, the
-   scale-penalty sub-arm, whiteness scope closure — the quality-side
-   fail-fast, **launching when the GLM manifest artifact exists** (§14).
-   The full-layout encoded-read skeleton is a separate post-1b gate (arm
-   4b), before any Tessera reader, decoder, or kernel.
-
-1. **1a — reviewed byte-level schema and parse algorithm**
-   (`prismaquant.tessera.v1`, moved ahead of the tests that require it):
-   plane descriptors, terminal-ID manifest records, and
-   `encoder_profile_id` provenance (§7, §9). **1b — pure
-   serializer/parser/footprint code plus the exhaustive
-   serialized-bytes-only tests**: §6's grammar (nesting, unique decode,
-   legal truncation, cardinality at every prefix), §9's parse/footprint
-   agreement, and §6b's scale-codec classification of all 65,536
-   base/refinement words with fail-closed rejection, canonical
-   round-trips, and packer bit-exactness. No menu, pipeline, or
-   shipping-code wiring precedes 1b passing (Codex round-6 P0-1).
-2. Define the rate-1/rate-2 set-partitioning alphabet convention (fixture
-   at `gridbook/tests/test_trellis_wire.py:147` is the starting point);
-   unblocks the sub-3 ladder, the matched-bpw trade, and low-rate rotation.
-3. **Producer cache and artifact handoff (§12)** — the
-   `ProductionWeightCache` Tessera render/artifact record, content-
-   addressed payload and side tensors, and the closed manifest at the
-   artifact boundary. Reversible; precedes any lane work (round-7 P1-4).
-4. **Legacy TCQ v0.9.1 pin/menu integration** (round-7 P1-5): land the pin
-   bump and wire the eight `UNWIRED_LINKS` (`trellis_menu.py:124`
-   `[in-tree]`) — the legacy `TCQ_*` allocation seam, independently
-   useful; it neither creates Tessera bytes nor gives GLM a consumer. The
-   `docs/ARCHITECTURE.md` pin-prose update and provenance re-stamp travel
-   **in the same commit**. **First irreversible step.** A separate
-   **external Gridbook Tessera release gate** follows: its packaged
-   contract must declare `prismaquant.tessera.v1`, the root and terminal
-   domain, plane layouts, descriptor ABI, residency modes, producer
-   profiles (including `glm5_next`), and device-qualified route cells;
-   PrismaQuant's pins advance only after that independent release, exact
-   wheel digest, producer/consumer ABI test, and profile/cell checks — no
-   fork, dirty checkout, or local alias. Until a routed-MoE cell exists,
-   routed GLM units are absent from the Tessera DP and GLM experiments are
-   explicitly dense-only.
-5. Permitted measurements (§14) run throughout.
-6. Guideline-bar arm specs; then gated arms in §14's order.
-7. The **full-layout encoded-read skeleton** (arm 4b) precedes any
-   Tessera reader, decoder, or kernel work; then the Gridbook lane
-   extension (completion/release planes, diagonals) riding the item-3
-   producer/artifact contract. Dual-accumulate is a future proposal, not
-   on this order.
-8. Split-bank completeness before per-expert truncation; W4A8/W4A16-bridge
-   cells before any A-side shipping claim; T-nvfp4-RQ render and gate if
-   the requant lane is wanted.
-9. EN8 twin after the 4-bit ladder is anchored.
-10. Every landing commit carries its own `docs/ARCHITECTURE.md` update and
-    provenance re-stamp (rule 12) — there is no deferred documentation
-    step.
-11. A Tessera-document/manifest **CI check** rejects known
-    prohibited-source identities and citations, with the content-addressed
-    ancestry check (round-8 P0-1.6); the legacy-plane wire arithmetic is
-    re-derived in a pure calculator/test artifact, and decoder/lane facts
-    are re-published from clean synthetic Gridbook artifacts.
-
-**Tessera promotion order (round-8 P1-7; one executable sequence):**
-(1) the legacy TCQ 0.9.1 integration stays independent and never
-advertises Tessera; (2) 1a/1b pass and the full-layout skeleton passes;
-(3) the external Gridbook Tessera reader/kernels are implemented,
-including a `glm5_next` routed-MoE cell — the GLM profile attributes
-304.41 B quantizable parameters to routed experts, so a dense-only route
-cannot support a representative GLM shipping claim; (4) Gridbook produces
-a pinned release-candidate wheel and packaged contract; (5) Arm 12 runs
-against that exact wheel and the exact displaced container; (6) only a
-passing Arm 12 permits the PrismaQuant Tessera pin, menu admission,
-architecture update, or shipping status. Dense-only results are reported
-as dense-only research and never promote Tessera for the GLM target.
+contract. Check that all packed experts have compatible layouts before selection.
 
 ## 17. Attack surface for the next review (of this folded text)
 
@@ -1075,8 +663,6 @@ as dense-only research and never promote Tessera for the GLM target.
   (Codex round 5);
   `docs/design/embedded_native_weight_coding_2026-08-31_codex_round6_review.md`
   (Codex round 6);
-  `docs/design/embedded_native_weight_coding_2026-08-31_codex_round7_review.md`
-  (Codex round 7);
   `docs/design/embedded_native_weight_coding_2026-08-31_codex_round8_review.md`
   (Codex round 8, final);
   `docs/handovers/claude-round7-review-2026-08-31.md` (Claude round 7).

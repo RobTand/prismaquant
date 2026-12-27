@@ -51,15 +51,14 @@ def _validate(model, path, **kwargs):
         model=model, **kwargs)
 
 
-def _tessera_payload(model):
-    from prismaquant.tessera_campaign_table import (CURRENCY)
+def _campaign_payload(model):
     # The render-score stamp the campaign carried; #3448 removed that mode.
     payload = _payload(model, "production-render-score")
-    fmt = "TESSERA_E4M3_K1_R1024"
+    fmt = "PQ_FP8_R1024"
     payload["formats"].append(fmt)
     payload["costs"]["model.layers.0.self_attn.o_proj"][fmt] = {
         "output_mse": 1e-4, "output_mse_measured": True,
-        "currency": CURRENCY,
+        "currency": "output_mse_under_route_activation_contract",
         "hessian_identity": {
             "supplied": True, "text_sha": "fixture-draw",
             "token_count": 4, "kwarg": "hessian",
@@ -87,16 +86,16 @@ def test_valid_input_reports_exact_bytes_without_modifying_file(tmp_path, mode, 
 
 def test_prepriced_reconciles_explicit_tp_before_issuing_receipt(tmp_path, bf16_source):
     payload = _payload(bf16_source)
-    payload["provenance"].update(tp_degree=2, tessera_serving_scope={"tp_degree": 1})
+    payload["provenance"].update(tp_degree=2, serving_scope={"tp_degree": 1})
     path = _write(tmp_path, payload)
     with pytest.raises(ValueError, match="conflicting.*TP degree"):
         _validate(bf16_source, path)
-    del payload["provenance"]["tessera_serving_scope"]["tp_degree"]
+    del payload["provenance"]["serving_scope"]["tp_degree"]
     _write(tmp_path, payload)
     assert _validate(bf16_source, path)["tp_degree"] == 2
     payload["provenance"]["export_container"] = "compressed-tensors"
     _write(tmp_path, payload)
-    with pytest.raises(ValueError, match="export_container conflicts with tessera_serving_scope"):
+    with pytest.raises(ValueError, match="export_container conflicts with serving_scope"):
         _validate(bf16_source, path)
     del payload["provenance"]["export_container"]
     payload["tp_degree"] = 2
@@ -197,8 +196,8 @@ def test_format_report_uses_actual_rows_without_fabricating_missing_roster(tmp_p
     assert report["declared_formats"] == []
 
 
-def test_tessera_currency_mismatch_refuses_even_with_matching_run_mode(tmp_path, bf16_source):
-    payload = _tessera_payload(bf16_source)
+def test_campaign_currency_mismatch_refuses_even_with_matching_run_mode(tmp_path, bf16_source):
+    payload = _campaign_payload(bf16_source)
     payload["provenance"]["cost_mode"] = "aura"
     with pytest.raises(ValueError, match="currency|aura"):
         _validate(bf16_source, _write(tmp_path, payload), cost_mode="aura")

@@ -38,13 +38,13 @@ Historical bindings available for reconciliation (not new execution inputs):
 | Calibration draw | Same manifest: calibration SHA-256 `dd5be8c887a48465fcd7df567b8aba876026339785da03f6642c7179413668e1`, artifact `9cd1fa129f249abd80d22efaeb8bc7e8b2d3b4252f173a8c6f2b2e496a4f8329`; probe `eab33bfbfc744aa46d7bbb5072ded168804492331fb46c2214cb10ff63703b9e`, objective `mtp_head_self_kl`. These do not bind a new evaluation sample set. |
 | Teacher and tokenizer | Historical BF16 source and probe do not independently authenticate the comparison teacher, tokenizer files/revision, special tokens or prompt rendering. Exact content identities and owner attestation unresolved; source hash alone is insufficient. |
 | Rival | `brandonmusic/GLM-5.3-Flash-tr3-4bpw` revision `a5fee929cf4888b1824323e33e8a19b60129e025`; M:`docs/measurements/glm-mtp-bf16-fixed-2026-09-26.md` (R below) records inventories, not a complete newly authenticated per-file inventory. Preserve this revision; inventory digest/authentication for new comparisons unresolved. |
-| Configured Tessera/runtime | H records producer commit `07bfcc0e9b7da13276938cb722bc7dcd893e6c63`, encoder source `da5805bc707c041efaeb27c5083fb7809fd8cdc51d501f41103b791270b569cb`, container content `d0256efb83294e879ca33dd2d3131e861221c415ac5b024c2415e51c5467f026`. This producer tuple is not a prospective serving tuple. Exact configured Tessera commit, contract hash, runtime/plugin/image identities, rival runtime and configuration digests remain unresolved. A current default pin cannot substitute for campaign approval. |
+| Prospective PQX runtime | The historical producer tuple does not qualify this configuration. The exact PQX commit, contract hash, runtime, plugin, image and rival configuration digests remain unresolved. The campaign needs independent approval. |
 | Workload and tensor parallel scope | R's intended eager one-step TP2 census did not run. No executed TP2 qualification exists in R. Prospective TP scope, hardware/memory scope, workload content hashes, prompts/token indices and decoding configuration are unresolved. No TP1/TP2 or eager/compiled evidence substitution is authorized. |
 
 Bounded panel disposition: the requested panel is **two admitted quantized MTP
 choices**, one **authenticated BF16-MTP control**, and the named rival; no
 approved bounded-panel exception was found. Admission and identities of the two
-choices are unresolved, not selected here. R's compact `TESSERA_BF16` grid R1024
+choices are unresolved, not selected here. R's compact BF16 grid R1024
 and earlier E4M3-grid R1024 are historical quantized leads, not two newly admitted
 choices. Compact BF16-grid wires are not the unquantized BF16-MTP control.
 The control needs authenticated source BF16 tensors and a content-bound body
@@ -186,7 +186,7 @@ are historical only. Reuse is limited to the exact source, assignment,
 producer/runtime, contract and declared scope each actually demonstrates;
 changed identities require owner disposition. R's path-expansion correction
 must be used to locate relative `m6/...` and `integration/...` receipts:
-`/mnt/shared/tessera-measurements/glm-campaign-takeover-20260913/ws-mtp-20260925/`,
+`ws-mtp-20260925/` within the stored campaign,
 not the campaign root without `ws-mtp-20260925`. These are historical locators,
 not deployment assumptions or required local paths for CPU checks. No previously
 observed outcome becomes prospective by attaching this record.

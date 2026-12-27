@@ -92,7 +92,7 @@ from prismaquant.joint_quantum_row import (
 )
 from .produced_output_spool import plane_partitions
 from .source_read_plan import chain_opening_window, chain_prefetch_window
-from .tessera_joint_aura import restores_activation_scale_env
+from .joint_statistics_replay import ACTIVATION_SCALE_ENV, restores_activation_scale_env
 
 
 def stage_a_forward_observer(progress):
@@ -2434,7 +2434,7 @@ def _stage_a_source_identity(runner, config, identity_cache_path):
     mechanism's owned descriptor intake and refuses legacy stat-cache inputs.
     """
     from .streamed_model_identity import build_streamed_model_identity
-    from .tessera_joint_aura import source_identity_proof_kwargs
+    from .joint_statistics_replay import source_identity_proof_kwargs
 
     if getattr(getattr(runner.context, 'source_authentication', None),
                'is_qualified_original_material', False):
@@ -2585,6 +2585,62 @@ def stage_a_source_profile(config, source_authentication=None):
     return _source_profile(config["model"], source_authentication)
 
 
+def _verify_stage_a_head(config, completion, prepared, calibration, directory, resume):
+    """Compare the prepared head with a fresh catalog walk and record the verified units."""
+    from stat import S_ISREG
+
+    from .cost_stage_checkpoint import _drive_ordered_units, prepare_journal, write_unit
+    from .file_identity import file_stat_signature
+    from .joint_head_walk_quanta import (
+        HEAD_WALK_JOURNAL_SCHEMA, HEAD_WALK_STAGE, HEAD_WALK_STATE_SCHEMA, roster_digest,
+    )
+    from .joint_run_progress import HEAD_PHASE, log_progress
+    from .joint_stage_b_head import CALIBRATION_IDENTITY_FIELDS, read_stage_renders
+    from .stage_a_head import walked_head
+    from .stage_inputs import require, same
+
+    workers = config.get("head_walk_workers")
+    data = read_stage_renders(config["inputs"], workers=1 if workers is None else workers)
+    same(config["model"], data.census["model"], "requested source model")
+    same(data.census["attention_implementation"], "eager", "qualified source attention")
+    draw = data.payload["provenance"]["hessian"]["calibration_identity"]
+    for key in CALIBRATION_IDENTITY_FIELDS:
+        same(calibration["provenance"].get(key), draw.get(key), f"original full draw {key}")
+    names = sorted(data.formats_by_qname)
+    data.progress_committed = len(names)
+    head = walked_head(data, completion, prepared=prepared, calibration=calibration)
+    identity = dict(schema=HEAD_WALK_JOURNAL_SCHEMA, inputs=data.inputs, prepared_sha256=prepared["sha256"],
+                    checkpoint_seal=data.manifest["identity_sha256"], roster_sha256=roster_digest(names))
+    root, seal, completed = prepare_journal(directory, stage=HEAD_WALK_STAGE, resume=resume,
+        identity=identity, qnames=names, unit_io_workers=data.head_walk_workers)
+    wire_dir = Path(data.payload["provenance"]["wire_dir"])
+
+    def inspect_unit(name):
+        formats = data.formats_by_qname[name]
+        cells = {fmt: data.cells[name, fmt] for fmt in formats if fmt != "BF16"}
+        files = {}
+        for fmt, cell in cells.items():
+            record = cell["record"]
+            wire = Path(cell["wire"]) if "wire" in cell else wire_dir / record["file"]
+            if "wire" not in cell:
+                same(wire.name, record["file"], f"{name}@{fmt}: wire filename")
+            info = wire.lstat()
+            require(S_ISREG(info.st_mode), f"{name}@{fmt}: invalid wire path")
+            same(info.st_size, record["blob_bytes"], f"{name}@{fmt}: wire size")
+            files[fmt] = file_stat_signature(info), file_stat_signature(Path(cell["render"]).stat())
+        return dict(schema=HEAD_WALK_STATE_SCHEMA, formats=list(formats), cells=cells, unit_files=files)
+
+    def commit(name, state):
+        if name in completed:
+            same(completed[name], state, f"{name} head walk journal")
+        else:
+            write_unit(root, stage=HEAD_WALK_STAGE, qname=name, identity_sha256=seal, state=state)
+
+    _drive_ordered_units(names, inspect_unit, commit, workers=data.head_walk_workers)
+    log_progress(head.progress_units, HEAD_PHASE)
+    return head
+
+
 @restores_activation_scale_env
 def run_adjoint_capture(
     config, *, plan_sha256, prepared, output_root, stride=None,
@@ -2594,41 +2650,16 @@ def run_adjoint_capture(
     chain_seed=None, head_walk=False, chain_split=None, forward_split=None,
     source_authentication=None, selected_row_diagnostic=None,
 ) -> dict:
-    """Load the head phase and run the adjoint capture (one native launch).
+    """Run one adjoint capture from the prepared roster and counts (#1051).
 
-    The head is the prepared completion's (``stage_a_head``, PQ #1051): the
-    roster, the counts and the progress base come from the completion the
-    ``prepared`` binding pins, and Stage A reads none of the anchor catalog.
-    ``head_walk=True`` is the verification arm: it walks the catalog as
-    Stage A did before #1051 (``load_measured_anchor_input``), runs the
-    walk's checks, and requires the walk's roster and cell count to equal the
-    completion's. The two arms' receipts differ only in ``head.walked``.
+    Only ``head_walk=True`` checks the catalog against the prepared head.
+    Chain resume uses the lowest sealed checkpoint and verifies any requested walk.
+    A seed reads the plan's source root and writes seed-receipt.json in a separate
+    output root (#1016). Split rows keep receipts and counters under split/preps,
+    split/quanta or split/forward (#738).
 
-    ``chain_resume`` relaunches the run from its lowest sealed checkpoint
-    (``run_adjoint_capture_core``, PQ #1001). With ``head_walk``, it implies
-    the walk's own ``resume``: the relaunch re-verifies the head journal it
-    banked.
-
-    ``chain_seed`` (a normalized ``stage_a_chain_seed`` spec, PQ #1016) runs
-    the plan's own run's sealed checkpoint on into ``output_root``, a scratch
-    root that is not the plan's: the plan's ``output_root`` must be the
-    source run's root instead. The seed receipt is written to
-    ``seed-receipt.json``, never ``adjoint-capture.json``.
-
-    ``chain_split`` (with ``chain_resume``, PQ #738) runs one row of a split
-    round. A prep's receipt goes to ``split/preps/resume-NNN.json``; a
-    quantum's to ``split/quanta/<label>.json``; and each writes its results
-    and counters beside it, never over the run's own.
-
-    ``forward_split`` (a fresh run, PQ #738) runs one row of a split forward
-    capture: the prep's receipt goes to ``split/forward/prep-receipt.json``
-    and a quantum's to ``split/forward/<label>.json``, each with its results
-    and counters beside it.
-
-    ``selected_row_diagnostic`` accepts geometry separately from the caller's
-    existing qualified original ``source_authentication`` owner. The owner
-    and its unchanged CUDA gate are checked before device/backend/profile
-    work; the caller keeps close responsibility. No authority is constructed.
+    For a selected row, check the caller's original source owner and CUDA gate
+    before device setup. The caller closes the owner.
     """
     from .aura_provenance import (producer_package_sha256 as _aura_source_sha256)
     from .cost_streaming import build_streamed_causal_lm
@@ -2637,15 +2668,10 @@ def run_adjoint_capture(
     from .joint_projection_backend import executing_image, prewarm_projection_backend
     from .joint_run_progress import JointRunProgress
     from .residency_map import residency_report
-    from .stage_a_head import prepared_head, stage_a_roster, walked_head
-    from .stage_inputs import bound as _bound, same as _same
-    from .tessera_joint_aura import (
-        ACTIVATION_SCALE_ENV,
-        _preflight_run_prepared,
-        seed_source_identity_cache,
-        load_measured_anchor_input,
-    )
-    from .tessera_reader import load_declared_reader
+    from .stage_a_head import prepared_head, stage_a_roster
+    from .stage_inputs import bound, read_bound
+    from .joint_stage_b_head import verify_stage_preparation
+    from .joint_statistics_replay import seed_source_identity_cache
 
     if selected_row_diagnostic is not None or source_authentication is not None:
         if selected_row_diagnostic is None:
@@ -2720,7 +2746,7 @@ def run_adjoint_capture(
             + ", ".join(str(path) for path in occupied)
             + "; a checkpoint directory is never reused, so move a stale "
             "one aside (rename it) before submitting")
-    _bound(prepared, "prepared anchors")
+    bound(prepared, "prepared anchors")
     stride_value, stride_source = resolve_stride(config, stride)
     prefetch = resolve_prefetch_override(config, prefetch_override)
     artifact = resolve_artifact_budget_override(
@@ -2782,8 +2808,9 @@ def run_adjoint_capture(
                   "before backend/model allocation; native CUDA allocations "
                   "require the independent native resource envelope", flush=True)
         with observe_wait("startup-read"):
-            reader = load_declared_reader(config.get("reader"))
-            reader_identity = None if reader is None else reader.identity
+            if config.get("reader") is not None:
+                raise ValueError("declared wire readers are retired")
+            reader_identity = None
             implementation = _aura_source_sha256()
         if gpu_work_started is None:
             gpu_work_started = time.time()
@@ -2791,36 +2818,19 @@ def run_adjoint_capture(
             execution.get("projection_backend"), device="cuda")
         result["projection_backend"] = projection_backend.identity
         with observe_wait("head-read"):
-            completion = _preflight_run_prepared(
-                prepared, plan_sha256=plan_sha256, implementation_sha256=implementation,
+            completion = json.loads(read_bound(prepared, "prepared completion"))
+            verify_stage_preparation(
+                completion, plan_sha256=plan_sha256, implementation_sha256=implementation,
                 reader_identity=reader_identity, projection_backend=projection_backend.identity)
-        from .stage_inputs import recorded_same
-        recorded_same(completion.get("plan_sha256"), plan_sha256, "prepared plan")
-        data = None
-        if head_walk:
-            with observe_wait("head-read"):
-                data = load_measured_anchor_input(
-                    config["inputs"], reader=reader, synthesis_device="cuda",
-                    progress_phase="head",
-                    head_checkpoint=space / "head-walk",
-                    head_resume=bool(resume or chain_resume is not None),
-                    require_existing_renders=True, verify_payloads=False,
-                    historical_encoder_reuse=config.get("historical_encoder_reuse"))
-            _same(config["model"], data.census["model"], "requested source model")
-            _same(data.census["attention_implementation"], "eager",
-                  "qualified source attention")
         with observe_wait("calibration-read"):
             ids, calibration = load_stage_a_calibration(config)
-        if data is not None:
-            original_draw = data.payload["provenance"]["hessian"]["calibration_identity"]
-            for name in ("fit_ids_sha256", "text_sha256", "nsamples", "seqlen", "seed"):
-                _same(calibration["provenance"].get(name), original_draw.get(name),
-                      f"original full draw {name}")
-            head = walked_head(data, completion, prepared=prepared,
-                               calibration=calibration)
+        if head_walk:
+            with observe_wait("head-read"):
+                head = _verify_stage_a_head(config, completion, prepared, calibration,
+                                            space / "head-walk", bool(resume or chain_resume is not None))
         else:
             head = prepared_head(completion, prepared=prepared, calibration=calibration)
-        from .tessera_joint_eval_panel import evaluation_execution, select_evaluation
+        from .joint_eval_panel import evaluation_execution, select_evaluation
         result["encoding_calibration_input"] = calibration
         ids, calibration, eval_panel = select_evaluation(ids, calibration, config)
         execution = evaluation_execution(config)
@@ -2829,14 +2839,8 @@ def run_adjoint_capture(
             result["joint_eval"] = eval_panel
         result["head"] = head.record
 
-        # The single-run path threads the plan's derivative binding and its
-        # source-prefetch budget into the model build (tessera_joint_aura's
-        # execute()); stage A builds the same model and threads the same two
-        # plan fields -- the corrected GLM runtime refuses to load unbound
-        # (the d4578e5e6af4 failure), and the prefetch budget is the plan's
-        # own answer to #737's single-worker pin. An explicitly recorded
-        # override (#819) replaces the budget for this run only; the plan's
-        # block is what the deviation stamp names as sealed.
+        # The GLM runtime requires a bound derivative. Record any prefetch
+        # override against the budget sealed in the plan (#737, #819).
         with observe_wait("source-read"):
             identity_cache_path = (seed_source_identity_cache(config, space / "run")
                                    if source_authentication is None else None)
@@ -3228,7 +3232,7 @@ def preflight_adjoint_inputs(config, *, prepared, data_manifest_sha256=None,
     from .layer_streaming import _build_weight_map, construction_multimodal
     from .stage_inputs import bound
     from .streaming_model import build_streaming_skeleton, load_streaming_auto_config
-    from .tessera_joint_eval_panel import select_evaluation
+    from .joint_eval_panel import select_evaluation
 
     bound(prepared, "prepared anchors")
     ids, calibration = load_stage_a_calibration(config)
@@ -3250,7 +3254,7 @@ def preflight_adjoint_inputs(config, *, prepared, data_manifest_sha256=None,
             attn_implementation=config.get("attn_implementation"))
         _base, layers = _get_layer_list(skeleton)
         if capture_options is not None and capture_options.get("diagnostic") is not None:
-            from .tessera_joint_eval_panel import evaluation_execution
+            from .joint_eval_panel import evaluation_execution
             bind_diagnostic_draw(capture_options["diagnostic"], ids,
                 execution=evaluation_execution(config), num_layers=len(layers))
         source_phases = _preflight_job_source_phases(
@@ -3402,7 +3406,7 @@ def main(argv=None) -> int:
         parser.error("--forward-recovery and --forward-recovery-sha256 must be paired")
     try:
         require_dev_mode("joint_cost_stage_a")
-        from .tessera_joint_aura import load_joint_anchor_plan as _load_plan
+        from .joint_stage_b_head import read_joint_stage_plan as _load_plan
 
         config = _load_plan(args.plan, args.plan_sha256,
                             **({"projection_runtime": False}

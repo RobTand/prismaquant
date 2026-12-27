@@ -20,7 +20,7 @@ are in the [receipt](../../experiments/results/pq237-joint-aura-20260905/receipt
 
 The model was local Qwen3-0.6B, running resident BF16 on NVIDIA GB10 with
 Torch `2.13.0+cu130`, Transformers 5.15.1, and the known teacher Docker image
-identified in the receipt. Tessera producer:
+identified in the receipt. Historical producer:
 `ba582d476a3b6db9057ebd1385dc52926f171451`; every extracted source file was
 verified against its exact Git archive. The container had four CPUs, 48 GiB
 RAM, and native/Torch threads fixed to one. Direct Docker execution was
@@ -93,11 +93,9 @@ assignments, the restoration assertion, and both Torch profiles in
 in the receipt, with their practical fixes; none were counted as a pass.
 
 Raw evidence directory:
-`/home/rob/tessera-runs/issue237-2026-09-05/validation/experiments/results/pq237-screen-20260905-e/`.
-Terminal log: `/home/rob/tessera-runs/issue237-2026-09-05/validation-screen-e.log`.
-Netdata: `/home/rob/tessera-runs/issue237-2026-09-05/validation-netdata-e.json`.
-Tessera closure verification:
-`/home/rob/tessera-runs/issue237-2026-09-05/validation-tessera-source-receipt.json`.
+`issue237-2026-09-05/validation/experiments/results/pq237-screen-20260905-e/`.
+Terminal log: `issue237-2026-09-05/validation-screen-e.log`.
+Netdata: `issue237-2026-09-05/validation-netdata-e.json`.
 These artifacts are retained as bounded evidence; the predecessor runs are
 superseded, and their failures are described in the receipt.
 

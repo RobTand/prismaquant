@@ -698,7 +698,7 @@ class PackedExpertProjection:
     """One profile-declared 2-D view of a live packed expert parameter.
 
     ``qname`` is the virtual per-expert module spelling in the live namespace,
-    not a Tessera serving-group name. The producer still owns the projection
+    not a serving-group name. The producer still owns the projection
     from source units to its executed groups and wire containers.
     """
 

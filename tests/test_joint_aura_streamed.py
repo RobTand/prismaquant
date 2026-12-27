@@ -14,36 +14,9 @@ import prismaquant.aura_cost as aura
 from prismaquant.joint_aura_rows import paired_candidate_difference
 from prismaquant.joint_aura_rows import validate_joint_aura_entry
 from prismaquant.kl_fisher import fisher_probe_scalar
-from prismaquant.perturbed_x_cache import _activation_qdq
-from prismaquant import format_registry as fr
 import prismaquant.production_weight_cache as production_weight_cache
-from test_streamed_cost_checkpoints import (
-    _DenseTinyLM, _dense_runner, _model_identity,
-)
-
-
-def _fixture(seed=85, layers=2):
-    torch.manual_seed(seed)
-    state = _DenseTinyLM(layers=layers).eval().state_dict()
-    model, context, runner = _dense_runner(state)
-    weights = {
-        (name, fmt): module.weight.detach().clone() + 0.03125
-        for name, module in model.named_modules() if name.endswith(".proj")
-        for fmt in ("FP8_E4M3", "NVFP4A16")
-    }
-    cache = production_weight_cache.ProductionWeightCache(weights=weights, levers={}, activation_max_abs={
-        name: 1.0 for name, _ in weights
-    })
-    return model, context, runner, cache
-
-
-def _run(runner, cache, **kwargs):
-    return aura.compute_aura_cost_streamed(
-        runner, torch.tensor([[1, 2, 3, 4]]),
-        ["FP8_DYNAMIC", "NVFP4A16", "BF16"], n_probes=3,
-        min_free_gib=0, production_cache=cache, joint_activation=True,
-        model_identity=_model_identity("joint-source"), **kwargs,
-    )
+from joint_aura_streamed_fixtures import _fixture, _run, check_output_residuals, check_resume
+from streamed_cost_checkpoints_fixtures import _DenseTinyLM, _model_identity
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -98,43 +71,7 @@ def test_joint_checkpoint_resume_and_refuses_changed_actual_render(tmp_path, fix
 
 
 def test_joint_streamed_matches_full_model_output_residual_oracle(monkeypatch):
-    from test_streamed_cost_checkpoints import _DenseLayer
-    # Repeated calls to the same weight are a real autograd accumulation case.
-    monkeypatch.setattr(_DenseLayer, "forward", lambda self, hidden_states, **kwargs:
-                        torch.tanh(self.proj(hidden_states) + 0.5 * self.proj(-hidden_states)))
-    model, _, runner, cache = _fixture()
-    state = copy.deepcopy(model.state_dict())
-    payload = _run(runner, cache)
-    oracle_model = _DenseTinyLM(state).eval()
-    captures = {}
-    handles = []
-    for name, module in oracle_model.named_modules():
-        if not name.endswith(".proj"):
-            continue
-        def record(mod, args, output, name=name):
-            output.retain_grad()
-            captures.setdefault(name, []).append((args[0].detach(), output))
-        handles.append(module.register_forward_hook(record))
-    try:
-        for probe_index in range(3):
-            captures.clear()
-            oracle_model.zero_grad(set_to_none=True)
-            logits = oracle_model(torch.tensor([[1, 2, 3, 4]])).logits
-            fisher_probe_scalar(logits, seed=7000 + probe_index, token_scope="all", temperature=1.0, distribution="rademacher").backward()
-            for name, rows in payload["costs"].items():
-                weight = oracle_model.get_submodule(name).weight.detach().double()
-                for fmt in ("FP8_E4M3", "NVFP4A16"):
-                    rendered = cache.get(name, fmt).double()
-                    total = 0.0
-                    for x, out in captures[name]:
-                        qx = (_activation_qdq(x, fr.get_format(fmt), cache.activation_max_abs, name)
-                              if fr.get_format(fmt).act_quant_changes_input else x)
-                        residual = qx.double() @ rendered.T - x.double() @ weight.T
-                        total += float((out.grad.double() * residual).sum())
-                    assert rows[fmt]["signed_per_probe"][probe_index] == pytest.approx(total, rel=2e-5, abs=2e-9)
-    finally:
-        for handle in handles:
-            handle.remove()
+    check_output_residuals(monkeypatch)
 
 
 def test_streamed_head_weight_projection_matches_float64():
@@ -144,7 +81,7 @@ def test_streamed_head_weight_projection_matches_float64():
     width = model.lm_head.in_features
     model.model.norm = torch.nn.LayerNorm(width, elementwise_affine=False)
     calib = torch.tensor([[1, 2, 3, 4], [7, 6, 5, 2]])
-    delta = torch.randn_like(model.lm_head.weight) * 0.03
+    delta = torch.randn(model.lm_head.weight.shape, generator=torch.Generator().manual_seed(85)) * 0.03
 
     def run(**kwargs):
         return compute(
@@ -189,21 +126,7 @@ def test_joint_activation_identity_reduces_to_weight_only_cost():
 
 
 def test_joint_interrupted_resume_preserves_signed_samples(tmp_path, monkeypatch):
-    monkeypatch.setattr(aura_provenance, "checkpoint_git_commit", lambda: "1" * 40)
-    _, _, runner, cache = _fixture()
-    expected = _run(runner, cache)
-    writer = aura_checkpoint_journal.UnitCheckpointWriter.publish
-    def interrupt(*args, **kwargs):
-        writer(*args, **kwargs)
-        raise RuntimeError("fixture interruption")
-    monkeypatch.setattr(aura_checkpoint_journal.UnitCheckpointWriter, "publish", interrupt)
-    _, _, runner, cache = _fixture()
-    with pytest.raises(RuntimeError, match="fixture interruption"):
-        _run(runner, cache, checkpoint_dir=tmp_path)
-    monkeypatch.setattr(aura_checkpoint_journal.UnitCheckpointWriter, "publish", writer)
-    _, _, runner, cache = _fixture()
-    actual = _run(runner, cache, checkpoint_dir=tmp_path, resume=True)
-    assert actual["costs"] == expected["costs"]
+    check_resume(tmp_path, monkeypatch)
 
 
 @pytest.mark.parametrize("probe_microbatch,attribution", [(0, None), (1, None), (1, {"candidates": "all"})])

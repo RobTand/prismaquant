@@ -34,8 +34,8 @@ Its physical rate is 162.81 MB/s and selected payload/time is 81.68 MB/s
 (decimal MB). These are sampled process/window figures, not per-file syscall
 traces; `rchar` includes metadata/other reads and cannot be labeled payload.
 
-In those 607 samples, 499 end at `tessera_calibration_cache.py:40` (file read),
-25 at line 49 (digest update), 38 at Torch `load_tensor`, and 28 at finite
+Of those 607 samples, 499 ended in a file read,
+25 in a digest update, 38 at Torch `load_tensor`, and 28 at finite
 validation. Only three stacks include `CaptureMemoryGuard.check`; the evidence
 does not identify guard overhead as the dominant cost. Whole-process counters
 also include selected source-weight preparation: its separate 51-sample
@@ -56,7 +56,7 @@ At frozen source `8d8a293f`, campaign lines 3962–3965 reject
 at lines 4292–4298 does not forward it. This was missing call-path wiring,
 not an invocation flag that the coordinator forgot.
 
-The legacy path at `tessera_calibration_cache.py:906–913` hashes each selected
+The original reader hashes each selected
 artifact while advising consumed pages away, then `torch.load` reads the file
 again. Its page release at lines 934–935 is another boundary, not another
 payload verification read. The existing `_verified_capture_entry` at line 485
@@ -96,7 +96,7 @@ trace. The observer preserved the completed anchor return so the campaign could
 journal it. Profiler failure is not a native qualification pass.
 
 A fixed post-observer slice contains 299 samples over 298.383 seconds: 266 end
-at Tessera `window_viterbi.py:771`, `sse += float(final.sum())`, which waits for
+at `window_viterbi.py:771`, `sse += float(final.sum())`, which waits for
 preceding GPU work; 11 end at graph replay and two at `tensor_identity`.
 Sparky's 59 Netdata samples show 58.08 W mean / 61 W maximum, CPU idle 92.11%
 and iowait 0.44%; Sparklina has 4.12 W mean and CPU idle 97.63%. This identifies
@@ -126,7 +126,7 @@ tests. Compile checks passed for all touched Python modules. CPU workers ran
 through PB on dl380g10, one native thread each, with independent files fanned
 out (up to nine actions). No new GPU work ran for this change.
 
-The broader `test_tessera_campaign_resume.py` was not completed: its 4 GiB action
+The broader campaign resume test did not finish. Its 4 GiB action
 `7814eecd02a9fb7aef948103fe8aeb1537b9ec066b5a5073cb02657bc091e9e0` OOMed after two
 progress dots. A 12 GiB attempt
 `f2e22ec4352190831f0f27a618a4669601bb771092e68fbb43da84d5fad7de75` reached 13 dots,

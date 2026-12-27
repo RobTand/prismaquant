@@ -36,7 +36,6 @@ NOT_SHIPPED = frozenset((
     "prismaquant/serving_runtime_patches/README.md",
     "prismaquant/serving_runtime_patches/glm53_dflash2_drafter/README.md",
     "prismaquant/serving_runtime_patches/glm53_draft_cache_copy/README.md",
-    "prismaquant/tessera_runtime/README.md",
     "prismaquant/vendored/transformers_deepseek_v4/__init__.pyi",
 ))
 

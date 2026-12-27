@@ -17,32 +17,18 @@ import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path, PurePosixPath
 
-if __package__:
-    from tools.tessera_campaign_container import (
-        STAGE_B_SPILL_ENV,
-        container_cache_environment,
-        local_scratch_environment,
-        local_scratch_request_environment,
-        stage_b_spill_environment,
-    )
-    from prismaquant.joint_layer_quanta import (
-        canonical_sha256 as _canonical_receipt_sha256,
-    )
-    from prismaquant.joint_quantum_row import (HANDOFF_LOAD_PHASE)
-else:
+if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from tessera_campaign_container import (
-        STAGE_B_SPILL_ENV,
-        container_cache_environment,
-        local_scratch_environment,
-        local_scratch_request_environment,
-        stage_b_spill_environment,
-    )
-    from prismaquant.joint_layer_quanta import (
-        canonical_sha256 as _canonical_receipt_sha256,
-    )
-    from prismaquant.joint_quantum_row import (HANDOFF_LOAD_PHASE)
 
+from prismaquant.pact_campaign_container import (
+    STAGE_B_SPILL_ENV,
+    container_cache_environment,
+    local_scratch_environment,
+    local_scratch_request_environment,
+    stage_b_spill_environment,
+)
+from prismaquant.joint_layer_quanta import canonical_sha256 as _canonical_receipt_sha256
+from prismaquant.joint_quantum_row import HANDOFF_LOAD_PHASE
 from prismaquant.campaign_container_spec import admission_image_reference
 from prismaquant import joint_quantum_row as quantum_row
 
@@ -189,7 +175,7 @@ SPILL_CAPTURE_CEILING_GB10 = {
     },
     "sources": [{
         "action_key": "8f5422dc1d1b243e5d5756c9416ba827be905e35393f703b1ee6e3ab54e69f61",
-        "receipt": ("/mnt/shared/tessera-measurements/glm-campaign-takeover-"
+        "receipt": ("/mnt/shared/pq-measurements/glm-campaign-takeover-"
                     "20260913/ws-sb4-1151/20260924T060449Z-ec053c1ab79b/"
                     "profile.json"),
         "receipt_sha256": "fe42262bff4c5a14888e37bb67bbab93cfcae33843fcceceb7fbcdb923f31e0e",
@@ -255,7 +241,7 @@ _HEX64 = frozenset("0123456789abcdef")
 #: Stage A row requires; the spec it replaced, ``spec-hostcap32-ram-dev.json``
 #: beside it, declared none and is left unchanged.
 DEFAULT_SPEC_PATH = Path(
-    "/mnt/shared/tessera-measurements/glm-campaign-takeover-20260913"
+    "/mnt/shared/pq-measurements/glm-campaign-takeover-20260913"
     "/allocation/joint-panel/spec-hostcap32-ram-dev-spool.json")
 SPEC_PATH = DEFAULT_SPEC_PATH
 #: Bytes per element of the execution dtypes a model config may name.
@@ -977,7 +963,7 @@ def stage_a_spool_window_bytes(campaign: Mapping,
 
     plan = json.loads(Path(campaign["plan_path"]).read_text())
     try:
-        from prismaquant.tessera_joint_eval_panel import evaluation_execution
+        from prismaquant.joint_eval_panel import evaluation_execution
         execution = evaluation_execution(plan)
         n_probes = int(execution["n_probes"])
         n_rows = int(execution["n_calib_samples"])
@@ -1560,7 +1546,7 @@ def _container_wrap(spec_path: Path, payload: list[str], *,
     The projection backend's runtime identity check (and the workload's own
     torch/CUDA requirement) qualify one image; a bare ``python3 -m ...``
     executes unidentified and refuses.  The single-run path wraps every
-    command in ``tools.tessera_campaign_container`` with the campaign spec;
+    command in ``prismaquant.pact_campaign_container`` with the campaign spec;
     the distributed rows are the same workload and take the same wrapper.
 
     The wrapped payload carries the validated container spec.
@@ -1632,7 +1618,7 @@ def _container_wrap(spec_path: Path, payload: list[str], *,
         if (float(spec.get("cpu_memory_gb", -1)) * 1024 ** 3 != limits["host_bytes"]
                 or float(spec.get("env", {}).get("PRISMAQUANT_MAX_GPU_MEM_GB", -1)) * 1024 ** 3 != limits["gpu_bytes"]):
             raise DispatchRefused("container host/device envelope differs from the bound Stage B resource policy")
-    argv = ["python3", "-m", "tools.tessera_campaign_container",
+    argv = ["python3", "-m", "prismaquant.pact_campaign_container",
             "--spec", DIRECT_ASCII_SPACED_LAX.text(spec),
             "--", *payload]
     admission_image_reference(spec, portable_refusal=DispatchRefused)
@@ -2590,7 +2576,7 @@ class Gateway:
 
     def status(self, saved: Mapping) -> dict:
         from prismaquant.flux_jobs import load_submission
-        from prismaquant.tessera_campaign_rows import collect_rows
+        from prismaquant.campaign_rows import collect_rows
         try:
             submission = load_submission(Path(saved["record_dir"]))
             if (submission.job_id != saved["job_id"] or
@@ -2629,7 +2615,7 @@ class Gateway:
 def recover_events(events, state_path: Path) -> list[dict]:
     from dataclasses import asdict
     from prismaquant.flux_jobs import load_submission, validate_launch
-    from prismaquant.tessera_campaign_rows import _row_resources
+    from prismaquant.campaign_rows import row_resources
     recovered = list(events)
     completed = {event["submission"]["record_dir"] for event in events if "submission" in event}
     for intent in events:
@@ -2647,7 +2633,7 @@ def recover_events(events, state_path: Path) -> list[dict]:
         if str(Path(intent["row"]["cwd"]).resolve()) != manifest["sources"][0]["checkout"]:
             raise DispatchRefused("recovered row source differs from saved source")
         validate_launch(submission, argv=intent["row"]["argv"], source=manifest["sources"][0],
-                        resources=_row_resources(intent["row"]),
+                        resources=row_resources(intent["row"]),
                         afterok=[p["job_id"] for p in manifest["producers"]], environment=intent["row"].get("env"))
         event = {**intent["metadata"], "schema": "prismaquant.joint.native-event.v1",
                  "submission": {**asdict(submission), "record_dir": str(submission.record_dir)}}

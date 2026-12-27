@@ -67,11 +67,6 @@
   ],
   "runtime": [
     {
-      "path": "prismaquant/tessera_calibration_cache.py",
-      "sha256": "b07457d08e1b6c36f11d097166e64c5793892e9af17dbcf62473dc7fcbabdd20",
-      "identical_to_base": true
-    },
-    {
       "path": "prismaquant/layer_streaming.py",
       "sha256": "f8718f4c72fd95dc4414677790eddfb54dec4089f9d882a30858c4628f0cdee0",
       "identical_to_base": true
@@ -84,16 +79,6 @@
     {
       "path": "prismaquant/cost_streaming.py",
       "sha256": "d043022eddeb60f3e627a5cb39c08677d1add2ef5f13069f15bd94f15fec86a1",
-      "identical_to_base": true
-    },
-    {
-      "path": "prismaquant/tessera_campaign.py",
-      "sha256": "dacb192fbd13dcc4dbb509c29a3c41022d7d615efdb27c07fa18739a871e3c91",
-      "identical_to_base": true
-    },
-    {
-      "path": "prismaquant/tessera_expert_projection.py",
-      "sha256": "4a72b332a6d3efe63095d517627ea33bf782bafeca4832bd160c76bb1309a149",
       "identical_to_base": true
     },
     {

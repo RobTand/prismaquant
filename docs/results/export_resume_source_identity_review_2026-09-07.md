@@ -31,7 +31,7 @@ passed 239 tests and 163 subtests in 9.21 seconds. Final integration with main
 There were no skips or missing collections; both touched producer modules
 compiled in the final action. Both ran on DL380 CPU, four workers/8 GiB total,
 native threads one, using the scoped Python 3.12 CPU environment and recorded
-Tessera producer source dependency. Exact source snapshots, actual terminal
+producer source dependency. Exact source snapshots, actual terminal
 exits, logs, CAS receipts/payloads and complete resource cleanup were checked.
 The final tested source differs from `d7212ed230` only in the generated PB
 closure file; the dated report added afterward changes no implementation.
@@ -46,7 +46,7 @@ client. Exact commands and audits are retained in
 `/home/rob/tmp/pr348-root-final-command.json`,
 `/home/rob/tmp/pr348-orphan-root-green-audit.json`, and
 `/home/rob/tmp/pr348-root-final-cas-audit.json`. The earlier independent
-review packet is `/mnt/shared/tessera-measurements/pq-pr348-review-20260907/REVIEW.md`.
+review packet is `pq-pr348-review-20260907/REVIEW.md`.
 
 No full export identity/admission runtime was benchmarked. Cached shard
 digests avoid rereading unchanged shard contents; source discovery, metadata

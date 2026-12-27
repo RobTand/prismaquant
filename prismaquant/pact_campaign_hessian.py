@@ -28,7 +28,7 @@ import torch
 from torch.nn.modules import module as nn_module
 from safetensors import safe_open
 
-from . import grouped_experts, tessera_calibration_cache as cache
+from . import grouped_experts, calibration_capture_cache as cache
 from .activation_cache_io import SerializedEntryDigest, bounded_cpu_float32_isfinite, release_activation_cache_file_pages, write_activation_cache_entry
 from .campaign_tier_store import hca_binder
 from .commingling_receipt import expert_role_indices
@@ -624,10 +624,8 @@ class _RoutedFit:
     """Stream each layer's gate/up Hessians to the canonical entry writer."""
 
     def __init__(self, spec, writes, module_names, *, inflight=None):
-        try:
-            from tessera.moe_hessian_streaming import stream_layer
-        except ImportError as error:
-            raise ValueError("moe_hessian_eps requires Tessera moe_hessian_streaming") from error
+        from .moe_hessian_streaming import stream_layer
+
         self.stream = stream_layer
         self.eps = routed_hessian_policy(spec)["moe_hessian_eps"]
         self.spec = spec
@@ -655,7 +653,7 @@ class _RoutedFit:
         count = sum(len(x) for x, _, _ in observations)
         charge = _write_bytes(width, min(max_rows, count))
         # The teacher, input history and down Grams are now resident. Admit growth
-        # with the writer window, the CPU digest and Tessera's FP64 batch copies.
+        # with the writer window, the CPU digest and the FP64 batch copies.
         floor = _moe_hessian_budget(self.spec, width)
         budgets = [floor]
         if "moe_hessian_budget_bytes" not in self.spec and self.writes.capability.kind == "cuda":
@@ -1703,7 +1701,7 @@ def _fit_alignment(*, worker=False):
 
 
 def _write_fit_groups(output, groups, require_clone=False):
-    from tessera.tensor_digest import tensor_identity  # The fit reference grammar binds Tessera's identity recipe.
+    from .tensor_digests import capture_tensor_identity
     records = []
     while groups:
         keys, count, tensors = groups.pop()
@@ -1714,7 +1712,7 @@ def _write_fit_groups(output, groups, require_clone=False):
                 and bounded_cpu_float32_isfinite(hessian, max_scratch_bytes=FINITE_SCRATCH_BYTES)
                 and bounded_cpu_float32_isfinite(inputs, max_scratch_bytes=FINITE_SCRATCH_BYTES),
                 f"nonfinite fit capture for {keys}")
-        identity = tensor_identity(hessian)
+        identity = capture_tensor_identity(hessian)
         ceiling = _fit_entry_bytes(hessian.shape[0], inputs.shape[0])
         shared = len(keys) > 1 and hessian.nbytes >= 4096
         require(not require_clone or shared, f"required shared Hessian inputs differ for {keys}")
@@ -1867,8 +1865,7 @@ def _routed_coverage(stacks, members, keys, counts):
 
 def _publish_fit_reference(output, final_output, *, spec, calibration, counts, identities, census, manifest, max_file,
                            coverage, hout=None):
-    from tessera.errors import GrammarError
-    from tessera.hessian_capture import LOAD_SCHEMA, MAX_METADATA_BYTES
+    from .hessian_capture import CaptureValidationError, LOAD_SCHEMA, MAX_METADATA_BYTES
 
     output = output.resolve()
     meta = {name: torch.empty(item["shape"], dtype=torch.float32, device="meta") for name, item in identities.items()}
@@ -1882,13 +1879,13 @@ def _publish_fit_reference(output, final_output, *, spec, calibration, counts, i
                        for key, record in (("canonical_capture", manifest), ("census", census))}
     bound = max(census["byte_count"], manifest["byte_count"],
                 *(len(indent2_json_file_bytes(doc)) for doc in (descriptor, descriptor | published_paths)))
-    require(bound <= MAX_METADATA_BYTES, "fit reference metadata exceeds Tessera's size limit")
+    require(bound <= MAX_METADATA_BYTES, "fit reference metadata exceeds the size limit")
     descriptor["load_policy"]["max_metadata_bytes"] = bound
     validation = output / "staged.references.json"
     try:
         cache.write_hessian_reference(validation, descriptor)
-    except GrammarError as error:
-        raise ValueError(f"Tessera refused the fit Hessian reference: {error}") from error
+    except CaptureValidationError as error:
+        raise ValueError(f"Invalid fit Hessian reference: {error}") from error
     validation.unlink()
     ref = write(output, "hessian_capture.references.json", indent2_json_file_bytes(descriptor | published_paths))
     receipt = dict(inputs=spec, capture_manifest=manifest, census=census, hessian_reference=ref)
@@ -1904,7 +1901,7 @@ def _publish_fit_reference(output, final_output, *, spec, calibration, counts, i
 
 
 def _fit_inputs(plan, spec, base, device):
-    from tessera.checkpoint_identity import SourceSnapshot
+    from .checkpoint_identity import SourceSnapshot
 
     measured_environment(plan, spec, "capture", capture_only=True)
     width, max_rows = spec.get("layers_per_pass", 2), spec.get("max_act_rows", 1)

@@ -64,7 +64,7 @@ def test_catalog_exports_and_reader_contracts():
     hessian = {"capture_sha256": digest, "capture_path": "panel.json"}
     assert extension.hessian_references({"provenance": {"hessian": hessian}}) == {
         "primary": digest, "captures": {digest: hessian}}
-    contract = {"formats": [dict(family="X", kind="tessera_wire", grid="G", reader_rate_step_q256=1,
+    contract = {"formats": [dict(family="X", kind="pqx_wire", grid="G", reader_rate_step_q256=1,
                                  reader_rate_range_q256=[4, 8], attested_wire=[{"span": 1, "q256": 4}])]}
     expected = {"grid": "G", "span": 1, "q256": 7}
     assert extension.added_format_recipe("X_R7", contract=contract) == expected

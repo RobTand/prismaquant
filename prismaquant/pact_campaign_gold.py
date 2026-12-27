@@ -516,7 +516,7 @@ def _receipt_scope(spec, base):
     half = "Stage 4 needs both or neither of scope and receipt"
     require("scope" in spec, half)
     scope = ComminglingScope.parse(read_pin(base, spec["scope"]))
-    require(scope.tessera_serve_mode == "resident", "Stage 4 requires a resident Stage 2 scope")
+    require(scope.serve_mode == "resident", "Stage 4 requires a resident Stage 2 scope")
     require(scope.profile_sha256 == spec["plan_inputs"]["sha256"], "Stage 4 plan differs from Stage 2 scope")
     require("receipt" in spec, half)
     stage2 = read_pin(base, spec["receipt"])
@@ -933,10 +933,10 @@ def manifest_structure(info):
 
 
 def campaign_export_metadata(scope, *, plan, image, platform, modules, assignment, manifest):
-    from .tessera_serving_scope import ServingTarget, scope_provenance
+    from .serving_scope import ServingTarget, scope_provenance
 
-    require(scope.tessera_serve_mode == "resident", "export metadata requires a resident Stage 2 scope")
-    target = ServingTarget(platform, image, scope.execution_mode, scope.tessera_serve_mode,
+    require(scope.serve_mode == "resident", "export metadata requires a resident Stage 2 scope")
+    target = ServingTarget(platform, image, scope.execution_mode, residency=scope.serve_mode,
                            graph_mode=getattr(scope, "graph_mode", "none"))
     contexts = {unit: target.context(manifest_structure(info))
                 for info in modules.values() for unit in info["member_order"] if unit in assignment}
@@ -944,27 +944,29 @@ def campaign_export_metadata(scope, *, plan, image, platform, modules, assignmen
     serving = scope_provenance(target, contexts, tp_degree=tp)
     if ep > 1:
         serving.update(ep_degree=ep, world_size=tp * ep)
-    return {"tessera_serving_scope": serving,
-            **({"tessera_hessian": manifest["tessera_hessian"]} if manifest.get("tessera_hessian") else {})}
+    return {"serving_scope": serving, **({"hessian": manifest["hessian"]} if manifest.get("hessian") is not None else {})}
 
 
 def matches_serving_scope(runtime, scope, plan=None):
     """The runtime names its physical ``tp`` and ``ep``. Their product is the Stage 2 world. A plan names the same split."""
+    from .pqx_runtime import PIN
+
     tp, ep = runtime.get("tp"), runtime.get("ep", 1)
     return (type(tp) is int and type(ep) is int and tp > 0 and ep > 0
             and tp * ep == scope.tensor_parallel == len(scope.rank_ownership)
             and (plan is None or (plan.get("tensor_parallel"), plan.get("expert_parallel", 1)) == (tp, ep))
-            and runtime["contract_sha256"] == scope.contract_sha256
-            and runtime["image_digest"] == scope.runtime_image_digest and runtime["tessera_commit"] == scope.tessera_commit
+            and runtime.get("pqx_commit") == PIN["commit"]
+            and runtime.get("contract_sha256") == scope.contract_sha256
+            and runtime.get("image_digest") == scope.runtime_image_digest
+            and runtime.get("serve_mode", "resident") == scope.serve_mode
             and runtime.get("serving_source_sha256") == scope.serving_source_sha256
-            and runtime["execution_mode"] == scope.execution_mode
-            and runtime.get("graph_mode", "none") == scope.graph_mode
-            and bool(runtime.get("forward_compiled", False)) == scope.forward_compiled
-            and runtime["decode_once"] == scope.tessera_e4m3_decode_once)
+            and runtime.get("execution_mode") == scope.execution_mode
+            and runtime.get("graph_mode", "none") == getattr(scope, "graph_mode", "none")
+            and runtime.get("forward_compiled", False) is scope.forward_compiled)
 
 
 def _gold_inventory(rows, scope, labels, plan, assignment, unified_memory=None, modules=None):
-    from .activation_operators import is_mcw1_format
+    from .activation_operators import HOST_BF16_FORMAT
     from .pact_embedding import module_carry_bytes, verify_lookup_storage
 
     tp, ep = serving_ranks(scope, plan)
@@ -972,7 +974,7 @@ def _gold_inventory(rows, scope, labels, plan, assignment, unified_memory=None, 
             and len(rows) == len(labels) == tp * ep, "incomplete inventory ranks")
     embedding = _mapping(plan.get("embedding", {}), "embedding")
     owner = embedding.get("owner")
-    needs_lookup = "formats" in embedding or is_mcw1_format(embedding.get("format"))
+    needs_lookup = "formats" in embedding or embedding.get("format") == HOST_BF16_FORMAT
     require(isinstance(owner, str) or owner is None and not needs_lookup, "invalid embedding owner")
     lookup = {} if modules is None else _mapping(modules, "modules").get(owner, {})
     _mapping(lookup, "embedding module")
@@ -1041,7 +1043,7 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
     """
     # A plan-bound teacher has no scope here. Each student checks its runtime against the student's scope.
     require((scope is None) == plan_bound_spec(spec), "only a plan-bound teacher runs without a Stage 2 scope")
-    require(scope is None or scope.tessera_serve_mode == "resident", "Gold requires a resident Stage 2 scope")
+    require(scope is None or scope.serve_mode == "resident", "Gold requires a resident Stage 2 scope")
     tp, ep = serving_ranks(scope, plan)
     require(scope is None or matches_serving_scope(runtime, scope, plan) and runtime["flags"] == scope.runtime_flags,
             "different Stage 2 runtime")
@@ -1087,7 +1089,7 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
         image = spec["image"]
         require(priced["inputs"]["image"] == image, "serving image differs from prices")
         table, _, contract, image = require_campaign_runtime(
-            scope.tessera_commit, scope.contract_sha256, scope.serving_source_sha256,
+            runtime["pqx_commit"], scope.contract_sha256, scope.serving_source_sha256,
             scope.runtime_image_digest, image=image, contract_raw=contract_raw)
         require_plan_serving_image(plan, image, contract=contract)
         dispatch_scope, launches = priced_workload(scope, priced, modules, labels, table, image, head_name)
@@ -1112,7 +1114,7 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
                     runtime=runtime, gate_ids_sha256=gate)
 
     graph_replay_ms = None
-    if (runtime.get("graph_mode", "none") if scope is None else scope.graph_mode) == "full_replay":
+    if (runtime.get("graph_mode", "none") if scope is None else getattr(scope, "graph_mode", "none")) == "full_replay":
         graph_rows, _ = forward([ids[0][:1]], mode="graph_whole", routes={})
         _check_ranks(graph_rows, scope, "graph replay", plan)
         require(all(type(row.get("graph_replays")) is int and row["graph_replays"] == 1
@@ -1256,8 +1258,7 @@ def _finish_student(spec, base, output, scope, mask, state, rows, backings, grap
         receipt = dict(schema=PACT_V2_SERVED_VALIDATION_SCHEMA,frontier_sha256=spec["frontier"]["sha256"],
             point_id=point["point_id"],assignment_sha256=artifact["assignment_sha256"],scope_digest=scope.digest(),
             proposal_config_sha256=spec["proposal"]["sha256"],exported_wire_sha256=artifact["exported_wire_sha256"],
-            runtime_contract_sha256=scope.contract_sha256,serve_mode=scope.tessera_serve_mode,
-            tessera_e4m3_decode_once=state["runtime"]["decode_once"],
+            runtime_contract_sha256=scope.contract_sha256,serve_mode=scope.serve_mode,
             teacher_logits_sha256=teacher_ref["sha256"],eval_window_count=len(rows),payload_bpp=artifact["payload_bpp"],
             quantizable_params=artifact["quantizable_params"],
             full_vocab_kl_mean=metrics["kl_mean"],full_vocab_kl_stderr=metrics["kl_stderr"],ppl=metrics["ppl"],
@@ -1266,9 +1267,7 @@ def _finish_student(spec, base, output, scope, mask, state, rows, backings, grap
             workload_dispatch_sha256=codec.sha256(dispatch),native_dispatches=native,fallback_dispatches=fallback,verdict="pass")
         if state["mode"] == TEACHER_REFERENCE_STREAMED:
             receipt["teacher_reference_mode"] = state["mode"]
-        arm["tessera_serving_scope"] = state["export"]["tessera_serving_scope"]
-        if hessian := state["export"].get("tessera_hessian"):
-            arm["hessian"] = hessian
+        arm.update(state["export"])
         receipt["export_metadata_sha256"] = codec.sha256(state["export"])
         arm.update(replay=dict(case=spec["case"],point_id=point["point_id"]),
                    promotion_receipt=write(output,"served_validation.json",codec.encoded(receipt)))

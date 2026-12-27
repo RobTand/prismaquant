@@ -13,7 +13,7 @@ import pytest
 from prismaquant.joint_cost_quantum import quantum_runtime_execution
 from prismaquant.io_engine import IOEngine
 from prismaquant.joint_checkpoint_publication import CheckpointPublicationLedger
-from prismaquant.tessera_publication import BoundedPublisher, PublicationError, PublicationJob
+from prismaquant.bounded_publication import BoundedPublisher, PublicationError, PublicationJob
 import gc
 import prismaquant.joint_checkpoint_publication as publication
 

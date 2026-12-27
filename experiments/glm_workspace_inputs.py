@@ -24,7 +24,7 @@ def main():
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=False)
     from prismaquant.model_profiles import detect_profile
-    from prismaquant.tessera_campaign import _calibration_tokens
+    from prismaquant.calibration_capture import _calibration_tokens
     profile = detect_profile(str(args.model))
     assert profile.name == 'glm5_next'
     index = json.loads((args.model/'model.safetensors.index.json').read_text())['weight_map']

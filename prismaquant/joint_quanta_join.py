@@ -56,9 +56,7 @@ STATUS_SCHEMA = "prismaquant.joint_layer_quantum.status.v1"
 #: imported so the joiner's padding cannot drift from the sealed records.
 quantum_id_for_layer = quantum_id
 
-#: The single run seals ``joint-cost.pkl`` with this call
-#: (``tessera_joint_aura.run``); the join seals the merged payload the same
-#: way so readers see one pickle convention.
+#: Keep the same pickle protocol for individual and merged joint-cost results.
 PICKLE_PROTOCOL = pickle.HIGHEST_PROTOCOL
 
 #: Exit code when the join refuses (custody, coverage-defect, or row defect).

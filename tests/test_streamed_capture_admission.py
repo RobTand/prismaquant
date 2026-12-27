@@ -190,7 +190,7 @@ def test_guard_refuses_unbounded_cuda_capture(tmp_path):
 
 def test_actual_collector_refuses_unproven_sharing_before_forward(glm_checkpoint, monkeypatch):
     import torch
-    from prismaquant.tessera_calibration_forward import capture_activation_statistics
+    from prismaquant.calibration_forward import capture_activation_statistics
     from prismaquant.model_profiles.glm5_next import Glm5NextProfile
     model, _source = glm_checkpoint
     targets = [name for name, module in model.named_modules()
@@ -223,8 +223,7 @@ def test_projected_source_advice_waits_for_byte_check_and_mapping_release(tmp_pa
     import torch
     from safetensors.torch import save_file
     from torch.multiprocessing.reductions import StorageWeakRef
-    from prismaquant import tessera_campaign as campaign
-    from prismaquant import tessera_expert_projection as projection
+    from prismaquant import expert_projection as projection
     from prismaquant import layer_streaming
     weight = torch.arange(12, dtype=torch.float32).reshape(3, 4)
     save_file({'expert.weight': weight}, str(tmp_path/'source.safetensors'))
@@ -247,12 +246,12 @@ def test_projected_source_advice_waits_for_byte_check_and_mapping_release(tmp_pa
         calls.append(True)
     monkeypatch.setattr(projection, 'source_unit_weight', read)
     monkeypatch.setattr(layer_streaming, '_advise_consumed_safetensors_pages', advise)
-    assert campaign._checked_projected_units(bound, weights={'expert': weight},
+    assert projection.checked_projected_units(bound, weights={'expert': weight},
         model_path=tmp_path, source=source, release_source_pages=True) == {'expert': unit}
     assert calls == [True]
     calls.clear()
     with pytest.raises(RuntimeError, match='disagrees byte-for-byte'):
-        campaign._checked_projected_units(bound, weights={'expert': weight+1},
+        projection.checked_projected_units(bound, weights={'expert': weight+1},
             model_path=tmp_path, source=source, release_source_pages=True)
     assert not calls
 

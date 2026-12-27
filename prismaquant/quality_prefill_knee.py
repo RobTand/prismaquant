@@ -1,7 +1,5 @@
 """Deterministic development-point selection on a quality-prefill frontier.
 
-Specification section 9 of ``docs/design/tessera_quality_prefill_experiment.md``.
-
 This module answers one narrow question: given a set of *proposed* points that
 an allocator already produced, which one does the frozen geometric rule
 nominate for measurement, and which neighbours and endpoint controls must be

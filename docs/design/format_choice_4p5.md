@@ -1,11 +1,8 @@
 # Choosing between native NVFP4 and FP8-CB at a 4.5-bit budget
 
-> **Historical design record.** The experiment plan and Stage-0 results remain
-> useful, but `docs/lanes/nvfp4-cb/format-speed-policy.md` now owns the
-> production decision. In particular, ignore this draft's 503/503 screen,
-> blended `serve_ms`/independent-minimum floor, and any blanket decode-neutrality
-> reading; the normative policy uses exact serialized bytes and separate hard
-> TTFT/ITL/TPS constraints.
+Historical research plan. Compare serialized bytes and enforce separate
+TTFT, ITL and TPS limits. The historical codebook arm is unavailable.
+The Stage 0 screen cannot establish serving quality.
 
 **Status: superseded policy draft; retained for experiment provenance.** Drafted 2026-07-30 against HEAD `601639d`.
 Every claim is cited to code/measurement, or labelled `[EXTRAPOLATION]` /
@@ -16,7 +13,7 @@ Every claim is cited to code/measurement, or labelled `[EXTRAPOLATION]` /
 | | rate | compute | serving |
 |---|---|---|---|
 | `NVFP4` (vanilla) | 4 w-bits + 8-bit E4M3 per 16 = **4.5 bpp exactly** (`format_registry.py:668-677`) | W4A4, per-group-16 dynamic A4 | stock vLLM, CUTLASS block-scaled, **zero maintained serving code** |
-| `FP8_CB_K36` | 36-bit index / 8-weight vector = **4.5 bpw** index stream (`format_registry.py:954-983`) | product-VQ codebook on the **E4M3** grid; A8 per-token | out-of-tree `gridbook` plugin (ARCHITECTURE §9.2) |
+| Historical codebook arm | 36 bits per eight weights | E4M3 | Historical comparison only |
 
 **4.5 is the only budget where both families have an exact rung.** FP8_CB is
 registered at *every* integer k from 28 to 48 (`format_registry.py:984`) = 3.5–6.0
@@ -59,27 +56,7 @@ production-faithful Stage 0 favors K36 on **493/496** 27B units and **252/252**
 effect, and can only stop the program; it is not served KL/PPL or a promotion.
 See `format_choice_4p5_stage0_results.md`.
 
-Measured at *other* budgets:
-
-- **Served, matched bytes:** 27B @5.5 — conf-KL −45…−53%, ALL-KL −56/−58%, PPL gap
-  to BF16 3× smaller (`prod_27b_results.md:41-55,124-134`); 35B MoE @4.75 — conf-KL
-  −53%, ALL-KL −43%, PPL gap −30% (`prod_35b_results.md:26-40`).
-- **Zero vanilla-NVFP4 selections are not speed evidence.** The 27B/35B/Hy3
-  allocators optimized accuracy only, so preferring the more accurate format is
-  circular with respect to a quality-versus-latency decision.
-- **Speed at matched bpw:** decode **per-byte neutral at plain low-M decode**
-  (measured twice — but never with a draft active; §4(d) scopes this claim: in
-  the shipped spec-decode/batched regime the fp8:fp4 tensor-core ratio predicts
-  ~2:1 against CB, unmeasured); prefill tax dense ~10%, MoE 0–40%, *regime*- not
-  format-dependent (`format-speed-policy.md:16-29`). The "12% decode / 30% prefill" framing in
-  `serving-tax-elimination.md:1-5` is **superseded** (pre-dates the CUDA expander
-  and mid-M fused promotion) — cite the 07-27 policy / ARCHITECTURE §9.2.
-- **CB's deployment cost:** an external Gridbook runtime with architecture and
-  parallelism capabilities declared by its packaged consumer contract at the
-  exact PrismaQuant pin (ARCHITECTURE §9.2). An unwired architecture used to
-  serve uninitialised memory as coherent-looking garbage; the runtime now
-  fails closed and cross-repository CI compares producer eligibility with that
-  contract.
+Results from other byte budgets cannot establish the 4.5-bit outcome.
 
 ### 2.2 EXTRAPOLATION to 4.5
 
@@ -125,13 +102,7 @@ Measured at *other* budgets:
 2. `[EXTRAPOLATION — architectural, not isolated on this box]` at large M, W4A4
    tensor-core throughput is nominally above W8A8 on Blackwell, so the A8 that buys
    quality also costs prefill FLOPs. The measured tax bundles this with the expand.
-3. **Deployment surface.** Native = stock vLLM, no plugin, no per-arch wiring, TP
-   available. CB = out-of-tree package, per-arch registry, single-GPU, advisory
-   lane gates (`prismaquant/lane_specs/nvfp4_cb.json`).
-4. **Capability points both ways.** `NVFP4` needs `min_capability_sm=100`; gridbook's
-   JIT floor is **capability 8.0** (STANDARDS), and "artifacts that happen to
-   allocate zero vanilla-NVFP4 units remain Ada-servable as a bonus, never a
-   constraint" (`STANDARDS.md:38-40`).
+3. **Deployment.** Native NVFP4 requires a compatible device and a supported vLLM kernel.
 
 ## 4. PROPOSED CRITERIA
 
@@ -152,13 +123,7 @@ NVFP4 unit, and the bundle's net quality and phase-specific latency decide it.
 ### (b) The artifact-level rule, keyed on what the allocator cannot see
 
 **K1 — Serving-environment constraint (hard, binary, decides alone).**
-- Stock vLLM only / TP or multi-GPU required / architecture not CB-declared
-  (producer `supported_lanes` versus the pinned Gridbook consumer contract) ⇒
-  **native container, NVFP4 menu.** Not a quality judgment: CB cannot serve
-  there.
-- **Pre-Blackwell target** (sm < 100) ⇒ **CB container, fp8-CB ladder with no
-  vanilla-NVFP4 rungs offered** — NVFP4 has no kernel there, gridbook's floor is
-  8.0. A constraint, never a quality claim.
+Check the target GPU, tensor parallelism and architecture before measuring a candidate.
 
 **K2 — Phase-specific deployment SLOs.** Declare p95 TTFT and p95 ITL / p05 TPS
 limits over a representative workload. Plain M=1 decode and prefill are separate
@@ -235,10 +200,7 @@ Two matched-byte 4.5 allocations per model, native menu vs CB menu,
 **NVFP4 winning or a tie** is **uninformative** and must be re-measured served at 4B
 before it influences anything.
 
-**4B served arms** then decide whether Stage 2 is worth the box. Residency matching
-is mandatory (§7.4: ±17% conf-KL keyed purely on extension residency) and has a
-mechanism — the native arm sets `PRISMAQUANT_PRELOAD_FUSED=1`
-(external Gridbook `gridbook/plugin.py`), which exists for exactly this.
+Compare the 4B arms with matched residency before proceeding to Stage 2.
 `tools/kl_ab.py` refuses a delta across mismatched `serve_fingerprint`s (§7.4 R15);
 unmatched arms yield a **range against the ±20% band**, not a delta.
 
@@ -268,10 +230,7 @@ justifies mapping the exchange curve.** Per-unit timing may rank proposals, but
 each rung is a globally byte-feasible bundle: lower CB rungs must fund any
 NVFP4 promotion and the final solve minimizes quality loss under the phase
 SLOs. Substitute the top ~{25, 50, 75}% feasible bundles and report exact
-whole-artifact bytes. Serve every rung — endpoints
-included — through the SAME gridbook container (mixed-container delegation
-routes stock-NVFP4 units onto the native CUTLASS path; verified in-container
-before the ladder runs) against the same BF16 teacher, residency-matched.
+whole-artifact bytes. Match the runtime, teacher and residency across all rungs.
 
 **Readouts per rung:** ΔKL (conf + ALL) vs base · decode tok/s plain, with the
 draft active, and at max-num-seqs {1,4} · prefill tok/s · bytes. The deliverable

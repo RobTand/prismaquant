@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from prismaquant import tessera_calibration_cache as cc
+from prismaquant import calibration_capture_cache as cc
 from prismaquant.residency_map import bind_residency_manifest, residency_resolver
 from test_capture_original_material import _bound, _owner, _sha, material  # noqa: F401
 from native_original_fixtures import _stage_manifest, _forget_state  # noqa: F401

@@ -23,7 +23,7 @@ platform wheel each for Linux x86_64 and Linux aarch64. The pure
 
 - **Contents.** A platform wheel is the pure wheel that the sdist builds, plus
   the directory `prismaquant/_rust_engines/`. That directory holds one file for
-  each of the 14 crates in `rust/crates/` (the 13 engines that a Python bridge
+  each of the 12 crates in `rust/crates/` (the 11 engines that a Python bridge
   runs, and `pq-graph-rs`) and `engines.json`, which gives the SHA-256 of each
   file. `prismaquant.rust_engines.locate_engine` finds an engine there after
   the crate's own variables and a checkout build, and before the fleet build.
@@ -59,30 +59,20 @@ platform wheel each for Linux x86_64 and Linux aarch64. The pure
   written.
 - **Hosts without a platform wheel.** macOS, Windows, musl Linux, other CPU
   architectures and an older glibc get the sdist. That install has no engine.
-  Supported installations require all 13 Rust engines used by Python.
+  Supported installations require all 11 Rust engines used by Python.
   `locate_engine` refuses a missing engine and names the required variable.
   An sdist install without built, pinned engines is unsupported.
-- **Size.** The 14 x86_64 engines of the fleet build (`31e4e516b`, and
-  `pq-io-rs-5490b42a9ae0` for `pq-io-rs`) are 15.3 MB before compression,
-  which is far below the PyPI file limit.
 
 `release.yml` starts only on a `v*` tag, so the pull request for #5976 did not
 run it. The first release with platform wheels must be a pre-release tag
 (`rc`), which goes to TestPyPI.
 
-## One-time PyPI setup — read the trap first
+## One-time PyPI setup
 
-**The trap, which cost a release on the sibling `gridbook` project: a PyPI
-*pending* publisher only becomes a real publisher when the project is created
-*through that publisher*.** On gridbook, a pending publisher was configured and
-then an API-token upload was used as a dry run. That token upload created the
-project, orphaning the pending publisher, and the tagged pipeline run died with
-`invalid-publisher: valid token, but no corresponding publisher` — despite
-perfectly correct OIDC claims. Build and verify had both passed; only the
-irreversible step failed.
-
-So: **if trusted publishing is intended, the first upload must come from the
-workflow. Never token-upload a rehearsal first.**
+Use the trusted publishing workflow for the first upload. An API token upload
+creates the project without activating its pending publisher. The next OIDC
+upload then fails with `invalid-publisher`. For an existing project, configure
+the publisher in the project settings.
 
 As of 2026-08-02, the `prismaquant` project exists and releases 0.2.0 through
 0.6.0 were published successfully by this workflow through trusted OIDC. The
@@ -106,9 +96,7 @@ maintainers creating a new sibling project.
    be recreated,
    the account-level pending form will NOT work. Use the *project-scoped*
    publisher form at `https://pypi.org/manage/project/prismaquant/settings/publishing/`
-   with the same four values. That is the form that works once a project exists;
-   on gridbook the first re-check failed because the account-level pending form
-   had been used again.
+   with the same four values.
 
 3. **Create the GitHub environments** `pypi` and `testpypi`
    (Settings → Environments). Adding a required reviewer to `pypi` puts a human
@@ -156,14 +144,10 @@ nothing in this pipeline needs one.
   - `run-pipeline.sh` is there;
   - the IQ tables load with exactly the canonical key set;
   - the shipcard and allocator CLIs run with `--help`;
-  - no engine variable is set, and `locate_engine` finds each of the 14 engines
+  - no engine variable is set, and `locate_engine` finds each of the 12 engines
     below the installed package, with its pin and its execute bit;
   - the five `ctypes` libraries load, `pq-io-rs` gives the SHA-256 of its own
     file, and the `pq-graph-rs` binary runs with `--help`.
-
-  The script loads no CB table. That check went with the retired codebook lane
-  (archived 2026-09-25, #1304). The packaged-Gridbook-helper check was removed
-  2026-09-02 with the Gridbook lane (`archive/gridbook_lane_2026-09-02/`).
 - **The tag commit is on `main`.** The workflow fetches full history and refuses
   a tag cut from an unmerged release branch.
 

@@ -38,7 +38,7 @@ def _artifact_quant_method(model_dir: str | Path) -> str | None:
 
     Reads the top-level ``config.json`` entry and the multimodal nesting
     under ``text_config`` -- the same two places the streaming loader reads
-    (``layer_streaming``) -- so a Tessera ``text_config`` cannot walk past.
+    (``layer_streaming``) -- so a nested foreign quantization method cannot walk past.
     """
     try:
         cfg = json.loads(Path(model_dir, "config.json").read_text())
@@ -94,7 +94,7 @@ def maybe_upgrade_flashinfer(
     The profile version is a FLOOR, never an exact pin, and this comparison is
     the whole reason why. It was `== version`, which made a newer install look
     wrong and pip-installed the older one over it. Measured 2026-08-14 on the
-    Qwen3.8-27B native-export gate: `gridbook:0.8.6-clean-dde15e0` ships
+    Qwen3.8-27B native-export gate: the serving image shipped
     flashinfer 0.6.18, the `vllm_packed_moe` profile pins 0.6.8.post1, so the
     gate DOWNGRADED a working container and the engine died with
     `ImportError: cannot import name 'set_autotune_process_group' from
@@ -326,19 +326,19 @@ def _graph_image() -> str:
         return NOT_COMPUTED
 
 
-def _graph_tessera_source_sha256() -> str:
-    """Hash installed Python sources using Tessera #702's sha256sum recipe."""
+def _graph_runtime_source_sha256() -> str:
+    """Get the installed runtime source digest from the serving lane."""
     from .lane_spec import single_lane_hook
 
-    hook = single_lane_hook("graph_tessera_source_sha256")
+    hook = single_lane_hook("graph_runtime_source_sha256")
     if hook is None:
         from .dev_mode import NOT_COMPUTED, seal_check
 
         seal_check(
-            "tessera_src_sha256",
-            "installed Tessera Python source digest",
+            "runtime_src_sha256",
+            "installed runtime Python source digest",
             NOT_COMPUTED,
-            where="native_export.graph: no lane provides graph_tessera_source_sha256",
+            where="native_export.graph: no lane provides graph_runtime_source_sha256",
         )
         return NOT_COMPUTED
     return hook()
@@ -375,7 +375,7 @@ def _graph_rank_observation(model, *, model_dir: str) -> dict:
         raise ValueError("observed fabric is unavailable above one rank; an NCCL environment request is not transport evidence")
     return {"rank": rank, "tensor_parallel_size": size,
             "image": _graph_image(), "fabric": "none",
-            "tessera_src_sha256": _graph_tessera_source_sha256(),
+            "runtime_src_sha256": _graph_runtime_source_sha256(),
             "model_config_sha256": file_sha256hex(Path(model_dir) / "config.json")}
 
 
@@ -389,9 +389,9 @@ def _graph_serve_scope(llm, config, model_dir: Path, supplied: dict, *, image: s
     if not isinstance(image, str) or re.fullmatch(r".+@sha256:[0-9a-f]{64}", image) is None:
         raise ValueError("the graph smoke has no observed content-addressed image")
     if not isinstance(source_sha256, str) or re.fullmatch(r"[0-9a-f]{64}", source_sha256) is None:
-        raise ValueError("the graph smoke has no observed Tessera source digest")
+        raise ValueError("the graph smoke has no observed runtime source digest")
     scope = {"image": image, "model_config_sha256": config_sha256,
-             "tessera_src_sha256": source_sha256, "compilation_config": supplied}
+             "runtime_src_sha256": source_sha256, "compilation_config": supplied}
     for name, parent, attribute in (
         ("max_model_len", "model_config", "max_model_len"),
         ("max_num_seqs", "scheduler_config", "max_num_seqs"),
@@ -427,7 +427,7 @@ def _graph_serve_scope(llm, config, model_dir: Path, supplied: dict, *, image: s
         if not isinstance(row, Mapping) or type(row.get("rank")) is not int or not 0 <= row["rank"] < size or row["rank"] in seen or row.get("tensor_parallel_size") != size:
             raise ValueError("malformed graph smoke rank observation")
         seen.add(row["rank"])
-        for name in ("image", "model_config_sha256", "tessera_src_sha256"):
+        for name in ("image", "model_config_sha256", "runtime_src_sha256"):
             if row.get(name) != scope[name]:
                 raise ValueError(f"rank {row['rank']} observed {name} disagrees with the engine")
         fabric = row.get("fabric")
@@ -449,7 +449,7 @@ def _run_arm(args, model_dir: Path, spec: dict | None, *,
     if sweep_path is not None:
         # vLLM V1 runs EngineCore in a subprocess; `LLM.apply_model` reaches
         # the workers either way, but keeping it in-process is what the
-        # archived Gridbook probe learned to do and it keeps the sweep's
+        # retired codebook probe learned to do and it keeps the sweep's
         # objects the same objects the generate ran on.
         os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
     from .checkpoint_identity import (
@@ -692,7 +692,7 @@ def _observe_arm(args, model_dir, view, spec, checkpoint_identity, *, backend, e
             if not isinstance(compilation, dict):
                 raise ValueError("compilation_config must be an explicit JSON object")
             image = _graph_image()
-            source_sha256 = _graph_tessera_source_sha256()
+            source_sha256 = _graph_runtime_source_sha256()
             from .shipcard import load_shipcard
 
             config_sha256 = bytes_sha256hex(view.snapshot["config_bytes"])
@@ -812,7 +812,7 @@ _ARM_REQUEST = ("prompt", "max_new_tokens", "gpu_memory_utilization", "max_model
                 "no_trust_remote_code", "tokenizer", "target_profile", "speculative_config", "flashinfer_version",
                 "no_flashinfer_upgrade")
 _ARMS = ("eager", "graph")
-_SERVING_PACKAGES = ("vllm", "torch", "transformers", "compressed-tensors", "tessera-quant", *_DEFAULT_FLASHINFER_PACKAGES)
+_SERVING_PACKAGES = ("vllm", "torch", "transformers", "compressed-tensors", "vllm-pqx", *_DEFAULT_FLASHINFER_PACKAGES)
 
 
 def write_arm_verdict(path, args, spec, verdict) -> dict:
@@ -1026,10 +1026,8 @@ def main():
                     help="Allow vLLM compile/CUDA-graph execution instead of "
                          "forcing eager mode. Use after the eager smoke passes.")
     ap.add_argument("--both-arms", action="store_true",
-                    help="Run the eager arm AND the graph arm in one "
-                         "invocation and fill both shipcard slots. The "
-                         "two-arm rule used to live only in this help text; "
-                         "this is it in code.")
+                    help="Run the eager and graph arms. With --shipcard, "
+                         "open the optional native_export.graph slot first.")
     ap.add_argument("--route-sweep-out", default=None,
                     help="Write the EAGER arm's served-route sweep here "
                          "(prismaquant.compressed_route_sweep/1). Principle "

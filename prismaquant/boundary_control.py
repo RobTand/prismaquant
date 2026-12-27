@@ -31,7 +31,6 @@ PRODUCER_SOURCE_PATHS = (
     "tools/measure_boundary_control.py",
     "tools/serve_fingerprint.py",
     "tools/prismaquant_source_bootstrap.py",
-    "prismaquant/tessera_runtime/tessera_serving_runtime_pin.json",
 )
 
 

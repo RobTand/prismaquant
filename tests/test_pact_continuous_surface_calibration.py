@@ -7,7 +7,7 @@ import pytest
 from prismaquant.activation_operators import resolve_activation_contract
 from prismaquant.pact_continuous_surface import B2Curve, FitScope, Pilot, PilotCalibration, campaign_estimates
 
-BF = "TESSERA_BF16_K1"
+BF = "PQ_BF16"
 SCOPE = FitScope(BF, resolve_activation_contract(BF), "dense", "up", "draw", "window")
 CONFORMAL = "group_split_conformal"
 

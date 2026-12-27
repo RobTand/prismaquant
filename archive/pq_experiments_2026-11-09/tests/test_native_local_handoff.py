@@ -3,7 +3,7 @@ import hashlib,json
 from pathlib import Path
 import pytest
 import torch
-from experiments.native_local_handoff import LocalHandoff,LocalSourceMapping,strict_read
+from experiments.native_local_handoff import LocalHandoff,LocalSourceMapping
 
 
 def test_bounded_handoff_preserves_tensor_and_exact_wire_bytes(tmp_path):
@@ -31,16 +31,6 @@ def test_local_source_change_refuses(tmp_path):
     record=owner.write('source.pt',tensor=torch.ones(1));owner.seal('fixture')
     path=Path(record['path']);path.chmod(0o600);path.write_bytes(b'changed')
     with pytest.raises(ValueError,match='changed'):LocalSourceMapping({'q':record})['q']
-
-
-def test_strict_metadata_transport_cannot_fall_back_to_canonical_file(tmp_path,monkeypatch):
-    from prismaquant import tessera_joint_aura as reader
-    from prismaquant.staged_tier_policy import staged_tier_policy_test_context
-    path=tmp_path/'metadata.json';path.write_bytes(b'{}')
-    monkeypatch.setattr(reader,'residency_resolver',lambda:None)
-    with staged_tier_policy_test_context('ram,ssd'):
-        with pytest.raises(Exception,match='readset-not-staged'):
-            strict_read({'path':str(path),'sha256':hashlib.sha256(b'{}').hexdigest()})
 
 
 def test_policy_alternate_reader_must_return_exact_bound_bytes():

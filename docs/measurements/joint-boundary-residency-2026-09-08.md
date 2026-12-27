@@ -97,7 +97,7 @@ writes and prefetch are explicit I/O phases outside the checked resident
 windows. Full 512-sequence execution remains subject to its existing gates.
 
 Evidence root:
-`/mnt/shared/tessera-measurements/glm-canonical-census-20260908/`.
+`glm-canonical-census-20260908/`.
 `joint-boundary-implementation-01/` contains commands, logs and canonical
 CAS receipt/result audits; `native-audit.json` independently compares recorded
 cotangent hashes and source order, checks trace markers, and hashes all arm

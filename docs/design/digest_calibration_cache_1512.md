@@ -1,7 +1,7 @@
-# Digest consolidation — `tessera_calibration_cache` (PQ #1512)
+# Digest consolidation — `calibration_capture_cache` (PQ #1512)
 
 Round-3 subsystem slice after the digest-site ratchet (#1508): the largest
-non-owner file, `prismaquant/tessera_calibration_cache.py`, carried **16 gated
+non-owner file, `prismaquant/calibration_capture_cache.py`, carried **16 gated
 primitive digest sites** (11 `hashlib`, 5 sorted-JSON). This slice removes 14
 of them onto `prismaquant/digests.py`; the ratchet baseline shrinks
 **697 → 683**. Every delegation is byte-identical; the golden fixture

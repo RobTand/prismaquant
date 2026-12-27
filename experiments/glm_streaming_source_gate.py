@@ -26,7 +26,7 @@ def main():
     from prismaquant.cost_streaming import build_streamed_causal_lm
     from prismaquant.model_profiles.glm5_next import Glm5NextProfile
     from prismaquant.routed_experts import profile_declared_packed_expert_projections
-    from prismaquant.tessera_calibration_forward import capture_activation_statistics
+    from prismaquant.calibration_forward import capture_activation_statistics
     assert torch.cuda.is_available(), 'GPU source gate requires CUDA'
     config = _tiny_config()
     config.text_config.hidden_size = 256

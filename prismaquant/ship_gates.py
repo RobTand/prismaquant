@@ -285,9 +285,7 @@ def _require_quality_artifact_binding(identity: str, config: dict, artifact: str
                 SERVING_BACKEND_NAME, _verify_serving_identity_matches_witness,
                 validate_config, verify_serving_backend_witness,
             )
-            from prismaquant.tessera_serving_runtime_pin import require_pinned_tessera_runtime
             validate_config(config)
-            require_pinned_tessera_runtime()
             if not isinstance(result, dict):
                 raise ValueError("serving task artifact binding requires the verified task result")
             res_identity = result.get("identity")
@@ -310,7 +308,6 @@ def _require_quality_artifact_binding(identity: str, config: dict, artifact: str
             if not witness_verified:
                 expected_witness = verify_serving_backend_witness(
                     backend, prove_files=preflight or not dev_mode_enabled(),
-                    require_runtime=require_pinned_tessera_runtime,
                 )
                 if witness != expected_witness:
                     raise ValueError("serving task witness differs from the configured current artifact")

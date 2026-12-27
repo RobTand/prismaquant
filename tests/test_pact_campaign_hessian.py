@@ -1,4 +1,4 @@
-"""The campaign's published fit reference is an input to both Tessera consumers."""
+"""Check the published fit reference against the source weights and calibration draw."""
 from concurrent.futures import Future
 from contextlib import nullcontext
 from functools import partial
@@ -13,13 +13,12 @@ from safetensors import safe_open
 import pytest
 import torch
 from safetensors.torch import save
-from tessera.errors import GrammarError  # The capture module imports Tessera names lazily (R1 P1-02).
-from tessera.tensor_digest import tensor_identity
 
 from prismaquant import memory_management, pact_campaign, pact_campaign_hessian as stage
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
 from prismaquant.pact_campaign_io import campaign_json, read_pin, resource_refusal, write
-from prismaquant.tensor_digests import token_ids_int32_sha256
+from prismaquant.hessian_capture import CaptureValidationError
+from prismaquant.tensor_digests import capture_tensor_identity, token_ids_int32_sha256
 
 
 class TinyPackedStack(torch.nn.Module):
@@ -139,80 +138,6 @@ def fit_fixture(tmp_path, monkeypatch, case, width):
                 max_act_rows=2)
     put("spec.json", spec)
     return teacher, fit, calibration
-
-
-def load_hessian_descriptors(monkeypatch):
-    load = torch.load
-    def load_held(path, **kwargs):
-        with os.fdopen(os.dup(int(path.removeprefix("/proc/self/fd/"))), "rb") as handle:
-            return load(handle, **dict(kwargs, mmap=False))
-    monkeypatch.setattr(torch, "load", load_held)
-    return load
-
-
-@pytest.mark.parametrize("width", [1, 2])
-def test_published_fit_reference(tmp_path, monkeypatch, width):
-    from tessera.export import ActivationSource
-    from tessera.export_serving import PricedInputsSnapshot
-    from prismaquant.tessera_calibration_cache import open_hessian_reference, hessian_reference_binding
-    from prismaquant.tessera_export_lane import hessian_capture_sha256
-    from prismaquant.tessera_reuse_authority import CANONICAL_CAPTURE
-
-    teacher, fit, calibration = fit_fixture(tmp_path, monkeypatch, "", width)
-    out = tmp_path / "out"
-    pact_campaign.main(["capture-hessians", str(tmp_path / "spec.json"), str(out)])
-    passes = [240, 208, 112] if width == 1 else [368, 112]
-    assert teacher.reservations["before fit Hessian pass"] == passes
-    assert len(teacher.reservations["before fit Hessian writes"]) == len(passes)
-    assert min(teacher.reservations["before fit Hessian writes"]) >= stage.FINITE_SCRATCH_BYTES
-    assert teacher.calls == len(fit) * len(passes)
-    receipt = campaign_json((out / "hessians.json").read_bytes())
-    pin = campaign_json((out / "hessian_capture.pin.json").read_bytes())
-    assert pin == receipt["hessian_reference"]
-    ref = out / pin["path"]
-    assert file_sha256hex(ref) == pin["sha256"] and ref.stat().st_size == pin["byte_count"]
-    x = torch.stack([fit.flatten(), torch.ones(fit.numel())], dim=-1)
-    rows = {"model.language_model.dense": x, "lm_head": 9*x}
-    for layer in range(2):
-        for expert in range(2):
-            selected = 3**layer * x[fit.flatten() % 2 == expert]
-            for role, factor in (("gate_proj", 1), ("up_proj", 1), ("down_proj", 3)):
-                rows[f"model.language_model.layers.{layer}.mlp.experts.{expert}.{role}"] = selected * factor
-    expected = {k: sum(torch.outer(row, row) for row in data) for k, data in rows.items()}
-    load = load_hessian_descriptors(monkeypatch)
-    with open_hessian_reference(ref) as owner:
-        assert set(owner) == rows.keys()
-        for name, gram in expected.items():
-            assert torch.equal(owner[name], gram)
-        assert set(owner.receipt()["verified_units"]) == rows.keys()
-    manifest = read_pin(out, receipt["capture_manifest"])
-    census = read_pin(out, receipt["census"])
-    activation = ActivationSource.from_capture(ref, canonical_capture=CANONICAL_CAPTURE, refit_objective="hessian",
-                                               ldlq_sigma=None, ldlq_block=2)
-    with activation.hessians:
-        assert all(activation.provenance[k] == v for k, v in calibration.items())
-        for name, gram in expected.items():
-            metric = gram + torch.eye(2) * (gram.trace() / 2)
-            assert torch.equal(activation.for_unit(name + ".weight", 2, "cpu")["refit_metric"], metric)
-            assert census["counts"][name] == len(rows[name])
-            entry = load(out / manifest["entries"][name]["path"], weights_only=True)
-            assert torch.equal(entry["inputs"], rows[name][:2]) and entry["max_abs"] == rows[name].abs().max()
-        priced = dict(schema="tessera.priced_export_inputs.v2", input_global_scales={},
-                      hessian_capture_sha256=hessian_capture_sha256(expected, dict(calibration, hessian_role="fit", seqlen=3)),
-                      hessian_reference_binding=hessian_reference_binding(receipt["capture_manifest"]["sha256"],
-                                                                          receipt["census"]["sha256"]))
-        build = write(tmp_path, "build.json", codec.encoded(dict(priced_inputs=priced)))
-        PricedInputsSnapshot(tmp_path / build["path"], build["sha256"]).require(activation, {})
-
-    from prismaquant import pact_campaign_wire as wire
-    monkeypatch.setattr(wire, "require_spark_host", lambda: None)
-    spec = receipt["inputs"] | dict(block="lm_head", start=0, end=1, hessian_reference=dict(pin, path=str(ref)))
-    altered = write(tmp_path, "reshaped", save(dict(input_ids=fit.reshape(3, 2))))
-    foreign = write(tmp_path, "foreign", codec.encoded({"model.safetensors": "9"*64}))
-    for change, message in ((dict(fit_ids=altered), "calibration"), (dict(source_files=foreign), "checkpoint"),
-                            (dict(routing_traces=dict(spec["routing_traces"], sha256="0"*64)), "calibration")):
-        with pytest.raises(ValueError, match=message):
-            wire.wire_shard(spec | change, tmp_path, tmp_path, device="cpu")
 
 
 @pytest.mark.parametrize("case,reason", [("missing", "missing Hessian"), ("mismatch", "differs from fit"),
@@ -689,11 +614,7 @@ def zero_route_capture(tmp_path, monkeypatch):
     return out / "hessian_capture.references.json"
 
 
-def test_zero_routes_at_tessera_publication(zero_route_capture):
-    from tessera.compensate import regularize_hessian
-    from tessera.errors import GrammarError
-    from tessera.export import ActivationSource
-    from prismaquant.tessera_reuse_authority import CANONICAL_CAPTURE
+def test_zero_routes_at_hessian_publication(zero_route_capture):
 
     ref = zero_route_capture
     descriptor = campaign_json(ref.read_bytes())
@@ -714,30 +635,23 @@ def test_zero_routes_at_tessera_publication(zero_route_capture):
             assert owner.commitment(name) == descriptor["hessians"][name]
             gram = owner[name]
             assert torch.equal(gram, h)
-            assert torch.equal(regularize_hessian(gram, count=owner.counts[name]), 1.025 * torch.eye(2))
+            assert owner.verified_identity(name) == capture_tensor_identity(torch.zeros(2, 2))
         resident = {name: owner[name] for name in owner}
 
     zero = min(zeros)
     for gram, valid in ((torch.zeros(2, 2), True), (torch.eye(2), False), (-torch.zeros(2, 2), False)):
-        activation = ActivationSource.from_capture(ref, canonical_capture=CANONICAL_CAPTURE,
-            refit_objective="hessian", ldlq_sigma=None, ldlq_block=2,
-            resident_hessians=resident | {zero: gram})
-        with activation.hessians:
+        with stage.cache.open_hessian_reference(ref) as owner:
+            owner.bind_resident(resident | {zero: gram})
             if valid:
-                assert torch.equal(activation.for_unit(zero + ".weight", 2, "cpu")["refit_metric"], 2 * torch.eye(2))
+                assert owner[zero] is gram
+                assert owner.verified_identity(zero) == descriptor["hessians"][zero]
             else:
-                with pytest.raises(GrammarError, match="resident Hessian must contain only"):
-                    activation.for_unit(zero + ".weight", 2, "cpu")
-    for mapping in (None, resident):
-        activation = ActivationSource.from_capture(ref, canonical_capture=CANONICAL_CAPTURE,
-            refit_objective="h^1.0", ldlq_sigma=None, ldlq_block=2, resident_hessians=mapping)
-        with activation.hessians:
-            assert torch.equal(activation.for_unit(zero + ".weight", 2, "cpu")["refit_metric"], torch.ones(2))
+                with pytest.raises(CaptureValidationError, match="resident Hessian must contain only"):
+                    owner[zero]
 
 
 def test_subset_reference_keeps_the_full_census(zero_route_capture):
-    from tessera.errors import GrammarError
-    from tessera.hessian_capture import capture_sha256_from_units
+    from prismaquant.hessian_capture import capture_sha256_from_units
 
     ref = zero_route_capture
     descriptor = campaign_json(ref.read_bytes())
@@ -752,12 +666,11 @@ def test_subset_reference_keeps_the_full_census(zero_route_capture):
     with stage.cache.open_hessian_reference(path) as owner:
         assert set(owner) == set(commitments) < set(counts)
         assert owner.counts == counts
-    with pytest.raises(GrammarError, match="counts/roster differ"):
+    with pytest.raises(CaptureValidationError, match="counts/roster differ"):
         stage.cache.write_hessian_reference(path, subset | dict(counts={k: counts[k] for k in commitments}))
 
 
 def test_zero_route_count_requires_an_integer(zero_route_capture):
-    from tessera.errors import GrammarError
 
     ref = zero_route_capture
     out = ref.parent
@@ -771,7 +684,7 @@ def test_zero_route_count_requires_an_integer(zero_route_capture):
         bad_census = write(out, "c-" + suffix, codec.encoded(census | dict(counts=counts)))
         identity = manifest["identity"] | dict(census_sha256=bad_census["sha256"])
         bad_manifest = write(out, "m-" + suffix, codec.encoded(manifest | dict(identity=identity)))
-        with pytest.raises(GrammarError, match="counts/roster differ"):
+        with pytest.raises(CaptureValidationError, match="counts/roster differ"):
             stage.cache.write_hessian_reference(out / "invalid-reference.json", descriptor | dict(
                 counts=counts, census=dict(path=str(out / bad_census["path"]), sha256=bad_census["sha256"]),
                 canonical_capture=dict(path=str(out / bad_manifest["path"]), sha256=bad_manifest["sha256"])))
@@ -779,7 +692,6 @@ def test_zero_route_count_requires_an_integer(zero_route_capture):
 
 @pytest.mark.parametrize("value", [1.0, -0.0], ids=["nonzero", "negative-zero"])
 def test_zero_route_refuses_malformed_statistics(tmp_path, monkeypatch, capsys, value):
-    from tessera.errors import GrammarError
 
     fit_fixture(tmp_path, monkeypatch, "zero", 2)
     native = stage._FitGram.host_tensors
@@ -799,7 +711,7 @@ def test_zero_route_refuses_malformed_statistics(tmp_path, monkeypatch, capsys, 
         pact_campaign.main(argv)
     assert err.value.code == 2 and "nonzero statistics" in capsys.readouterr().err and not bad.exists()
 
-    # Feed malformed census and tensor values to the independent Tessera checks.
+    # Check the census and tensor values independently of the cache.
     maximum = 7.0
     monkeypatch.setattr(stage.cache, "require_zero_capture_statistics", lambda *_: None)
     with pytest.raises(SystemExit) as err:
@@ -809,11 +721,11 @@ def test_zero_route_refuses_malformed_statistics(tmp_path, monkeypatch, capsys, 
     pact_campaign.main(argv)
     with stage.cache.open_hessian_reference(bad / "hessian_capture.references.json") as owner:
         zero = next(name for name, count in owner.counts.items() if count == 0)
-        with pytest.raises(GrammarError, match="zero-count Hessian commitment"):
+        with pytest.raises(CaptureValidationError, match="zero-count Hessian commitment"):
             owner.commitment(zero)
-        with pytest.raises(GrammarError, match="zero-count Hessian commitment"):
+        with pytest.raises(CaptureValidationError, match="zero-count Hessian commitment"):
             owner.committed_units()
-        with pytest.raises(GrammarError, match="consumed Hessian must contain only"):
+        with pytest.raises(CaptureValidationError, match="consumed Hessian must contain only"):
             owner[zero]
 
 
@@ -1581,72 +1493,6 @@ def test_batched_fit_hessians_with_grouped_experts_match_one_sequence_per_forwar
                 grams(1, width=1, corrupt=index)
 
 
-def test_mtp_jobs_require_mtp_plan_and_emit_container_rows(tmp_path, monkeypatch):
-    from prismaquant import pact_campaign_jobs
-    from prismaquant.tessera_serving_runtime_pin import load_tessera_serving_runtime_pin
-
-    model = tmp_path / "model"; model.mkdir()
-    topo = write(tmp_path, "topology.json", codec.encoded(dict(blocks=[], fixed_wire_manifest={})))
-    img = "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:" + "a" * 64
-    base_plan = dict(topology_sha256=topo["sha256"], model=str(model), tensor_parallel=1,
-                     shared_files={}, stacks={}, environment=dict(capture=dict(image=img), serving=dict(image=img)))
-    pin_doc = load_tessera_serving_runtime_pin()
-    fake_mount = dict(source=str(tmp_path / "tessera"), target="/tessera-producer", readonly=True)
-    monkeypatch.setattr(pact_campaign_jobs, "pact_tessera_mount", lambda *a, **k: fake_mount)
-    monkeypatch.setattr(pact_campaign_jobs, "require_plan_serving_image", lambda *a, **k: None)
-    monkeypatch.setattr("prismaquant.flux_jobs._source_identity", lambda r: dict(checkout=str(r), commit="b" * 40, tree="c" * 40))
-    monkeypatch.setattr("prismaquant.tessera_serving_runtime_pin.require_exact_tessera_runtime_pin", lambda *a, **k: pin_doc)
-    plan_no_mtp = write(tmp_path, "plan_no_mtp.json", codec.encoded(base_plan))
-    plan_with_mtp = write(tmp_path, "plan_mtp.json", codec.encoded(
-        base_plan | dict(mtp_plan=dict(formats={"mtp.layers.0.self_attn.o_proj": "TESSERA_BF16_K1_R1024"}))))
-    for st in ("capture-mtp-hessians", "wire-mtp"):
-        with pytest.raises(ValueError, match="requires mtp_plan"):
-            pact_campaign_jobs.jobs(dict(stage=st, work_dir=str(tmp_path / "work"), plan_inputs=plan_no_mtp,
-                                         topology=topo, measurement={}), tmp_path, tmp_path / f"b-{st}", tmp_path / f"b-{st}")
-        out = tmp_path / f"jobs-{st}"; out.mkdir()
-        pact_campaign_jobs.jobs(dict(stage=st, work_dir=str(tmp_path / "work"),
-                                     plan_inputs=plan_with_mtp, topology=topo, measurement={}), tmp_path, out, out)
-        rows = campaign_json((out / "jobs.json").read_bytes())
-        assert len(rows) == 1 and rows[0]["name"] == st
-        launch = campaign_json(rows[0]["argv"][rows[0]["argv"].index("--spec") + 1].encode())
-        assert launch["pact_stage"] == st and ("FLA_CACHE_MODE" in launch["env"]) is (st == "capture-mtp-hessians")
-        assert any(m["target"] == "/tessera-producer" for m in launch["container"]["mounts"]) and any(
-            m["source"] == str(model.resolve()) and m["readonly"] for m in launch["container"]["mounts"])
-
-
-def test_dense_partitions_and_qwen4_mtp_mask_contract(monkeypatch):
-    import sys, types
-    from prismaquant.model_profiles.qwen4_exp import Qwen4MoeMtp
-    from prismaquant.pact_campaign_wire import _dense_partitions
-
-    cfg = {"architectures": ["Qwen4MoeForConditionalGeneration"]}
-    for owner, rows in [
-        ("mtp.layers.0.self_attn.qkv_proj", {"mtp.layers.0.self_attn.q_proj.weight": 8192,
-         "mtp.layers.0.self_attn.k_proj.weight": 512, "mtp.layers.0.self_attn.v_proj.weight": 512}),
-        ("mtp.layers.0.self_attn.o_proj", {"mtp.layers.0.self_attn.o_proj.weight": 2048}),
-        ("mtp.layers.0.mlp.shared_expert.gate_up_proj", {"mtp.layers.0.mlp.shared_expert.gate_proj.weight": 512,
-         "mtp.layers.0.mlp.shared_expert.up_proj.weight": 512}),
-        ("mtp.layers.0.mlp.shared_expert.down_proj", {"mtp.layers.0.mlp.shared_expert.down_proj.weight": 2048}),
-    ]:
-        parts = _dense_partitions(cfg, owner, owner, rows, head_tensor="lm_head.weight")
-        assert [(p.tensor, p.row_offset, p.source_rows, p.padding_rows) for p in parts] == [(t, 0, r, 0) for t, r in rows.items()]
-
-    # Verify Qwen4MoeMtp.forward works without create_compression_mask and passes allow_is_causal_skip=False.
-    mask_calls, fake_masking = [], types.ModuleType("transformers.masking_utils")
-    def _fake_causal_mask(*, config, inputs_embeds, attention_mask, cache=None, position_ids=None, allow_is_causal_skip=True):
-        mask_calls.append((config, attention_mask, cache, position_ids, allow_is_causal_skip))
-        return torch.zeros(1, 1, inputs_embeds.shape[1], inputs_embeds.shape[1])
-    fake_masking.create_causal_mask = _fake_causal_mask
-    monkeypatch.setitem(sys.modules, "transformers.masking_utils", fake_masking)
-    mtp = object.__new__(Qwen4MoeMtp); torch.nn.Module.__init__(mtp)
-    mtp.config = SimpleNamespace(hc_count=2)
-    mtp.pre_fc_norm_embedding = mtp.pre_fc_norm_hidden = mtp.fc_embedding = mtp.fc_hidden = mtp.hyper_connection_mixer = lambda x: x
-    mtp.rotary_emb, mtp.layers = (lambda e, p: (e, p)), [lambda h, position_embeddings, attention_mask: h]
-    pos = torch.arange(3).unsqueeze(0)
-    assert mtp(torch.ones(1, 3, 4), torch.ones(1, 3, 8), pos).shape == (1, 3, 8)
-    assert len(mask_calls) == 1 and mask_calls[0][4] is False and torch.equal(mask_calls[0][3], pos)
-
-
 def test_mtp_fit_limits_layers_and_samples_fisher_once(monkeypatch):
     wrapper = torch.nn.Module()
     draft = wrapper.mtp = torch.nn.Module()
@@ -1673,235 +1519,6 @@ def test_mtp_fit_limits_layers_and_samples_fisher_once(monkeypatch):
     assert fisher.tokens == 2 and fisher.sums.keys() == dense.keys()
 
 
-class _TinyMtpExperts(torch.nn.Module):
-    def __init__(self, d=64):
-        from transformers.integrations import moe
-        super().__init__()
-        self.config = SimpleNamespace(_experts_implementation="eager")
-        self.num_experts, self.act_fn = 2, torch.nn.SiLU()
-        self.has_gate, self.has_bias, self.is_transposed, self.is_concatenated = True, False, False, True
-        type(self)._apply_gate = moe._default_apply_gate
-        self.gate_up_proj = torch.nn.Parameter(torch.cat([torch.eye(d), 2 * torch.eye(d)]).repeat(2, 1, 1).bfloat16())
-        self.down_proj = torch.nn.Parameter(torch.eye(d).repeat(2, 1, 1).bfloat16())
-
-    def forward(self, hidden_states, top_k_index, top_k_weights):
-        raise AssertionError("patched during MTP Hessian capture")
-
-
-class _TinyMtpModule(torch.nn.Module):
-    def __init__(self, d=64):
-        super().__init__()
-        self.rotary_emb = torch.nn.Module()
-        self.rotary_emb.register_buffer("inv_freq", torch.linspace(0.1234567, 0.9876543, d // 2, dtype=torch.float32), persistent=False)
-        layer = torch.nn.Module(); layer.self_attn, layer.mlp = torch.nn.Module(), torch.nn.Module()
-        layer.self_attn.o_proj = torch.nn.Linear(d, d, bias=False)
-        layer.self_attn.o_proj.weight = torch.nn.Parameter(torch.eye(d, dtype=torch.bfloat16))
-        layer.mlp.experts = _TinyMtpExperts(d)
-        self.layers, self.seen_inv_freq = torch.nn.ModuleList([layer]), None
-
-    def forward(self, inputs_embeds, body_hidden_states, position_ids):
-        self.seen_inv_freq = self.rotary_emb.inv_freq.clone()
-        flat = self.layers[0].self_attn.o_proj(inputs_embeds + body_hidden_states).reshape(-1, inputs_embeds.shape[-1])
-        idx = (position_ids.reshape(-1) % 2).unsqueeze(-1)
-        return self.layers[0].mlp.experts(flat, idx, torch.ones_like(idx, dtype=flat.dtype))
-
-
-def test_capture_mtp_hessians_collection_wire_mtp_and_export_arm(tmp_path, monkeypatch, clone_files):
-    from tessera.export import ActivationSource
-    from prismaquant import grouped_experts, pact_campaign_offload as offload, pact_campaign_wire as wire_mod
-    from prismaquant.model_profiles.qwen4_exp import Qwen4ExpProfile
-    from prismaquant.tessera_calibration_cache import open_hessian_reference
-    from prismaquant.tessera_reuse_authority import CANONICAL_CAPTURE
-    from tests.native_source_contract_fixtures import producer_cpu_guard
-
-    d, body = 64, torch.nn.Module()
-    body.embed_tokens = torch.nn.Embedding(8, d)
-    body.embed_tokens.weight = torch.nn.Parameter(torch.arange(8 * d, dtype=torch.float32).sin().reshape(8, d).bfloat16())
-    body.layers = torch.nn.ModuleList([torch.nn.Linear(d, d, bias=False)])
-    body.layers[0].weight = torch.nn.Parameter(torch.eye(d, dtype=torch.bfloat16))
-
-    class _Teacher(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.config = SimpleNamespace(model_type="synthetic", text_config=SimpleNamespace(model_type="synthetic"))
-            self.model, self.lm_head = torch.nn.Module(), torch.nn.Linear(d, d, bias=False)
-            self.model.language_model, self.lm_head.weight = body, torch.nn.Parameter(torch.eye(d, dtype=torch.bfloat16))
-            self._prismaquant_resident_source_initialization = dict(
-                schema="prismaquant.pretrained_initialization.v1", scope="checkpoint_missing_state",
-                status="completed", transformers_version=version("transformers"))
-        def forward(self, input_ids, use_cache=False):
-            return self.lm_head(self.model.language_model.layers[0](self.model.language_model.embed_tokens(input_ids)))
-
-    teacher, mtp_src, source = _Teacher(), _TinyMtpModule(d), tmp_path / "model"
-    expected_inv_freq = mtp_src.rotary_emb.inv_freq.clone()
-    config = write(source, "config.json", codec.encoded(dict(model_type="qwen4_moe", architectures=["Qwen4MoeForConditionalGeneration"])))
-    weights = write(source, "model.safetensors", save({**teacher.state_dict(), **{f"mtp.{k}": v for k, v in mtp_src.state_dict().items()}}))
-    guard = producer_cpu_guard(tmp_path, monkeypatch)
-    monkeypatch.setattr(memory_management, "CaptureMemoryGuard", lambda _: guard)
-    for mod in (stage, pact_campaign, wire_mod): monkeypatch.setattr(mod, "require_spark_host", lambda: None)
-    for t in ("prismaquant.pact_campaign_io.readonly_files", "prismaquant.pact_campaign_io.qualified_image",
-              "prismaquant.tessera_serving_runtime_pin.require_pinned_tessera_runtime"): monkeypatch.setattr(t, lambda *a, **k: None)
-    monkeypatch.setattr("prismaquant.pact_campaign_io.CONTAINER_MARKERS", ())
-    monkeypatch.delenv("PACT_IMAGE_DIGEST", raising=False)
-    def _fake_load(p, *, source_authentication, **kw):
-        with source_authentication.safe_open(safe_open, source / weights["path"], framework="pt") as h: list(h.keys())
-        return teacher
-    monkeypatch.setattr("prismaquant.streaming_model.load_resident_source_model", _fake_load)
-    for target, fn in ((stage, "capture_hessians"), (stage, "capture_mtp_hessians"), (wire_mod, "wire_mtp")):
-        monkeypatch.setattr(target, fn, partial(getattr(target, fn), device="cpu"))
-    monkeypatch.setattr(wire_mod, "qualified_image", lambda *a, **k: None)
-    monkeypatch.setattr(wire_mod, "_dense_partitions", lambda cfg, owner, rt, rows, *, head_tensor: [
-        SimpleNamespace(tensor=k, role="o_proj", row_offset=0, source_rows=r, padding_rows=0) for k, r in rows.items()])
-    built_mtp, grouped_calls, orig_grouped = [], [], grouped_experts.experts
-    monkeypatch.setattr(grouped_experts, "experts", lambda mod, *a, **k: (grouped_calls.append(mod), orig_grouped(mod, *a, **k))[1])
-
-    class _Profile(Qwen4ExpProfile):
-        name = "synthetic_qwen4"
-        def live_to_recipe_name(self, k): return k.replace("model.language_model.", "model.")
-        def body_layer_prefix(self): return "model.language_model.layers"
-        def has_mtp(self): return True
-        def build_mtp_module(self, _cfg):
-            m = _TinyMtpModule(d); built_mtp.append(m); return m
-        def read_mtp_source_state_dict(self, _src): return {k: v.clone() for k, v in mtp_src.state_dict().items()}
-        def map_mtp_state_dict(self, raw): return raw
-
-    monkeypatch.setattr("prismaquant.model_profiles.detect_profile", lambda *a, **k: _Profile())
-    monkeypatch.setattr("prismaquant.model_profiles.base.load_complete_mtp_state_dict", lambda p, m, r, **kw: m.load_state_dict(r))
-
-    fit = torch.tensor([[0, 2, 1], [3, 0, 1]])
-    ids = write(tmp_path, "fit.safetensors", save(dict(input_ids=fit)))
-    cal = write(tmp_path, "cal.json", codec.encoded(dict(text_sha256="1" * 64, fit_tokens=fit.numel(), fit_ids_sha256=token_ids_int32_sha256(fit))))
-    exp_units = {
-        f"mtp.layers.0.mlp.experts.{e}.{p}": dict(
-            tensor=f"mtp.layers.0.mlp.experts.{e}.{p}.weight", rows=d, cols=d, expert=e, projection=p,
-            source_tensor=f"mtp.layers.0.mlp.experts.{'down_proj' if p == 'down_proj' else 'gate_up_proj'}",
-            source_layout="out_first_chunked", group="w2" if p == "down_proj" else "w13",
-            source_slice=dict(expert=e, selector={"gate_proj": "first_half", "up_proj": "second_half", "down_proj": "whole"}[p], transpose=False))
-        for e in (0, 1) for p in ("gate_proj", "up_proj", "down_proj")}
-    mtp_plan = dict(
-        formats={"mtp.layers.0.self_attn.o_proj": "TESSERA_BF16_K1_R1024", "mtp.layers.0.mlp.experts": "TESSERA_BF16_K1_R768"},
-        members={"mtp.layers.0.self_attn.o_proj": ["mtp.layers.0.self_attn.o_proj"], "mtp.layers.0.mlp.experts": list(exp_units)},
-        stacks={"mtp.layers.0.mlp.experts": dict(source="mtp.layers.0.mlp.experts", source_layout="out_first_chunked", layer=0, experts=2)},
-        source_keys={"mtp.layers.0.self_attn.o_proj": "mtp.layers.0.self_attn.o_proj.weight"}, expert_units=exp_units,
-        runtime_modules={"mtp.layers.0.self_attn.o_proj": "mtp.layers.0.self_attn.o_proj", "mtp.layers.0.mlp.experts": "mtp.layers.0.mlp.experts"})
-    topo = write(tmp_path, "topology.json", codec.encoded(dict(blocks=[dict(module="model.layers.0", layer_index=0, members=["model.layers.0"])], fixed_wire_manifest={})))
-    plan = dict(topology_sha256=topo["sha256"], model=str(source), config_sha256=config["sha256"], index_sha256=None,
-                stacks={}, expert_units={}, source_keys={"model.layers.0": "model.language_model.layers.0.weight"},
-                shared_files={}, fixed_members={}, mtp_plan=mtp_plan, fixed_source_bytes={}, tensor_parallel=1,
-                experts=dict(implementation="prismaquant_grouped", sequence_batch=2))
-    img = "fixture@sha256:" + "e" * 64
-    base_inputs = dict(plan_inputs=write(tmp_path, "plan.json", codec.encoded(plan)), topology=topo,
-                       source_files=write(tmp_path, "source.json", codec.encoded({weights["path"]: weights["sha256"]})),
-                       fit_ids=ids, gate_ids=ids, calibration=cal, image=img, source_digest_cache=str(tmp_path / "cache"))
-    cap_spec = write(tmp_path, "cap.json", codec.encoded(base_inputs | dict(max_act_rows=2)))
-    body_out, mtp_out = tmp_path / "body-h", tmp_path / "mtp-h"
-    pact_campaign.main(["capture-hessians", str(tmp_path / cap_spec["path"]), str(body_out)])
-    pact_campaign.main(["capture-mtp-hessians", str(tmp_path / cap_spec["path"]), str(mtp_out)])
-
-    assert len(grouped_calls) == 1 and grouped_calls[0] is built_mtp[0].layers[0].mlp.experts
-    assert built_mtp[0].seen_inv_freq.dtype == torch.float32 and torch.equal(built_mtp[0].seen_inv_freq, expected_inv_freq)
-    mtp_ref_path, body_ref_path = mtp_out / "hessian_capture.references.json", body_out / "hessian_capture.references.json"
-    draft = campaign_json((mtp_out / "hessians.json").read_bytes())
-    layer = dict(visited_experts=2, total_experts=2, zero_visit_experts=0, min=2, p5=2., median=2., p95=2., max=2)
-    assert draft["routed_expert_coverage"] == dict(layers={"mtp.layers.0.mlp.experts": layer}, total=layer)
-    assert draft["resolved_moe_hessian_eps"] is None
-    assert "routed_expert_coverage" not in campaign_json((body_out / "hessians.json").read_bytes())
-    with open_hessian_reference(mtp_ref_path) as owner:
-        assert owner.counts["mtp.layers.0.self_attn.o_proj"] == 4 and owner.provenance["experts_implementation"] == "prismaquant_grouped"
-        expected_x = (body.embed_tokens(fit[:, 1:]) + body.embed_tokens(fit[:, :-1])).reshape(-1, d).float()
-        torch.testing.assert_close(owner["mtp.layers.0.self_attn.o_proj"], expected_x.T @ expected_x, rtol=1e-5, atol=1e-6)
-        assert sum(owner.counts[f"mtp.layers.0.mlp.experts.{e}.gate_proj"] for e in (0, 1)) == 4
-        assert len(clone_files) == 2
-        for e in (0, 1):
-            expert = f"mtp.layers.0.mlp.experts.{e}."
-            gate = owner[expert + "gate_proj"]
-            assert torch.equal(gate.view(torch.int32), owner[expert + "up_proj"].view(torch.int32))
-            assert not torch.equal(gate, owner[expert + "down_proj"])
-
-    # The same draft graph supplies output Fisher weights at its four shifted positions.
-    weighted = tmp_path / "mtp-fisher"
-    weighted.mkdir()
-    stage.capture_mtp_hessians(base_inputs | {"capture_hout_diag": True}, tmp_path, weighted, final_output=weighted)
-    from prismaquant.pact_campaign_io import read_tensors
-    weighted_receipt = campaign_json((weighted / "hessians.json").read_bytes())
-    values = read_tensors(weighted, weighted_receipt["hout_diags"])
-    assert values.keys() == {"mtp.layers.0.self_attn.o_proj", *exp_units}
-    assert all(v.shape == (d,) and bool((v > 0).all()) for v in values.values())
-
-    # Fallback body replay enforces pinned route traces (fails closed on mismatch).
-    routed = torch.nn.Module(); routed.forward = lambda h, idx, w: h
-    teacher.model.language_model.layers[0] = torch.nn.Module()
-    teacher.model.language_model.layers[0].forward = lambda x: routed(x, torch.zeros(x.shape[0] * x.shape[1], 1, dtype=torch.long), torch.ones(x.shape[0] * x.shape[1], 1))
-    assert len(stage._collect_mtp_body_hidden(teacher, _Profile(), fit, {routed: (torch.zeros(2, 3, 1, dtype=torch.long), torch.ones(2, 3, 1))}, guard, [range(0, 2)])[1]) == 1
-    with pytest.raises(ValueError):
-        stage._collect_mtp_body_hidden(teacher, _Profile(), fit, {routed: (torch.ones(2, 3, 1, dtype=torch.long), torch.ones(2, 3, 1))}, guard, [range(0, 2)])
-
-    coll = offload._write_hessian_collection(tmp_path, [(body_ref_path, file_sha256hex(body_ref_path)), (mtp_ref_path, file_sha256hex(mtp_ref_path))])
-    assert coll.name.endswith(".collection.references.json")
-    with open_hessian_reference(coll) as combined:
-        assert {"model.language_model.layers.0", "mtp.layers.0.self_attn.o_proj", "mtp.layers.0.mlp.experts.0.gate_proj"} <= set(combined)
-    with ActivationSource.from_capture(coll, canonical_capture=CANONICAL_CAPTURE).hessians as owner:
-        assert "mtp.layers.0.self_attn.o_proj" in owner and "model.language_model.layers.0" in owner
-
-    wire_spec = write(tmp_path, "wire_mtp.json", codec.encoded(base_inputs | dict(mtp_hessian_reference=dict(path=str(mtp_ref_path), sha256=file_sha256hex(mtp_ref_path)))))
-    wire_out = tmp_path / "wire-mtp"
-    pact_campaign.main(["wire-mtp", str(tmp_path / wire_spec["path"]), str(wire_out)])
-    shard = read_pin(wire_out, campaign_json((wire_out / "wire-shard.pin.json").read_bytes()))
-    assert set(shard["catalog"]["TESSERA_BF16_K1_R1024"]) == {"mtp.layers.0.self_attn.o_proj"} and set(shard["catalog"]["TESSERA_BF16_K1_R768"]) == set(exp_units)
-    assert all(rec["source_wire_sha256"] == rec["blob_sha256"] and rec["rel_path"] == rec["weight_wire_key"] + ".tessera"
-               and file_sha256hex(wire_out / rec["rel_path"]) == rec["blob_sha256"] for g in shard["catalog"].values() for rec in g.values())
-
-    body_h_pin, mtp_h_pin = dict(path=str(body_ref_path), sha256=file_sha256hex(body_ref_path)), dict(path=str(mtp_ref_path), sha256=file_sha256hex(mtp_ref_path))
-    mtp_wire_pin = dict(path=str(wire_out / "wire-shard.json"), sha256=file_sha256hex(wire_out / "wire-shard.json"))
-    body_cat = write(tmp_path, "cat.json", codec.encoded(dict(plan_inputs=base_inputs["plan_inputs"], source_files=base_inputs["source_files"], hessian_reference=body_h_pin, catalog={}, input_scales=None)))
-    exp_base = dict(plan_inputs=base_inputs["plan_inputs"], topology=topo, source_files=base_inputs["source_files"], catalog=body_cat,
-                    assignment=write(tmp_path, "assign.json", codec.encoded({})), image=img, source_digest_cache=str(tmp_path / "cache"), hessian_reference=body_h_pin)
-    with pytest.raises(ValueError, match="requires pinned mtp_wires and mtp_hessian_reference"):
-        offload.export_arm(exp_base, tmp_path, tmp_path / "exp-missing")
-    weighted_ref = weighted_receipt["hessian_reference"]
-    weighted_pin = dict(weighted_ref, path=str(weighted / weighted_ref["path"]))
-    legacy = dict(shard, inputs=shard["inputs"] | {"mtp_hessian_reference": weighted_pin})
-    legacy_pin = write(tmp_path, "unweighted-mtp.json", codec.encoded(legacy))
-    with pytest.raises(ValueError, match="mtp_hout_diags presence differs"):
-        offload.export_arm(exp_base | dict(mtp_wires=legacy_pin, mtp_hessian_reference=weighted_pin), tmp_path, tmp_path)
-    disguised = weighted / "mtp.pt"
-    disguised.write_bytes((weighted / weighted_ref["path"]).read_bytes())
-    disguised_pin = dict(path=str(disguised), sha256=weighted_ref["sha256"])
-    disguised_shard = write(tmp_path, "unweighted-mtp-pt.json",
-                            codec.encoded(dict(shard, inputs=shard["inputs"] | {"mtp_hessian_reference": disguised_pin})))
-    with pytest.raises(ValueError, match="canonical .references.json"):
-        offload.export_arm(exp_base | dict(mtp_wires=disguised_shard, mtp_hessian_reference=disguised_pin), tmp_path, tmp_path)
-    bad_plan = write(tmp_path, "plan_nomtp.json", codec.encoded({k: v for k, v in plan.items() if k != "mtp_plan"}))
-    bad_cat = write(tmp_path, "cat_nomtp.json", codec.encoded(dict(plan_inputs=bad_plan, source_files=base_inputs["source_files"], hessian_reference=body_h_pin, catalog={}, input_scales=None)))
-    with pytest.raises(ValueError, match="unexpected mtp_wires"):
-        offload.export_arm(exp_base | dict(plan_inputs=bad_plan, catalog=bad_cat, mtp_wires=mtp_wire_pin), tmp_path, tmp_path / "exp-extra")
-    seen = {}
-    def _fake_export(cmd, **kw):
-        seen["hessian"] = cmd[cmd.index("--hessian") + 1]
-        seen["device"] = cmd[cmd.index("--device") + 1]
-        man_path = Path(cmd[cmd.index("--cached-units") + 1])
-        seen["manifest"] = campaign_json(man_path.read_bytes())
-        seen["files"] = all((man_path.parent / v["file"]).is_file() for v in seen["manifest"]["units"].values())
-        with open_hessian_reference(seen["hessian"]) as c_owner: seen["coll_units"] = set(c_owner)
-        raise RuntimeError("stop-after-export-cmd")
-    monkeypatch.setattr("subprocess.run", _fake_export)
-    monkeypatch.setattr("prismaquant.pact_campaign_io.require_spark_host", lambda: None)  # a cuda export runs on a Spark
-    exp_ok = tmp_path / "exp-ok"; exp_ok.mkdir()
-    with pytest.raises(RuntimeError, match="stop-after-export-cmd"):
-        offload.export_arm(exp_base | dict(mtp_wires=mtp_wire_pin, mtp_hessian_reference=mtp_h_pin, device="cuda"), tmp_path, exp_ok)
-    assert seen["device"] == "cuda" and seen["hessian"].endswith(".collection.references.json") and seen["files"] and set(seen["manifest"]["units"]) == {"mtp.layers.0.self_attn.o_proj", *exp_units}
-    assert {"model.language_model.layers.0", "mtp.layers.0.self_attn.o_proj"} <= seen["coll_units"]
-    entries = campaign_json((mtp_out / "capture_manifest.json").read_bytes())["entries"]
-    for role in ("gate_proj", "up_proj"):
-        key = "mtp.layers.0.mlp.experts.0." + role
-        path = mtp_out / entries[key]["path"]
-        raw = bytearray(path.read_bytes())
-        raw[torch._C.PyTorchFileReader(str(path)).get_record_offset("data/0") + 8192] ^= 1
-        path.write_bytes(raw)
-        with open_hessian_reference(mtp_ref_path) as owner, pytest.raises(GrammarError, match="differs from its commitment"):
-            owner[key]
-
-
 @pytest.fixture
 def routed_budget_writes(tmp_path, monkeypatch):
     from tests.native_source_contract_fixtures import producer_cpu_guard
@@ -1925,7 +1542,7 @@ def _routed_budget_case(writes, *, experts=384, pin=None, inflight=None):
     routed = stage._RoutedFit(spec, writes, modules, inflight=inflight)
     budgets, stream_layer = [], routed.stream
     def stream(batches, *, width, experts, budget_bytes, eps, **kwargs):
-        # Scale K and the square planes together. Tessera can run all 384 experts on CPU.
+        # Scale K and the square planes together to fit all 384 experts on CPU.
         assert width == 5120
         budgets.append(budget_bytes)
         return stream_layer(lambda: ((x[:, :20], p) for x, p in batches()), width=20, experts=experts,
@@ -2093,10 +1710,13 @@ def test_default_routed_blend_captures_the_explicit_tenth(tmp_path, monkeypatch)
     assert stage._RoutedFit(dict(moe_hessian_eps="default"), None, {}).eps == 0.1
 
 
-def test_requested_routed_hessians_require_streaming_producer(monkeypatch, tmp_path):
+def test_requested_routed_hessians_require_streaming_producer(monkeypatch):
     import sys
-    monkeypatch.setitem(sys.modules, "tessera.moe_hessian_streaming", None)
-    with pytest.raises(ValueError, match="requires Tessera moe_hessian_streaming"):
+    from prismaquant.moe_hessian_streaming import stream_layer
+
+    assert stage._RoutedFit({"moe_hessian_eps": 0}, None, {}).stream is stream_layer
+    monkeypatch.setitem(sys.modules, "prismaquant.moe_hessian_streaming", None)
+    with pytest.raises(ModuleNotFoundError, match="moe_hessian_streaming"):
         stage._RoutedFit({"moe_hessian_eps": 0}, None, {})
 
 
@@ -2362,154 +1982,38 @@ def test_capture_hout_diags_prices_only_completion_targets(tmp_path, monkeypatch
         probe._check_hout_token_scope(probe_spec, tmp_path, "all")
 
 
-def test_capture_hout_diags_and_open_exact_wire_source(tmp_path, monkeypatch):
-    from tessera import export
-    from prismaquant.pact_campaign_io import read_tensors
-    from prismaquant.pact_campaign_wire import _wire_activation
-    from prismaquant.pact_frontier_acquisition import propose
-
-    model, fit, _ = fit_fixture(tmp_path, monkeypatch, "", 1)
-    grad_forward(model, monkeypatch)
-    spec = campaign_json((tmp_path / "spec.json").read_bytes()) | {"capture_hout_diag": True}
-    out = tmp_path / "out"
-    out.mkdir()
-    stage.capture_hessians(spec, tmp_path, out, final_output=out)
-    receipt = campaign_json((out / "hessians.json").read_bytes())
-    diag = receipt["hout_diags"]
-    capture = read_pin(out, receipt["capture_manifest"])["identity"]
-    assert capture["hout_diag_sha256"] == file_sha256hex(out / diag["path"])
-    weights = read_tensors(out, diag)
-    assert weights.keys() == capture["units"].keys()
-    assert all(v.shape == (2,) and (v > 0).all() for v in weights.values())
-    expert = "model.language_model.layers.0.mlp.experts.0."
-    assert torch.equal(weights[expert + "gate_proj"], 16 * weights[expert + "up_proj"])
-    spec.update({k: dict(receipt[k], path=str(out / receipt[k]["path"])) for k in ("hout_diags", "hessian_reference")})
-    plan = read_pin(tmp_path, spec["plan_inputs"])
-    name = "model.layers.0.mlp.experts.0.gate_proj"
-    mass = weights[expert + "gate_proj"].sum().item()
-    feature = dict(capture_identity=receipt["capture_manifest"]["sha256"], normalization="per_token",
-                   route_second_moment=.25, output_fisher_mass=mass, route_count=3)
-    block = dict(layer=0, structure="routed_moe", choices=[dict(assignment={name: "TESSERA_BF16_K1_R512"})])
-    def acquire(**claims):
-        return propose({}, {"model.layers.0.mlp.experts": block}, [dict(resident_bytes=1)], set(),
-                       scope="draw", features={name: feature | claims}, fit_capture=(plan, spec, tmp_path))
-    result = acquire()
-    assert result["features"][name]["route_weight_included"] is True
-    assert result["next_batches"][0]["expected_benefit"] == 2 * mass > 0
-    with pytest.raises(ValueError, match="fit capture"):
-        acquire(route_weight_included=False)
-    with pytest.raises(ValueError, match="fit capture"):
-        acquire(fallback_diagonal=True)
-    with pytest.raises(ValueError, match="fit population"):
-        with monkeypatch.context() as change:
-            change.setitem(spec["fit_ids"], "sha256", "0"*64)
-            acquire()
-    producer = export.ActivationSource
-    if not hasattr(producer, "hout_identity"):
-        with pytest.raises(ValueError, match="Tessera ActivationSource"):
-            with _wire_activation(plan, spec, tmp_path):
-                pass
-        # T#2909 passes **settings to the ActivationSource constructor.
-        class Producer:
-            def hout_identity(self, name):
-                return tensor_identity(self.hout_diags[name])
-
-            @classmethod
-            def from_capture(cls, path, *, canonical_capture, hout_diags=None):
-                source = cls()
-                activation = producer.from_capture(path, canonical_capture=canonical_capture)
-                source.hessians, source.provenance = activation.hessians, activation.provenance
-                source.hout_diags = hout_diags
-                return source
-        monkeypatch.setattr(export, "ActivationSource", Producer)
-    with _wire_activation(plan, spec, tmp_path) as source:
-        assert source.hout_identity("lm_head") == tensor_identity(weights["lm_head"])
-    for wrong in ({"hout_diags": dict(spec["hout_diags"], sha256="0"*64)},
-                  {"hout_diags": write(tmp_path, "wrong.safetensors", save({"lm_head": weights["lm_head"]}))}):
-        with pytest.raises(ValueError, match="SHA-256|differ from the Hessian"):
-            with _wire_activation(plan, spec | wrong, tmp_path):
-                pass
-    del spec["hout_diags"]
-    with pytest.raises(ValueError, match="differ from the Hessian"):
-        with _wire_activation(plan, spec, tmp_path):
-            pass
-
-
-def test_weighted_slice_requires_producer_to_attest_the_selected_rows():
-    from prismaquant.pact_campaign_wire import _weighted_slice
-
-    parent = torch.arange(1, 9, dtype=torch.float32)
-    class Producer:
-        hout_diags = {"layer.qkv": parent}
-
-        @staticmethod
-        def unit_name(name):
-            return name.removesuffix(".weight")
-
-        def hout_identity(self, key, *, row_slice=None, parent_rows=None):
-            assert parent_rows == len(parent) and key == "layer.qkv"
-            off, n = row_slice
-            return tensor_identity(parent[off:off+n])
-
-        for_unit = hout_identity
-
-    part = SimpleNamespace(row_offset=2, source_rows=4)
-    producer = Producer()
-    assert _weighted_slice(producer, "layer.qkv.weight", part, 8, producer.for_unit) == {
-        "row_slice": (2, 4), "parent_rows": 8}
-    with pytest.raises(ValueError, match="Tessera row_slice support"):
-        _weighted_slice(producer, "layer.qkv.weight", part, 8, lambda weight, tensor: None)
-
-
-@pytest.mark.parametrize("has_option", [False, True])
-def test_weighted_export_requires_cli_option(tmp_path, has_option):
-    import sys
-    from prismaquant.pact_campaign_offload import _require_exporter_flags
-
-    cli = tmp_path / "producer.py"
-    cli.write_text("import argparse\np = argparse.ArgumentParser()\n" +
-                   ("p.add_argument('--hout-diags')\n" if has_option else "") + "p.parse_args()\n")
-    cmd = [sys.executable, "-B", str(cli)]
-    required = [("--hout-diags", "weighted export requires Tessera export_serving --hout-diags")]
-    if has_option:
-        _require_exporter_flags(cmd, dict(os.environ), required)
-    else:
-        with pytest.raises(ValueError, match="requires Tessera export_serving --hout-diags"):
-            _require_exporter_flags(cmd, dict(os.environ), required)
-
-
-def test_wire_chunks_limit_routed_units_before_loading_hessians():
-    """One CPU, under 1 MiB of metadata. Retain the byte and unit bounds."""
-    from prismaquant.pact_campaign_wire import _wire_chunks
-
-    units = [(i, "packed", dict(rows=2048, cols=512)) for i in range(17)]
-    chunks = list(_wire_chunks(units, {}, 1, batch_cap=8))
-    assert chunks == [units[:8], units[8:16], units[16:]]
-    assert list(_wire_chunks(units, {}, 1, batch_cap=64)) == [units[:16], units[16:]]
-    wide = [(i, "packed", dict(rows=2304, cols=5120)) for i in range(2)]
-    assert list(_wire_chunks(wide, {}, 1, batch_cap=8)) == [[wide[0]], [wide[1]]]
-    with pytest.raises(ValueError, match="batch cap"):
-        list(_wire_chunks(units, {}, 1, batch_cap=0))
-
-
 def test_stage1_wires_verify_output_weight_of_each_dense_slice(tmp_path):
+    from dataclasses import asdict
     from prismaquant.pact_campaign_wire import stage1_wire_catalog
+    from prismaquant.pqx_cache import PqxCache
+    from prismaquant.pqx_pool import CacheKey
 
     parent = torch.tensor([1., 2., 3., 4.])
     weights = write(tmp_path, "hout.safetensors", save({"layer.qkv": parent}))
-    plan = dict(stacks={}, source_keys={"qkv": "layer.qkv.weight"}, expert_units={})
+    plan = dict(lane="pqx", stacks={})
     spec = {"hout_diags": weights}
-    def shard(label, second):
-        roles = [dict(blob_bytes=1, blob_sha256="a"*64, source_wire_sha256="a"*64,
-                      identity=dict(dense_slice=dict(row_offset=i, source_rows=2),
-                                    calibration=dict(hout_diag=tensor_identity(vector))))
-                 for i, vector in ((0, parent[:2]), (2, second))]
-        return write(tmp_path, label, codec.encoded(dict(inputs=spec, catalog={"fmt": {"qkv": roles}})))
-    good = dict(spec, wire_shard=shard("good", parent[2:]))
+    pool = PqxCache(tmp_path)
+    tensors = dict(trellis=torch.zeros(8, 8, 32, dtype=torch.int16), suh=torch.ones(128).half(),
+                   svh=torch.ones(128).half(), mul1=torch.tensor(0x83DCD12D - 2**32, dtype=torch.int32))
+    records = {}
+    for unit, vector in zip(("q", "kv"), parent.chunk(2), strict=True):
+        identity = capture_tensor_identity(vector)
+        assert identity["shape"] == [2]
+        key = CacheKey(unit, 2, "mul1", "source", codec.sha256(identity), "1.7.4", 0.025, 7, "auto", "ieee_fp32")
+        records[unit] = dict(cache_key=asdict(key), file=key.path, size=pool.put_tensors(key, tensors)["size"])
+
+    def shard(label):
+        return write(tmp_path, label, codec.encoded(dict(inputs=spec, catalog={"EXL3_K2": records})))
+
+    good = dict(spec, wire_shard=shard("good"))
     _, catalog = stage1_wire_catalog(good, tmp_path, plan)
-    assert catalog["fmt"]["qkv"][1]["identity"]["calibration"]["hout_diag"]["shape"] == [2]
-    with pytest.raises(ValueError, match="wire output Fisher identity"):
-        stage1_wire_catalog(dict(spec, wire_shard=shard("wrong", parent[:2])), tmp_path, plan)
+    assert catalog["EXL3_K2"]["kv"]["cache_key"]["cal_id"] == codec.sha256(capture_tensor_identity(parent[2:]))
+    records["kv"]["cache_key"]["cal_id"] = records["q"]["cache_key"]["cal_id"]
+    with pytest.raises(FileNotFoundError, match="kv/EXL3_K2"):
+        stage1_wire_catalog(dict(spec, wire_shard=shard("wrong")), tmp_path, plan)
+    swapped = write(tmp_path, "swapped.safetensors", save({"layer.qkv": parent.roll(2)}))
+    with pytest.raises(ValueError, match="wire producer and B2 differ on hout_diags"):
+        stage1_wire_catalog(dict(good, hout_diags=swapped), tmp_path, plan)
 
 
 def test_writer_releases_the_previous_generation_before_uma_replay(tmp_path, monkeypatch):
@@ -3193,7 +2697,7 @@ def test_stage1b_encoder_metric_reads_a_real_capture_by_projection_name(tmp_path
     from prismaquant.pact_campaign_io import read_tensors
     from prismaquant.pact_campaign_wire import _hout_unit
     from prismaquant.pact_stage1b import EncoderMetric
-    from prismaquant.tessera_calibration_cache import open_hessian_reference
+    from prismaquant.calibration_capture_cache import open_hessian_reference
 
     model, fit, _ = fit_fixture(tmp_path, monkeypatch, "", 1)
     grad_forward(model, monkeypatch)
@@ -3218,7 +2722,7 @@ def test_stage1b_encoder_metric_reads_a_real_capture_by_projection_name(tmp_path
         for name in names:
             hess, h = metric(name)
             unit = unit_of(name)
-            reference = owner[unit].double()  # Tessera's reader of the same commitment.
+            reference = owner[unit].double()
             assert torch.allclose(hess * max(counts[unit], 1), reference, rtol=1e-12, atol=0)
             assert torch.equal(h, fisher[unit].double())
     from prismaquant.trace_disjointness import TraceDisjointnessError
@@ -3260,7 +2764,7 @@ def test_token_weighted_and_damped_gradient_gram_contracts():
 def test_completion_scope_masks_terminal_input_grams_without_masking_inner_layers(tmp_path, monkeypatch):
     """A/B #4: completion-scoped capture masks exact zero-gradient terminal inputs (lm_head) while keeping
     inner-layer KV-carrying input Grams unmasked."""
-    from prismaquant.tessera_calibration_cache import open_hessian_reference
+    from prismaquant.calibration_capture_cache import open_hessian_reference
 
     model, fit, _ = fit_fixture(tmp_path, monkeypatch, "", 1)
     grad_forward(model, monkeypatch)

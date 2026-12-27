@@ -10,7 +10,7 @@ actually resolve and dispatch for the modules this checkpoint prices?
 Why a sweep and not telemetry
 =============================
 
-Stock vLLM emits nothing like Tessera's ``TESSERA_ROUTE_TRACE``: there is no
+Stock vLLM emits no route trace. It has no
 ``emit_route``, no counter file, no packaged ``runtime_contract.json``.  So the
 served side has to be READ off the running engine rather than received from
 it.  vLLM publishes one supported way to do that -- ``LLM.apply_model(func)``,

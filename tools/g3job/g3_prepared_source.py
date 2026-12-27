@@ -6,10 +6,8 @@ teacher/preparation data without stat, adoption, quiescence or proof barriers.
 """
 from __future__ import annotations
 
-import importlib.util
 import json
 from pathlib import Path
-import sys
 import time
 from g3_pq_policy.digests import file_sha256hex as sha256_file
 from g3_pq_policy.digests import bytes_sha256hex
@@ -18,8 +16,6 @@ SCHEMA = 'campaign.g3.prepared_source.v1'
 SOURCE_MODEL = '/mnt/shared/models/GLM-5.3-Flash-BF16'
 SOURCE_IDENTITY = '8bdd62ee422d82c895506a075031e3a44fb5c0023e2f00662ccb41410f8d5cde'
 REFERENCE_BINDING_SHA = '23370e25f6b42e316f72d6cbc8f3f5747a65705b388c910da93545f487edc0fa'
-
-
 
 
 def read_prepared_source_json(path, expected):
@@ -37,17 +33,12 @@ def relative_name(name):
 
 
 def load_cache_owner(binding):
-    path = Path(binding['path'])
-    if sha256_file(path) != binding['sha256']:
+    from prismaquant import streamed_model_identity
+
+    path = Path(streamed_model_identity.__file__)
+    if sha256_file(path) != binding['sha256'] or sha256_file(Path(binding['path'])) != binding['sha256']:
         raise ValueError(f'Prepared source digest owner changed: {path}')
-    name = '_g3_prepared_source_digest_owner'
-    spec = importlib.util.spec_from_file_location(name, path)
-    if spec is None or spec.loader is None:
-        raise ValueError(f'Cannot load the bound source digest owner: {path}')
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module.SourceDigestCache
+    return streamed_model_identity.SourceDigestCache
 
 
 def _certified_prepared_source(model, proof_path, proof_sha256, *, expected_root=SOURCE_MODEL,

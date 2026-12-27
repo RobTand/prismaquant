@@ -7,7 +7,7 @@ import threading
 import pytest
 import torch
 
-from prismaquant import tessera_calibration_cache as cc
+from prismaquant import calibration_capture_cache as cc
 
 UNITS = tuple(f'unit-{index:02d}' for index in range(12))
 

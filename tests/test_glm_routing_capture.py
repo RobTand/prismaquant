@@ -12,7 +12,7 @@ from prismaquant.cost_streaming import StreamedCausalLM
 from prismaquant.glm_routing_capture import capture_streamed_glm_routes, visit_routed_boundaries
 from prismaquant.model_profiles.default import DefaultProfile
 from prismaquant.streaming_model import _StreamingInitializationAudit
-from prismaquant.tessera_calibration_cache import CaptureSourceAuthentication
+from prismaquant.calibration_capture_cache import CaptureSourceAuthentication
 from native_runtime_fixtures import synthetic_runtime
 from prismaquant.glm_routing_replay import select_original_routes, router_normalization_epsilon
 
@@ -492,8 +492,8 @@ def test_original_serialization_has_an_actual_bounded_torch_writer():
 @pytest.fixture
 def original_runtime():
     return {
-        'schema': 'prismaquant.original_source_runtime.v2',
-        'prismaquant_source_sha256': 'b' * 64, 'tessera_source_sha256': 'c' * 64,
+        'schema': 'prismaquant.original_source_runtime.v3',
+        'prismaquant_source_sha256': 'b' * 64,
         'modeling_source': {'path': '/synthetic/modeling_glm5_next.py', 'sha256': 'd' * 64},
         'model_class': 'transformers.models.glm5_next.Glm5NextForConditionalGeneration',
         'profile': 'glm5_next', 'config': {'model_type': 'glm5_next', 'synthetic_protocol_fixture': True},

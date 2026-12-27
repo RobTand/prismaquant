@@ -59,7 +59,7 @@ All execution used PB from immutable checkouts. CPU shards reserve one core and
 six GiB with native threads one. Compile reserves one core and two GiB. Portable
 pbtest submissions carry no manually requested host tag. The actual strict
 interpreter is `/home/rob/venvs/pq-pin-d2e98b3c-pb20261015-git/bin/python`;
-PB verifies exact Tessera d2e98b3 and PB 027103d9 RECORD/Git provenance.
+PB verifies exact producer d2e98b3 and PB 027103d9 RECORD/Git provenance.
 
 The pre-edit baseline `d841ae38fc7a` used the separately scoped wheel-byte
 environment, not the later strict environment. It returned 792 passes, eight
@@ -137,7 +137,7 @@ Torch is 2.13.0+cu130/CUDA 13.0. The immutable capsule includes the reviewed d2e
 metadata wheel package, SHA-256
 `30748bc3df5380475fe6dfbf3b49aa95d4b73467fe7ed8680938fe940382aa39`,
 in a scoped import directory. It imports no serving runtime and modifies no
-Tessera checkout. No format or serving admission is inferred from this fixture.
+producer checkout. No format or serving admission is inferred from this fixture.
 
 Raw evidence is under
 `/mnt/shared/pq-refactor-20261014-native/p4-retirement-gpu-pair-20261015/`.
@@ -150,7 +150,7 @@ terminal records and independently checked receipts are retained under
 
 ## Findings kept separate
 
-The stale Tessera digest-test caller is repaired separately. An ordinary shard
+The stale producer digest-test caller is repaired separately. An ordinary shard
 reuse gap was also found: absent sample fields were omitted from expected metadata,
 allowing a recorded sample-stamped shard with otherwise matching fields to enter
 ordinary reuse. Its reproduction and fail-closed fix follow this structural unit

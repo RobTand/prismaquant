@@ -4,7 +4,7 @@ A first-time identity build hashed the whole GLM-5.3 source inside a GPU row:
 about 70 minutes at 12.8 W of a 140 W envelope. The fix has four parts, and
 each is pinned here:
 
-1. ``tessera_joint_aura identity --model M --out D`` writes the runner-free
+1. ``build_source_digest_cache(model, out)`` writes the runner-free
    source digest cache without a plan, lease or device.
 2. ``build_streamed_model_identity(digest_cache_path=D)`` seeds every shard
    the identity cache misses from that digest cache, so the GPU pass hashes
@@ -30,6 +30,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from prismaquant import streamed_model_identity as cs_identity
+from prismaquant.digests import file_sha256hex
+from prismaquant.joint_statistics_replay import build_source_digest_cache, seed_source_identity_cache
 
 
 @pytest.fixture
@@ -73,37 +75,28 @@ def _payload_hashes(monkeypatch, *, refuse):
     return calls
 
 
-def _identity_quantum(root, out):
-    from prismaquant import tessera_joint_aura as bridge
-    assert bridge.main(["identity", "--model", str(root), "--out", str(out)]) == 0
-    return json.loads(out.read_text())
-
-
 # -- 1. the CPU-only quantum ------------------------------------------------
 
-def test_identity_command_writes_the_digest_cache_without_a_plan_or_device(
-        checkpoint, tmp_path, monkeypatch, capsys):
+def test_identity_writes_the_digest_cache_without_a_plan_or_device(
+        checkpoint, tmp_path, monkeypatch):
     import torch
-    from prismaquant import tessera_joint_aura  # noqa: F401 -- imported before CUDA is fenced
     monkeypatch.setattr(torch.cuda, "is_available",
                         lambda: pytest.fail("the identity quantum touched CUDA"))
     root, shards = checkpoint
     out = tmp_path / "digests.json"
-    payload = _identity_quantum(root, out)
+    receipt = build_source_digest_cache(root, out)
+    payload = json.loads(out.read_text())
     assert payload["schema"] == cs_identity.SOURCE_CHECKPOINT_DIGEST_CACHE_SCHEMA
     assert sorted(Path(row["fingerprint"]["path"]).name for row in payload["entries"]) \
         == sorted(shards)
-    printed = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
-    assert printed["shards"] == 2 and printed["source_bytes"] == 65536 + 131072
-    assert printed["sha256"] == cs_identity._file_sha256(out)
+    assert receipt["shards"] == 2 and receipt["source_bytes"] == 65536 + 131072
+    assert receipt["sha256"] == cs_identity._file_sha256(out)
 
 
-def test_identity_command_refuses_a_plan(checkpoint, tmp_path):
-    from prismaquant import tessera_joint_aura as bridge
+def test_identity_refuses_a_plan(checkpoint, tmp_path):
     root, _ = checkpoint
-    with pytest.raises(SystemExit):
-        bridge.main(["identity", "--model", str(root), "--out", str(tmp_path / "d.json"),
-                     "--plan", str(tmp_path / "plan.json")])
+    with pytest.raises(TypeError, match="unexpected keyword argument 'plan'"):
+        build_source_digest_cache(root, tmp_path / "d.json", plan=tmp_path / "plan.json")
 
 
 # -- 2. the GPU pass seeds from it and hashes nothing -----------------------
@@ -113,7 +106,7 @@ def test_the_streamed_identity_seeds_from_the_digest_quantum(
     root, shards = checkpoint
     reference = cs_identity.build_streamed_model_identity(_runner(shards), str(root))
     out = tmp_path / "digests.json"
-    _identity_quantum(root, out)
+    build_source_digest_cache(root, out)
     _payload_hashes(monkeypatch, refuse=True)
     cache = tmp_path / "run" / "source-identity.json"
     cache.parent.mkdir()
@@ -137,7 +130,7 @@ def test_file_backed_table_requires_a_staged_source_identity(checkpoint, tmp_pat
         _payload_hashes(observe, refuse=True)
         with pytest.raises(RuntimeError, match="would hash"):
             cs_identity.build_streamed_model_identity(runner, str(root))
-    _identity_quantum(root, directory / "source-digest-cache.json")
+    build_source_digest_cache(root, directory / "source-digest-cache.json")
     _payload_hashes(monkeypatch, refuse=True)
     cache = tmp_path / "resume.json"
     assert cs_identity.build_streamed_model_identity(runner, str(root), identity_cache_path=cache) == expected
@@ -150,7 +143,7 @@ def test_a_changed_shard_is_not_admitted_from_the_digest_cache(
         checkpoint, tmp_path, monkeypatch):
     root, shards = checkpoint
     out = tmp_path / "digests.json"
-    _identity_quantum(root, out)
+    build_source_digest_cache(root, out)
     changed = shards["model-00002-of-00002.safetensors"]
     changed.write_bytes(b"c" * 131072)
     calls = _payload_hashes(monkeypatch, refuse=False)
@@ -178,7 +171,7 @@ def test_a_partly_covered_source_refuses_only_for_what_is_missing(
         checkpoint, tmp_path, monkeypatch):
     root, shards = checkpoint
     out = tmp_path / "digests.json"
-    _identity_quantum(root, out)
+    build_source_digest_cache(root, out)
     grown = shards["model-00001-of-00002.safetensors"]
     grown.write_bytes(b"a" * 65537)
     _payload_hashes(monkeypatch, refuse=True)
@@ -191,26 +184,24 @@ def test_a_partly_covered_source_refuses_only_for_what_is_missing(
 # -- 4. run starts from the prepare's proof ---------------------------------
 
 def test_run_is_seeded_from_the_prepare_proof_in_the_same_output_root(tmp_path):
-    from prismaquant import tessera_joint_aura as bridge
     prepared = tmp_path / "prepare" / "source-identity.json"
     prepared.parent.mkdir()
     prepared.write_bytes(b'{"prepare": "proof"}\n')
     run_root = tmp_path / "run"
     run_root.mkdir()
-    slot = bridge.seed_source_identity_cache({"output_root": str(tmp_path)}, run_root)
+    slot = seed_source_identity_cache({"output_root": str(tmp_path)}, run_root)
     assert slot == run_root / "source-identity.json"
     assert slot.read_bytes() == prepared.read_bytes()
     # A run's own proof is never overwritten by the prepare's.
     slot.write_bytes(b"run's own proof")
-    bridge.seed_source_identity_cache({"output_root": str(tmp_path)}, run_root)
+    seed_source_identity_cache({"output_root": str(tmp_path)}, run_root)
     assert slot.read_bytes() == b"run's own proof"
     # The prepare's own slot is left alone.
-    bridge.seed_source_identity_cache({"output_root": str(tmp_path)}, prepared.parent)
+    seed_source_identity_cache({"output_root": str(tmp_path)}, prepared.parent)
     assert prepared.read_bytes() == b'{"prepare": "proof"}\n'
 
 
 def test_an_explicit_binding_outranks_the_prepare_proof(tmp_path):
-    from prismaquant import tessera_joint_aura as bridge
     prepared = tmp_path / "prepare" / "source-identity.json"
     prepared.parent.mkdir()
     prepared.write_bytes(b"prepare proof")
@@ -218,9 +209,9 @@ def test_an_explicit_binding_outranks_the_prepare_proof(tmp_path):
     bound.write_bytes(b"bound proof")
     run_root = tmp_path / "run"
     run_root.mkdir()
-    slot = bridge.seed_source_identity_cache(
+    slot = seed_source_identity_cache(
         {"output_root": str(tmp_path),
-         "source_identity_cache": {"path": str(bound), "sha256": bridge._sha(bound)}},
+         "source_identity_cache": {"path": str(bound), "sha256": file_sha256hex(bound)}},
         run_root)
     assert slot.read_bytes() == b"bound proof"
 

@@ -229,14 +229,14 @@ def test_perturbed_cache_strict_miss_escape_allows_rtn(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("has_cache", [False, True])
-def test_frozen_tessera_weights_require_production_render_with_rtn_escape(
+def test_frozen_exl3_weights_require_production_render_with_rtn_escape(
     tmp_path, monkeypatch, has_cache,
 ):
     monkeypatch.setenv("PRISMAQUANT_STRICT_PRODUCTION_CACHE", "0")
     model = nn.Sequential(nn.Linear(256, 256, bias=False)).eval()
     cache = PerturbedActivationCache(
         model,
-        {"0": "TESSERA_E4M3_K1_R1024"},
+        {"0": "EXL3_K4"},
         tmp_path,
         input_rows=0,
         cal_hash="test",
@@ -246,7 +246,7 @@ def test_frozen_tessera_weights_require_production_render_with_rtn_escape(
         ),
     )
 
-    with pytest.raises(RuntimeError, match="Tessera.*weights-only"):
+    with pytest.raises(RuntimeError, match="EXL3.*weights-only"):
         cache.build_frozen_weight_cache()
 
 
@@ -259,7 +259,7 @@ def test_perturbed_cache_refuses_a_retired_codebook_rung(
     model = nn.Sequential(nn.Linear(256, 256, bias=False)).eval()
     cache = None
     try:
-        with pytest.raises(fr.RetiredFormatError, match="gridbook_lane"):
+        with pytest.raises(fr.RetiredFormatError, match="retired_codebook_lane_2026-09-02"):
             cache = PerturbedActivationCache(
                 model,
                 {"0": "NVFP4_CB_K16"},

@@ -1,8 +1,6 @@
 """Activation-fair pricing for weight-only cost rows — ultraplan P5a item 1.
 
-Gridbook's ``docs/audits/ultraplan_perf_2026-08-01.md`` §6 ("Three cost-model
-asymmetries", #1): *W4A4 vs W8A8 activation cost is priced only on the
-measured ``output_mse`` branch*. Packed experts under
+The measured output MSE includes the activation cost of W4A4 and W8A8. Packed experts under
 ``PRISMAQUANT_EXPERT_COST_SAMPLE`` are written with
 ``output_mse_measured=False``, so they fall to weight-only Fisher pricing where
 the activation contract is structurally invisible: a W4A4 rung gets credit for

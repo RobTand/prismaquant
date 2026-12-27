@@ -577,7 +577,7 @@ def test_a_module_depends_on_the_pip_distributions_it_imports(tmp_path):
     assert found.packages('prismaquant/plain.py') == set()
     assert found.packages('tests/test_cli.py') == {'pillow'}
     assert build_files.pip_label('pyyaml') == '@pq_pip//pyyaml'
-    assert build_files.pip_label('tessera-quant') == '@pq_pip//tessera_quant'
+    assert build_files.pip_label('example-quant') == '@pq_pip//example_quant'
 
 
 SMALL = {
@@ -715,14 +715,14 @@ def test_files_a_module_globs_below_its_own_directory_are_library_data(tmp_path)
                                      '_SPEC_DIR = Path(__file__).resolve().parent / "lane_specs"\n'
                                      'SPECS = sorted(_SPEC_DIR.glob("*.json"))\n'
                                      'SOURCES = sorted(Path(__file__).parent.glob("*.py"))\n'),
-        'prismaquant/lane_specs/tessera.json': '{}', 'prismaquant/other.py': ''})
+        'prismaquant/lane_specs/example.json': '{}', 'prismaquant/other.py': ''})
     _, data = found.of('prismaquant/lane_spec.py')
-    assert 'prismaquant/lane_specs/tessera.json' in data
+    assert 'prismaquant/lane_specs/example.json' in data
     # A scan of the module's own directory stays a tree read of direct importers.
     assert 'prismaquant/other.py' not in data
 
 
-PLUGINS = {'prismaquant/tessera_lane.py', 'prismaquant/family_lane.py'}
+PLUGINS = {'prismaquant/example_lane.py', 'prismaquant/family_lane.py'}
 
 
 @pytest.mark.parametrize('operand,expected', [
@@ -736,10 +736,10 @@ def test_lane_plugin_reads_only_its_field_and_other_loaders_keep_all_data_names(
                                      '_SPEC_DIR = Path(__file__).resolve().parent / "lane_specs"\n'
                                      'SPECS = list(_SPEC_DIR.glob("*.json"))\n'
                                      f'def plugin(spec, family, name): return import_module({operand})\n'),
-        'prismaquant/lane_specs/tessera.json': ('{"plugin":"prismaquant.tessera_lane",'
+        'prismaquant/lane_specs/example.json': ('{"plugin":"prismaquant.example_lane",'
                                                 '"format_families":[{"id":"f","plugin":"prismaquant.family_lane"}],'
                                                 '"kl_evaluator":{"entrypoint":"prismaquant.evaluator:main"}}'),
-        'prismaquant/tessera_lane.py': '', 'prismaquant/family_lane.py': '', 'prismaquant/evaluator.py': ''})
+        'prismaquant/example_lane.py': '', 'prismaquant/family_lane.py': '', 'prismaquant/evaluator.py': ''})
     assert found.of('prismaquant/lane_spec.py')[0] == expected
 
 

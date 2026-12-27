@@ -1,13 +1,22 @@
-"""Extracted fixtures from tests/test_validate_native_graph.py (auto-split to avoid test-to-test imports)."""
-
+"""Native smoke observations never construct original equality-measurement evidence."""
 import copy
+import errno
+import json
+import os
+import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 import types
+
 import pytest
-from prismaquant.shipcard import _require_protected_path_chain, open_shipcard, write_shipcard
+
+from prismaquant.digests import bytes_sha256hex
+from prismaquant.shipcard import (
+    _require_protected_path_chain, ensure_optional_slot, load_shipcard, open_shipcard, verify,
+)
 from tests.graph_receipt_fixtures import graph_fixture
 
 
@@ -34,8 +43,8 @@ def native_graph(protected_tmp, monkeypatch):
     model.mkdir()
     (model / "config.json").write_text('{"model_type":"qwen3"}')
     (model / "model.safetensors").write_bytes(b"tiny native weights")
-    card = open_shipcard(model, build={"achieved_bpp": {"value": 4.75}})
-    write_shipcard(model / "shipcard.json", card)
+    open_shipcard(model, build={"achieved_bpp": {"value": 4.75}})
+    ensure_optional_slot(model / "shipcard.json", "native_export.graph")
     producer, _ = graph_fixture(model, tensor_parallel_size=1)
     scope = producer["metrics"]["serve_scope"]
 
@@ -57,7 +66,7 @@ def native_graph(protected_tmp, monkeypatch):
     )
     observed_ranks = [{"rank": 0, "tensor_parallel_size": 1,
                        "image": scope["image"], "fabric": "none",
-                       "tessera_src_sha256": scope["tessera_src_sha256"],
+                       "runtime_src_sha256": scope["runtime_src_sha256"],
                        "model_config_sha256": scope["model_config_sha256"]}]
     calls = []
 
@@ -99,8 +108,8 @@ def native_graph(protected_tmp, monkeypatch):
     module.SamplingParams = lambda **kwargs: kwargs
     monkeypatch.setitem(sys.modules, "vllm", module)
     monkeypatch.setattr(native, "_graph_image", lambda: scope["image"], raising=False)
-    monkeypatch.setattr(native, "_graph_tessera_source_sha256",
-                        lambda: scope["tessera_src_sha256"], raising=False)
+    monkeypatch.setattr(native, "_graph_runtime_source_sha256",
+                        lambda: scope["runtime_src_sha256"], raising=False)
     args = types.SimpleNamespace(
         graph_receipt=producer["metrics"]["graph_receipt_path"],
         compilation_config='{"mode":3,"cudagraph_capture_sizes":[1,2]}',

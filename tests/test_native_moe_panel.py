@@ -108,17 +108,17 @@ def _joined_template():
         "routing_capture_sha256": inputs["routing_capture_sha256"], "serving_config_sha256": "b" * 64, "native_tensors": {"fixture": tensor_fields["input"]},
         "scheme": {"fixture": True}, "config": {"fixture": "actual MoE config"},
         "phases": {phase: {"transport": value["transport"]} for phase, value in phases.items()},
-        "declared_route": {"kind": "moe", "policy": "TESSERA_FP8:resident",
+        "declared_route": {"kind": "moe", "policy": "PQ_FP8:resident",
             "symbol": "vllm.fused_moe.modular_kernel:fixture", "decoder": "torch_materialize_stock",
             "contract": "fp8_per_token_dynamic"}}
     native["config_sha256"] = joint_identity_sha256(native["config"])
-    runtime = {"schema": "tessera.native_moe_runtime.v1", "execution": dict(EXECUTION),
+    runtime = {"schema": "pqx.native_moe_runtime.v1", "execution": dict(EXECUTION),
         "image": inputs["runtime_image"], "resource_collector": {"library_sha256": "5" * 64}}
-    workspace = {"schema": "tessera.native_moe_workspace.v1", "owner": "vllm.WorkspaceManager",
+    workspace = {"schema": "pqx.native_moe_workspace.v1", "owner": "vllm.WorkspaceManager",
         "num_ubatches": 1, "num_lanes": 1, "locked": True, "slots": [{"index": 0, "shape": [64],
             "dtype": "torch.uint8", "device": "cuda:0", "storage_bytes": 64, "logical_bytes": 64,
             "stride": [1], "storage_offset": 0}], "resident_bytes": 64}
-    preflight = {"schema": "tessera.native_moe_preflight.v1", "status": "untimed_preparation", "operator": native,
+    preflight = {"schema": "pqx.native_moe_preflight.v1", "status": "untimed_preparation", "operator": native,
         "runtime": runtime, "runtime_sha256": joint_identity_sha256(runtime), "workspace": workspace,
         "workspace_sha256": joint_identity_sha256(workspace), "native_tensors_sha256": joint_identity_sha256(native["native_tensors"]),
         "scheme_sha256": joint_identity_sha256(native["scheme"])}
@@ -287,7 +287,7 @@ def test_changed_or_partial_stack_cannot_freeze(joined, change):
     elif change == "order":
         inputs["members"][0], inputs["members"][1] = inputs["members"][1], inputs["members"][0]
     elif change == "format":
-        inputs["members"][0]["format"] = "TESSERA_BF16_K1_R1792"
+        inputs["members"][0]["format"] = "PQ_BF16_R1792"
     elif change == "rows":
         rows.pop(first)
     elif change == "probe":
@@ -358,7 +358,7 @@ def test_reference_preserves_external_weights_without_renormalizing(monkeypatch)
     experts = SimpleNamespace(num_experts=4, act_fn=torch.nn.functional.silu)
     gate_up = torch.arange(4 * 6 * 4, dtype=torch.float32).reshape(4, 6, 4).div(32).to(torch.bfloat16)
     down = torch.ones(4, 4, 3, dtype=torch.bfloat16)
-    # Tessera E4M3's registry synthesis delegates its activation QDQ to this
+    # FP8's registry synthesis delegates its activation QDQ to this
     # existing owner. This reference test exercises that owner without encoding.
     spec, cache = format_registry.get_format("FP8_E4M3"), ProductionWeightCache(weights={}, levers={})
     left = packed_reference(experts, values["input"], values["topk_ids"], values["topk_weights"], gate_up, down, spec=spec, cache=cache)
@@ -385,7 +385,7 @@ def receipt_fixture(joined, complete=True):
     bound = {"status": "complete_operator_bound", "composition": "sum_of_independent_peaks_including_output",
              "full_model_fixed_resources_complete": False, "peak_scratch_bytes": 128,
              "external_native_peak_bytes": 64, "torch_peak_increment_bytes": 64}
-    receipt = {"schema": "tessera.native_moe_operator_receipt.v1", "status": "timing_admissible",
+    receipt = {"schema": "pqx.native_moe_operator_receipt.v1", "status": "timing_admissible",
         "panel": panel, "panel_sha256": joint_identity_sha256(panel), "operator": preflight["operator"],
         "runtime": preflight["runtime"], "runtime_sha256": preflight["runtime_sha256"],
         "phases": phases,
@@ -487,7 +487,7 @@ def raw_boundary(joined):
                 scope="first calibration sequence; decode uses its first row, not autoregressive generation")
     meta["routing"].update(topk_ids_dtype="torch.int64", topk_weights_dtype="torch.bfloat16")
     meta["tensors"] = {key: tensor_id(value) for key, value in tensors.items()}
-    manifest = {"schema": "prismaquant.tessera_calibration_cache.v2", "status": "complete", "identity": {
+    manifest = {"schema": "prismaquant.calibration_cache.v2", "status": "complete", "identity": {
         **{key: copy.deepcopy(meta[key]) for key in ("model_load_contract", "capture_runtime", "attention_implementation")},
         "source_files": {**meta["producer_source"]["files"], **meta["producer_source"]["auxiliary_sha256"]}}}
     return {"source": "routed_boundary_capture", "boundary_metadata": meta, **tensors}, inputs["calibration"], manifest
@@ -510,7 +510,7 @@ def test_raw_boundary_changes_cannot_enter_native_protocol(raw_boundary, change)
     from prismaquant.native_moe_panel import routed_boundary_inputs
     raw, calibration, manifest = raw_boundary
     if change == "historical":
-        manifest["schema"] = "prismaquant.tessera_calibration_cache.v1"
+        manifest["schema"] = "prismaquant.calibration_cache.v1"
     elif change == "coordinates":
         raw["coordinates"] = raw["coordinates"].flip(0)
         raw["boundary_metadata"]["tensors"]["coordinates"] = tensor_id(raw["coordinates"])
@@ -625,47 +625,6 @@ def test_a_world_of_one_binds_no_separate_full_quality_preparation(joined):
     assert joint["rendered_weight"] == member["rendered_weight"]
 
 
-def test_late_whole_owner_binding_preserves_router_and_member_execution(joined):
-    from prismaquant.native_panel_kind import (
-        execution_panel_from_joint,bind_execution_receipt,resolve_execution_binding,MOE_EXECUTION_RECEIPT_SCHEMA as RAW_RECEIPT_SCHEMA)
-    final=freeze_moe_panel(*joined,cost_sha256='4'*64)
-    execution=execution_panel_from_joint(final)
-    raw={'schema':RAW_RECEIPT_SCHEMA,'status':'timing_admissible','panel':execution,
-         'panel_sha256':joint_identity_sha256(execution),'phases':{'fixture':'not GPU evidence'}}
-    bound=bind_execution_receipt(raw,final)
-    assert bound['raw_receipt']==raw
-    assert resolve_execution_binding(bound,final)['panel']==final
-    for field in ('routing_capture_sha256','calibration_sha256','source_sha256'):
-        changed=copy.deepcopy(final);changed[field]='0'*64
-        with pytest.raises(ValueError,match='changes measured execution'):
-            bind_execution_receipt(raw,changed)
-    changed=copy.deepcopy(final);changed['members'][0]['rendered_weight']['content_sha256']='0'*64
-    with pytest.raises(ValueError,match='changes measured execution'):
-        bind_execution_receipt(raw,changed)
-
-
-@pytest.mark.parametrize("source_execution", ["captured", "missing", "unresolved"])
-def test_raw_execution_freeze_uses_the_source_execution_contract(joined, source_execution):
-    from prismaquant.native_moe_execution_binding import freeze_execution_panel
-    from prismaquant.native_panel_kind import execution_panel_from_joint
-
-    inputs, preflight, rows = joined
-    preflight["operator"]["declared_route"]["decoder"] = "native_fixture_decoder"
-    final = freeze_moe_panel(inputs, preflight, rows, cost_sha256="4" * 64)
-    if source_execution == "missing":
-        inputs["routing_capture"].pop("source_execution")
-    elif source_execution == "unresolved":
-        inputs["routing_capture"]["source_execution"]["modules"][inputs["unit"]]["attention"] = "sdpa"
-    inputs["routing_capture_sha256"] = joint_identity_sha256(inputs["routing_capture"])
-    preflight["operator"]["routing_capture_sha256"] = inputs["routing_capture_sha256"]
-    if source_execution == "captured":
-        raw = freeze_execution_panel(inputs, preflight, source_sha256=final["source_sha256"])
-        assert raw == execution_panel_from_joint(final)
-    else:
-        with pytest.raises(ValueError, match="source execution"):
-            freeze_execution_panel(inputs, preflight, source_sha256=final["source_sha256"])
-
-
 def test_packed_reference_uses_glm_apply_gate_without_inventing_act_fn():
     from prismaquant.routed_experts import packed_experts_forward_with_weights
     class GlmLike(torch.nn.Module):
@@ -681,7 +640,7 @@ def test_packed_reference_uses_glm_apply_gate_without_inventing_act_fn():
 
 
 # ---------------------------------------------------------------------------
-# #1565: Tessera-published preflight, workspace and receipt fields are read
+# #1565: Runtime preflight, workspace and receipt fields are read
 # under the #1548 rule -- an additive field is accepted, a consumed field is
 # required, and a producer's must_understand mark refuses.
 # ---------------------------------------------------------------------------
@@ -754,7 +713,7 @@ def test_an_additive_receipt_field_gives_the_same_observation(joined, tmp_path):
                                expected_panel=panel, memory_trace_path=trace_path)
     receipt = copy.deepcopy(receipt)
     for name, target in _moe_receipt_targets(receipt).items():
-        target[f"added_{name}"] = {"schema": "tessera.future.v1"}
+        target[f"added_{name}"] = {"schema": "fixture.future.v1"}
     new_sha = write(path, receipt)
     observed = consume_moe_receipt(path, expected_sha256=new_sha,
                                    expected_panel=panel, memory_trace_path=trace_path)
@@ -917,8 +876,8 @@ def original_protocol_case(tmp_path, layer=3):
             'fit_ids_sha256': hashlib.sha256(calibration_ids.int().numpy().tobytes()).hexdigest(),
             'text_sha256': 'a' * 64, 'model': str(model_root), 'seed': 0,
             'source': 'SYNTHETIC/parser-control', 'split_role': 'calibration'}}
-    runtime = {'schema': 'prismaquant.original_source_runtime.v2',
-        'prismaquant_source_sha256': 'b' * 64, 'tessera_source_sha256': 'c' * 64,
+    runtime = {'schema': 'prismaquant.original_source_runtime.v3',
+        'prismaquant_source_sha256': 'b' * 64,
         'modeling_source': {'path': '/synthetic/modeling_glm5_next.py', 'sha256': 'd' * 64},
         'model_class': contract['model_class'], 'profile': 'glm5_next', 'config': config,
         'versions': {'python': 'synthetic-python', 'torch': 'synthetic-torch', 'torch_git': None,
@@ -1034,7 +993,7 @@ def test_synthetic_original_scoped_transport_retains_all_original_identity_and_l
     assert phases['prefill']['topk_weights'].dtype == torch.float32
     assert torch.equal(phases['prefill']['topk_weights'], case['payload']['top_k_weights'].float())
     assert phases['decode']['input'].shape == (1, 4096) and bias.shape == (288,)
-    assert case['manifest']['schema'] != 'prismaquant.tessera_calibration_cache.v2'
+    assert case['manifest']['schema'] != 'prismaquant.calibration_cache.v2'
     assert 'status' not in case['manifest'] and 'source_cache_reuse' not in routed
     assert case['authority']['qualification'] is None and case['authority']['root_admission'] is None
     assert routed['source_acquisition']['source_material']['pending_copy_completions'] == original['source_material']['pending_copy_completions']
@@ -1116,7 +1075,7 @@ def test_synthetic_original_intake_rejects_wrong_independent_provenance_before_t
     elif change == 'mixed_dev':
         metadata['dev_uncertified'] = True
     elif change == 'canonical':
-        case['manifest'] = {'schema': 'prismaquant.tessera_calibration_cache.v2', 'status': 'complete', 'identity': {}}
+        case['manifest'] = {'schema': 'prismaquant.calibration_cache.v2', 'status': 'complete', 'identity': {}}
     elif change == 'full_scope':
         metadata['scope'] = 'complete 512-row draw, H and prices'
     elif change == 'missing_completion':
@@ -1277,17 +1236,6 @@ def test_native_source_execution_owner_keeps_strict_json_error(leaf):
     assert current.value.__cause__ is None
 
 
-def test_raw_moe_execution_refuses_timed_preflight(joined):
-    from prismaquant.native_moe_execution_binding import freeze_execution_panel
-
-    inputs, preflight, _ = joined
-    timed_preflight = preflight.copy()
-    timed_preflight["status"] = "timing_admissible"
-    with pytest.raises(ValueError) as caught:
-        freeze_execution_panel(inputs, timed_preflight, source_sha256="4" * 64)
-    assert str(caught.value) == "whole MoE preflight must precede timing"
-
-
 # --- Moved from tests/test_native_prefix_intake.py (#6031). ---
 # Fresh prefix acquisition must retain its narrower actual initialization scope.
 
@@ -1429,7 +1377,7 @@ def test_streamed_boundary_round_trips_the_native_intake(layer, make_boundary_te
     capture['routing']['topk_ids_dtype'] = 'torch.int64'
     capture['routing']['source_protocol']['correction_bias'] = {
         key: identities['expert_bias'][key] for key in ('content_sha256', 'dtype')}
-    manifest = {'schema': 'prismaquant.tessera_calibration_cache.v2', 'status': 'complete',
+    manifest = {'schema': 'prismaquant.calibration_cache.v2', 'status': 'complete',
                 'identity': {'attention_implementation': 'eager',
                              'capture_runtime': capture['capture_runtime'],
                              'source_files': capture['producer_source']['files']}}

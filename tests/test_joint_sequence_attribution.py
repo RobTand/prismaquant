@@ -20,12 +20,13 @@ from prismaquant import aura_provenance
 import prismaquant.aura_cost as aura
 from prismaquant import joint_aura as joint
 
-from test_joint_aura_assignment_diagnostics import UNIT_A, _row
+from joint_aura_diagnostics_fixtures import _row
 from test_joint_aura_projection import _linear, _spec
-from test_joint_aura_streamed import _fixture as _streamed_fixture
-from test_joint_aura_streamed import _model_identity
+from joint_aura_streamed_fixtures import _fixture as _streamed_fixture
+from streamed_cost_checkpoints_fixtures import _model_identity
 
 
+UNIT_A = "model.layers.0.mlp.down_proj"
 LEAVEOUT_SCOPE = "descriptive_conditional_fixed_probes"
 
 

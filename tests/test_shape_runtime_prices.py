@@ -1,115 +1,35 @@
-"""PACT shape-time price table (PQ #1583): parse, admit, derive, price.
-
-The GLM TP2 rows are historical bench data from contract v60 at aaa417003f.
-Their consumers test price composition, pooling, and dispersion. They use the
-frozen contract fixture, never the current serving contract. v68 withdraws
-BF16 on IMG-G and changes E2M1 from span-2 to WINDOW L14.
-"""
+"""Test price composition on historical GLM rows with synthetic runtime cells."""
 import copy
-import gzip
+from dataclasses import replace
 import hashlib
 import json
-import types
 import random
 import statistics
-from pathlib import Path
 
 import pytest
 
 from prismaquant import lane_eligibility as lane
 from prismaquant import shape_runtime_prices as srp
-from prismaquant import tessera_runtime_contract as contract
+from prismaquant.activation_operators import resolve_activation_contract
 from prismaquant.allocator_solver import Candidate
 from prismaquant.measured_runtime_prices import RuntimePriceError, bootstrap_sum
-from prismaquant.tessera_serving_runtime_pin import (
-    TESSERA_SERVING_RUNTIME_PINNED_COMMIT as OBS_COMMIT,
-    TESSERA_SERVING_RUNTIME_PINNED_CONTRACT_SHA256 as OBS_CONTRACT,
-)
 
 SHA = "c" * 64
 COMMIT = "e" * 40
 IMAGE = ("localhost/prismaquant/spark-vllm-nccl230@sha256:"
          "f8dbe1a02e33ccb7416ab40b72a83e8c725dcb6fed3e90bae4a658cce5e1b7f5")
-E4M3, BF16, E2M1 = "TESSERA_E4M3_K1", "TESSERA_BF16_K1", "TESSERA_E2M1_K2"
-COMPACT = {"symbol": "tessera.native_window_moe.NativeWindowMoE.__call__",
+E4M3, BF16, E2M1 = "PQ_FP8", "PQ_BF16", "PQ_FP4"
+COMPACT = {"symbol": "fixture.native_window_moe.NativeWindowMoE.__call__",
            "decoder": "native_window_moe_compact"}
-FUSED = {"symbol": "tessera.routed_fused.FusedRoutedWindowMoE.__call__",
+FUSED = {"symbol": "fixture.routed_fused.FusedRoutedWindowMoE.__call__",
          "decoder": "native_routed_fused_window"}
-MMA = dict(FUSED, decoder="native_routed_fused_window_e4m3mma")
-DENSE_E4M3 = {"symbol": "tessera::window_gemm_dense", "decoder": "native_window_gemm"}
-DENSE_BF16 = {"symbol": "tessera::window_gemm_dense", "decoder": "native_window_gemm_folded"}
-SPAN2 = {"symbol": "tessera.kernel_a4.a4_span2_gemm", "decoder": "native_span2_gemm"}
-SPAN2_GROUPED = {"symbol": "tessera.kernel_a4.a4_span2_grouped_gemm",
+DENSE_E4M3 = {"symbol": "fixture::window_gemm_dense", "decoder": "native_window_gemm"}
+DENSE_BF16 = {"symbol": "fixture::window_gemm_dense", "decoder": "native_window_gemm_folded"}
+SPAN2 = {"symbol": "fixture.kernel_a4.a4_span2_gemm", "decoder": "native_span2_gemm"}
+SPAN2_GROUPED = {"symbol": "fixture.kernel_a4.a4_span2_grouped_gemm",
                  "decoder": "native_span2_grouped"}
 ROUTED = "E288:w13=2048x4096:w2=4096x1024"
-FUSED_LANE = {"decoder": "native_routed_fused_window",
-              "requires": {"column_rates": list(range(1, 9)),
-                           "column_rates_routed_moe": list(range(1, 9)),
-                           "window_bits": [14], "body": "window",
-                           "plane": "channel", "release_overrides": False, "diagonals": False,
-                           "rotation": ["none"], "grid_arities": [1]}}
-FUSED_LANE_PREFIXES = ("tessera_routed_fused_e4m3", "tessera_routed_fused_value")
-
-
-FOLDED_COMPACT = dict(COMPACT, decoder="native_window_moe_compact_folded")
-FOLDED_FUSED = dict(FUSED, decoder="native_routed_fused_window_folded")
-FOLDED_FUSED_LANE = {
-    "decoder": FOLDED_FUSED["decoder"],
-    "requires": dict(FUSED_LANE["requires"], column_rates=list(range(1, 15))),
-}
-
-
-def _payload():
-    payload = json.loads((Path(__file__).parent / "fixtures" / "shape_runtime_contract_v60.json").read_bytes())
-    # The v56 pin publishes distinct E4M3/BF16 rate sets and the E4M3 MMA
-    # extension. Each routed cell must name its family's published launches.
-    lanes = {row["module_name_prefix"]: row.get("lane")
-             for row in payload["native_extensions"]}
-    assert lanes["tessera_routed_fused_e4m3"] == FUSED_LANE
-    assert lanes["tessera_routed_fused_value"] == FOLDED_FUSED_LANE
-    assert lanes["tessera_routed_fused_mma_e4m3"] == dict(
-        FUSED_LANE, decoder=MMA["decoder"])
-    want = {E4M3: [COMPACT, FUSED, MMA], BF16: [FOLDED_COMPACT, FOLDED_FUSED]}
-    routed = [cell for cell in payload["lane_eligibility"]["cells"]
-              if cell["structure"] == "routed_moe" and cell["family"] in want]
-    assert routed and all(
-        [dict(pair) for pair in cell["executes"]] == want[cell["family"]]
-        for cell in routed), routed
-    return payload
-
-
-@pytest.fixture(scope="module")
-def payload():
-    return _payload()
-
-
-@pytest.fixture(scope="module")
-def eligibility(payload):
-    return lane._parse_table(payload["lane_eligibility"], payload["formats"], "", COMMIT, SHA,
-                             native_extensions=payload["native_extensions"])
-
-
-@pytest.fixture(scope="module")
-def formats(payload):
-    return {row["family"]: row for row in payload["formats"]}
-
-
-def _v44_eligibility(payload):
-    """The pinned table with both fused lanes rewound to v44's predicate
-    (``column_rates`` [4] and no routed set), under the fixture's digest so
-    the pinned-contract check still passes.  The pop has no default, so a pin
-    whose fused lanes do not publish the routed set fails here."""
-    moved = copy.deepcopy(payload)
-    for row in moved["native_extensions"]:
-        if row["module_name_prefix"] in FUSED_LANE_PREFIXES:
-            requires = row["lane"]["requires"]
-            requires.pop("column_rates_routed_moe")
-            requires["column_rates"] = [4]
-    return lane._parse_table(moved["lane_eligibility"], moved["formats"], "", COMMIT, SHA,
-                             native_extensions=moved["native_extensions"])
-
-
-SCOPE = srp.ShapeTableScope(contract_sha256=SHA, tessera_commit=COMMIT, runtime_image_digest=IMAGE,
+SCOPE = srp.ShapeTableScope(contract_sha256=SHA, runtime_commit=COMMIT, runtime_image_digest=IMAGE,
                             tensor_parallel=2, platform="sm_121", residency="resident",
                             execution_mode="eager")
 
@@ -125,7 +45,7 @@ def _row(structure, shape, family, rate, m, lane_launch, samples):
 
 
 def _doc(rows, pools=(), regimes=(2048,), **context):
-    base = {"runtime_image_digest": IMAGE, "tessera_commit": COMMIT, "contract_sha256": SHA,
+    base = {"runtime_image_digest": IMAGE, "runtime_commit": COMMIT, "contract_sha256": SHA,
             "tensor_parallel": 2, "platform": "sm_121", "execution_mode": "eager",
             "residency": "resident", "batch_size": 1, "regimes": list(regimes)}
     base.update(context)
@@ -148,6 +68,32 @@ GLM_ROWS = [
 ]
 
 
+@pytest.fixture(scope="module")
+def eligibility():
+    cells = []
+    for (structure, family), launch in {(s, f): l for s, _, f, _, l, _ in GLM_ROWS}.items():
+        activation = resolve_activation_contract(family)
+        for regime in ("batch", "decode"):
+            cells.append(lane.EligibilityCell(
+                f"{family.lower()}_{structure}_sm121_{regime}_resident",
+                "sm_121", family, structure, regime, "native", "device_qualified",
+                is_trellis=True, rungs_q256=(896,) if family == E2M1 else (832, 896, 1024, 1088),
+                runtime_image=IMAGE, residency_modes=("resident",), execution_modes=("eager",),
+                runtime_commit=COMMIT, executes=((launch["symbol"], launch["decoder"]),),
+                activation_contract=activation, legacy_activation_contract=activation))
+    return lane.EligibilityTable(True, "test", COMMIT, SHA, regimes=("batch", "decode"), cells=tuple(cells))
+
+
+def _only_1024(eligibility):
+    return replace(eligibility, cells=tuple(replace(c, rungs_q256=(1024,)) for c in eligibility.cells))
+
+
+@pytest.fixture(scope="module")
+def formats():
+    return {family: dict(name_pattern=family + "_R{k}", kind=lane.FORMAT_KIND_TCQ_TRELLIS,
+                         reader_rate_range_q256=[128, 3584]) for family in (E4M3, BF16, E2M1)}
+
+
 def _glm_table(eligibility, rows=GLM_ROWS, ms=(2048,)):
     doc = _doc([_row(s, shape, fam, rate, m, launch, (t, t * 1.01, t * 0.99))
                 for s, shape, fam, rate, launch, t in rows for m in ms], regimes=ms)
@@ -163,7 +109,7 @@ def test_a_table_parses_and_carries_its_fixed_claims():
                 _row("dense", "4096x1024", E4M3, 1024, 2048, DENSE_E4M3, (1.5, 1.6, 1.4))])
     table = srp.parse_shape_table(doc)
     identity = table.identity()
-    assert identity["schema"] == "prismaquant.shape_runtime_prices.v1"
+    assert identity["schema"] == "prismaquant.shape_runtime_prices.v2"
     assert identity["claims"] == {"time_claim": "operator_sum_proposal",
                                   "certifies_placement": False, "served_p95": "not_claimed"}
     assert identity["n_rows"] == 2 and not table.admitted
@@ -198,24 +144,65 @@ def test_a_declared_but_unmeasured_regime_is_refused():
         srp.parse_shape_table(doc)
 
 
-def test_load_verifies_every_receipt_digest(tmp_path):
-    observation_fixture(tmp_path)
-    table = _consume_observations([tmp_path / "obs" / "observation.json"], table_id="digest")
+@pytest.fixture
+def receipt_table(tmp_path):
+    samples = (1.4, 1.5, 1.6)
+    row = _row("dense", "4096x1024", BF16, 1024, 2048, DENSE_BF16, samples)
+    receipt = tmp_path / "bench.json"
+    receipt.write_bytes(b"verified timing")
+    row["measurement"]["receipt_sha256"] = hashlib.sha256(receipt.read_bytes()).hexdigest()
     path = tmp_path / "table.json"
-    srp.write_shape_table(table, path)
-    assert srp.load_shape_table(path).identity()["n_rows"] == 1
-    receipt = tmp_path / "obs" / "checker-receipt.json"
-    receipt.write_bytes(receipt.read_bytes() + b" ")
-    with pytest.raises(srp.ShapeRuntimeError, match="SHA-256"):
+    path.write_text(json.dumps(_doc([row])))
+    projection = dict(context=srp.ShapeRuntimeContext(IMAGE, COMMIT, SHA, 2, "sm_121", "eager",
+                                                      "resident", 1, (2048,)),
+                      structure="dense", rank_local_shape="4096x1024", family=BF16, rate_q256=1024,
+                      m=2048, activation_contract="", lane=srp.KernelLane(**DENSE_BF16),
+                      samples_ms=samples, warmup_iterations=10)
+    return path, receipt, projection
+
+
+def test_load_verifies_receipt_bytes_and_projection(receipt_table):
+    path, receipt, projection = receipt_table
+
+    def verify(raw):
+        assert raw == b"verified timing"
+        return projection
+
+    with pytest.raises(srp.ShapeRuntimeError, match="verifier"):
         srp.load_shape_table(path)
+    with pytest.raises(srp.ShapeRuntimeError, match="authenticated checker"):
+        srp.load_shape_table(path, verify_receipt=lambda raw: None)
+    table = srp.load_shape_table(path, verify_receipt=verify)
+    assert table.lookup(srp.ShapeKey("dense", "4096x1024", BF16, 1024, 2048)).median_ms == 1.5
+    receipt.write_bytes(b"tampered")
+    with pytest.raises(srp.ShapeRuntimeError, match="SHA-256"):
+        srp.load_shape_table(path, verify_receipt=verify)
 
 
-# --------------------------------------------------------------------------- #
-# Admission
-# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("field, needle", [
+    ("rate_q256", "key/lane"), ("lane", "key/lane"), ("context", "context"),
+    ("samples_ms", "samples"), ("warmup_iterations", "measurement"),
+])
+def test_load_refuses_projection_drift(receipt_table, field, needle):
+    path, _, projection = receipt_table
+    projection[field] = dict(rate_q256=896, lane=srp.KernelLane(**DENSE_E4M3),
+                             context=replace(projection["context"], runtime_commit="a" * 40),
+                             samples_ms=(1., 2., 3.), warmup_iterations=9)[field]
+    with pytest.raises(srp.ShapeRuntimeError, match=needle):
+        srp.load_shape_table(path, verify_receipt=lambda raw: projection)
+
+
+def test_load_refuses_unauthenticated_pool(receipt_table):
+    path, _, projection = receipt_table
+    doc = json.loads(path.read_text())
+    doc["rate_pools"] = [_pool((896, 1024))]
+    path.write_text(json.dumps(doc))
+    with pytest.raises(srp.ShapeRuntimeError, match="rate_pools"):
+        srp.load_shape_table(path, verify_receipt=lambda raw: projection)
+
 
 @pytest.mark.parametrize("field, value", [
-    ("contract_sha256", "d" * 64), ("tessera_commit", "f" * 40),
+    ("contract_sha256", "d" * 64), ("runtime_commit", "f" * 40),
     ("runtime_image_digest", IMAGE[:-1] + "0"), ("tensor_parallel", 1),
     ("platform", "gfx1151"), ("residency", "streamed"), ("execution_mode", "compiled"),
 ])
@@ -227,43 +214,30 @@ def test_admission_refuses_identity_drift(eligibility, field, value):
         srp.admit_shape_table(table, scope=SCOPE, eligibility=eligibility)
 
 
-def test_admission_refuses_an_eligibility_table_that_is_not_the_pinned_contract(payload):
-    other = lane._parse_table(payload["lane_eligibility"], payload["formats"], "", COMMIT,
-                              "d" * 64, native_extensions=payload["native_extensions"])
+def test_admission_refuses_an_eligibility_table_that_is_not_the_pinned_contract(eligibility):
+    other = replace(eligibility, contract_sha256="d" * 64)
     table = srp.parse_shape_table(_doc([_row("routed_moe", ROUTED, E4M3, 1024, 2048, FUSED,
                                              (17.4, 17.5, 17.6))]))
     with pytest.raises(srp.ShapeRuntimeError, match="not the pinned contract"):
         srp.admit_shape_table(table, scope=SCOPE, eligibility=other)
 
 
-def test_fused_r1024_and_r896_rows_admit_and_a_v44_lane_refuses_r896(payload, eligibility):
-    """Since contract v45 the fused routed lane reads the mixed-rate plans the
-    routed cells list, so a fused R896 row admits beside the R1024 one. The
-    lane's predicate still decides: rewound to v44's rate-4 predicate, the same
-    lane refuses the fused R896 row, and R896 on the compact launch admits
-    either way."""
+def test_fused_r1024_and_r896_rows_admit_only_in_scope(eligibility):
     admitted = srp.admit_shape_table(
         srp.parse_shape_table(_doc([_row("routed_moe", ROUTED, E4M3, 1024, 2048, FUSED,
                                          (17.4, 17.5, 17.6))])),
         scope=SCOPE, eligibility=eligibility)
     assert admitted.admitted
     assert admitted.admission["cell_by_key"] == {
-        f"routed_moe|{ROUTED}|{E4M3}|R1024|M2048": "tessera_e4m3_k1_routed_moe_sm121_batch_resident"}
+        f"routed_moe|{ROUTED}|{E4M3}|R1024|M2048": "pq_fp8_routed_moe_sm121_batch_resident"}
     assert admitted.admission["per_unit_weight_identity"] == "not_claimed"
     fused_896 = srp.parse_shape_table(_doc([_row("routed_moe", ROUTED, E4M3, 896, 2048, FUSED,
                                                  (17.4, 17.5, 17.6))]))
     assert srp.admit_shape_table(fused_896, scope=SCOPE, eligibility=eligibility).admission[
         "cell_by_key"] == {
-        f"routed_moe|{ROUTED}|{E4M3}|R896|M2048": "tessera_e4m3_k1_routed_moe_sm121_batch_resident"}
-    v44 = _v44_eligibility(payload)
-    with pytest.raises(srp.ShapeRuntimeError, match="R896.*tessera_routed_fused_e4m3"):
-        srp.admit_shape_table(fused_896, scope=SCOPE, eligibility=v44)
-    # The same cell names the compact launch too, and the fused lane's
-    # predicate is not asked about it: R896 on compact admits under both.
-    compact_896 = srp.parse_shape_table(_doc([_row("routed_moe", ROUTED, E4M3, 896, 2048, COMPACT,
-                                                   (109.2, 109.3, 109.4))]))
-    for table in (eligibility, v44):
-        assert srp.admit_shape_table(compact_896, scope=SCOPE, eligibility=table).admitted
+        f"routed_moe|{ROUTED}|{E4M3}|R896|M2048": "pq_fp8_routed_moe_sm121_batch_resident"}
+    with pytest.raises(srp.ShapeRuntimeError, match="no pinned lane cell covers .*R896"):
+        srp.admit_shape_table(fused_896, scope=SCOPE, eligibility=_only_1024(eligibility))
 
 
 def test_a_launch_the_cell_does_not_name_is_refused(eligibility):
@@ -314,25 +288,20 @@ def test_a_rate_pool_prices_its_rates_from_the_concatenated_samples(eligibility)
     assert record["cross_rate_spread_measured"] is False and record["cross_rate_spread_ms"] is None
 
 
-def test_a_rate_pool_across_two_kernel_lanes_is_refused(payload, eligibility):
+def test_a_rate_pool_across_two_kernel_lanes_is_refused(eligibility):
     rows = [_row("routed_moe", ROUTED, E4M3, 1024, 2048, FUSED, (17.4, 17.5, 17.6)),
             _row("routed_moe", ROUTED, E4M3, 896, 2048, COMPACT, (109.2, 109.3, 109.4))]
     pool = {"structure": "routed_moe", "rank_local_shape": ROUTED, "family": E4M3,
             "kernel_lane": FUSED, "rates_q256": [896, 1024]}
     with pytest.raises(srp.ShapeRuntimeError, match="share the pool's kernel lane"):
         srp.parse_shape_table(_doc(rows, [pool]))
-    # A pool that lends the fused lane to R896 with no R896 row is decided at
-    # admission by the lane's own predicate. The v45 lane reads R896's plan, so
-    # the pool admits both rates, and the pooled R896 carries R1024's samples
-    # with ``cross_rate_spread_measured`` false: the pool, not a measurement,
-    # prices it. Rewound to v44's rate-4 predicate, the lane refuses it.
     lent = srp.parse_shape_table(_doc(rows[:1], [pool]))
     admitted = srp.admit_shape_table(lent, scope=SCOPE, eligibility=eligibility)
     assert admitted.admission["pooled_rates_admitted"] == 2
     record = admitted.lookup(srp.ShapeKey("routed_moe", ROUTED, E4M3, 896, 2048)).pool
     assert record["cross_rate_spread_measured"] is False
     with pytest.raises(srp.ShapeRuntimeError, match="pooled .*R896"):
-        srp.admit_shape_table(lent, scope=SCOPE, eligibility=_v44_eligibility(payload))
+        srp.admit_shape_table(lent, scope=SCOPE, eligibility=_only_1024(eligibility))
 
 
 # --------------------------------------------------------------------------- #
@@ -508,13 +477,6 @@ def test_one_shared_row_is_drawn_once_per_draw(glm_pricing):
     assert shared["p97.5"] - shared["p2.5"] == pytest.approx(42 * (one["p97.5"] - one["p2.5"]))
 
 
-def test_the_converter_refuses_without_observations(tmp_path):
-    assert srp.main(["convert", "--out", str(tmp_path / "t.json"), "--table-id", "x",
-                     "--observations", str(tmp_path / "missing-observation.json")]) == 2
-    with pytest.raises(srp.ShapeRuntimeError, match="at least one observation"):
-        srp.consume_shape_time_observation([], table_id="x")
-
-
 def test_the_kernel_lane_histogram_counts_units_per_priced_lane(glm_pricing):
     members, pricing = glm_pricing
     routed = {unit: FMTS["T8"] for unit in members if unit.endswith("experts")}
@@ -524,571 +486,6 @@ def test_the_kernel_lane_histogram_counts_units_per_priced_lane(glm_pricing):
     assert sum(histogram.values()) == len(routed)
     with pytest.raises(srp.ShapeRuntimeError, match="no prefill time"):
         pricing.kernel_lane_histogram({"L10.experts": "not-a-format"})
-
-
-# --------------------------------------------------------------------------- #
-# Tessera observation consumer (tessera.shape_time_observation.v1)
-# --------------------------------------------------------------------------- #
-
-OBS_IMAGE = IMAGE
-OBS_PRODUCER_TOOL = "a" * 64
-OBS_REPLAY_TOOL = "b" * 64
-OBS_ROUTE = "TESSERA_FP8"
-OBS_FAMILY = "TESSERA_E4M3_K1"
-OBS_LANE = ("tessera::fused_window_dense", "native_fused_window_dense")
-_CHECKER_RESULTS = {}
-
-
-@pytest.fixture(autouse=True)
-def checker_native_fixture(tmp_path, monkeypatch):
-    from prismaquant import native_results
-    _CHECKER_RESULTS.clear()
-    monkeypatch.setattr(srp, "CHECKER_CONFIG_PATH", tmp_path / "checker-config.json")
-
-    def read_selected_result(selection, *, artifact_limits=None):
-        entry = _CHECKER_RESULTS.get(selection.get("job_id"))
-        if entry is None:
-            raise native_results.ResultUnavailable("no such native completion")
-        if entry.get("failed"):
-            raise native_results.ProducerFailed(types.SimpleNamespace(status="failed", job_id=selection["job_id"]))
-        return copy.deepcopy(entry["selected"])
-
-    monkeypatch.setattr(native_results, "read_selected_result", read_selected_result)
-
-
-def _consume_observations(observations, **kwargs):
-    return srp.consume_shape_time_observation(
-        observations, checker_receipts=[path.parent / "checker-receipt.json" for path in observations],
-        **kwargs)
-
-
-def _obs_write(path, value, raw=False):
-    body = value if raw else srp.DIRECT_ASCII_STRICT.encoded(value) + b"\n"
-    path.write_bytes(body)
-    return {"path": str(path), "bytes": len(body), "sha256": hashlib.sha256(body).hexdigest()}
-
-
-def observation_fixture(tmp_path, *, m=512, tp_degree=1, samples=(1.0, 2.0, 3.0, 4.0),
-                        agent="obs", mutate=None, family=OBS_FAMILY, grid="E4M3",
-                        route=OBS_ROUTE, rate_q256=896, kernel_lane=OBS_LANE,
-                        runtime_image=OBS_IMAGE, contract_sha256=OBS_CONTRACT,
-                        tessera_commit=OBS_COMMIT):
-    """One internal-consistent bound observation, as Tessera#856 emits it."""
-    scope = {"route": route, "grid": grid, "q256": rate_q256, "structure": "dense",
-             "mode": "resident", "execution_mode": "eager", "regime": "batch",
-             "tp_degree": tp_degree, "requested_platform": "sm_121",
-             "shape": {"M": m, "N": 256, "K": 256}}
-    runtime = {"image": runtime_image, "tessera_commit": tessera_commit, "serving_source_sha256": "c" * 64,
-               "contract_sha256": contract_sha256, "platform": "sm_121", "torch": "2.13.0+cu130",
-               "vllm": "0.28.1rc1.dev397+gfd4a15126.d20260904",
-               "serve_flags": {"TESSERA_SERVE_MODE": "resident"}, "residency": "resident",
-               "execution_mode": "eager", "tp_rank": 0, "tp_degree": tp_degree,
-               "package_root": "/mnt/shared/tessera-suite-envs/pq1934-pb95-tessera-b40-py312/"
-                               "site-packages/tessera"}
-    root = tmp_path / agent
-    root.mkdir(parents=True)
-    samples_doc = {"samples_ms": list(samples), "warmup_iterations": 5,
-                   "interval_unix": [10.0, 11.0]}
-    routes = {"records": [{"symbol": kernel_lane[0], "decoder": kernel_lane[1]} for _ in samples]}
-    samples_b = _obs_write(root / "samples.json", samples_doc)
-    routes_b = _obs_write(root / "routes.json", routes)
-    contract_b = _obs_write(root / "contract.bin", b"raw b40 contract bytes", raw=True)
-    wire_b = _obs_write(root / "wire.bin", b"fused wire bytes", raw=True)
-    producer_doc = {"schema": "tessera.native_panel_producer_identity.v1", "commit": "8eb3c05174" + "0" * 30,
-                    "commit_source": "sealed_checkout", "source_tree_sha256": "d" * 64,
-                    "source_tree_members": 1, "tool_source_sha256": OBS_PRODUCER_TOOL}
-    producer_b = _obs_write(root / "producer.json", producer_doc)
-    request_doc = {"producer_identity": producer_b}
-    request_b = _obs_write(root / "request.json", request_doc)
-    runtime_b = _obs_write(root / "runtime.json", runtime)
-    trace_b = _obs_write(root / "trace.json.gz", gzip.compress(
-        b'{"traceEvents":[{"cat":"kernel","name":"fixture","dur":1.0}]}', mtime=0), raw=True)
-    evidence = {
-        "runtime": runtime_b, "producer": producer_b, "contract": contract_b, "wire": wire_b,
-        "preparation": _obs_write(root / "preparation.json",
-                                  {"builder": "tessera.serving.lane.build_tessera_method",
-                                   "wire_sha256": wire_b["sha256"], "roles": [],
-                                   "shape": scope["shape"], "tp_rank": 0, "tp_degree": 1,
-                                   "grid": grid, "native_packed_bytes": 1}),
-        "samples": samples_b, "routes": routes_b, "trace": trace_b,
-        "telemetry": _obs_write(root / "telemetry.json",
-                                {"interval_unix": [10.0, 11.0], "fast_power_samples": [[10.5, 40.0]],
-                                 "netdata": {"sparky": {}, "sparklina": {}}}),
-        "native_binary": _obs_write(root / "fused.so", b"\x7fELF fixture", raw=True),
-        "runtime_origins": _obs_write(root / "origins.json", {"package_root": runtime["package_root"]}),
-    }
-    q1, _mid, q3 = statistics.quantiles([float(v) for v in samples], n=4, method="inclusive")
-    timing = {"method": "cuda_events", "n": len(samples), "median_ms": float(statistics.median(samples)),
-              "p25_ms": float(q1), "p75_ms": float(q3), "iqr_ms": float(q3 - q1),
-              "quartiles": "statistics.quantiles.inclusive"}
-    preflight = {"result": _obs_write(root / "preflight-result.json",
-                                      {"schema": "tessera.installed_contract_preflight.v1"}),
-                 "phase": _obs_write(root / "preflight-phase.json",
-                                     {"phase": "runtime-preflight", "returncode": 0,
-                                      "command": ["env", "CUDA_VISIBLE_DEVICES=", "worker",
-                                                  "--job-sha256", "e" * 64, "--preflight"]})}
-    panel = {"schema": "tessera.shape_time_panel.v1", "status": "measured", "claims": dict(srp.CLAIMS),
-             "runtime": runtime, "plan": {"gpu_executed": False, "rows": [{"id": "ffa460d8" * 8, "scope": scope}]},
-             "rows": [{"scope_id": "ffa460d8" * 8, "cell_id": "dense-e4m3-sm121-batch-resident"}],
-             "evidence": evidence, "preflight": preflight, "energy": {"status": "hold"}}
-    panel_b = _obs_write(root / "panel.json", panel)
-    replay_b = _obs_write(root / "replay-tool.json", {"tool": "replay"})
-    command = ["env", "CUDA_VISIBLE_DEVICES=", "python", "--job-sha256", "e" * 64, "--preflight"]
-    observation = {
-        "schema": srp.SHAPE_TIME_OBSERVATION_SCHEMA, "status": "validated",
-        "claims": dict(srp.CLAIMS), "gpu_executed": False, "panel": panel_b,
-        "expected_panel_sha256": panel_b["sha256"], "request": request_b,
-        "expected_runtime": runtime_b, "contract": contract_b, "evidence": evidence,
-        "preflight": preflight, "producer": producer_b,
-        "replay": {"source_tree_sha256": "f" * 64, "source_tree_members": 1,
-                   "tool_source_sha256": OBS_REPLAY_TOOL, "tool": replay_b},
-        "invocation": {"command": command, "phase": "runtime-preflight", "returncode": 0},
-        "scope": scope, "scope_id": "ffa460d8" * 8,
-        "cell_id": f"dense-{grid.lower()}-sm121-batch-resident", "kernel_lane": list(kernel_lane),
-        "structure": "dense", "rank_local_shape": "256x256", "family": family,
-        "payload": {"route": route, "grid": grid, "q256": rate_q256, "rows": 256, "columns": 256},
-        "timing": timing,
-        "sampling": {"method": "cuda_events", "sample_unit": "single_apply", "warmup_iterations": 5,
-                     "n": len(samples), "samples_ms": list(samples), "interval_unix": [10.0, 11.0]},
-        "operator_projection": {"batch_size": 1, "rows": m,
-                                "reading": "one 2-D M-by-K operator apply; PQ may key this row at "
-                                           "batch_size=1 for M prompt rows; not end-to-end serving evidence"},
-        "energy_status": "hold"}
-    emitted = copy.deepcopy(observation)
-    if mutate is not None:
-        mutate(observation)
-    obs_b = _obs_write(root / "observation.json", observation)
-    key = hashlib.sha256(str(root).encode()).hexdigest()
-    job_id = "ƒ" + key[:11]
-    command = ["fixture-checker", str(root / "panel.json"), "--observation-out", obs_b["path"]]
-    source = {"commit": "1" * 40, "tree": "2" * 40}
-    from prismaquant import native_results
-    selected = native_results.SelectedResult(
-        publication={}, artifact_payloads={"observation": srp.DIRECT_ASCII_STRICT.encoded(emitted) + b"\n"},
-        input_payloads={}, launch={"source": dict(source), "argv": list(command)}, execution=None)
-    _CHECKER_RESULTS[job_id] = {"selected": selected}
-    # Never the packaged ``srp.CHECKER_CONFIG_PATH``: that file is a
-    # ``_production_cache_source_sha256`` input, so an in-place append here
-    # rewrites ``producer_source_sha256`` for every concurrent consumer and
-    # corrupts the checkout under test (PQ #2218).  The per-test config the
-    # autouse ``checker_native_fixture`` binds has this exact name; seeding it
-    # keeps callers without that fixture working too.
-    config_path = tmp_path / "checker-config.json"
-    try:
-        config = json.loads(config_path.read_bytes())
-    except FileNotFoundError:
-        config = {"schema": srp.CHECKER_CONFIG_SCHEMA, "checkers": []}
-    config["checkers"].append({"source": source, "argv": command, "observation_output": obs_b["path"]})
-    _obs_write(config_path, config)
-    _obs_write(root / "checker-receipt.json", {
-        "schema": srp.CHECKER_RECEIPT_SCHEMA, "observation": obs_b,
-        "selection": {"job_id": job_id}})
-    return obs_b
-
-
-def test_observation_fixture_leaves_the_reviewed_checker_config_untouched(
-        tmp_path, monkeypatch):
-    """The packaged config is a producer-source digest input (PQ #2218).
-
-    ``observation_fixture`` used to append its checker entry to
-    ``srp.CHECKER_CONFIG_PATH`` in place.  Wherever that binding is the real
-    packaged file -- an importing module without the redirecting autouse
-    fixture, as the pact chain ran in the batch-11 shard -- every append
-    rewrote ``producer_source_sha256`` for concurrent consumers and left a
-    grown, torn-written file in the checkout under test.
-    """
-    packaged = tmp_path / "packaged-shape-time-checker-config.json"
-    packaged.write_bytes(json.dumps(
-        {"schema": srp.CHECKER_CONFIG_SCHEMA, "checkers": []}).encode() + b"\n")
-    before = packaged.read_bytes()
-    monkeypatch.setattr(srp, "CHECKER_CONFIG_PATH", packaged)
-    binding = observation_fixture(tmp_path)
-    assert packaged.read_bytes() == before
-    per_test = json.loads((tmp_path / "checker-config.json").read_bytes())
-    assert [entry["observation_output"] for entry in per_test["checkers"]] == [
-        binding["path"]]
-
-
-def _obs_scope(**overrides):
-    base = {"contract_sha256": OBS_CONTRACT, "tessera_commit": OBS_COMMIT,
-            "runtime_image_digest": OBS_IMAGE, "tensor_parallel": 1, "platform": "sm_121",
-            "residency": "resident", "execution_mode": "eager"}
-    base.update(overrides)
-    return srp.ShapeTableScope(**base)
-
-
-def test_observation_converts_to_one_proposal_row(tmp_path):
-    observation_fixture(tmp_path)
-    table = _consume_observations([tmp_path / "obs" / "observation.json"], table_id="pilot")
-    assert table.context.tensor_parallel == 1 and table.context.regimes == (512,)
-    assert len(table.rows) == 1 and table.rate_pools == ()
-    row = table.rows[0]
-    assert row.key == srp.ShapeKey("dense", "256x256", OBS_FAMILY, 896, 512)
-    assert row.kernel_lane.as_pair() == OBS_LANE
-    assert row.measurement.method == "cuda_events"
-    assert row.measurement.samples_ms == (1.0, 2.0, 3.0, 4.0)
-    assert row.measurement.median_ms == 2.5 and row.measurement.warmup_iterations == 5
-    # The observation times one M; conversion does not invent a decode row.
-    assert table.lookup(srp.ShapeKey("dense", "256x256", OBS_FAMILY, 896, 1)) is None
-
-
-def test_observation_parses_the_already_bound_panel_samples_and_routes(tmp_path, monkeypatch):
-    observation_fixture(tmp_path)
-    reads = []
-    original = srp.ArtifactReader.bytes
-
-    def read(reader, binding, where, **kwargs):
-        result = original(reader, binding, where, **kwargs)
-        reads.append(result[0])
-        return result
-
-    monkeypatch.setattr(srp.ArtifactReader, "bytes", read)
-    _consume_observations([tmp_path / "obs" / "observation.json"], table_id="pilot")
-    for name in ("panel.json", "samples.json", "routes.json"):
-        assert reads.count(tmp_path / "obs" / name) == 1
-
-
-@pytest.mark.parametrize("raw, needle", [
-    (b'{"schema":"first","schema":"second"}', "duplicate JSON key"),
-    (b'{"value":NaN}', "nonfinite JSON constant"),
-    (b'{"value":Infinity}', "nonfinite JSON constant"),
-    (b'{"value":-Infinity}', "nonfinite JSON constant"),
-])
-def test_observation_reader_retains_strict_json_refusals(tmp_path, raw, needle):
-    path = tmp_path / "observation.json"
-    path.write_bytes(raw)
-    with pytest.raises(srp.ShapeRuntimeError, match=needle):
-        srp.read_shape_time_observation(path)
-
-
-def test_observation_itself_refuses_a_tp2_scope(tmp_path):
-    observation_fixture(tmp_path, tp_degree=2)
-    with pytest.raises(srp.ShapeRuntimeError):
-        _consume_observations([tmp_path / "obs" / "observation.json"], table_id="tp2")
-
-
-def test_observation_is_admitted_against_pq_pinned_scope(tmp_path):
-    eligibility = contract.installed_runtime_snapshot().eligibility
-    observation_fixture(tmp_path)
-    table = _consume_observations(
-        [tmp_path / "obs" / "observation.json"], table_id="pilot",
-        expected_scope=_obs_scope(), eligibility=eligibility)
-    assert table.admitted
-    assert table.admission["rows_admitted"] == 1
-    assert table.admission["cell_by_key"] == {
-        table.rows[0].key.label(): table.admission["cell_by_key"][table.rows[0].key.label()]}
-    assert list(table.admission["cell_by_key"]) == [table.rows[0].key.label()]
-
-
-def test_a_tp2_expected_scope_refuses_the_tp1_observation(tmp_path, eligibility):
-    observation_fixture(tmp_path)
-    with pytest.raises(srp.ShapeRuntimeError):
-        _consume_observations(
-            [tmp_path / "obs" / "observation.json"], table_id="pilot",
-            expected_scope=_obs_scope(tensor_parallel=2), eligibility=eligibility)
-
-
-def test_an_unbacked_kernel_lane_refuses_pq_admission(tmp_path, eligibility):
-    def swap_lane(doc):
-        doc["kernel_lane"] = ["tessera::window_gemm_dense", "native_window_gemm"]
-    observation_fixture(tmp_path, mutate=swap_lane)
-    with pytest.raises(srp.ShapeRuntimeError):
-        _consume_observations(
-            [tmp_path / "obs" / "observation.json"], table_id="pilot",
-            expected_scope=_obs_scope(), eligibility=eligibility)
-
-
-@pytest.mark.parametrize("field,value", [
-    ("cuda_events", "synchronized_gpu_wall_clock"), ("single_apply", "loop_average")])
-def test_observation_refuses_a_non_event_or_loop_timing_method(tmp_path, field, value):
-    def corrupt(doc):
-        key = "method" if field == "cuda_events" else "sample_unit"
-        doc["sampling"][key] = value
-    observation_fixture(tmp_path, mutate=corrupt)
-    with pytest.raises(srp.ShapeRuntimeError):
-        _consume_observations([tmp_path / "obs" / "observation.json"], table_id="x")
-
-
-@pytest.mark.parametrize("mutation", ["samples", "summary", "lane", "family", "duplicate", "token"])
-def test_observation_refuses_tampered_or_unbound_fields(tmp_path, mutation):
-    def corrupt(doc):
-        if mutation == "samples":
-            doc["sampling"]["samples_ms"] = [1.0, 2.0, 99.0, 4.0]
-        elif mutation == "summary":
-            doc["timing"]["median_ms"] = 9.0
-        elif mutation == "lane":
-            doc["kernel_lane"] = ["x", "y"]
-        elif mutation == "family":
-            # Self-consistent with the panel's own claims: the observation
-            # names a family its bound payload route does not resolve to.
-            doc["family"] = "TESSERA_E2M1_K2"
-        elif mutation == "token":
-            # The replay may share the producer's SOURCE TREE; what it may not
-            # do is be the sealed producer tool itself. Point the replay tool
-            # at the producer's own bound bytes.
-            doc["replay"]["tool"] = dict(doc["producer"])
-    obs = [tmp_path / "obs" / "observation.json"]
-    if mutation == "duplicate":
-        observation_fixture(tmp_path)
-        _consume_observations(obs, table_id="one")
-        # Two observations with the same shape key refuse.
-        with pytest.raises(srp.ShapeRuntimeError, match="duplicate shape key"):
-            _consume_observations(obs * 2, table_id="two")
-        return
-    observation_fixture(tmp_path, mutate=corrupt)
-    with pytest.raises(srp.ShapeRuntimeError):
-        _consume_observations(obs, table_id="x")
-
-
-def test_convert_writes_out_atomically_and_refuses_on_a_bad_observation(tmp_path):
-    observation_fixture(tmp_path)
-    out = tmp_path / "table.json"
-    rc = srp.main(["convert", "--out", str(out), "--table-id", "pilot",
-                   "--checker-receipts", str(tmp_path / "obs" / "checker-receipt.json"),
-                   "--observations", str(tmp_path / "obs" / "observation.json")])
-    assert rc == 0 and out.exists()
-    loaded = srp.load_shape_table(out)
-    assert len(loaded.rows) == 1 and loaded.rows[0].measurement.samples_ms == (1.0, 2.0, 3.0, 4.0)
-    # A refused conversion leaves no output and no partial file.
-    broken = tmp_path / "broken"
-    broken.mkdir()
-    (broken / "observation.json").write_bytes(b"{not json")
-    out2 = tmp_path / "should-not-exist.json"
-    assert srp.main(["convert", "--out", str(out2), "--table-id", "bad",
-                     "--checker-receipts", str(tmp_path / "obs" / "checker-receipt.json"),
-                     "--observations", str(broken / "observation.json")]) == 2
-    assert not out2.exists()
-
-
-def test_load_refuses_a_row_whose_samples_were_edited_with_a_valid_receipt(tmp_path):
-    observation_fixture(tmp_path)
-    table_path = tmp_path / "table.json"
-    srp.main(["convert", "--out", str(table_path), "--table-id", "pilot",
-              "--checker-receipts", str(tmp_path / "obs" / "checker-receipt.json"),
-              "--observations", str(tmp_path / "obs" / "observation.json")])
-    document = json.loads(table_path.read_text())
-    document["rows"][0]["measurement"]["samples_ms"] = [10.0, 20.0, 30.0, 40.0]
-    table_path.write_text(srp.DIRECT_ASCII_STRICT.text(document))
-    with pytest.raises(srp.ShapeRuntimeError, match="differ from the receipt's raw samples"):
-        srp.load_shape_table(table_path)
-
-
-def test_load_refuses_a_forged_panel_with_matching_hashes_and_no_checker(tmp_path):
-    observation_fixture(tmp_path)
-    observation = json.loads((tmp_path / "obs" / "observation.json").read_bytes())
-    row = _row("dense", "256x256", OBS_FAMILY, 896, 512,
-               dict(zip(("symbol", "decoder"), OBS_LANE)), (1.0, 2.0, 3.0, 4.0))
-    row["measurement"].update(receipt_path=observation["panel"]["path"],
-                              receipt_sha256=observation["panel"]["sha256"],
-                              warmup_iterations=5)
-    document = _doc([row], regimes=(512,), runtime_image_digest=OBS_IMAGE,
-                    tessera_commit=OBS_COMMIT, contract_sha256=OBS_CONTRACT,
-                    tensor_parallel=1)
-    path = tmp_path / "forged-table.json"
-    _obs_write(path, document)
-    with pytest.raises(srp.ShapeRuntimeError, match="checker"):
-        srp.load_shape_table(path)
-
-
-@pytest.mark.parametrize("mutation", ["missing", "failed", "commit", "tree", "argv", "output", "bytes"])
-def test_observation_requires_the_selected_reviewed_checker_at_convert_and_load(tmp_path, mutation):
-    observation_fixture(tmp_path)
-    observation = tmp_path / "obs" / "observation.json"
-    table = _consume_observations([observation], table_id="pilot")
-    table_path = tmp_path / "table.json"
-    srp.write_shape_table(table, table_path)
-    entry = next(iter(_CHECKER_RESULTS.values()))
-    selected = entry["selected"]
-    if mutation == "missing":
-        _CHECKER_RESULTS.clear()
-    elif mutation == "failed":
-        entry["failed"] = True
-    elif mutation == "commit":
-        selected.launch["source"]["commit"] = "3" * 40
-    elif mutation == "tree":
-        selected.launch["source"]["tree"] = "3" * 40
-    elif mutation == "argv":
-        selected.launch["argv"][0] = "forged-checker"
-    elif mutation == "output":
-        config = json.loads(srp.CHECKER_CONFIG_PATH.read_bytes())
-        config["checkers"][0]["observation_output"] = str(tmp_path / "elsewhere.json")
-        _obs_write(srp.CHECKER_CONFIG_PATH, config)
-    else:
-        selected.artifact_payloads["observation"] += b" "
-    with pytest.raises(srp.ShapeRuntimeError):
-        _consume_observations([observation], table_id="forged")
-    with pytest.raises(srp.ShapeRuntimeError):
-        srp.load_shape_table(table_path)
-
-
-def test_a_v1_checker_receipt_refuses(tmp_path):
-    observation_fixture(tmp_path)
-    path = tmp_path / "obs" / "checker-receipt.json"
-    receipt = json.loads(path.read_bytes())
-    receipt["schema"] = "prismaquant.shape_time_checker_receipt.v1"
-    _obs_write(path, receipt)
-    with pytest.raises(srp.ShapeRuntimeError, match="native checker receipt"):
-        _consume_observations([tmp_path / "obs" / "observation.json"], table_id="v1")
-
-
-def test_convert_refuses_forged_observation_without_a_real_checker(tmp_path):
-    observation_fixture(tmp_path)
-    _CHECKER_RESULTS.clear()
-    out = tmp_path / "out.json"
-    assert srp.main(["convert", "--out", str(out), "--table-id", "forged",
-                     "--observations", str(tmp_path / "obs" / "observation.json"),
-                     "--checker-receipts", str(tmp_path / "obs" / "checker-receipt.json")]) == 2
-    assert not out.exists()
-
-
-def test_checker_result_requires_exact_output_and_a_bounded_observation(tmp_path, monkeypatch):
-    binding = observation_fixture(tmp_path)
-    path = tmp_path / "obs" / "observation.json"
-    next(iter(_CHECKER_RESULTS.values()))["selected"].artifact_payloads["observation"] *= 2
-    with pytest.raises(srp.ShapeRuntimeError, match="published artifact"):
-        _consume_observations([path], table_id="duplicate-output")
-    monkeypatch.setattr(srp, "CHECKER_RESULT_MAX_BYTES", binding["bytes"] - 1)
-    with pytest.raises(srp.ShapeRuntimeError, match="byte cap"):
-        _consume_observations([path], table_id="oversized")
-
-
-def test_load_refuses_a_rate_pool_that_lends_samples_to_an_unmeasured_rate(tmp_path):
-    observation_fixture(tmp_path)
-    table = _consume_observations([tmp_path / "obs" / "observation.json"], table_id="pilot")
-    doc = table.as_dict()
-    row = doc["rows"][0]
-    doc["rate_pools"] = [{"structure": row["structure"],
-                          "rank_local_shape": row["rank_local_shape"],
-                          "family": row["family"], "kernel_lane": row["kernel_lane"],
-                          "rates_q256": [896, 1024]}]
-    path = tmp_path / "tampered-table.json"
-    _obs_write(path, doc)
-    with pytest.raises(srp.ShapeRuntimeError, match="rate_pools"):
-        srp.load_shape_table(path)
-
-
-def test_null_checker_observation_binding_refuses_cleanly(tmp_path):
-    observation_fixture(tmp_path)
-    table = _consume_observations([tmp_path / "obs" / "observation.json"], table_id="pilot")
-    receipt_path = tmp_path / "obs" / "checker-receipt.json"
-    receipt = json.loads(receipt_path.read_bytes())
-    receipt["observation"] = None
-    binding = _obs_write(receipt_path, receipt)
-    doc = table.as_dict()
-    doc["rows"][0]["measurement"]["receipt_sha256"] = binding["sha256"]
-    path = tmp_path / "tampered-table.json"
-    _obs_write(path, doc)
-    with pytest.raises(srp.ShapeRuntimeError, match="expected an object"):
-        srp.load_shape_table(path)
-
-
-@pytest.mark.parametrize("field", ["key", "lane", "context"])
-def test_load_compares_the_table_to_the_checker_projection(tmp_path, field):
-    observation_fixture(tmp_path)
-    table = _consume_observations([tmp_path / "obs" / "observation.json"], table_id="pilot")
-    doc = table.as_dict()
-    if field == "key":
-        doc["rows"][0]["family"] = "TESSERA_E2M1_K2"
-    elif field == "lane":
-        doc["rows"][0]["kernel_lane"]["decoder"] = "other"
-    else:
-        doc["context"]["tensor_parallel"] = 2
-    path = tmp_path / "tampered-table.json"
-    _obs_write(path, doc)
-    with pytest.raises(srp.ShapeRuntimeError, match="checker observation"):
-        srp.load_shape_table(path)
-
-
-def test_expected_panel_digest_matches_authenticated_panel_at_convert_and_load(tmp_path, capsys):
-    observation_fixture(tmp_path)
-    observation_path = tmp_path / "obs" / "observation.json"
-    table = _consume_observations([observation_path], table_id="pilot")
-    document = json.loads(observation_path.read_bytes())
-    document["expected_panel_sha256"] = "0" * 64
-    observation_binding = _obs_write(observation_path, document)
-    # Keep the selected source, wrapper and every other artifact binding valid.
-    # The domain double now owns the same malformed observation bytes, so the
-    # panel comparison, not output authentication, must refuse.
-    next(iter(_CHECKER_RESULTS.values()))["selected"].artifact_payloads["observation"] = observation_path.read_bytes()
-    receipt_path = tmp_path / "obs" / "checker-receipt.json"
-    receipt = json.loads(receipt_path.read_bytes())
-    receipt["observation"] = observation_binding
-    receipt_binding = _obs_write(receipt_path, receipt)
-    table_document = table.as_dict()
-    table_document["rows"][0]["measurement"]["receipt_sha256"] = receipt_binding["sha256"]
-    table_path = tmp_path / "table.json"
-    _obs_write(table_path, table_document)
-    output = tmp_path / "refused-table.json"
-    assert srp.main(["convert", "--out", str(output), "--table-id", "wrong-panel",
-                    "--checker-receipts", str(receipt_path),
-                    "--observations", str(observation_path)]) == 2
-    assert "expected_panel_sha256" in capsys.readouterr().err
-    assert not output.exists()
-    with pytest.raises(srp.ShapeRuntimeError, match="expected_panel_sha256"):
-        srp.load_shape_table(table_path)
-
-
-@pytest.mark.parametrize("receipt", [{}, {"schema": "tessera.shape_time_receipt.v999"}, [], None])
-@pytest.mark.parametrize("field", ["samples", "key", "lane", "context"])
-def test_unknown_receipt_cannot_restore_digest_only_reload(tmp_path, receipt, field):
-    observation_fixture(tmp_path)
-    table = _consume_observations([tmp_path / "obs" / "observation.json"], table_id="pilot")
-    document = table.as_dict()
-    replacement = _obs_write(tmp_path / "unknown-receipt.json", receipt)
-    document["rows"][0]["measurement"].update(
-        receipt_path=replacement["path"], receipt_sha256=replacement["sha256"])
-    if field == "samples":
-        document["rows"][0]["measurement"]["samples_ms"] = [10.0, 20.0, 30.0, 40.0]
-    elif field == "key":
-        document["rows"][0]["family"] = "TESSERA_E2M1_K2"
-    elif field == "lane":
-        document["rows"][0]["kernel_lane"]["decoder"] = "other"
-    else:
-        document["context"]["tensor_parallel"] = 2
-    path = tmp_path / "tampered-table.json"
-    _obs_write(path, document)
-    with pytest.raises(srp.ShapeRuntimeError, match="authenticated checker completion"):
-        srp.load_shape_table(path)
-
-
-def test_relative_checker_receipt_does_not_skip_the_row_comparison(tmp_path):
-    observation_fixture(tmp_path)
-    table = _consume_observations([tmp_path / "obs" / "observation.json"], table_id="pilot")
-    doc = table.as_dict()
-    doc["rows"][0]["measurement"]["receipt_path"] = "obs/checker-receipt.json"
-    doc["rows"][0]["family"] = "TESSERA_E2M1_K2"
-    path = tmp_path / "relative-proof-table.json"
-    _obs_write(path, doc)
-    with pytest.raises(srp.ShapeRuntimeError, match="checker observation"):
-        srp.load_shape_table(path)
-
-
-def test_relative_observation_and_checker_paths_convert(tmp_path, monkeypatch):
-    observation_fixture(tmp_path)
-    monkeypatch.chdir(tmp_path)
-    table = _consume_observations([Path("obs/observation.json")], table_id="relative")
-    assert len(table.rows) == 1
-
-
-def test_current_contract_refuses_the_historical_glm_tp2_rows():
-    payload = json.loads(Path(str(contract.contract_path())).read_bytes())
-    table = lane._parse_table(payload["lane_eligibility"], payload["formats"], "", COMMIT, SHA,
-                              native_extensions=payload["native_extensions"])
-    with pytest.raises(srp.ShapeRuntimeError, match="no pinned lane cell covers|not the row's launch"):
-        _glm_table(table)
-
-
-def test_expected_shape_scope_file_requires_exact_fields(tmp_path):
-    path = tmp_path / "scope.json"
-    fields = vars(SCOPE)
-    path.write_text(json.dumps(fields))
-    assert srp._load_shape_table_scope(path) == SCOPE
-    for payload in ({**fields, "unexpected": 1},
-                    {name: value for name, value in fields.items() if name != "tensor_parallel"}, []):
-        path.write_text(json.dumps(payload))
-        with pytest.raises(RuntimePriceError, match="expected scope: expected exactly fields"):
-            srp._load_shape_table_scope(path)
-
 
 def test_shape_time_rows_and_pools_bind_the_activation_operator():
     from prismaquant.activation_operators import FP8_T2

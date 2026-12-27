@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import cProfile
+from collections.abc import Mapping
 from dataclasses import asdict
 import hashlib
 import json
@@ -19,11 +20,19 @@ import numpy as np
 
 from prismaquant.adaptive_anchored_shape import AdaptiveAnchoredCurve, _predict_between
 from prismaquant.anchored_shape import AnchoredShapeError
+from prismaquant.digests import is_sha256hex
 
 SCHEMA = "prismaquant.complete_curve_adaptive_study.v1"
 CURVE_SCHEMA = "prismaquant.complete_rate_curve.v1"
 MEASUREMENT_PLAN_SCHEMA = "prismaquant.complete_rate_measurement_plan.v1"
 CURRENCY = "output_mse_under_route_activation_contract"
+AUDIT_REGION_CORRECTION_SCHEMA = "prismaquant.complete_rate_audit_region_correction.v1"
+AUDIT_REGION_CORRECTION_KEYS = frozenset({
+    "schema",
+    "original_plan_path",
+    "original_plan_sha256",
+    "corrected_audit_regions",
+})
 CAPS = (2, 3, 5, 9, 17, 33, 65)
 TOLERANCES = (.001, .005, .01)
 MODES = ("value", "log2")
@@ -71,6 +80,99 @@ def study_plan(*, require_strict_decrease=True, max_measurements=65):
         "oracle_source_sha256": digest(Path(__file__).with_name("sparse_rate_curve_oracle.py"))}
 
 
+def _fail(where: object, message: str) -> None:
+    raise RuntimeError(f"{where}: {message}")
+
+
+def _validate_audit_regions(
+    regions: object,
+    legal_rates: list[int],
+    where: object,
+    *,
+    allow_outside: bool,
+) -> dict[str, list[int]]:
+    if not isinstance(regions, dict):
+        _fail(where, "measurement plan lacks audit_regions")
+    legal = set(legal_rates)
+    for label, region in regions.items():
+        if (
+            not isinstance(label, str)
+            or not label
+            or not isinstance(region, list)
+            or any(type(rate) is not int for rate in region)
+            or len(region) != len(set(region))
+            or (not allow_outside and not set(region) <= legal)
+        ):
+            _fail(where, "audit_regions must be named subsets of legal_rates")
+    return {label: list(region) for label, region in regions.items()}
+
+
+def effective_audit_regions(
+    plan: Mapping,
+    plan_path: Path,
+    correction_path: Path | None = None,
+) -> tuple[dict[str, list[int]], dict[str, str] | None]:
+    """Return the plan's regions or one exact, receipt-bound intersection.
+
+    A correction can narrow audit metadata to the frozen plan's legal roster.
+    It cannot alter the plan, add rates, rename regions, or carry another
+    acquisition field. Empty intersections retain their original labels.
+    """
+    plan_path = plan_path.resolve(strict=True)
+    legal_rates = plan.get("legal_rates")
+    if (
+        not isinstance(legal_rates, list)
+        or not legal_rates
+        or any(type(rate) is not int for rate in legal_rates)
+        or legal_rates != sorted(set(legal_rates))
+    ):
+        _fail(plan_path, "legal_rates must be sorted unique integers")
+    original = _validate_audit_regions(
+        plan.get("audit_regions"), legal_rates, plan_path,
+        allow_outside=correction_path is not None,
+    )
+    if correction_path is None:
+        return original, None
+
+    correction_path = correction_path.resolve(strict=True)
+    raw = correction_path.read_bytes()
+    correction = json.loads(raw)
+    if not isinstance(correction, dict):
+        _fail(correction_path, "expected a JSON object")
+    if correction.get("schema") != AUDIT_REGION_CORRECTION_SCHEMA:
+        _fail(correction_path, "unsupported audit-region correction")
+    if set(correction) != AUDIT_REGION_CORRECTION_KEYS:
+        _fail(
+            correction_path,
+            f"audit-region correction must contain exactly {sorted(AUDIT_REGION_CORRECTION_KEYS)}",
+        )
+    original_path = correction.get("original_plan_path")
+    if not isinstance(original_path, str) or not Path(original_path).is_absolute():
+        _fail(correction_path, "original_plan_path must be an absolute path")
+    try:
+        bound_path = Path(original_path).resolve(strict=True)
+    except OSError as exc:
+        raise RuntimeError(f"{correction_path}: original plan path cannot be resolved") from exc
+    if bound_path != plan_path:
+        _fail(correction_path, "original plan path differs from the collected plan")
+    original_sha256 = correction.get("original_plan_sha256")
+    if not is_sha256hex(original_sha256) or digest(plan_path) != original_sha256:
+        _fail(correction_path, "original plan bytes differ from original_plan_sha256")
+
+    legal = set(legal_rates)
+    expected = {
+        label: [rate for rate in region if rate in legal]
+        for label, region in original.items()
+    }
+    if correction.get("corrected_audit_regions") != expected:
+        _fail(
+            correction_path,
+            "corrected_audit_regions must be the exact intersection of each original region with legal_rates",
+        )
+    _validate_audit_regions(expected, legal_rates, correction_path, allow_outside=False)
+    return expected, {"path": str(correction_path), "sha256": hashlib.sha256(raw).hexdigest()}
+
+
 def validate_curve(curve, *, min_points=3):
     """Validate a receipted measured curve.
 
@@ -116,10 +218,6 @@ def validate_curve(curve, *, min_points=3):
             or not isinstance(correction_ref.get("sha256"), str)
         ):
             raise ValueError("audit-region correction reference is malformed")
-        # Imported only for the exceptional corrected-plan path. Ordinary
-        # adaptive replay keeps its dependency-light import surface.
-        from experiments.collect_complete_rate_curve import effective_audit_regions
-
         try:
             effective_regions, expected_ref = effective_audit_regions(
                 plan,

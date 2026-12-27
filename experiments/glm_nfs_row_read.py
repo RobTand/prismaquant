@@ -23,7 +23,6 @@ import queue
 import threading
 import time
 
-CAMPAIGN_BASE = "/mnt/shared/tessera-measurements/glm-canonical-census-20260908"
 
 
 def _json(path):
@@ -140,8 +139,7 @@ def run(files: list[tuple[str, int]], readers: int, block: int) -> dict:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--row", required=True)
-    ap.add_argument("--workspace",
-                    default=CAMPAIGN_BASE + "/first-proof-anchor-preparation-05/workspace")
+    ap.add_argument("--workspace", required=True)
     ap.add_argument("--readers", type=int, default=8)
     ap.add_argument("--block-bytes", type=int, default=1024 * 1024)
     ap.add_argument("--label", default="")

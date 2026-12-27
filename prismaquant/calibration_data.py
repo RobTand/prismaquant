@@ -17,6 +17,27 @@ from .digests import bytes_sha256hex, is_sha256hex, text_sha256hex
 from .source_read_plan import safetensors_prefix_length
 
 
+def text_sha256(text: str) -> str:
+    return text_sha256hex(str(text))
+
+
+def token_ids_sha256(batches: Sequence) -> str:
+    from .tensor_digests import token_ids_int32_sha256
+
+    return token_ids_int32_sha256(batches)
+
+
+def calibration_identity(text: str, batches: Sequence, *, fit_tokens: int, **extra) -> dict:
+    """Bind both the corpus and the token IDs that the model received."""
+    from .hessian_capture import HESSIAN_IDENTITY_FIELDS
+
+    identity = {"text_sha256": text_sha256(text), "fit_tokens": int(fit_tokens),
+                "fit_ids_sha256": token_ids_sha256(batches)}
+    if identity.keys() != set(HESSIAN_IDENTITY_FIELDS):
+        raise ValueError("calibration fields differ from the Hessian identity contract")
+    return {**extra, **identity}
+
+
 def _read_calibration_payload(path: Path, expected_sha256: str) -> bytes:
     """One calibration artifact, staged-pinned under the active tier policy.
 

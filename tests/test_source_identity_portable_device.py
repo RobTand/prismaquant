@@ -27,7 +27,7 @@ import sys
 import torch
 from safetensors.torch import save
 from prismaquant import streamed_model_identity as cost_streaming_identity
-from prismaquant import tessera_calibration_cache as cc
+from prismaquant import calibration_capture_cache as cc
 from prismaquant.digests import canonical_json_sha256
 
 
@@ -568,7 +568,7 @@ def test_build_none_path_hashes_in_certified(monkeypatch, checkpoint):
 # -- seed path -----------------------------------------------------------
 
 def test_seed_copies_the_bound_cache_byte_identical(tmp_path):
-    from prismaquant.tessera_joint_aura import seed_source_identity_cache
+    from prismaquant.joint_statistics_replay import seed_source_identity_cache
     source = tmp_path / "plan-cache.json"
     source.write_bytes(b'{"identity": "fixture"}')
     digest = hashlib.sha256(source.read_bytes()).hexdigest()
@@ -582,7 +582,7 @@ def test_seed_copies_the_bound_cache_byte_identical(tmp_path):
 
 
 def test_seed_refuses_a_different_preexisting_cache(tmp_path):
-    from prismaquant.tessera_joint_aura import seed_source_identity_cache
+    from prismaquant.joint_statistics_replay import seed_source_identity_cache
     source = tmp_path / "plan-cache.json"
     source.write_bytes(b'{"identity": "fixture"}')
     digest = hashlib.sha256(source.read_bytes()).hexdigest()

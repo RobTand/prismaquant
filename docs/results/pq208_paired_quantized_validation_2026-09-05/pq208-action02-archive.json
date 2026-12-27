@@ -1,6 +1,6 @@
 {
-  "source": "/home/rob/tessera-runs/measurement-208-183-2026-09-05/run208-02",
-  "archive": "/mnt/shared/tessera-runs/measurement-208-183-2026-09-05/run208-02",
+  "source": "measurement-208-183-2026-09-05/run208-02",
+  "archive": "measurement-208-183-2026-09-05/run208-02",
   "top_level_evidence": [
     {
       "path": "campaign.json",
@@ -71,5 +71,6 @@
   "excluded_ephemeral": [
     "vllm-cache/modelinfos/vllm-model_executor-models-qwen3-Qwen3ForCausalLM.json (root-owned unreadable cache; retained locally)",
     "tmp/* Unix domain sockets (not regular evidence files; retained locally)"
-  ]
+  ],
+  "extract": {"source_commit": "71aa1559124fafe11ba94c6034b97f45341c0f44", "source_sha256": "f0cbd1d239d4607dc2dfc1d2ed85302c14455ada001239d8b9e152e49ada9fe5", "scope": "Historical extract. Execution identities and verdicts refer to the original evidence only."}
 }

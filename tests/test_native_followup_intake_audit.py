@@ -83,7 +83,7 @@ def test_native_binding_refuses_current_bf16_source(tmp_path, joint):
     source, _ = producer_source(tmp_path, native=False)
     payload = _payload(binding)
     if joint:
-        from tests.test_joint_aura_streamed import _fixture, _run
+        from tests.joint_aura_streamed_fixtures import _fixture, _run
 
         _, _, runner, cache = _fixture()
         result = _run(runner, cache)
@@ -97,7 +97,7 @@ def test_native_binding_refuses_current_bf16_source(tmp_path, joint):
 
 @pytest.mark.parametrize('change', ['same', 'qname', 'format'])
 def test_joint_rows_keep_their_own_lineage(tmp_path, change):
-    from tests.test_joint_aura_streamed import _fixture, _run
+    from tests.joint_aura_streamed_fixtures import _fixture, _run
 
     source, _ = producer_source(tmp_path)
     _, _, runner, cache = _fixture()

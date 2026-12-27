@@ -83,22 +83,12 @@ def preflight_g3(config):
 
 
 def decode_render(row, *, device, reader=None, shape=None):
-    """Decode actual wire bytes through the accepted or public reader."""
+    """Decode an EXL3 wire."""
     render = row["render"]
     raw = read_binding(render["wire"], "G3 rendered wire")
     if render["kind"] == "exl3":
         from .g3_exl3 import decode_wire
         decoded = decode_wire(raw, render["in_features"], render["out_features"], device=device)
-    elif render["kind"] == "tessera":
-        if reader is None:
-            from tessera import unit_artifact as reader
-        if shape is not None:
-            artifact = reader if hasattr(reader, "parse_unit_metadata") else sys.modules[
-                reader.identity["namespace"] + ".unit_artifact"]
-            geometry = artifact.parse_unit_metadata(raw).manifest.geometry
-            if (geometry.rows, geometry.columns) != tuple(shape):
-                raise ValueError("G3 Tessera wire geometry differs")
-        decoded = reader.read_unit_artifact(raw, device=device)
     else:
         raise ValueError("unsupported G3 rendered wire kind")
     return decoded.to(torch.bfloat16)
@@ -172,7 +162,6 @@ def _production_cache(candidate):
 
 def _install_weights(candidate, cache, rows, views):
     from .production_weight_cache import _cb_cache_tensor_identity
-    from .tessera_reader import load_declared_reader
 
     budget = candidate["max_resident_bytes"]
     cached, wires = {}, []
@@ -215,11 +204,9 @@ def _install_weights(candidate, cache, rows, views):
         with cache.resident_window(window, **limits):
             for key in window:
                 install(cached[key], cache.get_resident(*key))
-    reader = (load_declared_reader(candidate.get("reader"))
-              if any(row["render"]["kind"] == "tessera" for row in wires) else None)
     for row in wires:
         view = views[row["qname"]]
-        install(row, decode_render(row, device=view.device, reader=reader, shape=view.shape))
+        install(row, decode_render(row, device=view.device, shape=view.shape))
 
 
 def _stream(config, protocol, inputs, consume):

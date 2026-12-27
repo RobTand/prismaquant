@@ -1,4 +1,4 @@
-"""Pure artifact consumer for ``tessera.full_engine_resource_report.v1/v2/v3``.
+"""Pure artifact consumer for ``pqx.full_engine_resource_report.v1/v2/v3``.
 
 This module reads one producer-emitted JSON report and nothing else. It does
 not import, vendor, launch or link the serving runtime, and it adds no
@@ -36,19 +36,19 @@ from .runtime_price_primitives import (
     ArtifactReader, RuntimePriceError, _equal, _integer, _strict_json,
 )
 
-REPORT_SCHEMA = "tessera.full_engine_resource_report.v1"
+REPORT_SCHEMA = "pqx.full_engine_resource_report.v1"
 #: The producer's second envelope (the runtime's PR 556): the same seven members, plus
 #: an observer-allocation class in the partition and three producer-derived
 #: blocks. This consumer recomputes ``admission``; ``fixed_resources`` and
 #: ``timing_terms`` are carried without supplying recomputed terms. The four observations v1 owed
 #: as null may be carried; this consumer recomputes no term and closes no
 #: domain from them, and says so by name where a domain is closed on one.
-REPORT_SCHEMA_V2 = "tessera.full_engine_resource_report.v2"
-REPORT_SCHEMA_V3 = "tessera.full_engine_resource_report.v3"
+REPORT_SCHEMA_V2 = "pqx.full_engine_resource_report.v2"
+REPORT_SCHEMA_V3 = "pqx.full_engine_resource_report.v3"
 REPORT_SCHEMAS = (REPORT_SCHEMA, REPORT_SCHEMA_V2, REPORT_SCHEMA_V3)
-RANK_WORLD_SCHEMA = "tessera.full_engine_rank_world.v1"
-IDENTITY_SCHEMA = "tessera.full_engine_resource_identity.v1"
-PARTITION_SCHEMA = "tessera.full_engine_resource_partition.v1"
+RANK_WORLD_SCHEMA = "pqx.full_engine_rank_world.v1"
+IDENTITY_SCHEMA = "pqx.full_engine_resource_identity.v1"
+PARTITION_SCHEMA = "pqx.full_engine_resource_partition.v1"
 
 #: The seven envelope members, spelled as the consumer design spells them.
 ENVELOPE_MEMBERS = ("identity", "reference", "workload", "execution",
@@ -94,7 +94,7 @@ OWED_OBSERVATIONS = ("observer_qualification", "owner_views",
 #: ``process_weights_after_loading`` and after ``lock_workspace()``,
 #: ``receipt_resident_bytes`` is the receipt's own ``resources.resident_bytes``
 #: and ``workspace_resident_bytes`` the ``resident_bytes`` of the producer's own
-#: ``tessera.native_moe_workspace.v1`` record
+#: ``pqx.native_moe_workspace.v1`` record
 #: (``bench_native_moe_operator.observe_workspace``), which is the sum of that
 #: record's distinct slot storages. ``worker_startup`` closes when the workspace
 #: is locked and the ledger's fixed-owned resident rows sum to the receipt's

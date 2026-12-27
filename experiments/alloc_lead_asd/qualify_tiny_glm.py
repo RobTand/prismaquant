@@ -37,8 +37,8 @@ DERIVATIVE = {
     'schema': 'prismaquant.glm_source_derivative.v1',
     'version': 'glm_kda_causal_exp_v1',
     'image_build': {
-        'path': '/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-original-graph-implementation-01/derivative-image-build-03/result.json',
-        'sha256': 'e8426d3554180219a0fff421149118a9e0a17ef7a2091c5a03e21834dd1744c5',
+        'path': str(Path(__file__).resolve().parents[1] / 'measurements/glm-derivative-contract-20260908/image-build-result.json'),
+        'sha256': 'b445882231f16a7773bc9041216dcaa2c1bbffcd92fa8f107b4f2dee50e6923a',
     },
 }
 

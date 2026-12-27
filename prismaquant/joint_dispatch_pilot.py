@@ -24,7 +24,7 @@ PILOT_SOURCE_SCHEMA = "prismaquant.joint_dispatch_pilot.source.v2"
 PILOT_PRODUCER_ID = "prismaquant.joint_dispatch_pilot.producer"
 #: Aggregate byte ceiling of one pilot publication: completion + counters + original quantum record.
 PILOT_PUBLICATION_MAX_BYTES = 16 * 1024 * 1024
-PILOT_LAUNCHER = ["python3", "-m", "tools.tessera_campaign_container"]
+PILOT_LAUNCHER = ["python3", "-m", "prismaquant.pact_campaign_container"]
 PILOT_ENTRY = ["python3", "-m", "prismaquant.joint_cost_quantum"]
 #: The completion's external original-quantum-record entry names these three
 #: fields. Its path is provenance; the consumer supplies an original wire copy

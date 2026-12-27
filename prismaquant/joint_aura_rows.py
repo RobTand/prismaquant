@@ -391,7 +391,7 @@ def squared_signed(total) -> float:
     multiply; on glibc they differ by one ulp for some inputs. The streamed
     accumulator and this row must square identically, because checkpoint
     reload compares the two sample lists exactly (PQ #261, run-02: 9 of 128
-    samples of ``model.layers.0.mlp.down_proj@TESSERA_E4M3_K1_R896`` differed).
+    samples of ``model.layers.0.mlp.down_proj@PQ_FP8_R896`` differed).
     """
     total = float(total)
     return total * total

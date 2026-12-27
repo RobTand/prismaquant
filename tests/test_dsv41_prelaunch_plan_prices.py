@@ -13,9 +13,30 @@ from prismaquant.digests import bytes_sha256hex
 from prismaquant.pact_campaign_plan import campaign_plan_documents
 from prismaquant.pact_campaign_prices import price_tp_degree
 
-SIZE = 256 * 256
 LAYERS, EXPERTS = 3, 4
-MENU = ["TESSERA_E2M1_K2_R896"]
+MENU = ["EXL3_K2"]
+SIZE = 256 * 256
+FP8_CONFIG = dict(quant_method="fp8", fmt="e4m3", weight_block_size=[128, 128])
+
+
+def write_fp8_checkpoint(root, names, extra=None):
+    """Pair each 256 x 256 weight with a 2 x 2 scale grid in a sparse shard."""
+    rows = dict(extra or {})
+    for name in names:
+        rows[name] = ("F8_E4M3", [256, 256], 1)
+        if name.removesuffix("weight") + "scale" not in rows:
+            rows[name + "_scale_inv"] = ("F32", [2, 2], 4)
+    header, offset = {}, 0
+    for name, (dtype, shape, width) in rows.items():
+        end = offset + shape[0] * shape[1] * width
+        header[name] = dict(dtype=dtype, shape=shape, data_offsets=[offset, end])
+        offset = end
+    raw = json.dumps(header).encode()
+    with (root / "model.safetensors").open("wb") as shard:
+        shard.write(struct.pack("<Q", len(raw)) + raw)
+        shard.truncate(shard.tell() + offset)
+    (root / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": dict.fromkeys(rows, "model.safetensors")}))
 
 
 def _kimi(root, extra=None):
@@ -23,9 +44,9 @@ def _kimi(root, extra=None):
     config = dict(model_type="kimi_k2", architectures=["DeepseekV3ForCausalLM"], num_hidden_layers=LAYERS,
                   num_nextn_predict_layers=0, first_k_dense_replace=1, hidden_size=256, vocab_size=256,
                   moe_intermediate_size=256, n_routed_experts=EXPERTS, n_shared_experts=1,
-                  quantization_config=dict(quant_method="fp8", fmt="e4m3", weight_block_size=[128, 128]))
+                  quantization_config=FP8_CONFIG)
     (root / "config.json").write_text(json.dumps(config))
-    rows = {}
+    weights = []
     for layer in range(LAYERS):
         prefix = f"model.layers.{layer}."
         names = [f"self_attn.{role}" for role in ("q_a_proj", "q_b_proj", "kv_a_proj_with_mqa", "kv_b_proj", "o_proj")]
@@ -34,22 +55,13 @@ def _kimi(root, extra=None):
             names.append("mlp.gate")
             owners = ["shared_experts.", *(f"experts.{i}." for i in range(EXPERTS))]
         names += [f"mlp.{owner}{role}_proj" for owner in owners for role in ("gate", "up", "down")]
-        rows.update({prefix + name + ".weight": ("F8_E4M3", [256, 256], 1) for name in names})
-    rows.update(extra or {})
-    header, offset = {}, 0
-    for name, (dtype, shape, width) in rows.items():
-        header[name] = dict(dtype=dtype, shape=shape, data_offsets=[offset, offset + shape[0] * shape[1] * width])
-        offset = header[name]["data_offsets"][1]
-    raw = json.dumps(header).encode()
-    with (root / "model.safetensors").open("wb") as shard:
-        shard.write(struct.pack("<Q", len(raw)) + raw)
-        shard.truncate(shard.tell() + offset)
-    (root / "model.safetensors.index.json").write_text(json.dumps({"weight_map": dict.fromkeys(rows, "model.safetensors")}))
+        weights.extend(prefix + name + ".weight" for name in names)
+    write_fp8_checkpoint(root, weights, extra)
     return config
 
 
 def _documents(root):
-    return campaign_plan_documents(dict(model=".", lane="tessera", tensor_parallel=1,
+    return campaign_plan_documents(dict(model=".", lane="pqx", tensor_parallel=1,
                                         candidate_formats=dict(dense=MENU, routed_moe=MENU)), root)
 
 
@@ -87,13 +99,13 @@ def test_profile_passthrough_prefix_keeps_a_packed_stack_at_source(tmp_path, mon
     import torch
     from safetensors.torch import save_file
     from prismaquant.model_profiles import detect_profile
-    from tests.pact_v2_fixtures import FP4, QWEN4_ARCH
+    from tests.pact_v2_fixtures import QWEN4_ARCH
 
     config = dict(architectures=[QWEN4_ARCH], model_type="qwen4_moe", text_config=dict(
         model_type="qwen4_moe_text", num_hidden_layers=2, hidden_size=256, num_experts=2, moe_intermediate_size=768,
         mtp_num_hidden_layers=1, tie_word_embeddings=False))
     (tmp_path / "config.json").write_text(json.dumps(config))
-    dense = "model.layers.0.self_attn.o_proj"
+    dense = "model.language_model.layers.0.self_attn.o_proj.weight"
     # Layer 1 keeps a quantizable dense Linear, so it keeps a block when its expert stack stays at source.
     tensors = {f"model.language_model.layers.{i}.self_attn.o_proj.weight": torch.zeros(256, 256, dtype=torch.bfloat16)
                for i in range(2)}
@@ -101,11 +113,11 @@ def test_profile_passthrough_prefix_keeps_a_packed_stack_at_source(tmp_path, mon
         tensors[prefix + ".mlp.experts.gate_up_proj"] = torch.zeros(2, 1536, 256, dtype=torch.bfloat16)
         tensors[prefix + ".mlp.experts.down_proj"] = torch.zeros(2, 256, 768, dtype=torch.bfloat16)
     save_file(tensors, tmp_path / "model.safetensors")
-    menu, fixed = [FP4 + "_R256_S256"], FP4 + "_R512_S64"
-    spec = dict(model=".", lane="tessera", tensor_parallel=1, packed_source_layout="out_first_chunked",
-                candidate_formats=dict(dense=[fixed], routed_moe=menu), mtp_formats=dict(routed_moe=menu[0]),
-                fixed_wire_manifest={dense: fixed + "@e2m1_group16_ue4m3_static"})
+    spec = dict(model=".", lane="pqx", tensor_parallel=1, packed_source_layout="out_first_chunked",
+                candidate_formats=dict(dense=MENU, routed_moe=MENU))
     plan, _ = campaign_plan_documents(spec, tmp_path)
+    assert plan["source_keys"]["model.layers.0.self_attn.o_proj"] == dense
+    assert all(name in plan["fixed_source_bytes"] for name in tensors if name.startswith("mtp."))
     assert sorted(s["layer"] for s in plan["stacks"].values()) == [0, 1]
 
     profile = type(detect_profile(str(tmp_path), config=config))
@@ -119,6 +131,10 @@ def test_profile_passthrough_prefix_keeps_a_packed_stack_at_source(tmp_path, mon
     assert packed <= kept["fixed_source_bytes"].keys()
     assert not any(unit["tensor"].startswith(stack) for unit in kept["expert_units"].values())
     assert plan["quantizable_params"] - kept["quantizable_params"] == 2 * (1536 + 768) * 256
+    del tensors[stack + "down_proj"]
+    save_file(tensors, tmp_path / "model.safetensors")
+    with pytest.raises(ValueError, match=r"incomplete PQX stack model\.layers\.1\.mlp\.experts"):
+        campaign_plan_documents(spec, tmp_path)
 
 
 def test_plan_reads_config_components_and_reference_digests(tmp_path, monkeypatch):
@@ -147,6 +163,9 @@ def test_plan_reads_config_components_and_reference_digests(tmp_path, monkeypatc
     assert config in seen
     assert plan["optional_params"] == {"vision": 16 * 32, "mtp": 0}
     assert plan["reference_impl_files"] == {name: bytes_sha256hex(data) for name, data in sources.items()}
+    (tmp_path / "inference/kernel.py").unlink()
+    with pytest.raises(FileNotFoundError, match=r"kernel\.py"):
+        _documents(tmp_path)
 
 
 @pytest.mark.parametrize(("tp", "ep", "fixture", "world"), [(1, 1, False, 1), (2, 1, False, 2), (2, 2, False, 4),
@@ -179,7 +198,7 @@ def test_tp_only_prices_refuse_contradictory_parallelism_and_rank_order():
 
 def test_tp2_ep2_world_ranks_reuse_the_tp_shards():
     """World rank r prices the TP shard r % tp, as the producer assigns tp_rank."""
-    from prismaquant.pact_campaign_prices import world_shards
+    from prismaquant.pact_embedding import world_shards
     from prismaquant.pact_campaign_ranks import producer_parallelism
 
     plan = dict(tensor_parallel=2, expert_parallel=2, stacks={"experts": dict(experts=4)})

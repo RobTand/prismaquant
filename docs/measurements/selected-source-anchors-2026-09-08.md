@@ -1,4 +1,4 @@
-# Selected-source Tessera anchors — 2026-09-08
+# Selected-source producer anchors — 2026-09-08
 
 A complete canonical capture could previously be reused only after loading the
 whole model: `--streaming --units` exited before source preparation. Issue #370
@@ -23,7 +23,7 @@ existing verified page-release helper. The whole-file writer remains unchanged.
 ## Qualification and evidence
 
 All tests ran through PrismaBuild. The evidence root is
-`/mnt/shared/tessera-measurements/glm-canonical-census-20260908/selected-source-anchors-01/`.
+`glm-canonical-census-20260908/selected-source-anchors-01/`.
 `regression-before.json` records the original CLI regression failing at the
 streaming selection guard (action `d1f5a9da1405`). A separate strict-dtype test
 failed before correction (`38ae4c6fbd4d`): the meta skeleton incorrectly charged
@@ -37,7 +37,7 @@ image `sha256:9f9b9f05b17531399ba66dc6415b054cf5d68c82270626d0e9150e75c808435f`,
 Torch 2.13/CUDA 13.0 and Transformers 5.16.1, reserving four CPUs, 24 GiB physical
 memory and a 16 GiB GPU subset. Action `40dba33a6fe0` passed 52 tests with no
 skips in 44.75 seconds. It covers a real tiny GLM original-layout checkpoint,
-full canonical capture, selected source reuse, a native Tessera anchor and
+full canonical capture, selected source reuse, a native anchor and
 resume identity, plus native wire/price equality for three units at two rungs.
 This preceded the final dtype-budget and export-page accounting additions.
 

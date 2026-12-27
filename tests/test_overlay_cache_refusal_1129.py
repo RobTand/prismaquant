@@ -105,7 +105,7 @@ def test_an_unpinned_spec_binds_under_the_scratch_root(tmp_path, campaign):
     assert sealed["env"] == env
     # The launcher, given the scratch pair the submitter seals, binds all five
     # under the spill root.
-    runner = importlib.import_module("tools.tessera_campaign_container")
+    runner = importlib.import_module("prismaquant.pact_campaign_container")
     environ = dict(item.split("=", 1) for item in _outer_env(argv))
     docker = runner.podman_command(
         sealed, ["python3"], cwd="/worker/snapshot", admission=ADMISSION, cidfile=CIDFILE,

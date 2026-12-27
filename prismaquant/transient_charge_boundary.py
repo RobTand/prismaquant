@@ -1,7 +1,7 @@
 """The versioned native/full-engine transient charge boundary (debt D37).
 
 Two producers measure transient bytes over different intervals with different
-bounds: a Tessera native operator receipt prices one ``(unit, format)`` from
+bounds: a native operator receipt prices one ``(unit, format)`` from
 one ``apply`` call, and a full-engine capture partitions every allocation of
 one complete assignment. Nobody had written down what each side owns, so
 ``runtime_provenance._fixed_resource_refusals`` refused every v2 table
@@ -44,7 +44,7 @@ BOUNDARY_V1 = "prismaquant.transient_charge_boundary.v1"
 #: it and ``native_operator_panel.native_operator_scratch`` compares it.
 NATIVE_BOUND_COMPOSITION = "sum_of_independent_peaks_including_output"
 #: The partition schema the ownership map is defined over.
-FULL_ENGINE_PARTITION_SCHEMA = "tessera.full_engine_resource_partition.v1"
+FULL_ENGINE_PARTITION_SCHEMA = "pqx.full_engine_resource_partition.v1"
 
 #: The KV capacity pin, read off the KV observation's ``capacity_policy.values``
 #: (the runtime's own resolved cache configuration, carried verbatim). A

@@ -129,25 +129,17 @@ def test_extension_pattern_does_not_match_free_fla_substrings():
         "/usr/lib/python3/site-packages/flashinfer/_kernels.so")
 
 
-def test_residency_mode_moves_the_performance_stack_fingerprint(monkeypatch):
-    """`TESSERA_SERVE_MODE` is the plugin's one operator knob: a serve that
-    omits it serves a different residency than the pin's receipts covered, so
-    two serves of one artifact in different modes must not share a
-    `performance_stack_fingerprint`. End to end through `collect_manifest`,
-    so the allowlist projection is what is tested, not a literal."""
+def test_server_fabric_setting_changes_the_stack_fingerprint(monkeypatch):
     import os
 
-    kwargs = {"pids": [os.getpid()], "launch_argv": ["vllm", "serve", "/m"], "source": "in_process"}
-    monkeypatch.setenv("TESSERA_SERVE_MODE", "resident")
-    resident = collect_manifest(**kwargs)
-    monkeypatch.setenv("TESSERA_SERVE_MODE", "streamed")
-    streamed = collect_manifest(**kwargs)
-    assert resident["server_process_environment"]["values"].get(
-        "TESSERA_SERVE_MODE") == "resident"
-    assert streamed["server_process_environment"]["values"].get(
-        "TESSERA_SERVE_MODE") == "streamed"
-    assert (resident["performance_stack_fingerprint"]
-            != streamed["performance_stack_fingerprint"])
+    def manifest(value):
+        monkeypatch.setenv("NCCL_IB_DISABLE", value)
+        return collect_manifest(pids=[os.getpid()], launch_argv=["vllm", "serve", "/m"], source="in_process")
+
+    enabled, disabled = manifest("0"), manifest("1")
+    assert enabled["server_process_environment"]["values"]["NCCL_IB_DISABLE"] == "0"
+    assert disabled["server_process_environment"]["values"]["NCCL_IB_DISABLE"] == "1"
+    assert enabled["performance_stack_fingerprint"] != disabled["performance_stack_fingerprint"]
 
 
 def test_self_manifest_reads_this_process(tmp_path):
@@ -156,6 +148,8 @@ def test_self_manifest_reads_this_process(tmp_path):
     assert manifest["image"] == "test-image"
     assert len(manifest["serve_fingerprint"]) == 64
     assert isinstance(manifest["resident_extensions"], list)
+    assert manifest["native_extension_status"] == []
+    assert kl_ab._native_extension_status_problem(manifest) is None
     # recomputing over the written manifest is stable (the fingerprint field
     # itself is excluded from its own input)
     round_tripped = json.loads(json.dumps(manifest))
@@ -455,61 +449,13 @@ def test_comparison_cli_refuses_non_object_results_without_a_report(tmp_path, ca
         assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
 
 
-def test_native_library_status_is_replayed_when_carried():
-    """#6050: a carried native_library_status must equal the replay of resident_extensions."""
-    status = serve_fingerprint.TESSERA_NATIVE_LIBRARIES[0]
-    absent = [{**status, "resident": False}]
-    good = dict(BASE_MANIFEST, native_library_status=absent)
-    code, _ = compare(_result(0.0200, manifest=good), _result(0.0100, manifest=good),
-                      metric="kl_confident_mean")
-    assert code == 0
-    # A manifest written before the pin kept abi_version and sha256 carries neither, and still replays.
-    legacy = {k: v for k, v in absent[0].items() if k not in ("abi_version", "sha256")}
-    assert status["abi_version"] == 3 and legacy.keys() | {"abi_version", "sha256"} == absent[0].keys()
-    old = dict(BASE_MANIFEST, native_library_status=[legacy])
-    assert compare(_result(0.0200, manifest=old), _result(0.0100, manifest=good), metric="kl_confident_mean")[0] == 0
-    moved = {**status["sha256"], "x86_64": "0" * 64}
-    for bad in ([{**status, "resident": True}], [], "absent", None,
-                [{**status, "resident": 0}], [{**status, "resident": 0.0}],
-                *([{**absent[0], "abi_version": value}] for value in (3.0, 4, True, "3", None)),
-                *([{**absent[0], "sha256": value}] for value in (moved, {"aarch64": moved["aarch64"]}, {}, None)),
-                [{**legacy, "abi_version": 3}], [{**legacy, "sha256": status["sha256"]}]):
-        tampered = dict(BASE_MANIFEST, native_library_status=bad)
-        code, lines = compare(_result(0.0200, manifest=tampered), _result(0.0100, manifest=good),
-                              metric="kl_confident_mean")
-        text = "\n".join(lines)
-        assert code == 3 and "INVALID ATTESTATION" in text and "native_library_status" in text, bad
-    # A one-sided missing library is named with its pinned substitute decoder.
-    found = dict(BASE_MANIFEST, resident_extensions=["memfd:tessera-wire-rs.so"],
-                 native_library_status=[{**status, "resident": True}])
-    _, lines = compare(_result(0.0200, manifest=found), _result(0.0100, manifest=good),
-                       metric="kl_confident_mean")
-    text = "\n".join(lines)
-    assert "is missing tessera-wire-rs.so" in text and "library -> substituted (python_reference)" in text
-    for one in (1, 1.0):
-        coerced = dict(found, native_library_status=[{**status, "resident": one}])
-        code, lines = compare(_result(0.0200, manifest=coerced), _result(0.0100, manifest=good),
-                              metric="kl_confident_mean")
-        assert code == 3 and "INVALID ATTESTATION" in "\n".join(lines), one
+@pytest.mark.parametrize("field", ["native_library_status", "native_extension_status"])
+def test_retired_native_status_cannot_attest_a_stack(field):
+    carried = dict(BASE_MANIFEST, **{field: [{"resident": True}]})
+    code, lines = compare(_result(0.0200, manifest=carried), _result(0.0100, manifest=BASE_MANIFEST), metric="kl_confident_mean")
+    assert code == 3 and f"{field} cannot be replayed" in "\n".join(lines)
 
 
-@pytest.mark.parametrize("bad", ["null", "int", "float"])
-def test_native_extension_status_tamper_is_refused(bad):
-    """Neon R1 (#6059): an explicit null, or ``resident: 0``/``1``, is not the replayed block."""
-    rows = serve_fingerprint.native_extension_status(BASE_MANIFEST["resident_extensions"])
-    good = dict(BASE_MANIFEST, native_extension_status=rows)
-    carried = None if bad == "null" else [
-        {**row, "resident": (int if bad == "int" else float)(row["resident"])} for row in rows]
-    tampered = dict(BASE_MANIFEST, native_extension_status=carried)
-    assert compare(_result(0.0200, manifest=good), _result(0.0100, manifest=good),
-                   metric="kl_confident_mean")[0] == 0
-    code, lines = compare(_result(0.0200, manifest=tampered), _result(0.0100, manifest=good),
-                          metric="kl_confident_mean")
-    text = "\n".join(lines)
-    assert code == 3 and "native_extension_status" in text
-
-
-# Real compare/CLI finite-input admission, with actual fingerprint replay.
 @pytest.fixture
 def records():
     def arm(tag, metric, fingerprint):

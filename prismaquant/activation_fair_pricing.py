@@ -1,6 +1,6 @@
 """Per-family activation-fair pricing for weight-only cost rows (P5a).
 
-Gridbook's ultraplan performance audit
+The ultraplan performance audit
 (``docs/audits/ultraplan_perf_2026-08-01.md`` §6, "Three cost-model
 asymmetries") names two defects in this producer's cost precedence:
 
@@ -99,8 +99,8 @@ so admitting it would be circular), and it is stamped
 ``BRANCH_INTERPOLATED_OUTPUT`` rather than ``BRANCH_MEASURED``. (That ladder's
 ``band_interpolated``/``mixed`` stamps are retired with the codebook lane and
 now refused by ``schemas.refuse_retired_ladder_cost_source`` (#1345); the live
-producer of interpolated rows is the Tessera campaign, whose rows carry
-``cost_source: tessera_campaign_interpolated``.) The general
+producer of interpolated rows is the anchor campaign, whose rows carry
+``cost_source: campaign_interpolated``.) The general
 lesson is recorded here rather than in the NVFP4 code: ANY family that mixes
 the measured and weight-only branches and has a heterogeneous ratio has this
 defect. ``fp8_cb`` escaped it only because its interpolated rows happen to be
@@ -168,7 +168,7 @@ BRANCH_SOURCE_PASSTHROUGH = "source_passthrough"
 BRANCH_MEASURED = "measured_output_mse"
 # Priced from the row's OWN ``output_mse``, which for this row is the tensor's
 # holdout-gated ladder interpolation rather than a measurement
-# (``cost_source: tessera_campaign_interpolated``; ``output_mse_measured:
+# (``cost_source: campaign_interpolated``; ``output_mse_measured:
 # false``). It shares the output-space branch with ``BRANCH_MEASURED`` because
 # the number is already in output space and already carries the activation
 # contract — the anchors it interpolates between were measured with
@@ -514,7 +514,7 @@ def calibrate(
             )
             + "\nCorrecting one activation contract and not the other tilts "
             "exactly the W4A4-vs-W8A8 comparison this calibration exists "
-            "to make fair (gridbook docs/audits/ultraplan_perf_2026-08-01.md "
+            "to make fair (docs/audits/ultraplan_perf_2026-08-01.md "
             "§6, asymmetries 1 and 2), so the run refuses rather than ship a "
             "silently biased allocation.\n"
             "Close the measurement gap for the uncalibrated family — unset "

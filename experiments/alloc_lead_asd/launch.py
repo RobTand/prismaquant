@@ -8,7 +8,7 @@ import argparse
 import json
 from pathlib import Path
 
-from tools.tessera_campaign_container import main as container_main
+from prismaquant.pact_campaign_container import main as container_main
 
 
 def main():

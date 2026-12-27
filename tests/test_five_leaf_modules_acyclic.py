@@ -1,4 +1,4 @@
-"""Keep five production modules outside the pricing cycle (#5761)."""
+"""Keep production modules outside the pricing cycle (#5761)."""
 from pathlib import Path
 
 import pytest
@@ -11,7 +11,6 @@ INCOMING = (
     (ROOT / "prismaquant/production_weight_cache.py", ROOT / "prismaquant/measure_quant_cost.py"),
     (ROOT / "prismaquant/production_weight_cache.py", ROOT / "prismaquant/decision_units.py"),
     (ROOT / "prismaquant/perturbed_x_cache.py", ROOT / "prismaquant/joint_replay_spill.py"),
-    (ROOT / "prismaquant/tessera_formats.py", ROOT / "prismaquant/tessera_legal_domain.py"),
 )
 OUTGOING = (ROOT / "prismaquant/joint_aura_rows.py", ROOT / "prismaquant/rung_allowability.py")
 
@@ -43,15 +42,6 @@ def test_aligned_buffer():
 
     buf = _aligned_buffer(19, 4096, False)
     assert (buf.dtype, buf.shape, buf.data_ptr() % 4096) == (torch.uint8, (19,), 0)
-
-
-def test_packaged_contract_uses_resolved_path(tmp_path, monkeypatch):
-    from prismaquant import tessera_runtime_contract as contract
-
-    path = tmp_path / "contract.json"
-    path.write_text('{"version": 17}')
-    monkeypatch.setattr(contract, "contract_path", lambda: path)
-    assert contract.packaged_contract_payload() == {"version": 17}
 
 
 def test_joint_claim_validation():

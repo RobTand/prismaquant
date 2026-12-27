@@ -237,13 +237,11 @@ def _main_fixture(tmp_path, *, fixed_ms=0.0, units=("model.layers.0.self_attn.o_
 
 
 def test_glm_attention_lift_offers_the_priced_class_menus(tmp_path, monkeypatch):
-    monkeypatch.setenv("PRISMAQUANT_TESSERA_MENU", "research")
-    monkeypatch.delenv("PRISMAQUANT_TESSERA_DEV_PIN", raising=False)
     kda = "model.language_model.layers.0.self_attn.o_proj"
     mla = "model.language_model.layers.3.self_attn.q_b_proj"
     kv = "model.language_model.layers.3.self_attn.kv_b_proj"
     indexer = "model.language_model.layers.3.self_attn.indexer.wq_b"
-    e4m3, t16 = "TESSERA_E4M3_K1_R1024", "TESSERA_BF16_K1_R1792"
+    e4m3, t16 = "FP8_E4M3", "MXFP8A16"
     _, argv = _main_fixture(tmp_path, units=(kda, mla, kv, indexer), shape=(256, 256),
         menu={e4m3: (0.2, 1), t16: (0.1, 1), "BF16": (0.0, 1)})
     cost_path = tmp_path / "costs.pkl"

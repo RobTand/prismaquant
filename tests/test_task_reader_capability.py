@@ -23,7 +23,7 @@ def make_reader_configuration(root, *, scope=None):
     text = LlamaConfig(vocab_size=4, hidden_size=8, intermediate_size=16,
         num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=2)
     if scope is not None:
-        text.quantization_config = {"quant_method": "tessera"}
+        text.quantization_config = {"quant_method": "pqx"}
     model_config = LlavaConfig(text_config=text) if scope == "text" else text
     model_config.save_pretrained(model)
     tokenizer = Tokenizer(WordLevel({"<unk>": 0, "<pad>": 1, "a": 2, "b": 3}, unk_token="<unk>"))
@@ -49,7 +49,7 @@ def reader_configurations(tmp_path_factory):
 
 @pytest.mark.parametrize("dev", [False, True])
 @pytest.mark.parametrize("scope", ["root", "text"])
-def test_declared_tessera_config_refuses_before_hf_dense_fallback(
+def test_declared_pqx_config_refuses_before_hf_dense_fallback(
         tmp_path, monkeypatch, dev, scope, reader_configurations):
     config = json.loads(reader_configurations[scope])
     monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "1" if dev else "0")
@@ -61,9 +61,9 @@ def test_declared_tessera_config_refuses_before_hf_dense_fallback(
         return original_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", refuse_lm_eval)
-    with pytest.raises(ValueError, match="quant_method.*tessera"):
+    with pytest.raises(ValueError, match="quant_method.*pqx"):
         preflight_tasks(config)
-    with pytest.raises(ValueError, match="quant_method.*tessera"):
+    with pytest.raises(ValueError, match="quant_method.*pqx"):
         measure_tasks(config, tmp_path / "result.json")
 
 
@@ -96,14 +96,14 @@ def historical_replay(tmp_path_factory):
 
 
 @pytest.mark.parametrize("dev", [False, True])
-def test_historical_hf_result_cannot_replay_declared_tessera(tmp_path, monkeypatch, dev, historical_replay):
+def test_historical_hf_result_cannot_replay_declared_pqx(tmp_path, monkeypatch, dev, historical_replay):
     config, result = map(json.loads, historical_replay)
     model = copytree(config["backend"]["pretrained"], tmp_path / "model")
     config["backend"]["pretrained"] = result["identity"]["model"] = str(model)
     path = model / "config.json"
     model_config = json.loads(path.read_text())
-    model_config["quantization_config"] = {"quant_method": "tessera"}
+    model_config["quantization_config"] = {"quant_method": "pqx"}
     path.write_text(json.dumps(model_config))
     monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "1" if dev else "0")
-    with pytest.raises(ValueError, match="quant_method.*tessera"):
+    with pytest.raises(ValueError, match="quant_method.*pqx"):
         verify_result(result, config, config_sha256="a" * 64)

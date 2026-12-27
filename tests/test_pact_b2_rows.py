@@ -48,7 +48,7 @@ def test_weight_delta_contract_is_versioned_per_format_and_mixed_versions_are_di
     from prismaquant.pact_campaign_probe import FP32_DELTA, SOURCE_DTYPE_DELTA, weight_delta_fields
     from prismaquant.pact_continuous_surface import measurement_protocol, weight_delta_contracts
 
-    assert weight_delta_fields(["BF16", "TESSERA_BF16_K1_R1024"]) == dict(weight_delta_contract=SOURCE_DTYPE_DELTA)
+    assert weight_delta_fields(["BF16", "PQ_BF16_R1024"]) == dict(weight_delta_contract=SOURCE_DTYPE_DELTA)
     fields = weight_delta_fields([A4, "EXL3_K3", "BF16"])
     assert fields == dict(weight_delta_contracts={A4: FP32_DELTA, "BF16": SOURCE_DTYPE_DELTA, "EXL3_K3": FP32_DELTA})
     doc = dict(total_seqs=2, k_probes=4, seed_base=7, seq_len=8, token_scope="all", gate_estimator="swiglu_finite_delta_v1", probe_distribution="rademacher",

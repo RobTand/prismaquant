@@ -12,7 +12,7 @@ PREFIX = "model.language_model.layers.45.mlp."
 PROJECTIONS = ("gate_proj", "up_proj", "down_proj")
 ROUTED = tuple(f"{PREFIX}experts.{expert}.{proj}" for expert in range(2) for proj in PROJECTIONS)
 SHARED = tuple(f"{PREFIX}shared_experts.{proj}" for proj in PROJECTIONS)
-R1024, R832 = "TESSERA_E4M3_K1_R1024", "TESSERA_E4M3_K1_R832"
+R1024, R832 = "PQ_FP8_R1024", "PQ_FP8_R832"
 
 
 @pytest.fixture(scope="module")

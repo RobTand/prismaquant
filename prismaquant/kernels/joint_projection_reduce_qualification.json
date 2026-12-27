@@ -4,7 +4,7 @@
   "image": {
     "reference": "prismaquant-glm-derivative:causal-exp-v1-20260908",
     "content_sha256": "d0256efb83294e879ca33dd2d3131e861221c415ac5b024c2415e51c5467f026",
-    "source": "PRISMAQUANT_CONTAINER_CONTENT_SHA256, forwarded into the container by tools/tessera_campaign_container.py from tools/container_runtime_identity.image_content_sha256(docker image inspect); the image is built locally and has no registry repository@sha256 digest, so the content digest is the identity and the reference is its name"
+    "source": "PRISMAQUANT_CONTAINER_CONTENT_SHA256, forwarded into the container by prismaquant/pact_campaign_container.py from prismaquant.container_runtime_identity.image_content_sha256(docker image inspect); the image is built locally and has no registry repository@sha256 digest, so the content digest is the identity and the reference is its name"
   },
   "build": {
     "source_sha256": "17d100e93d552b8566e58c3764f2aa8d9d5d93746ccd6802db26b6e124344a80",

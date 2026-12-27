@@ -103,10 +103,10 @@ from .joint_quantum_handoff import (
     require_band_serial_readset,
 )
 from prismaquant.joint_quantum_row import (HANDOFF_LOAD_PHASE, PROGRESS_GRACE_FLAG)
-from .tessera_joint_aura import restores_activation_scale_env
+from .joint_statistics_replay import ACTIVATION_SCALE_ENV, restores_activation_scale_env
 from .joint_run_progress import log_progress
 from .activation_operators import weight_format
-from .joint_served_activation import (activate_policy, bind_joint_served_quantizer, pricing_formats,
+from .joint_served_activation import (bind_joint_served_quantizer, pricing_formats,
     joint_activation_maxima, operator_policy_record)
 
 
@@ -1157,7 +1157,7 @@ def quantum_runtime_execution(config, *, replay_regime, kda_capture_kernel=None)
     replay regime and the KDA capture kernel (PQ #1199) are the launch
     settings ``run_layer_quantum`` resolved; an unset kernel adds no key.
     """
-    from .tessera_joint_eval_panel import evaluation_execution
+    from .joint_eval_panel import evaluation_execution
     execution = dict(evaluation_execution(config))
     panel = config.get("joint_eval_draw") or config.get("joint_eval")
     if panel is not None:
@@ -1628,16 +1628,16 @@ def build_quantum_source_runner(config, *, offload_folder,
     it selects differs.
 
     ``source_authentication`` is a capture source owner
-    (``tessera_calibration_cache.authenticate_selected_capture_source``);
+    (``calibration_capture_cache.authenticate_selected_capture_source``);
     given one, every shard the runner reads is authenticated through it.
 
     An explicitly qualified original owner keeps its device predicate before
     profile discovery; eligible intake uses that same owner's parsed metadata.
     """
     from .cost_streaming import build_streamed_causal_lm
+    from .joint_retained_window_plan import planned_source_window
     from .model_profiles import detect_profile
     from .stage_inputs import source_prefetch as _source_prefetch
-    from .tessera_joint_aura import _planned_source_window
 
     torch = _this.torch
     device = torch.device("cuda")
@@ -1656,7 +1656,7 @@ def build_quantum_source_runner(config, *, offload_folder,
         source_derivative=config["execution"].get("source_derivative"),
         **({"sealed_head_tensors": sealed_head_tensors}
            if sealed_head_tensors is not None else {}),
-        **_planned_source_window(config),
+        **planned_source_window(config),
         **_source_prefetch(config))
 
 
@@ -3765,7 +3765,7 @@ def _build_quantum_source_identity(runner, config, *, run_dir,
 
     A quantum whose identity proof does not cover every source shard refuses
     before it hashes a byte (PQ #1392); the proof arguments come from
-    ``tessera_joint_aura.source_identity_proof_kwargs``, the same helper
+    ``joint_statistics_replay.source_identity_proof_kwargs``, the same helper
     Stage A and the sample-parallel worker use. On the head-slice path the
     identity cache and the digest proof arrive as declared head-file bytes:
     the identity cache is used in place (nothing is copied or written back)
@@ -3773,7 +3773,7 @@ def _build_quantum_source_identity(runner, config, *, run_dir,
     digest reader takes a path.
     """
     from .streamed_model_identity import build_streamed_model_identity
-    from .tessera_joint_aura import (
+    from .joint_statistics_replay import (
         seed_source_identity_cache,
         source_identity_proof_kwargs,
     )
@@ -3814,24 +3814,13 @@ def run_layer_quantum(
     import torch
 
     from .aura_provenance import (producer_package_sha256 as _aura_source_sha256)
-    from .calibration_data import load_calibration_input
     from .cost_streaming import build_streamed_causal_lm
     from .gpu_guard import require_cuda_hot_path
     from .joint_prewarm_phases import HEAD_PHASE
     from .joint_projection_backend import executing_image, prewarm_projection_backend
     from .model_profiles import detect_profile
-    from .production_weight_cache import ProductionWeightCache
     from .residency_map import residency_report
-    from .stage_inputs import bound as _bound, same as _same
-    from .tessera_joint_aura import (
-        ACTIVATION_SCALE_ENV,
-        _prepare_file_read_bound,
-        _preflight_run_prepared,
-        seed_source_identity_cache,
-        load_measured_anchor_input,
-        require_prepared_digests,
-    )
-    from .tessera_reader import load_declared_reader
+    from .stage_inputs import same as _same
 
     require_cuda_hot_path("joint_cost_quantum", "cuda")
     from .autoscale import require_bounded_capture_environment
@@ -3900,22 +3889,17 @@ def run_layer_quantum(
             raise QuantumIdentityRefused(refusal)
         handoff_capture_batch = normalize_replay_regime(replay_regime)["capture_batch"]
     from .joint_stageb_resources import enforce_device_policy
-    head_slice = None
-    readset_block = record.get("executable_readset")
-    if isinstance(readset_block, dict) and readset_block.get("head_slice") is not None:
-        # PQ #1010: the head intake ran once, at prepare. The slice is the
-        # first head read; the device limits it carries were verified there.
-        from .joint_stage_b_head import (
-            HeadSliceRefused, head_slice_limits, read_quantum_head_slice)
-        try:
-            head_slice, head_slice_binding, head_files = read_quantum_head_slice(
-                config, record=record, prepared=prepared, plan_sha256=plan_sha256)
-        except HeadSliceRefused as exc:
-            raise QuantumIdentityRefused(str(exc)) from exc
-        device_envelope = enforce_device_policy(
-            config, verified_limits=head_slice_limits(head_slice))
-    else:
-        device_envelope = enforce_device_policy(config)
+    # PQ #1010: the head intake ran once, at prepare. The slice is the
+    # first head read; the device limits it carries were verified there.
+    from .joint_stage_b_head import (
+        HeadSliceRefused, head_slice_limits, read_quantum_head_slice)
+    try:
+        head_slice, head_slice_binding, head_files = read_quantum_head_slice(
+            config, record=record, prepared=prepared, plan_sha256=plan_sha256)
+    except HeadSliceRefused as exc:
+        raise QuantumIdentityRefused(str(exc)) from exc
+    device_envelope = enforce_device_policy(
+        config, verified_limits=head_slice_limits(head_slice))
     if (config.get("qualification_window") is not None
             or execution.get("retained_operator_windows") is not None):
         require_bounded_capture_environment(os.environ)
@@ -3983,21 +3967,19 @@ def run_layer_quantum(
         head_span = io_spans.open("head")
         # Bind before cache/intake work. The core repeats this idempotently
         # for direct callers and stamps the actual arithmetic in row identity.
-        if head_slice is not None:
-            from .joint_stage_b_head import load_quantum_head, read_prepared_head
-            try:
-                prepared_header = read_prepared_head(head_files)
-            except HeadSliceRefused as exc:
-                raise QuantumIdentityRefused(str(exc)) from exc
-        else:
-            prepared_header = json.loads(_bound(prepared, "prepared anchors").read_text())
-        from .tessera_joint_eval_panel import evaluation_formats, select_evaluation
+        from .joint_stage_b_head import load_quantum_head, read_prepared_head
+        try:
+            prepared_header = read_prepared_head(head_files)
+        except HeadSliceRefused as exc:
+            raise QuantumIdentityRefused(str(exc)) from exc
+        from .joint_eval_panel import evaluation_formats, select_evaluation
 
         selected_formats = evaluation_formats(config, pricing_formats(
             prepared_header["formats_by_qname"], config.get("activation_candidates")))
         result["served_quantizer"] = bind_joint_served_quantizer(selected_formats)
-        reader = load_declared_reader(config.get("reader"))
-        reader_identity = None if reader is None else reader.identity
+        if config.get("reader") is not None:
+            raise ValueError("declared wire readers are retired")
+        reader_identity = None
         implementation = _aura_source_sha256()
         # Everything above ran CPU-only, so the power samples before this
         # instant are the GPU's own idle range (PQ #1292 baseline).
@@ -4005,102 +3987,28 @@ def run_layer_quantum(
         projection_backend = prewarm_projection_backend(
             execution.get("projection_backend"), device="cuda")
         result["projection_backend"] = projection_backend.identity
-        if head_slice is not None:
-            try:
-                head = load_quantum_head(
-                    config, record=record, head_slice=head_slice, files=head_files,
-                    completion=prepared_header, plan_sha256=plan_sha256,
-                    implementation_sha256=implementation,
-                    reader_identity=reader_identity,
-                    projection_backend=projection_backend.identity,
-                    progress_phase=HEAD_PHASE)
-            except HeadSliceRefused as exc:
-                raise QuantumIdentityRefused(str(exc)) from exc
-            completion, cache = head.completion, head.cache
-            formats_by_qname = head.formats_by_qname
-            ids, calibration = head.calibration_ids, head.calibration
-            result["calibration_input"] = calibration
-            result["renders_synthesized_now"] = 0
-            result["wire_validation"] = "historical-qualified-wire"
-            result["head_slice"] = {
-                **head_slice_binding,
-                "producer_implementation_sha256": head.producer_implementation_sha256}
-            head_units, head_cells = head.units, head.measured_cells
-            progress_base = head.progress_units
-            identity_cache_bytes = head.identity_cache_bytes
-            digest_cache_bytes = head.digest_cache_bytes
-        else:
-            _preflight_run_prepared(prepared, plan_sha256=plan_sha256,
-                                    implementation_sha256=implementation,
-                                    reader_identity=reader_identity,
-                                    projection_backend=projection_backend.identity)
-            data = load_measured_anchor_input(
-                config["inputs"], reader=reader, synthesis_device="cuda",
-                progress_phase=HEAD_PHASE,
-                head_checkpoint=space / "checkpoints" / "head-walk",
-                head_resume=resume,
-                require_existing_renders=True, verify_payloads=False,
-                # The plan's allowance, as Stage A, the prepare and the
-                # head-slice producer pass it (PQ #1023).
-                historical_encoder_reuse=config.get("historical_encoder_reuse"))
-            _same(config["model"], data.census["model"], "requested source model")
-            _same(data.census["attention_implementation"], "eager",
-                  "qualified source attention")
-            ids, calibration = load_calibration_input(
-                config["calibration_input"]["path"],
-                expected_sha256=config["calibration_input"]["sha256"],
-                n_samples=execution["n_calib_samples"],
-                seqlen=execution["calib_seqlen"])
-            original_draw = data.payload["provenance"]["hessian"]["calibration_identity"]
-            for name in ("fit_ids_sha256", "text_sha256", "nsamples", "seqlen", "seed"):
-                _same(calibration["provenance"].get(name), original_draw.get(name),
-                      f"original full draw {name}")
-            result["calibration_input"] = calibration
-            result["renders_synthesized_now"] = data.synthesized_now
-
-            completion = json.loads(_bound(prepared, "prepared anchors").read_text())
-            _same(completion.get("schema"), "prismaquant.tessera_joint_aura.prepared.v3",
-                  "prepared schema")
-            require_prepared_digests(completion, plan_sha256=plan_sha256,
-                                     implementation_sha256=implementation)
-            _same(completion.get("calibration_input"), calibration,
-                  "prepared calibration")
-            _same(completion["formats_by_qname"],
-                  {n: list(v) for n, v in data.formats_by_qname.items()},
-                  "prepared exact candidate roster")
-            cache = pickle.loads(
-                _bound(completion["production_cache"], "qualified PWC").read_bytes())
-            if not isinstance(cache, ProductionWeightCache):
-                raise RuntimeError("prepared cache is not ProductionWeightCache")
-            _same(cache.metadata["inputs"], data.inputs, "prepared source bindings")
-            # The two policies are run seals (PQ #1147): dev mode prints a
-            # difference and runs under the plan's own policy.
-            seal_check("prepared Stage B resource policy", config.get("stage_b_resource_policy"),
-                       completion.get("stage_b_resource_policy"), where="Stage B quantum",
-                       refusal=lambda: ValueError(
-                           "prepared Stage B resource policy: identity mismatch"))
-            if config.get("stage_b_resource_policy") is not None:
-                cache._joint_stage_b_resource_policy = dict(config["stage_b_resource_policy"])
-            seal_check("prepared served activation policy", config.get("served_activation_policy"),
-                       completion.get("served_activation_policy"), where="Stage B quantum",
-                       refusal=lambda: ValueError(
-                           "prepared served activation policy: identity mismatch"))
-            if config.get("served_activation_policy") is not None:
-                if record.get("catalog_extension") is None:
-                    raise RuntimeError("served activation policy requires an explicit catalog extension")
-                activate_policy(cache, config["served_activation_policy"])
-            expected_renders = {pair: cache.metadata["verified_cells"][pair]["render_file_sha256"]
-                                for pair in data.cells}
-            cache.require_file_load_sha256(
-                expected_renders,
-                max_file_bytes=_prepare_file_read_bound(
-                    data, max_render_bytes=config["max_render_bytes"]))
-            result["wire_validation"] = "historical-qualified-wire"
-            formats_by_qname = data.formats_by_qname
-            head_units, head_cells = len(data.formats_by_qname), len(data.cells)
-            progress_base = data.progress_committed
-            identity_cache_bytes = None
-            digest_cache_bytes = None
+        try:
+            head = load_quantum_head(
+                config, record=record, head_slice=head_slice, files=head_files,
+                completion=prepared_header, plan_sha256=plan_sha256,
+                implementation_sha256=implementation,
+                reader_identity=reader_identity,
+                projection_backend=projection_backend.identity,
+                progress_phase=HEAD_PHASE)
+        except HeadSliceRefused as exc:
+            raise QuantumIdentityRefused(str(exc)) from exc
+        completion, cache = head.completion, head.cache
+        formats_by_qname = head.formats_by_qname
+        ids, calibration = head.calibration_ids, head.calibration
+        result["calibration_input"] = calibration
+        result["renders_synthesized_now"] = 0
+        result["head_slice"] = {
+            **head_slice_binding,
+            "producer_implementation_sha256": head.producer_implementation_sha256}
+        head_units, head_cells = head.units, head.measured_cells
+        progress_base = head.progress_units
+        identity_cache_bytes = head.identity_cache_bytes
+        digest_cache_bytes = head.digest_cache_bytes
 
         formats_by_qname = evaluation_formats(config, pricing_formats(
             formats_by_qname, config.get("activation_candidates")))
@@ -4143,9 +4051,8 @@ def run_layer_quantum(
         # from the record's index entries.
         retained = quantum_retained_state(execution_runtime)
         roster = quantum_layer_roster(runner, formats_by_qname, layer)
-        if head_slice is not None:
-            _same(roster.names, sorted(head_slice["intake"]["layer_formats"]),
-                  "head slice layer roster")
+        _same(roster.names, sorted(head_slice["intake"]["layer_formats"]),
+              "head slice layer roster")
         resolved_windows = resolve_quantum_windows(
             record, layer=layer, names=roster.names, linears=roster.linears,
             render_formats=roster.render_formats, production_cache=cache,
@@ -4380,7 +4287,7 @@ def main(argv=None) -> int:
     except QuantumIdentityRefused as exc:
         print(f"{IDENTITY_REFUSED_MARKER}: {exc}", flush=True)
         return EXIT_IDENTITY_REFUSED
-    from .tessera_joint_aura import load_joint_anchor_plan as _load_plan
+    from .joint_stage_b_head import read_joint_stage_plan as _load_plan
 
     config = _load_plan(args.plan, args.plan_sha256, defer_pool_reads=True)
     if Path(config["output_root"]).resolve() != Path(args.output_root).resolve():

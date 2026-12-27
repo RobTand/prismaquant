@@ -18,11 +18,11 @@ before = set(sys.modules)
 from prismaquant import exl3_lane, pqx_spec
 roots = {m.partition('.')[0] for m in sys.modules.keys() - before}
 assert roots <= sys.stdlib_module_names | {'prismaquant'}, roots
-assert not any(m.startswith('prismaquant.tessera') for m in sys.modules)
+assert not any(m.startswith('prismaquant.pqx_runtime') for m in sys.modules)
 assert exl3_lane.format_lane('EXL3_K1P5') == ('EXL3_MUL1', 'fp16_unquantized', 384)
 from prismaquant.pact_campaign_roles import format_lane
 assert format_lane('EXL3_K2') == ('EXL3_MUL1', 'fp16_unquantized', 512)
-assert 'torch' not in sys.modules and 'tessera' not in sys.modules
+assert 'torch' not in sys.modules and 'pqx' not in sys.modules
 """], check=True)
 
 
@@ -33,7 +33,7 @@ def test_format_only_lane():
     assert lane_spec.lane_plugin("pqx") is urtq_lane
     for hook in ("serving_runtime_pin_path", "load_serving_runtime_pin"):
         assert not hasattr(exl3_lane, hook) and not hasattr(urtq_lane, hook)
-        assert lane_spec.single_lane_plugin(hook) is lane_spec.lane_plugin("tessera")
+        assert lane_spec.single_lane_plugin(hook) is None
     fmt = "EXL3_K2P5"
     assert registry.format_family_of(fmt).name_prefix == "EXL3_"
     assert registry.rate_axis_format(fmt) and registry.requires_production_render(fmt)
@@ -369,14 +369,14 @@ def test_embedding_and_adjacent_ple_rings_require_an_index_even_for_one_model_sh
     malformed(case)
 
 
-def test_plan_and_menu_dispatch_without_tessera(tmp_path):
+def test_plan_and_menu_dispatch_without_pqx(tmp_path):
     from prismaquant.pact_campaign_plan import campaign_plan_documents
     from prismaquant.pact_campaign_roles import format_lane
     from prismaquant.pact_v2_schedule_builder import _validated_menu
 
     subprocess.run([sys.executable, "-c", """
 import sys
-sys.modules["tessera"] = None
+sys.modules["pqx"] = None
 from prismaquant.pact_campaign_roles import format_lane
 from prismaquant.pact_v2_schedule_builder import _validated_menu
 from prismaquant.pact_campaign_plan import campaign_plan_documents
@@ -389,33 +389,31 @@ except ValueError as exc:
 else:
     raise AssertionError("accepted physical plan")
 """], check=True)
-    assert format_lane("TESSERA_BF16_K1_R1024") == ("TESSERA_BF16_K1", "bf16_unquantized", 1024)
-    with pytest.raises(ValueError, match="invalid Tessera format"):
-        _validated_menu([("a", "BF16")], structure="dense", where="test")
-    with pytest.raises(ValueError, match="invalid PQX"):
+    assert format_lane("PQ_BF16_R1024") == ("PQ_BF16", "bf16_unquantized", 1024)
+    assert _validated_menu([("a", "BF16")], structure="dense", where="test") == {"BF16": "a"}
+    with pytest.raises(ValueError, match="EXL3"):
         _validated_menu([("a", "EXL3_K01")], structure="dense", where="test")
     assert _validated_menu([("a", "EXL3_K3")], structure="dense", where="test", bind=True) == {"EXL3_K3": "a"}
     (tmp_path / "config.json").write_text('{"model_type":"qwen3","architectures":["Qwen3ForCausalLM"]}')
     for lane in ("gguf", "compressed_tensors"):
-        with pytest.raises(ValueError, match=f"unsupported PACT campaign lane {lane}"):
+        with pytest.raises(ValueError, match="unsupported PACT campaign lane"):
             campaign_plan_documents(dict(lane=lane, model=".", tensor_parallel=1), tmp_path)
 
 
-def test_cli_refuses_tessera_inputs_on_pqx_and_requires_tessera_by_default(monkeypatch, capsys):
+def test_cli_refuses_receipt_on_explicit_and_default_pqx(capsys):
     from prismaquant import pact_v2_cli as cli
 
-    monkeypatch.setattr(cli, "find_spec", lambda name: None)
     args = ["--output", "unused", "--pact-objective", "decode_ms", "--pact-wire-cap-bytes", "9",
             "--pact-latency-cap-ms", "1"]
     for flag in cli._FILE_FLAGS.values():
         args.extend([f"--pact-{flag}", "in", f"--pact-{flag}-sha256", "0" * 64])
-    for flags, reason in ((["--pact-lane", "pqx"], "PQX refuses"), ([], "PACT solve and replay require Tessera")):
+    for flags in (["--pact-lane", "pqx"], []):
         with pytest.raises(SystemExit) as exc:
             cli.main(args + flags)
-        assert exc.value.code == 2 and reason in capsys.readouterr().err
+        assert exc.value.code == 2 and "PQX refuses --pact-commingling-receipt" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("lane,family", [(None, "TESSERA_BF16_K1"), ("tessera", "TESSERA_BF16_K1"), ("pqx", "EXL3_MUL1")])
+@pytest.mark.parametrize("lane,family", [(None, "PQ_BF16"), ("pqx", "EXL3_MUL1")])
 def test_raw_embedding_release_rate(lane, family):
     from prismaquant.pact_release_schedule import _release_problem
 

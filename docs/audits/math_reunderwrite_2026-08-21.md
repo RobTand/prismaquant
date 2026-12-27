@@ -1,13 +1,12 @@
 # Math re-underwrite — 2026-08-21
 
 Date: 2026-08-21
-Branch: `audit/math-reunderwrite-2026-08-21` (at `merge/proven-rescues` @ `56f0a8c`; gridbook companion at `perf/kernel-eval-2026-08-21` @ `ac39366`)
+Historical review of `56f0a8c` on 2026-08-21.
 Status: COMPLETE (numeric verification + derivations + new-math proofs landed)
 Scope: every load-bearing mathematical artifact in this repository, re-derived from first principles and cross-checked against the implementations that ship it.
 
 Method. Each artifact received: a first-principles derivation, an implementation cross-check (file:line at the branch point), an independent numeric verification executed by scratch scripts outside the repo (reports and scripts were written under `/tmp/opencode/{reports,matheval}/`, a volatile path; the 2026-08-21 22:30 snapshot lives at `/home/rob/dq-runs/review-watch-2026-08-21/opencode-evidence/{reports,matheval}/`), and a pinning-test status. Verdict taxonomy: **VERIFIED** (derivation and implementation agree; numeric check passes), **CORRECTED** (a defect was found and fixed in this branch, failing-test-first), **ASSUMPTION-GAP** (math is correct given stated assumptions; the assumption's domain is now documented and where feasible bounded), **PARTIAL** (verified with a scoped finding).
 
-Companion documents: gridbook-side math review and new proofs live in the gridbook branch (`docs/audits/math_review_2026-08-21.md`); paper edits are applied to `paper/main.tex` in this branch with `tests/test_paper_claims.py` updated constraints respected.
 
 ---
 
@@ -121,12 +120,6 @@ Band rule `kl_m ≤ kl_hi + z·hypot(se_m,se_hi)` dense-exact 60/60 noisy curves
 
 Additive model `phase_ms = reference·Σ share·relcost` hand-exact (440.58/24.36); unpriced phase refuses feasibility; `p05_TPS = 1000/p95_ITL_ms` same-float; mix sums enforced to 1e-6; no-λ constraint intact. Assumptions A1-A8 remain honestly declared; dispatch-table provenance mandatory-or-refuse unchanged.
 
-## §4 Gridbook companion (summary; full document in gridbook branch)
-
-Byte-law triple agreement (producer cb_layout ↔ packaged contracts md5-identical ↔ gridbook runtime_contract validator): VEC_DIM/SUPERBLOCK/CODEWORDS/INDEX_BYTES, layout versions, scale planes {16,9,0}, type_size laws, format families/rungs/n_sub — all fields match. Compose table bitwise-equal across three implementations. Window extraction oracle agreement at k∈{13,17,20,24}. Kernel structural asymmetries (dense-unconditional third word :839/:866 vs grouped-predicated :1383; scalar codebook loads :766-778 vs uint2 :1415; byte staging :830/:860 vs u64 burst :1354-1362) line-confirmed — feeding optimization B1 (landed in gridbook branch, wins on all 32 measured points, bit-exact).
-
-ρ-threshold lemma: padding lemma + tile identity B(128)=2B(256)−q verified on 20k histograms (with the premise correction that q counts residues in [1,128]); analytic family `ρ > 128(1+256/x)` proved TIGHT (not merely sufficient); shipped 512 certifies x̂ ≥ 85.3; advantage profile NON-MONOTONE (uniform routing loses again over ρ∈(~261,~373) after first winning ~133) — any routed calibration sweep must sweep past first crossings. Empty-expert cost bounded at ~0.59 ns vs ms-scale cells. Staging vectorization byte-neutrality theorem (Theorem 15) preconditions are stated in-source by the proposed B2 — which was REJECTED on measurement (whole-operator +7…+12% at the shipped DSv4-dominant k=12 in two independent A/B series; the theorem stands on its own).
-
 ## §5 Paper consistency
 
 Props 1 & 4 verified correct as written (ε-counting; E[⟨g,dW⟩²] step exact given deterministic dW) — no edits. Applied in this branch: Prop 5 full four-move proof (replaces sketch); Prop 6 restated over the segment LP with full proof, empirical clauses moved to signposted prose; §5 reconciliation splice citing the validated log-linear fit (log₁₀KL = −0.1133 − 0.2357·bpp, R²=0.9948, 4.50–8.25 bpp, kneedle axis-dependence 4.75-vs-6.00); single provenance footnote covering the dispersion/fidelity constant cluster. All `test_paper_claims.py` literals preserved (suite green); pdflatex compiles clean.
@@ -140,8 +133,5 @@ Props 1 & 4 verified correct as written (ε-counting; E[⟨g,dW⟩²] step exact
 | F3 | Two-tier scale codes 2-to-1 per value | INFO (structure) | 252 pairs / 126 values | PROVEN (NM-4); canonicity policy-relative documented |
 | F4 | CS-bound suggestion itself unsound as stated | INFO (audit-method) | violated on 10.7% of ∝F̂ draws | REPLACED: two-term diagonal+off-diagonal bound (NM-3) |
 | F5 | Fisher-convention trap (base-point vs perturbed empirical) | INFO (documented hazard) | ~10⁴× discrepancy | DOCUMENTED §1.2 |
-| F6 | ρ>512 threshold: tight bound derived; non-monotone profile | INFO (calibration guidance) | gridbook NM Thms 4-7 | Documented; routed-sweep acceptance test specified |
 | F7 | Dual-interval consumers untested downstream | LOW (gap) | pin-mapper gap list | Registered follow-up |
 | NM-1..5 | New theorems (envelope bounds, backtrack sufficiency, saturation admissibility, two-tier structure, window/spill characterization) | — | `/home/rob/dq-runs/review-watch-2026-08-21/opencode-evidence/reports/new_math_*.md` (snapshot) | LaTeX-ready; paper-appendix candidates flagged |
-
-Verification artifacts: `/home/rob/dq-runs/review-watch-2026-08-21/opencode-evidence/reports/{encoder,selection,cost_chain}_verification.md`, `/home/rob/dq-runs/review-watch-2026-08-21/opencode-evidence/reports/gridbook_math_verification.md` (snapshots of the volatile `/tmp/opencode/reports/` originals), in-repo: `docs/audits/math_reunderwrite_2026-08-21_proofs.md` (NM-1..5 full LaTeX-ready proofs); companion proofs on the gridbook branch (`docs/audits/math_review_2026-08-21_proofs.md`); working reports in the same snapshot directory.

@@ -169,7 +169,7 @@ def test_both_launchers_refuse_a_malformed_setting_before_any_work(monkeypatch, 
 
 
 def test_the_container_forwards_the_sealed_setting_verbatim():
-    from tools.tessera_campaign_container import podman_command
+    from prismaquant.pact_campaign_container import podman_command
 
     spec = {"model": "/mnt/shared/model", "cwd": "/original/checkout",
             "python": "python3", "campaign_argv": [],

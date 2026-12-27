@@ -53,9 +53,9 @@ The tested fixture/smoke commit is
 Current pins require
 `/home/rob/venvs/pq-pin-aaa41700-pb20261016-git/bin/python`.
 The first attempts with the October 9 layered interpreter were refused before
-pytest for an older Tessera pin. They provide no test coverage. The replacement
+pytest for an older producer pin. They provide no test coverage. The replacement
 pbtest runs verified installed PrismaBuild `027103d9a8417e06c7f13356e58779a313cd7088`
-and Tessera `aaa417003f0ee690e8ace138acd18df7f9531369` before pytest.
+and producer `aaa417003f0ee690e8ace138acd18df7f9531369` before pytest.
 
 | Check | Fleet action | Outcome |
 | --- | --- | --- |

@@ -9,7 +9,7 @@ import pytest
 from container_admission import ADMISSION
 from fake_podman import CID, calls, install
 
-runner = importlib.import_module("tools.tessera_campaign_container")
+runner = importlib.import_module("prismaquant.pact_campaign_container")
 IMAGE = "sha256:" + "b" * 64
 
 
@@ -157,11 +157,9 @@ def test_a_cidfile_replaced_by_a_symlink_is_not_followed(monkeypatch, tmp_path):
 @pytest.mark.parametrize("absent", [False, True])
 def test_attach_and_stop_timeouts_leave_time_to_remove_and_verify(monkeypatch, tmp_path, absent):
     install(monkeypatch, runner, tmp_path)
-    cache, bank = tmp_path / "cache", tmp_path / "bank"
+    cache = tmp_path / "cache"
     cache.mkdir()
-    bank.mkdir()
     monkeypatch.setattr(runner, "_prepare_pact_kernel_cache", lambda *_: cache)
-    monkeypatch.setattr(runner, "_prepare_pact_built_bank", lambda *_: bank)
     now, attempts = [0], []
     monkeypatch.setattr(runner, "time", type("Clock", (), {"monotonic": lambda: now[0]}))
     run, spawn = runner.subprocess.run, runner.subprocess.Popen
@@ -194,18 +192,16 @@ def test_attach_and_stop_timeouts_leave_time_to_remove_and_verify(monkeypatch, t
     record = record_of(directory)
     assert attempts == [("stop", CID), ("rm", CID), ("container", CID)]
     assert code == 128 + signal.SIGTERM and record["cid"] == CID
-    assert record["removed"] is absent and cache.exists() == bank.exists() == (not absent)
+    assert record["removed"] is absent and cache.exists() == (not absent)
     assert [error.split(":")[0] for error in record["cleanup_errors"]][:3] == ["attach", "stop", "rm"]
 
 
 @pytest.fixture
 def cleanup(monkeypatch, tmp_path):
     install(monkeypatch, runner, tmp_path)
-    cache, bank = tmp_path / "pact-kernel-cache", tmp_path / "pact-built-bank"
+    cache = tmp_path / "pact-kernel-cache"
     cache.mkdir()
-    bank.mkdir()
     monkeypatch.setattr(runner, "_prepare_pact_kernel_cache", lambda *_: cache)
-    monkeypatch.setattr(runner, "_prepare_pact_built_bank", lambda *_: bank)
     run = runner.subprocess.run
 
     class Clock:
@@ -260,7 +256,6 @@ def test_slow_stop_leaves_time_for_two_removals_and_verification(cleanup, tmp_pa
     assert sleeps == [0.25]
     assert code == 0 and record["removed"] is True and record["cleanup_errors"] == []
     assert not (tmp_path / "pact-kernel-cache").exists()
-    assert not (tmp_path / "pact-built-bank").exists()
 
 
 @pytest.mark.parametrize("exists", [[1], [0, 1]])
@@ -288,7 +283,7 @@ def test_removal_deadline_preserves_evidence_and_both_caches(cleanup, tmp_path):
     assert code == runner.EXIT_CLEANUP_FAILED == 91 and record["removed"] is False
     assert "container absence unconfirmed (exit 0)" in record["cleanup_errors"]
     assert any("timed out" in error for error in record["cleanup_errors"])
-    assert (tmp_path / "pact-kernel-cache").is_dir() and (tmp_path / "pact-built-bank").is_dir()
+    assert (tmp_path / "pact-kernel-cache").is_dir()
 
 
 @pytest.mark.parametrize("probe", [125, "timeout"])
@@ -319,8 +314,8 @@ def test_permanent_refusal_verifies_once_without_waiting(cleanup, tmp_path, exis
 
 
 def retained_cache_errors(tmp_path):
-    return [f"{name}: retained {tmp_path / name} because container removal was not confirmed"
-            for name in ("pact-kernel-cache", "pact-built-bank")]
+    cache = tmp_path / "pact-kernel-cache"
+    return [f"pact-kernel-cache: retained {cache} because container removal was not confirmed"]
 
 
 def test_stalled_clock_checks_presence_and_stops_retries(cleanup, monkeypatch, tmp_path):

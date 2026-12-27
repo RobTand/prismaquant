@@ -7,7 +7,7 @@
     "source_diff_from_commit": [
       ".pbrun-closure.bf94859786fdfe91.json"
     ],
-    "stdout_tail": "bringing up nodes...\nbringing up nodes...\n\n......................................                                   [100%]\n=============================== warnings summary ===============================\ntests/test_tessera_campaign_fanout.py: 56 warnings\n  /home/rob/venvs/pq-cpu312/lib/python3.12/site-packages/torch/jit/_script.py:362: DeprecationWarning: `torch.jit.script_method` is deprecated. Please switch to `torch.compile` or `torch.export`.\n    warnings.warn(\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n38 passed, 56 warnings in 12.95s\n"
+    "retained_stdout_tail_excerpt": "bringing up nodes...\nbringing up nodes...\n\n......................................                                   [100%]\n=============================== warnings summary ===============================\n  /home/rob/venvs/pq-cpu312/lib/python3.12/site-packages/torch/jit/_script.py:362: DeprecationWarning: `torch.jit.script_method` is deprecated. Please switch to `torch.compile` or `torch.export`.\n    warnings.warn(\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n38 passed, 56 warnings in 12.95s"
   },
   {
     "action": "a5df6024ed4ecc5a0e44970876bc7cc3093a7a9001fcd85ae5a2fc060c88f83b",
@@ -17,7 +17,7 @@
     "source_diff_from_commit": [
       ".pbrun-closure.5ec64c2883183b3d.json"
     ],
-    "stdout_tail": "bringing up nodes...\nbringing up nodes...\n\n.......                                                                  [100%]\n=============================== warnings summary ===============================\ntests/test_tessera_campaign_container.py: 56 warnings\n  /home/rob/venvs/pq-cpu312/lib/python3.12/site-packages/torch/jit/_script.py:362: DeprecationWarning: `torch.jit.script_method` is deprecated. Please switch to `torch.compile` or `torch.export`.\n    warnings.warn(\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n7 passed, 56 warnings in 7.46s\n"
+    "retained_stdout_tail_excerpt": "bringing up nodes...\nbringing up nodes...\n\n.......                                                                  [100%]\n=============================== warnings summary ===============================\n  /home/rob/venvs/pq-cpu312/lib/python3.12/site-packages/torch/jit/_script.py:362: DeprecationWarning: `torch.jit.script_method` is deprecated. Please switch to `torch.compile` or `torch.export`.\n    warnings.warn(\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n7 passed, 56 warnings in 7.46s"
   },
   {
     "action": "6d5eb20f9f2f1aa5fe938f6353ee434c5a5abc73452b396674e1cb3eba5cb750",
@@ -47,7 +47,7 @@
     "source_diff_from_commit": [
       ".pbrun-closure.045049e9f2f976d5.json"
     ],
-    "stdout_tail": "bringing up nodes...\nbringing up nodes...\n\n......................................                                   [100%]\n=============================== warnings summary ===============================\ntests/test_tessera_campaign_fanout.py: 56 warnings\n  /home/rob/dq-runs/venvs/prismaquant-cu130/lib/python3.12/site-packages/torch/jit/_script.py:365: DeprecationWarning: `torch.jit.script_method` is deprecated. Please switch to `torch.compile` or `torch.export`.\n    warnings.warn(\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n38 passed, 56 warnings in 10.93s\n"
+    "retained_stdout_tail_excerpt": "bringing up nodes...\nbringing up nodes...\n\n......................................                                   [100%]\n=============================== warnings summary ===============================\n  /home/rob/dq-runs/venvs/prismaquant-cu130/lib/python3.12/site-packages/torch/jit/_script.py:365: DeprecationWarning: `torch.jit.script_method` is deprecated. Please switch to `torch.compile` or `torch.export`.\n    warnings.warn(\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n38 passed, 56 warnings in 10.93s"
   },
   {
     "action": "6a3922d2ca91d4472269ae48657ad412fd7c796be2e83e6b40e635516e5c4bb1",
@@ -57,7 +57,7 @@
     "source_diff_from_commit": [
       ".pbrun-closure.f89a41e07d26b0c2.json"
     ],
-    "stdout_tail": "bringing up nodes...\nbringing up nodes...\n\n.......                                                                  [100%]\n=============================== warnings summary ===============================\ntests/test_tessera_campaign_container.py: 56 warnings\n  /home/rob/dq-runs/venvs/prismaquant-cu130/lib/python3.12/site-packages/torch/jit/_script.py:365: DeprecationWarning: `torch.jit.script_method` is deprecated. Please switch to `torch.compile` or `torch.export`.\n    warnings.warn(\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n7 passed, 56 warnings in 4.37s\n"
+    "retained_stdout_tail_excerpt": "bringing up nodes...\nbringing up nodes...\n\n.......                                                                  [100%]\n=============================== warnings summary ===============================\n  /home/rob/dq-runs/venvs/prismaquant-cu130/lib/python3.12/site-packages/torch/jit/_script.py:365: DeprecationWarning: `torch.jit.script_method` is deprecated. Please switch to `torch.compile` or `torch.export`.\n    warnings.warn(\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n7 passed, 56 warnings in 4.37s"
   },
   {
     "action": "52aa651559b2323102447a917594ac478dccfc8fa4fdee1846f93b1ad31a73f1",
@@ -87,6 +87,6 @@
     "source_diff_from_commit": [
       ".pbrun-closure.e3f0215bf86c1c79.json"
     ],
-    "stdout_tail": "bringing up nodes...\nbringing up nodes...\n\n...s..                                                                   [100%]\n=============================== warnings summary ===============================\ntests/test_tessera_stack_driver_integration.py: 56 warnings\n  /home/rob/venvs/pq-cpu312/lib/python3.12/site-packages/torch/jit/_script.py:362: DeprecationWarning: `torch.jit.script_method` is deprecated. Please switch to `torch.compile` or `torch.export`.\n    warnings.warn(\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n5 passed, 1 skipped, 56 warnings in 7.35s\n"
+    "retained_stdout_tail_excerpt": "bringing up nodes...\nbringing up nodes...\n\n...s..                                                                   [100%]\n=============================== warnings summary ===============================\n  /home/rob/venvs/pq-cpu312/lib/python3.12/site-packages/torch/jit/_script.py:362: DeprecationWarning: `torch.jit.script_method` is deprecated. Please switch to `torch.compile` or `torch.export`.\n    warnings.warn(\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n5 passed, 1 skipped, 56 warnings in 7.35s"
   }
 ]

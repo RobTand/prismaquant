@@ -3,10 +3,9 @@
 Date: 2026-09-26. Scope: offline CPU metadata join for PrismaQuant #1413;
 neither run remeasured costs, allocated rungs, encoded wires, or used a GPU.
 Both runs used PrismaBuild's x86 `dl380g10` worker, 2 reserved CPUs, 16 GiB
-memory, priority -10, and the same pinned caller environment at
-`/home/rob/venvs/pq-pb461728e4-tessera-af7a86d4` (Python 3.14.4). This
-environment name is historical; these runs used PrismaQuant source snapshots
-and did not exercise Tessera's newer Hessian collection API.
+memory, priority -10, and Python 3.14.4 with build pins `461728e4` and
+`af7a86d4`. The runs used PrismaQuant source snapshots. They did not
+exercise the producer's newer Hessian collection API.
 
 | Run | PB action key | Worker elapsed | Peak RSS | New config SHA-256 |
 | --- | --- | ---: | ---: | --- |
@@ -37,7 +36,7 @@ M6 pickle. The repository's immutable validated-probe wrapper authenticates
 each distinct source identity once, retains per-row/operator checks, and is
 released to ordinary dicts on success or refusal. The after
 speedscope profile at
-`/mnt/shared/tessera-measurements/glm-campaign-takeover-20260913/ws-mtp-20260925/m6/step1/mtp-backfill-after-speedscope.json`
+`glm-campaign-takeover-20260913/ws-mtp-20260925/m6/step1/mtp-backfill-after-speedscope.json`
 contains 1,035 samples and 90 sampling errors; its largest leaf was the
 M3/M4 receipt join (~11.16 weighted seconds), with JSON parse/encode behind it.
 

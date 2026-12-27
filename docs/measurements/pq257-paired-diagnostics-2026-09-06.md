@@ -39,7 +39,7 @@ Terminal records, actual stdout, resource cleanup and CAS result hashes were
 checked; a submission acknowledgement was not counted as a pass.
 
 Exact commands, logs, full action keys and CAS receipts are retained at
-`/home/rob/tessera-runs/pq237-paired-diagnostics-receipts-2026-09-06/` in
+`pq237-paired-diagnostics-receipts-2026-09-06/` in
 `commands.md`, `red.log`, `red-receipt.json`, `review-red.log`,
 `green-results.json` and `final-green-results.json`. PB terminal records are
 under `/mnt/shared/prismabuild-fleet/pb-queue/{done,failed}/` by full action key.

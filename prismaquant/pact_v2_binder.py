@@ -18,7 +18,8 @@ from .pqx_schedule import (
 )
 from .urtq_lane import trellis_lane
 from .commingling_receipt import (
-    ComminglingReceipt, LaunchPair, rate_of, check as receipt_check, exact_receipt_json, load_commingling_penalties, role_names_match, verify_coverage,
+    ComminglingReceipt, LaunchPair, rate_of, check as receipt_check, exact_receipt_json, role_names_match,
+    verify_coverage,
 )
 from .contract_checks import Contract, strict_json_loads
 from .digests import DIRECT_ASCII_STRICT, bytes_sha256hex, canonical_json
@@ -31,7 +32,7 @@ from .pact_exact_v2 import (
     validate_problem,
 )
 from .activation_operators import (
-    candidate_activation, candidate_scale_group_k, resolve_activation_contract, validate_pact_rate, validate_routed_formats,
+    candidate_activation, candidate_scale_group_k, resolve_activation_contract, validate_routed_formats,
 )
 
 SCHEMA = "prismaquant.pact_frontier.v2"
@@ -193,24 +194,17 @@ def _active_labels(receipt, workload, objective):
     return tuple(labels)
 
 
-def _parse_tessera_rung(fmt, structure):
-    from .tessera_formats import parse_tessera_format_name
-
-    return parse_tessera_format_name(fmt, structure=structure)
-
-
 @lru_cache(maxsize=4096)
 def _bound_format_rate(fmt, structure):
+    from .pact_campaign_roles import format_lane
+
     try:
-        if (lane := trellis_lane(fmt)) is not None:
-            family, _, rate = lane.format_lane(fmt)
+        if trellis_lane(fmt) is not None or fmt.startswith("PQ_"):
+            family, _, rate = format_lane(fmt)
             return family, rate
-        parsed = _parse_tessera_rung(fmt, structure)
-        if parsed is not None:
-            validate_pact_rate(parsed[0].name, parsed[1])
-            return parsed[0].name, parsed[1]
     except ValueError as exc:
         raise CoverageError(f"{fmt}: {exc}") from exc
+    return None
 
 
 unit_allows_half_bits = partial(_pqx_sched._unit_allows_half_bits, check=coverage)
@@ -350,7 +344,7 @@ class _Inventory:
             coverage.require(len(specs) == 1, f"fixed owner format mismatch across ranks for {m}")
         if fixed_families is not None:
             coverage.require(owner_families <= set(fixed_families),
-                             f"fixed_families {sorted(fixed_families)} must cover fixed Tessera owners {sorted(owner_families)}")
+                             f"fixed_families {sorted(fixed_families)} must cover fixed owners {sorted(owner_families)}")
         if receipt.inventory_basis != "resident_tensors":
             if owners:
                 try:
@@ -429,22 +423,7 @@ def _bind_option(receipt, labels, option, whole_ticks, rank_owners, inventory, l
             coverage.require(not other_rungs, f"{key}: measured whole-tuple rungs differ")
         mixed = len(set(formats)) > 1
         if receipt.inventory_basis == "resident_tensors" and (other_rungs or modeled or mixed):
-            coverage.require((modeled or source == "measured_whole_tuple") and option.resident_bytes is not None
-                             and len(binding.members) == len(option.assignment), f"{key}: full census does not cover {rungs}")
-            from tessera.errors import GrammarError
-            from .pact_v2_mixed_domain import UniformCensuses, modeled_use
-            try:
-                if (key, module) not in inventory.censuses:
-                    inventory.censuses[key, module] = UniformCensuses(receipt, binding)
-                total, phases = modeled_use(inventory.censuses[key, module], rungs, source, labels, binding)
-            except (ValueError, GrammarError) as exc:
-                raise CoverageError(f"{key}: {exc}") from exc
-            verified[key, module] = total
-            for i,p in enumerate(labels):
-                ticks, launches[key][p] = phases[p]
-                coverage.require(not receipt.scope.phases[p].single_token_decode or ticks > 0,
-                                 f"{p}: isolated decode timing must be positive")
-                whole_ticks[assignment].append((i, key, ticks))
+            raise CoverageError(f"{key}: a full census cannot price unmeasured mixed rungs")
         elif other_rungs or modeled:
             coverage.require(source not in ("routed_class_additive_v1", "rate_bracket_v1"), "model requires full census")
             for i, p in enumerate(labels):
@@ -728,7 +707,7 @@ def _bind_problem(receipt, schedule, workload, caps, *, objective="workload_ms",
     if missing_fixed_families:
         coverage.require(
             all(fixed_owner_families <= s for s in active_sets),
-            f"fixed_families {sorted(schedule.fixed_families)} must cover fixed Tessera owners {sorted(fixed_owner_families)}",
+            f"fixed_families {sorted(schedule.fixed_families)} must cover fixed owners {sorted(fixed_owner_families)}",
         )
 
     compiled_decode = frozenset(
@@ -918,12 +897,12 @@ class _Case:
     result: SolveResult | None
 
 
-def _bind_case(*, receipt: PinnedFile | None, expected_scope, lane="tessera", schedule: PinnedFile, workload: WorkloadSpec | PinnedFile,
+def _bind_case(*, receipt: PinnedFile | None = None, expected_scope=None, lane="pqx", schedule: PinnedFile, workload: WorkloadSpec | PinnedFile,
                caps: WorkloadCaps, objective: str, goal="optimum", mode=None, limits=Limits(),
                backend=None, max_loss_rel: Number | None = None, format_check=None,
                balanced_selection: BalancedSelectionPolicy | None = None,
                replay_cache: ReplayBindingCache | None = None) -> _Case:
-    """Read the pinned physical menu and commingling evidence, and bind one case without solving it."""
+    """Read the pinned physical menu, and bind one case without solving it."""
     if backend is None:
         backend = "rust"
     if objective not in ("decode_ms", "prefill_ms", "workload_ms") or goal not in ("optimum", "frontier"):
@@ -952,42 +931,19 @@ def _bind_case(*, receipt: PinnedFile | None, expected_scope, lane="tessera", sc
         raise ValueError(f"{objective} requires one phase with unit weight")
     if objective == "prefill_ms" and spec.decode_only:
         raise ValueError("prefill_ms requires a workload that permits prefill")
-    if lane == "pqx":
-        if any(x is not None for x in (mode, receipt, expected_scope, replay_cache, format_check)):
-            raise ValueError("PQX refuses Tessera scope, mode and receipt inputs")
-        binding = _bind_pqx(schedule.read_json(), caps, spec)
-        if selection and any(min(o.block_ticks) <= 0 for menu in binding.problem.plan.blocks for o in menu):
-            raise ValueError("latency-aware selection requires positive active phase timings")
-        return _Case(None, schedule, workload, caps, objective, goal, limits, backend, max_loss_rel, balanced_selection,
-                     selection, None, binding.problem.plan.scope_digest, PQX_BYTE_SCOPE, {}, spec, binding, None)
-    if lane != "tessera" or receipt is None:
-        raise ValueError("a Tessera solve requires a commingling receipt")
-    if replay_cache is None:
-        if isinstance(expected_scope, PinnedFile):
-            expected_scope = expected_scope.read_json()
-        prices = load_commingling_penalties(receipt.path, expected_sha256=receipt.sha256, expected_scope=expected_scope)
-    else:
-        prices = replay_cache.verify(receipt, schedule, expected_scope)
-    if mode is not None and mode != prices.scope.execution_mode:
-        raise ValueError(f"unattested execution mode {mode!r}")
-    bound = PhysicalSchedule.read(schedule) if replay_cache is None else replay_cache.physical
-    binding = result = None
-    try:
-        if replay_cache is None:
-            _check_formats(bound, format_check)
-            binding = _bind_problem(prices, bound, spec, caps, objective=objective, require_positive_times=bool(selection))
-        else:
-            binding = replay_cache.bind(spec, caps, objective, bool(selection), format_check)
-    except CoverageError as exc:
-        binding, result = None, SolveResult("coverage_error", False, (), 0, 0, bound.tuple_extensions, 0, str(exc), 0, 0)
-    scope_digest = prices.scope_digest if replay_cache is None else replay_cache.scope_digest
-    return _Case(receipt, schedule, workload, caps, objective, goal, limits, backend, max_loss_rel, balanced_selection,
-                 selection, prices.scope.execution_mode, scope_digest, bound.byte_scope, bound.fixed_launches,
-                 spec, binding, result)
+    if lane != "pqx":
+        raise ValueError(f"unsupported PACT lane {lane!r}")
+    if any(x is not None for x in (mode, receipt, expected_scope, replay_cache, format_check)):
+        raise ValueError("PQX refuses legacy scope, mode and receipt inputs")
+    binding = _bind_pqx(schedule.read_json(), caps, spec)
+    if selection and any(min(o.block_ticks) <= 0 for menu in binding.problem.plan.blocks for o in menu):
+        raise ValueError("latency-aware selection requires positive active phase timings")
+    return _Case(None, schedule, workload, caps, objective, goal, limits, backend, max_loss_rel, balanced_selection,
+                 selection, None, binding.problem.plan.scope_digest, PQX_BYTE_SCOPE, {}, spec, binding, None)
 
 
 def _solve_document(**inputs) -> tuple[dict, _Binding | None, SolveResult]:
-    """Read the pinned physical menu and commingling evidence. Minimize loss within latency and byte caps."""
+    """Read the pinned physical menu. Minimize loss within latency and byte caps."""
     case = _bind_case(**inputs)
     if case.result is None:
         case.result = solve_pact_v2(case.binding.problem, goal=case.goal, limits=case.limits, backend=case.backend)

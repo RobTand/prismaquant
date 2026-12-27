@@ -18,7 +18,7 @@ The baseline ran 460 tests with no failures or skips. The final refactor ran
 537 tests with no failures or skips, including additional caller suites and
 the new ledger matrix. Both ran as three CPU shards on dl380g10, using
 `/home/rob/venvs/pq-pin-fca4c6ce0-pb027103d9/bin/python`. PrismaBuild verified
-the installed PB `027103d9a8417e06c7f13356e58779a313cd7088` and Tessera
+the installed PB `027103d9a8417e06c7f13356e58779a313cd7088` and producer
 `fca4c6ce0e16c41d94a1a3c4cfc21c4548dec6bb` dependencies before pytest.
 
 Every shard reserved one CPU and 6 GiB, with one pytest worker and one native

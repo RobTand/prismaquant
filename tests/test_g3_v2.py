@@ -126,27 +126,16 @@ def test_changed_input_tokens_do_not_pair_with_the_old_teacher(configuration):
         preflight_g3(configuration)
 
 
-def test_tessera_geometry_and_decode_use_only_the_declared_reader(tmp_path, monkeypatch):
-    import sys
+def test_g3_rejects_a_foreign_wire_even_with_a_reader(tmp_path):
     from types import SimpleNamespace
     from prismaquant.g3_v2 import decode_render
 
     path = tmp_path / "wire"
     path.write_bytes(bytes([1, 2, 7, 8]))
-    row = {"render": {"kind": "tessera", "wire": bind(path)}}
-    namespace = "isolated_g3_reader"
-    def parse(raw):
-        geometry = SimpleNamespace(rows=raw[0], columns=raw[1])
-        return SimpleNamespace(manifest=SimpleNamespace(geometry=geometry))
-
-    monkeypatch.setitem(sys.modules, "tessera.unit_artifact", None)
-    monkeypatch.setitem(sys.modules, namespace + ".unit_artifact", SimpleNamespace(parse_unit_metadata=parse))
-    reader = SimpleNamespace(identity={"namespace": namespace},
-        read_unit_artifact=lambda raw, device: torch.tensor(list(raw[2:]), device=device).reshape(*raw[:2]))
-    with pytest.raises(ValueError, match="geometry"):
-        decode_render(row, device="cpu", reader=reader, shape=(2, 1))
-    actual = decode_render(row, device="cpu", reader=reader, shape=(1, 2))
-    assert actual.dtype == torch.bfloat16 and actual.tolist() == [[7., 8.]]
+    row = {"render": {"kind": "pqx", "wire": bind(path)}}
+    reader = SimpleNamespace(read_unit_artifact=lambda *_a, **_kw: pytest.fail("foreign reader ran"))
+    with pytest.raises(ValueError, match="unsupported G3 rendered wire kind"):
+        decode_render(row, device="cpu", reader=reader, shape=(1, 2))
 
 
 def test_g3_exl3_render_decodes_bound_wire_to_bfloat16(tmp_path):
@@ -165,6 +154,11 @@ def test_g3_exl3_render_decodes_bound_wire_to_bfloat16(tmp_path):
     rows = [dict(row, qname=name, format="EXL3", source_sha256=hashlib.sha256(bytes(expected.nbytes)).hexdigest(),
                  rendered_sha256=hashlib.sha256(expected.view(torch.uint8).numpy()).hexdigest()) for name in views]
     cache = _production_cache({})
+    row["render"]["out_features"] = 256
+    with pytest.raises(ValueError, match="a: G3 EXL3 wire geometry differs"):
+        _install_weights({"max_resident_bytes": 1536 * 1024}, cache, rows, views)
+    assert all(torch.count_nonzero(view) == 0 for view in views.values())
+    row["render"]["out_features"] = 128
     _install_weights({"max_resident_bytes": 1536 * 1024}, cache, rows, views)
     assert not cache.weights and all(torch.equal(view, expected) for view in views.values())
     row["render"]["kind"] = "unsupported"

@@ -13,27 +13,11 @@ from .digests import DIRECT_ASCII_LAX
 
 
 SCHEMA = "prismaquant.serving_profile.v1"
-_RUNTIME_VERSION: str | None = None
 
 
 def serving_runtime_version() -> str:
-    """The pinned serving release the ``fused_mid_m`` lane keys are read at.
-
-    It resolved the Gridbook producer pin until 2026-09-02, when that lane was
-    retired (``archive/gridbook_lane_2026-09-02/``) and its pin file went with
-    it. There is no producer-side pin behind this key any more, so it answers
-    ``""`` — which matches no declared version and therefore backs nothing,
-    the same fail-closed answer an unreadable pin always produced.
-
-    This is NOT the Tessera lane's version. Tessera's route is attested from
-    the contract its own installed plugin packages and gated by
-    ``tessera_serving_runtime_pin``; it never travels through a
-    ``fused_mid_m_rungs_by_runtime_version`` table.
-    """
-    global _RUNTIME_VERSION
-    if _RUNTIME_VERSION is None:
-        _RUNTIME_VERSION = ""
-    return _RUNTIME_VERSION
+    """No pinned release backs a fused_mid_m version table."""
+    return ""
 
 
 @dataclass(frozen=True)

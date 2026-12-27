@@ -37,7 +37,7 @@ PB validation, with actual CAS payloads and source snapshots independently read:
 
 The adjacent audit records source diffs, receipts and the independently parsed
 trace. Both-host telemetry remains in the original fixture evidence under
-`/mnt/shared/tessera-measurements/glm-canonical-census-20260908/timed-observer-01`.
+`glm-canonical-census-20260908/timed-observer-01`.
 A fresh dense qualification is running at source `8e8506e584`, action
 `9f46d50b9abd700c67f2b52539fe153ab574e2aee70cfc30d08dab3347e65e28`;
 its result is pending. This fixture is instrument correctness, not a throughput

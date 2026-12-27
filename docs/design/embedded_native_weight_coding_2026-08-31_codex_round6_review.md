@@ -192,7 +192,7 @@ acceptable for A4, A8, and A16.
 
 ### P1-4 — The selected-prefix resident path has no PrismaQuant cache/prefetch owner
 
-Section 12 says Gridbook consumes resident selected-prefix bytes (`:439-443`),
+Section 12 says the runtime consumes resident selected-prefix bytes (`:439-443`),
 but the proposal never assigns those bytes, count/offset side planes,
 diagonals, or alphabet tables to PrismaQuant's existing residency machinery.
 That leaves open a parallel plugin cache, host parsing on each forward, or
@@ -203,7 +203,7 @@ rules.
 
 - `ProductionWeightCache` owns the selected encoded payload and all required
   side planes, or the existing streaming-model prefetch path is extended to
-  install the same cache entries; no second EN/Gridbook cache is introduced.
+  install the same cache entries; no second encoded-weight cache is introduced.
 - Prefetch resolves the complete `terminal_id` resident set before execution,
   accounts encoded-resident bytes exactly, and fails closed when it cannot fit.
 - A forward may consume only device-resident, already parsed descriptors; no
@@ -214,7 +214,7 @@ rules.
 - Kernel and skeleton measurements use this production cache behavior rather
   than a separate benchmark owner.
 
-This should be a build item before any Gridbook lane extension, with the shared
+This should be a build item before any runtime extension, with the shared
 cache abstraction extended rather than bypassed.
 
 ### P1-5 — The fused-decode artifact is a useful negative prior, but it does not satisfy the repository's decision-quality performance-evidence rule

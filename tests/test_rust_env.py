@@ -34,7 +34,6 @@ EXPECTED_CRATE_CONTRACT: dict[str, tuple[str, str | None, tuple[str, str] | None
         ("PQ_ANCHORED_COST_ENGINE", ("rust",)),
     ),
     "pq-catalog-rs": ("PQ_CATALOG_RS", "PQ_CATALOG_RS_SHA256", None),
-    "pq-frontier-trace-rs": ("PQ_FRONTIER_TRACE_RS", "PQ_FRONTIER_TRACE_RS_SHA256", None),
     "pq-graph-rs": ("PQ_GRAPH_RS_BIN", None, None),
     "pq-io-rs": ("PQ_IO_RS", "PQ_IO_RS_SHA256", None),
     "pq-joint-quanta-rs": (
@@ -50,7 +49,6 @@ EXPECTED_CRATE_CONTRACT: dict[str, tuple[str, str | None, tuple[str, str] | None
     "pq-rate-surface-rs": ("PQ_RATE_SURFACE_RS", "PQ_RATE_SURFACE_RS_SHA256", None),
     "pq-resource-report-rs": ("PQ_RESOURCE_REPORT_RS", "PQ_RESOURCE_REPORT_RS_SHA256", None),
     "pq-shipcard-rs": ("PQ_SHIPCARD_RS", "PQ_SHIPCARD_RS_SHA256", None),
-    "pq-tessera-allocator-rs": ("PQ_TESSERA_ALLOCATOR_RS", None, None),
 }
 
 
@@ -94,7 +92,7 @@ def _write_full_manifest(tmp_path: Path, *, arch: str | None = None) -> tuple[Pa
     return manifest, paths, shas
 
 
-def test_all_14_crates_and_30_env_keys(tmp_path: Path) -> None:
+def test_all_12_crates_and_26_env_keys(tmp_path: Path) -> None:
     manifest, paths, shas = _write_full_manifest(tmp_path)
     env = load_rust_env(manifest)
     expected_keys = {
@@ -103,12 +101,10 @@ def test_all_14_crates_and_30_env_keys(tmp_path: Path) -> None:
         for key in (path_env, sha_env, mode_pair[0] if mode_pair is not None else None)
         if key is not None
     }
-    expected_keys.add("PQ_TESSERA_ALLOCATOR_RS_SHA256")  # rust_engines.PIN_EXPORTS
     assert KNOWN_CRATES == EXPECTED_CRATE_CONTRACT
     assert ALLOWED_ENV_KEYS == expected_keys
-    assert len(expected_keys) == 30
+    assert len(expected_keys) == 26
     assert set(env) == expected_keys
-    assert env["PQ_TESSERA_ALLOCATOR_RS_SHA256"] == shas["pq-tessera-allocator-rs"]
     for name, (path_env, sha_env, mode_pair) in EXPECTED_CRATE_CONTRACT.items():
         assert env[path_env] == str(paths[name])
         if sha_env is not None:
@@ -201,12 +197,12 @@ def test_arch_mismatch_symlink_and_unpinned_tamper_rejection(tmp_path: Path) -> 
     with pytest.raises(RustEnvError, match="without following symlinks"):
         load_rust_env(manifest, expected_arch="sparc64", crates=["pq-shipcard-rs"])
 
-    # Unpinned consumer (pq-tessera-allocator-rs) refuses verify_files=False and verifies SHA-256 even when verify_sha256=False
+    # Unpinned consumer (pq-graph-rs) refuses verify_files=False and verifies SHA-256 even when verify_sha256=False
     with pytest.raises(RustEnvError, match="cannot be exported with verify_files=False"):
-        load_rust_env(manifest, expected_arch="sparc64", verify_files=False, crates=["pq-tessera-allocator-rs"])
-    paths["pq-tessera-allocator-rs"].write_bytes(b"tampered-unpinned")
+        load_rust_env(manifest, expected_arch="sparc64", verify_files=False, crates=["pq-graph-rs"])
+    paths["pq-graph-rs"].write_bytes(b"tampered-unpinned")
     with pytest.raises(RustEnvError, match="sha256 mismatch"):
-        load_rust_env(manifest, expected_arch="sparc64", verify_sha256=False, crates=["pq-tessera-allocator-rs"])
+        load_rust_env(manifest, expected_arch="sparc64", verify_sha256=False, crates=["pq-graph-rs"])
 
 
 def test_bazel_runtime_loads_runfiles_engines_through_rust_env(tmp_path):
@@ -276,8 +272,8 @@ def test_engine_prefers_the_environment_then_the_local_then_the_published_build(
     rust_env = _engine_sources(monkeypatch, tmp_path, local=local, published=published)
     assert rust_env.locate_engine("pq-io-rs", {}) == (str(local_paths["pq-io-rs"]), local_shas["pq-io-rs"])
     # A crate whose bridge has no pin variable still gets the manifest's pin.
-    assert rust_env.locate_engine("pq-tessera-allocator-rs", {}) == (
-        str(local_paths["pq-tessera-allocator-rs"]), local_shas["pq-tessera-allocator-rs"])
+    assert rust_env.locate_engine("pq-graph-rs", {}) == (
+        str(local_paths["pq-graph-rs"]), local_shas["pq-graph-rs"])
     assert rust_env.locate_engine("pq-io-rs", {"PQ_IO_RS": "/env.so", "PQ_IO_RS_SHA256": "a" * 64}) == ("/env.so", "a" * 64)
     with pytest.raises(RustEnvError, match="PQ_IO_RS_SHA256 is set without PQ_IO_RS"):
         rust_env.locate_engine("pq-io-rs", {"PQ_IO_RS_SHA256": "a" * 64})
@@ -332,7 +328,7 @@ def test_engine_prefers_the_local_build_then_the_platform_wheel_then_the_publish
     local, local_paths, local_shas = _write_full_manifest(local_dir)
     published, _, _ = _write_full_manifest(published_dir)
     rust_env, paths, shas = _bundle(tmp_path, monkeypatch, published=published)
-    assert len(paths) == 14
+    assert len(paths) == 12
     for crate in EXPECTED_CRATE_CONTRACT:  # each bundled engine, pq-graph-rs included, before the published one
         assert rust_env.locate_engine(crate, {}) == (str(paths[crate]), shas[crate])
     assert rust_env.locate_engine("pq-io-rs", {"PQ_IO_RS": "/env.so", "PQ_IO_RS_SHA256": "a" * 64}) == ("/env.so", "a" * 64)
@@ -353,8 +349,8 @@ def test_engine_prefers_the_local_build_then_the_platform_wheel_then_the_publish
     (lambda d: (d / "engines.json").write_text((d / "engines.json").read_text()[:-1] + ', "arch": "x"}'), "duplicate JSON key"),
     (_edit(lambda doc: doc.update(arch="riscv64")), "does not match expected arch"),
     (_edit(lambda doc: doc.update(schema="other")), "unexpected rust manifest schema"),
-    (_edit(lambda doc: doc["crates"].pop("pq-graph-rs")), "must list each of the 14 known crates"),
-    (_edit(lambda doc: doc["crates"].update({"evil-rs": doc["crates"]["pq-io-rs"]})), "must list each of the 14 known crates"),
+    (_edit(lambda doc: doc["crates"].pop("pq-graph-rs")), "must list each of the 12 known crates"),
+    (_edit(lambda doc: doc["crates"].update({"evil-rs": doc["crates"]["pq-io-rs"]})), "must list each of the 12 known crates"),
     (_edit(lambda doc: doc["crates"]["pq-io-rs"].update(sha256="A" * 64)), "invalid lowercase sha256"),
     (_edit(lambda doc: doc["crates"]["pq-io-rs"].update(path="../_rust_engines/pq-io-rs")), "must be one file name"),
     (_edit(lambda doc: doc["crates"]["pq-io-rs"].update(path="sub/pq-io-rs")), "must be one file name"),
@@ -482,4 +478,3 @@ def test_fleet_root_is_the_private_directory_of_one_architecture(tmp_path: Path,
         index.write_text(raw)
         with pytest.raises(RustEnvError, match=reason):
             rust_engines.fleet_root("aarch64")
-

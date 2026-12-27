@@ -46,5 +46,5 @@ Open before a build:
   the derived digest (needs docker + the LAN registry).
 - Serve DFlash2 at k = 7 eager on the 45-layer body at TP2 and record
   acceptance (loads, generates, acceptance rate).
-- Tessera admits a CUDA-graph mode for dflash only by receipt; until
-  then the Tessera gate refuses dflash by name (Tessera repo work).
+- The runtime gate requires a receipt for CUDA graphs with dflash.
+  It refuses dflash without that receipt.

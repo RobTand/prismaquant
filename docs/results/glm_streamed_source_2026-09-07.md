@@ -33,7 +33,7 @@ including propagating final convolution precision to its split sources.
 
 Native receipts, before/after CPU+CUDA traces, both-host Netdata series and
 result JSON are retained under
-`/mnt/shared/tessera-measurements/glm-streaming-source-20260907/`.
+`glm-streaming-source-20260907/`.
 The final native payload SHA256 is
 `87603320dafc2a3c28988df5f475525231bcb2f92a3ca18c9f8f944b4df846b4`;
 CAS receipt SHA256 is
@@ -361,7 +361,7 @@ receipt `a979cff1fda62fabf64f2b3abf25fb22521ccf7cd503a39183a084cd2cc1e873`.
 
 
 The seven producer-bridge skips were resolved by declaring
-`TESSERA_REPO=/mnt/shared/tessera-measurements/first-model-20260907/inputs/tessera-382a1a97`
+the original source checkout
 on dl380g10. PB
 `19efde98199d3183b51ddffcf90b99fc4df39a62ef636b7fd945a4d7531aad2f`
 then passed all 16 packed-campaign checks without skips in 62.51 seconds;
@@ -382,7 +382,7 @@ payload and canonical receipt were verified in
 receipt `43ec1025a7cab4005d5988d54fc3f1c7f7c4371af6adefb1ecaa2e65cd10c6fd`.
 
 A separate test-wrapper defect found while resolving those skips was fixed:
-the ARM CPU container now forwards the caller's explicit `TESSERA_REPO`, just
+the ARM CPU container now forwards the caller's explicit producer checkout, just
 as the x86 wrapper already did. It neither chooses a new producer checkout
 nor enables GPU visibility. PB
 `7e4b196c2dbf54aa504ddea07f69041ccc05b8d132c3ae8a1d3e1ca36c948db7`

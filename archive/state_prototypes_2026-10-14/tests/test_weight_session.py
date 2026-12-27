@@ -71,7 +71,7 @@ def test_weight_session_refuses_a_retired_codebook_rung():
     model = _ModelWithBody().eval()
     session = WeightSession(model, strict_production_cache=False)
 
-    with pytest.raises(fr.RetiredFormatError, match="gridbook_lane"):
+    with pytest.raises(fr.RetiredFormatError, match="NVFP4_CB_K16"):
         session.initialize({"model.proj": "NVFP4_CB_K16"}, units=[])
 
 

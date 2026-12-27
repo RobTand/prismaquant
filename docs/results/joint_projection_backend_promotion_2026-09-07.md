@@ -15,7 +15,7 @@ The joint anchor plan's `execution` may include:
 "projection_backend": {
   "name": "fused_fp32_v1",
   "binary": {
-    "path": "/mnt/shared/tessera-measurements/first-model-20260907/joint-fused-projection/actual-ab-01/pq_joint_projection_reduce_17d100e93d552b85.so",
+    "path": "first-model-20260907/joint-fused-projection/actual-ab-01/pq_joint_projection_reduce_17d100e93d552b85.so",
     "sha256": "9305c183c5214dc5ff1f73382963f8275eb1b6197cb8d173c6a93bffd700c115"
   }
 }
@@ -127,7 +127,7 @@ it does not establish GPU saturation or a full-model speedup.
 ## Attributable artifacts and reproduction
 
 All artifact paths below are relative to
-`/mnt/shared/tessera-measurements/first-model-20260907/joint-fused-projection`.
+`first-model-20260907/joint-fused-projection`.
 Every cited PB terminal, actual CAS payload/hash, exit status and successful
 resource cleanup was independently checked. All actions returned zero.
 
@@ -167,8 +167,8 @@ python3 /mnt/shared/prismabuild-fleet/repo/tools/pbrun.py \
   --gpu --tag gb10 --cpus 4 --demand mem_gb=12 --gpu-memory-gb 8 \
   --timeout-s 600 --detach -- \
   bash experiments/joint_projection_reduce_run.sh production \
-  --output /mnt/shared/tessera-measurements/first-model-20260907/joint-fused-projection/production-repeat \
-  --source-receipt /mnt/shared/tessera-measurements/first-model-20260907/qdq-residency/source-capture-01/receipt.json \
+  --output first-model-20260907/joint-fused-projection/production-repeat \
+  --source-receipt first-model-20260907/qdq-residency/source-capture-01/receipt.json \
   --source-sha256 bf5337381562e2b4ae1fbdb672e85f198679e2848487b291590d7810990872d3
 ```
 

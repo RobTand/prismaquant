@@ -95,7 +95,7 @@ def test_newline_profiles_keep_order_and_delimiters():
 
 
 _STORED_RECORD = Path(
-    "/mnt/shared/tessera-measurements/glm-campaign-takeover-20260913/"
+    "/mnt/shared/pq-measurements/glm-campaign-takeover-20260913/"
     "allocation/joint-panel/layer-quanta/layer-000.json")
 
 

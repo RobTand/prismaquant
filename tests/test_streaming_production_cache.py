@@ -574,7 +574,7 @@ def test_cli_preserves_case_sensitive_activation_suffix(tmp_path, monkeypatch):
     from prismaquant import build_production_cache as cli
     from prismaquant.activation_operators import FP8_T2
 
-    base = "TESSERA_E4M3_K1_R1024"
+    base = "PQ_FP8_R1024"
     t2 = f"{base}@{FP8_T2}"
     model = tmp_path / "model"
     model.mkdir()
@@ -589,94 +589,3 @@ def test_cli_preserves_case_sensitive_activation_suffix(tmp_path, monkeypatch):
     assert cli.main(["--model", str(model), "--output", str(tmp_path / "cache.pkl"),
                      "--streaming", "--formats", f"{base.lower()},{base.lower()}@{FP8_T2}"]) == 0
     assert seen == [base, t2]
-
-
-def test_streamed_fill_keeps_one_weight_shard_and_two_scores(tmp_path, monkeypatch):
-    from prismaquant import streaming_production_cache as stream
-    from prismaquant.activation_operators import FP8_T2, candidate_format
-    from prismaquant.tessera_render import encode_tessera_unit
-
-    base = "TESSERA_E4M3_K1_R1024"
-    t2 = candidate_format(base, FP8_T2)
-    model = nn.Module()
-    model.proj = nn.Linear(256, 16, dtype=torch.bfloat16, bias=False)
-    source = torch.linspace(-1, 1, 16 * 256).reshape(16, 256).bfloat16()
-    model.proj.weight.data.copy_(source)
-    expected, _wire = encode_tessera_unit(source, base, hessian_required=False)
-    seen = []
-    render_weight = stream.render_production_weight
-
-    def render(weight, fmt, **kwargs):
-        seen.append((kwargs["qname"], fmt))
-        return render_weight(weight, fmt, **kwargs)
-
-    class Activations:
-        def __contains__(self, name):
-            return name == "proj"
-
-        def load_with_row_indices(self, name):
-            assert name == "proj"
-            return torch.arange(256).reshape(1, 256), None
-
-    monkeypatch.setattr(stream, "render_production_weight", render)
-    cache = stream.run_streaming_render(model, layers_prefix="model.layers.", num_layers=1,
-        render_assignment=None, act_index=Activations(), formats=[base, t2],
-        levers={"gptq": False, "tessera_weights_only": True},
-        cache_dir_path=tmp_path / "weights", profile=None, skip_tokens=[], device=torch.device("cpu"),
-        render_scope="format-menu", calibration_hash="a" * 64, progress=False)
-    assert seen == [("proj", base)]
-    assert set(cache.weights) == {("proj", base)}
-    assert len(list((tmp_path / "weights").glob("*.pt"))) == 1
-    assert cache.coverage_report(["proj"], [base, t2])["hits"] == [("proj", base), ("proj", t2)]
-    for fmt in (base, t2):
-        torch.testing.assert_close(cache.get("proj", fmt), expected, rtol=0, atol=0)
-        assert cache.metadata["render_scores"]["records"][f"proj|{fmt}"]["format"] == fmt
-
-
-@pytest.mark.parametrize("render_scope", ["assignment", "format-menu"])
-def test_tessera_cache_menu_uses_recorded_head_context_and_tp(tmp_path, render_scope):
-    import json
-
-    from safetensors.torch import save_file
-    from prismaquant.build_production_cache import _cache_head_formats, _cache_recipe_intake, main
-    from prismaquant.model_profiles.glm5_next import Glm5NextProfile
-
-    (tmp_path / "config.json").write_text(json.dumps({
-        "architectures": ["Glm5NextForConditionalGeneration"], "model_type": "glm5_next",
-        "vocab_size": 128, "hidden_size": 256, "tie_word_embeddings": False,
-    }))
-    save_file({"lm_head.weight": torch.zeros(128, 256)}, tmp_path / "model.safetensors")
-    scope = {"tp_degree": 2, "target": {
-        "platform": "sm_121", "execution_mode": "eager", "residency": "resident",
-        "runtime_image": "localhost/prismaquant/spark-vllm-nccl230@sha256:5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a",
-    }, "by_unit": {}}
-    fmt = "TESSERA_E4M3_K1_R1024"
-    metadata = {"export_container": "tessera", "tessera_serving_scope": scope}
-    path = tmp_path / "allocation.json"
-
-    def head_menu(pareto=False):
-        recipe = ({"schema": "prismaquant.allocator.pareto_assignment.v2", "assignment": {"lm_head": fmt}, **metadata}
-                  if pareto else {"lm_head": fmt, "__prismaquant__": metadata})
-        path.write_text(json.dumps(recipe))
-        assignment, serving = _cache_recipe_intake(path, render_scope)
-        return _cache_head_formats(tmp_path, Glm5NextProfile(), serving, assignment, formats=[fmt])
-
-    with pytest.raises(ValueError, match="missing per-unit serving context"):
-        head_menu()
-    recorded = scope["target"] | {"structure": "dense", "activation_contract": "fp8_per_token_dynamic"}
-    for mismatch in ({"platform": "sm_120"}, {"structure": "routed_moe"},
-                     {"activation_contract": "e4m3_per_row_unfloored_t2"}):
-        scope["by_unit"]["lm_head"] = recorded | mismatch
-        with pytest.raises(ValueError, match="context disagrees"):
-            head_menu()
-    scope["by_unit"]["lm_head"] = recorded
-    assert fmt in head_menu()
-    assert fmt in head_menu(pareto=True)
-    output = tmp_path / "cache.pkl"
-    path.write_text(json.dumps({"lm_head": fmt, "__prismaquant__": metadata | {"tp_degree": 4}}))
-    with pytest.raises(ValueError, match="conflicting Tessera TP degrees"):
-        main(["--model", str(tmp_path), "--output", str(output),
-              "--render-layer-config", str(path), "--render-scope", render_scope])
-    assert not output.exists()
-    scope["tp_degree"] = 4
-    assert head_menu() == frozenset()

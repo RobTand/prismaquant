@@ -4,7 +4,7 @@
 Seals a container spec with a dedicated cache root and a separate
 workspace root, both on writable identity mounts, then submits
 ``tools.measure_container_cache_quantum_row`` through
-``tools.tessera_campaign_container`` on a gb10 worker.
+``prismaquant.pact_campaign_container`` on a gb10 worker.
 
 Usage: ``python3 tools/submit_quantum_cache_row.py --row r1 --submit``.
 Without ``--submit`` it prints the sealed spec and the pbrun argv
@@ -75,7 +75,7 @@ def pbrun_argv(row: str, spec: dict) -> list[str]:
         "--dir", f"/home/rob/pb-scratch-pq2463q/{row}/cache",
         "--dir", f"/home/rob/pb-scratch-pq2463q/{row}/spill",
         "--",
-        "python3", "-m", "tools.tessera_campaign_container",
+        "python3", "-m", "prismaquant.pact_campaign_container",
         "--spec", DIRECT_ASCII_SPACED_LAX.text(spec),
         "--",
         "python3", "-u", "-m", "tools.measure_container_cache_quantum_row",
@@ -119,7 +119,7 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     spec = sealed_spec(args.row)
     from prismaquant.campaign_container_spec import validate_container
-    from tools.tessera_campaign_container import local_scratch_environment
+    from prismaquant.pact_campaign_container import local_scratch_environment
 
     validate_container(spec)
     scratch = local_scratch_environment(spec, spec["env"])

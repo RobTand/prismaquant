@@ -5,8 +5,10 @@ workloads through explicit `--input-schema model-v2`. The default DSv4 v1
 mode and its fixed tokenizer/value refusals remain unchanged. No model forward,
 GPU work, capture rewrite, or pricing-checkout mutation occurred.
 
-The real input is
-`/mnt/shared/tessera-measurements/glm-canonical-census-20260908/model-bound-wikitext-inputs-01/glm-wikitext-inputs.v2.json`,
+The retained extracts use campaign-relative paths. For `audit_overlap.py`,
+set `--calibration-root` to the directory containing `exact-calibration-input-01/`.
+The original input file is
+`glm-canonical-census-20260908/model-bound-wikitext-inputs-01/glm-wikitext-inputs.v2.json`,
 SHA256 `eb7c36a6211796bdaf523c20ca3583cbe4794e9583a11f3ec5f124641b374652`.
 Consumers must supply this independent file hash, exact tokenizer-file identity
 and the normalized current model family/vocabulary. The shared normalization

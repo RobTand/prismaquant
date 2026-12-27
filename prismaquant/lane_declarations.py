@@ -47,10 +47,7 @@ class LaneGate:
     gate an artifact's honesty depends on.  Telling the two apart has to be a
     VALUE, so ``shipcard_slot: null`` now requires ``unrecorded_reason``: a
     declaration that this gate is advisory-by-construction and why.  Omitting
-    both raises at parse time, the same way ``executes`` raises rather than
-    defaulting -- the Tessera lane declared ``route.census`` (principle 12's
-    second leg) with a null slot and no reason for a day, which is exactly the
-    "named but never run" shape RobTand/prismaquant#119 describes.
+    both fields makes the gate ambiguous. The parser refuses it (#119).
     """
 
     id: str
@@ -94,14 +91,7 @@ class LaneGate:
 class LaneProducerTool:
     """One external tool this lane's BUILD arm shells out to.
 
-    PrismaQuant names a serving runtime's own tools rather than vendoring
-    them: a wire recipe with two homes is how the two halves of one format
-    drift apart.  The cost of that boundary is a dependency on a file in
-    another repository, and a dependency a reader cannot see is a dependency
-    someone tidies away.  Until 2026-09-03 the Tessera arm's two were a
-    hardcoded ``for`` loop in ``run-pipeline.sh`` and a sentence in this
-    spec's ``notes``; neither is something a gate can read, and neither
-    survives a fourth lane.
+    The lane declares its external tools so a gate can check each dependency.
 
     ``stability`` is the field that matters.  ``supported`` means the tool is
     a console entry point or a public module of its package.
@@ -187,7 +177,7 @@ class LaneActivationContract:
     """Which formats' activation quantization this lane's runtime EXECUTES.
 
     The format registry declares NVFP4 a W4A4 format. That is a fact about the
-    FORMAT, not about the LANE. The retired codebook lane (Gridbook, archived
+    FORMAT, not about the LANE. The retired codebook lane (archived
     2026-09-25, #1304) showed why: its runtime decoded NVFP4-CB to BF16 and ran
     a BF16 GEMM unless a process-global env selector chose a fused activation
     mode, and every gate and gold serve left those selectors unset, so an
@@ -205,10 +195,7 @@ class LaneActivationContract:
 
     ``executes`` is the authority the A-side pricing must intersect with. It is
     a set of **glob patterns** over format names, because the answer is per
-    FAMILY and the rungs within a family are open-ended (the Tessera families
-    carry thousands of rungs each). Listing rungs explicitly would silently
-    under-declare the day a new one is added, which is the same
-    silent-default failure this class exists to remove.
+    family. A rate family can admit new rungs without changing this set.
 
     An empty set is a meaningful answer -- not a missing declaration.
     """

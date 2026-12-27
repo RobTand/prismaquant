@@ -2,15 +2,24 @@
 from __future__ import annotations
 
 from contextvars import ContextVar, copy_context
+from hmac import compare_digest
 import json
 import os
 from pathlib import Path
+import socket
+import stat
+import tempfile
+import threading
+import time
 
 from .contract_checks import checkpoint_index_json, strict_json_loads
 from .file_identity import file_stat_signature
 
 from prismaquant.dev_mode import dev_mode_enabled, dev_stamp, dev_warning, seal_check
-from .digests import DIRECT_ASCII_LAX, DIRECT_UTF8_INDENT2_STRICT, SafetensorsSpanDigests, file_digest_sha256hex, file_sha256hex, is_sha256hex
+from .digests import (
+    DIRECT_ASCII_LAX, DIRECT_ASCII_INDENT2_LAX, DIRECT_ASCII_SPACED_LAX, DIRECT_UTF8_INDENT2_STRICT,
+    SafetensorsSpanDigests, file_digest_sha256hex, file_sha256hex, is_sha256hex,
+)
 from .streamed_identity_cache import (
     STREAMED_MODEL_IDENTITY_CACHE_SCHEMA, STREAMED_MODEL_IDENTITY_SCHEMA,
     TENSOR_INDEX_ORIGIN, _MOUNTINFO, _local_checkpoint_shards, indexed_checkpoint_tensors, _mount_filesystem_type, _read_streamed_model_identity_cache,
@@ -76,6 +85,196 @@ SOURCE_CHECKPOINT_METADATA_FILES = (
 SOURCE_CHECKPOINT_DIGEST_CACHE_SCHEMA = (
     "prismaquant.source_checkpoint.digest_cache.v1"
 )
+
+
+SOURCE_DIGEST_CACHE_SCHEMA = "prismaquant.source-digest-cache.v1"
+SOURCE_DIGEST_RECEIPT_SCHEMA = "prismaquant.source-digest-receipt.v1"
+DEFAULT_QUIESCENT_SECONDS = 300
+
+
+def _source_digest_boot_id() -> str | None:
+    try:
+        return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    except OSError:
+        return None
+
+
+class SourceDigestCache:
+    """Store one atomic record per shard. Reuse a digest only while its stat identity holds."""
+
+    def __init__(self, directory, *, source=None,
+                 quiescent_seconds: float = DEFAULT_QUIESCENT_SECONDS, read_only=False):
+        directory = Path(directory)
+        if not directory.is_dir():
+            raise ValueError(f"source digest cache is not a directory: {directory}")
+        resolved = directory.resolve()
+        mode = resolved.stat().st_mode
+        if mode & stat.S_IWOTH:
+            raise ValueError(f"source digest cache is world-writable, and its entries are "
+                             f"trusted as source reads: {resolved}")
+        self.read_only = read_only
+        if not read_only and not os.access(resolved, os.W_OK | os.X_OK):
+            raise ValueError(f"source digest cache is not writable by this process: {resolved}")
+        if source is not None:
+            root = Path(source).resolve()
+            if resolved == root or root in resolved.parents:
+                raise ValueError(f"source digest cache lies inside the source it seals: {resolved}")
+        self.directory = resolved
+        self.quiescent_ns = int(quiescent_seconds * 1e9)
+        self._rows: list = []
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def fingerprint(path: Path) -> dict:
+        with Path(path).open("rb") as handle:
+            st = os.fstat(handle.fileno())
+        fp = stat_fingerprint(path, st)
+        return {"leaf": Path(path).name, "ino": fp["inode"], "size": fp["size"],
+                "mtime_ns": fp["mtime_ns"], "ctime_ns": fp["ctime_ns"], "_dev": fp["device"]}
+
+    @staticmethod
+    def _key(fingerprint: dict) -> dict:
+        return {k: v for k, v in fingerprint.items() if not k.startswith("_")}
+
+    key_for_fingerprint = _key
+
+    def _entry_path(self, key: dict) -> Path:
+        name = DIRECT_ASCII_SPACED_LAX.sha256(key)
+        return self.directory / f"{name}.json"
+
+    def _read(self, entry: Path, key: dict) -> dict | None:
+        try:
+            raw = entry.read_bytes()
+        except FileNotFoundError:
+            return None
+        try:
+            record = strict_json_loads(raw, duplicate=lambda key: ValueError(key))
+            ok = (isinstance(record, dict) and record.get("schema") == SOURCE_DIGEST_CACHE_SCHEMA
+                  and record.get("algorithm") == "sha256" and record.get("key") == key
+                  and is_sha256hex(record.get("digest")))
+            if ok:
+                writer = record.get("writer")
+                stamp = writer.get("adopted", writer) if isinstance(writer, dict) else None
+                ok = isinstance(stamp, dict) and type(stamp.get("st_dev")) is int
+        except ValueError:
+            ok = False
+        if not ok:
+            raise ValueError(f"source digest cache entry is corrupt or not a {SOURCE_DIGEST_CACHE_SCHEMA} entry "
+                             f"for {key['leaf']}: {entry}; remove it to rehash")
+        return record
+
+    def require_cached_sha256(self, path: Path) -> str:
+        return self._lookup(Path(path), read_only=True)
+
+    def sha256(self, path: Path) -> str:
+        return self._lookup(Path(path), read_only=self.read_only)
+
+    def _lookup(self, path, *, read_only):
+        before = self.fingerprint(path)
+        key = self._key(before)
+        entry = self._entry_path(key)
+        record = self._read(entry, key)
+        if record is not None:
+            writer = record["writer"]
+            device = writer.get("adopted", writer)["st_dev"]
+            live = dict(path=str(path), device=before["_dev"], inode=before["ino"],
+                        size=before["size"], mtime_ns=before["mtime_ns"], ctime_ns=before["ctime_ns"])
+            if stat_fingerprint_reuse(live, dict(live, device=device)) not in ("exact", "mount"):
+                raise ValueError(f"source shard device changed: {path}")
+            self._row({"shard": path.name, "how": "cached", "writer": writer})
+            return record["digest"]
+        if read_only:
+            raise ValueError(f"missing cached source digest for {path}")
+        started = time.time_ns()
+        digest = file_sha256hex(path)
+        finished = time.time_ns()
+        if self.fingerprint(path) != before:
+            raise ValueError(f"source shard changed while hashing: {path}")
+        recorded = max(before["mtime_ns"], before["ctime_ns"]) + self.quiescent_ns <= started
+        if recorded:
+            self._record(entry, key, digest, {
+                "host": socket.gethostname(), "boot_id": _source_digest_boot_id(), "pid": os.getpid(),
+                "resolved_path": str(path.resolve()), "st_dev": before["_dev"],
+                "hash_started_at_ns": started, "hash_finished_at_ns": finished,
+                "quiescent_seconds": self.quiescent_ns / 1e9})
+        self._row({"shard": path.name, "how": "hashed", "recorded": recorded})
+        return digest
+
+    def adopt(self, path: Path, digest: str, *, fingerprint: dict, writer: dict) -> dict:
+        """Adopt a verified full read under the same stat and quiescence rules."""
+        if self.read_only:
+            raise ValueError("cannot adopt into a read-only source digest cache")
+        path = Path(path)
+        if not is_sha256hex(digest):
+            raise ValueError(f"an adopted digest must be 64 lowercase hex digits, got {digest!r}")
+        if (not isinstance(writer, dict) or not isinstance(writer.get("kind"), str)
+                or not writer["kind"] or "adopted" in writer):
+            raise ValueError("an adopted digest needs a writer object naming its non-empty "
+                             "'kind' and leaving 'adopted' to this cache")
+        try:
+            DIRECT_ASCII_SPACED_LAX.encoded(writer)
+        except (TypeError, ValueError) as error:
+            raise ValueError(f"an adopted digest's writer is not JSON: {error}") from None
+        now = self.fingerprint(path)
+        if now != fingerprint:
+            raise ValueError(f"source shard changed since the adopting owner fenced it: {path}")
+        adopted_at = time.time_ns()
+        if max(now["mtime_ns"], now["ctime_ns"]) + self.quiescent_ns > adopted_at:
+            raise ValueError(
+                f"source shard is not quiescent (changed within {self.quiescent_ns / 1e9:g} s), "
+                f"so its digest is not adopted: {path}")
+        key = self._key(now)
+        entry = self._entry_path(key)
+        self._record(entry, key, digest, {**writer, "adopted": {
+            "host": socket.gethostname(), "boot_id": _source_digest_boot_id(), "pid": os.getpid(),
+            "resolved_path": str(path.resolve()), "st_dev": now["_dev"],
+            "adopted_at_ns": adopted_at, "quiescent_seconds": self.quiescent_ns / 1e9}})
+        return self._read(entry, key)
+
+    def _record(self, entry: Path, key: dict, digest: str, writer: dict) -> None:
+        body = DIRECT_ASCII_INDENT2_LAX.text({
+            "schema": SOURCE_DIGEST_CACHE_SCHEMA, "algorithm": "sha256", "key": key,
+            "digest": digest, "writer": writer,
+        })
+        fd, temporary = tempfile.mkstemp(prefix=".entry-", dir=self.directory)
+        try:
+            with os.fdopen(fd, "w") as handle:
+                handle.write(body)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(temporary, 0o644)
+            try:
+                os.link(temporary, entry)
+            except FileExistsError:
+                existing = self._read(entry, key)
+                if existing is not None and not compare_digest(existing["digest"], digest):
+                    raise ValueError(
+                        f"two full reads of {key['leaf']} with one stat identity disagree: "
+                        f"{existing['digest']} recorded, {digest} read now ({entry})") from None
+        finally:
+            os.unlink(temporary)
+
+    def _row(self, row: dict) -> None:
+        with self._lock:
+            self._rows.append(row)
+
+    def receipt(self) -> dict:
+        """How each shard digest this cache served was established, for a receipt."""
+        with self._lock:
+            rows = sorted(self._rows, key=lambda row: (row["shard"], row["how"]))
+        cached = sum(row["how"] == "cached" for row in rows)
+        return {"schema": SOURCE_DIGEST_RECEIPT_SCHEMA, "cache": str(self.directory),
+                "mode": "stat-bound" if cached else "hashed",
+                "cached_shards": cached, "hashed_shards": len(rows) - cached, "shards": rows}
+
+
+def adopt_built_source_identity(owner, identity_cache_path):
+    """Let the capture owner check and reuse the proof this pass wrote."""
+    if identity_cache_path is None or not Path(identity_cache_path).is_file():
+        return 0
+    if owner.adopted_identity_cache_sha256 is not None:
+        return 0
+    return owner.adopt_streamed_identity_cache(identity_cache_path)
 
 
 def _read_source_checkpoint_digest_cache(
@@ -166,7 +365,7 @@ def sha256_files(paths) -> list[str]:
 
 
 def _hash_source_shards(
-    work: list[tuple[Path, dict[str, object]]],
+    work, *, workers=None, hash_one=None,
 ) -> list[str]:
     """Hash each ``(path, fingerprint)`` pair, returning digests in input order.
 
@@ -175,9 +374,10 @@ def _hash_source_shards(
     error raised is the first one in input order, whatever order the workers
     finished in, so a refusal names the same shard on every run.
     """
-    threads = min(source_identity_hash_threads(), len(work))
+    hash_one = _hash_one_source_shard if hash_one is None else hash_one
+    threads = min(source_identity_hash_threads() if workers is None else workers, len(work))
     if threads <= 1:
-        return [_hash_one_source_shard(path, fp) for path, fp in work]
+        return [hash_one(path, fp) for path, fp in work]
     from concurrent.futures import ThreadPoolExecutor
 
     pool = ThreadPoolExecutor(
@@ -185,7 +385,7 @@ def _hash_source_shards(
     )
     try:
         futures = [
-            pool.submit(copy_context().run, _hash_one_source_shard, path, fp) for path, fp in work
+            pool.submit(copy_context().run, hash_one, path, fp) for path, fp in work
         ]
         # `.result()` in submission order: the first failure in `ordered`
         # order is the one raised.
@@ -308,7 +508,7 @@ def build_source_checkpoint_identity(
     if source_authentication is not None:
         if digest_cache_path is not None or streamed_identity_cache_path is not None or extra_shard_paths:
             raise RuntimeError('original checkpoint identity accepts no stat cache or extra roster')
-        from .tessera_calibration_cache import original_checkpoint_description
+        from .calibration_capture_cache import original_checkpoint_description
 
         descriptor = original_checkpoint_description(source_model, source_authentication)
         shards = [{key: row[key] for key in ('name', 'size', 'sha256')}
@@ -610,13 +810,15 @@ def indexed_source_geometry(model_path, prefixes):
     }, {})
 
 
-def checkpoint_shard_headers(root, weight_map):
+def checkpoint_shard_headers(root, weight_map, *, unindexed=()):
     """Require exact agreement between each shard header and the index."""
     from .source_read_plan import read_safetensors_header
 
     by_shard = {}
     for key, name in weight_map.items():
         by_shard.setdefault(name, set()).add(key)
+    for name in unindexed:
+        by_shard.setdefault(name, None)
     headers = {}
     for name, owned in by_shard.items():
         path = Path(root) / name
@@ -624,7 +826,7 @@ def checkpoint_shard_headers(root, weight_map):
             str(path), loads=lambda raw: strict_json_loads(raw, duplicate=lambda key: ValueError(
                 f"{path}: duplicate safetensors header key {key!r}")))
         actual = header.keys() - {"__metadata__"}
-        if owned != actual:
+        if owned is not None and owned != actual:
             raise ValueError(
                 f"{path}: checkpoint shard ownership mismatch. "
                 f"Missing keys: {sorted(owned - actual)[:8]}. "
@@ -848,7 +1050,7 @@ def _original_streamed_identity(runner, source_model, config_dict, mapping, owne
     context = runner.context
     if context.source_snapshot_only or context.source_scope is not None:
         raise RuntimeError('original identity requires a complete body resolution')
-    from .tessera_calibration_cache import original_checkpoint_description
+    from .calibration_capture_cache import original_checkpoint_description
 
     descriptor = original_checkpoint_description(source_model, owner)
     original = descriptor['config']

@@ -7,7 +7,6 @@ consumer evidence matrix states which remaining outputs are not exercised here.
 from __future__ import annotations
 
 import copy
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -21,8 +20,6 @@ from golden_table import GoldenTable
 
 GOLDEN = GoldenTable("spaced_lax_tools_consumers_2320")
 ROOT = Path(__file__).resolve().parents[1]
-RETIRED_HELP_TOOLS = {"tools/pwc_window_load_bench.py",
-                      "tools/build_tessera_selected_cache.py"}
 LAUNCH_CONTRACTS = json.loads((Path(__file__).parent / "fixtures" /
     "spaced_lax_tools_launch_contracts_2320.json").read_text())["rows"]
 
@@ -126,27 +123,17 @@ def test_container_wrapper_emits_transformed_spec_and_preserves_input(tmp_path):
 
 
 def test_campaign_row_embeds_the_resolved_container_spec():
-    from prismaquant.tessera_campaign_rows import campaign_row
+    from prismaquant.campaign_rows import campaign_row
 
     spec = {"cwd": "/work", "python": "python3", "cpus": 2, "tags": ["gb10"],
             "env": {"LABEL": "é"}, "container": {"image": "sha256:" + "a" * 64}}
     # The pre-refactor serializer bytes stay literal and independent of the
     # row builder. Native intent retains the image and omits retired phases.
     expected = json.loads((ROOT / "tests/fixtures/native_campaign_row_2320.txt").read_text())
+    expected["argv"][2] = "prismaquant.pact_campaign_container"
+    expected["argv"][9] = "prismaquant.calibration_capture"
     assert campaign_row(spec, ["--model", "é"], mem_gb=16,
-                timeout_s=30, module="prismaquant.tessera_campaign") == expected
-
-
-def test_standalone_worker_atomic_publication_keeps_ascii_and_final_newline(tmp_path):
-    root = Path(__file__).resolve().parents[1]
-    spec = importlib.util.spec_from_file_location(
-        "worker_2320", root / "tools/tessera_fleet/model_worker.py")
-    worker = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(worker)
-    path = tmp_path / "prepared" / "identity.json"
-    GOLDEN.call(lambda: worker.atomic_json(path, {"b": [], "a": "é"}))
-    GOLDEN.value(path.read_bytes())
-    assert not list(path.parent.glob("*.tmp"))
+                timeout_s=30) == expected
 
 
 def _standalone(name, args, tmp_path):
@@ -158,7 +145,7 @@ def _standalone(name, args, tmp_path):
 
 
 @pytest.mark.parametrize("name", [row["file"].removeprefix("tools/")
-    for row in LAUNCH_CONTRACTS if row["kind"] == "Standard-library argument/help entry" and row["file"] not in RETIRED_HELP_TOOLS])
+    for row in LAUNCH_CONTRACTS if row["kind"] == "Standard-library argument/help entry"])
 def test_lightweight_cli_help_works_without_scientific_dependencies(name, tmp_path):
     result = _standalone(name, ["--help"], tmp_path)
     assert result.returncode == 0, result.stderr.decode()
@@ -224,25 +211,9 @@ def test_native_batch_entrypoint_runs_its_real_tiny_cuda_checker(name):
         pytest.skip("actual tiny registered-operator batch bootstrap requires CUDA")
     args = []
     if name == "check_stageb_a4_group_quantizer.py":
-        policy = Path("/mnt/shared/tessera-measurements/glm-campaign-takeover-20260913/r13-stageb-20260923/a4/served-activation-policy.json")
+        policy = Path("/mnt/shared/pq-measurements/glm-campaign-takeover-20260913/r13-stageb-20260923/a4/served-activation-policy.json")
         args = ["--policy", str(policy), "--policy-sha256", hashlib.sha256(policy.read_bytes()).hexdigest()]
     result = subprocess.run([sys.executable, str(ROOT / "tools" / name), *args],
         cwd=ROOT, env=_scientific_environment(), capture_output=True, check=False)
     assert result.returncode == 0, result.stderr.decode()
     assert json.loads(result.stdout.splitlines()[-1])["status"] == "passed"
-
-
-def test_separately_staged_model_worker_keeps_its_standard_library_help(tmp_path):
-    worker = tmp_path / "worker.py"
-    worker.write_bytes((ROOT / "tools/tessera_fleet/model_worker.py").read_bytes())
-    env = dict(os.environ)
-    env.pop("PYTHONPATH", None)
-    result = subprocess.run(["/usr/bin/python3", "-S", str(worker), "--help"],
-        cwd=tmp_path, env=env, capture_output=True, check=False)
-    assert result.returncode == 0, result.stderr.decode()
-
-
-def test_retired_pb_lease_benchmark_cannot_be_launched():
-    """The migration removed this PB-only benchmark, not its live CLI coverage."""
-    for filename in RETIRED_HELP_TOOLS:
-        assert not (ROOT / "tools" / Path(filename).relative_to("tools")).exists()

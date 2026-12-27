@@ -8,7 +8,7 @@ roughly 154 MiB of writes and 26 MiB of readback. CPU activity continued during
 the pause. These observations identify a batch boundary, but do not establish
 which function consumes it or equate CPU activity with useful CPU work.
 
-Evidence: `/mnt/shared/tessera-measurements/glm-canonical-census-20260908/live-gap-review-20260909-1958/`.
+Evidence: `glm-canonical-census-20260908/live-gap-review-20260909-1958/`.
 Both hosts' Netdata series cover the observation interval. The issue record is
 RobTand/prismaquant#283. GPU utilization percentage is not a saturation measure
 on GB10; no speedup is claimed from these observations.
@@ -67,8 +67,8 @@ still show tensor hashing, wire bit packing and producer column construction;
 those samples do not attribute every remaining pause to those functions.
 
 Evidence root:
-`/mnt/shared/tessera-measurements/glm-canonical-census-20260908/publication-gap-optimization-02/`.
-`steady-summary.json` SHA256:
+`glm-canonical-census-20260908/publication-gap-optimization-02/`.
+The original summary had SHA256
 `c67b650c839e6d89a9fbb0ee572982388950733df60a7e12547d77c253206545`.
 Native action:
 `cb9ee1ab995a968f8b07af0e11f5b6f4af2c08144a639b821cbcc4dda418fc67`.
@@ -95,21 +95,7 @@ serving measurement or six-variant export is claimed by this comparison.
 
 ## Phase keys after the cell-measurement owner move, 2026-10-16
 
-`steady-summary.json` is unchanged (SHA256 above). Its
-`MainThread:prismaquant.tessera_campaign._finish_anchor` rows time one unit's
-scoring and publication of decoded bytes. When cell measurement moved to
-`prismaquant.tessera_cell_measurement`, `experiments/campaign_publication_ab.py`
-stopped recording that span and recorded `measure_cells` instead. That is a
-broader span: one compatible batch's recipe admission, its encode and every
-unit's scoring and publication, including one-unit batches. It is not the
-historical span and must not be compared with it.
-
-The A/B instrument now records both under their own names. The per-unit span
-is `prismaquant.tessera_cell_measurement._score_and_publish`; it is the
-historical `_finish_anchor` work except that the direct-consumer contract
-lookup now runs before the encode, in `CellRecipe.prepare`. The batch span is
-`prismaquant.tessera_cell_measurement.measure_cells`. The encoder memo moved
-unchanged to `tessera_cell_measurement.encoder_kwargs_memo`, so its counters
-keep the historical key `tessera_campaign._activation_kwargs_memo.cache_info`.
-No measurement was rerun for this record, and no performance claim follows
-from it.
+The local `steady-summary.json` uses short frame names and relative paths.
+The `_finish_anchor` rows measure scoring and publication for one unit.
+The later `measure_cells` span also includes batch admission and encoding.
+Do not compare these spans directly. No measurement was repeated.

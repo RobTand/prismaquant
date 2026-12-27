@@ -1,5 +1,4 @@
-//! Pure-CPU reader and recomputation engine for
-//! `tessera.full_engine_resource_report` v1/v2/v3.
+//! Read and recompute `pqx.full_engine_resource_report` v1, v2 and v3.
 //!
 //! Bytes in, outcome out: no file is opened here. Python keeps the read and the
 //! digest check (`ArtifactReader`), so the Rust engine sees only bytes whose

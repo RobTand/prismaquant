@@ -53,15 +53,6 @@ class LocalHandoff:
         return result
 
 
-def strict_read(binding):
-    """Reuse the existing pinned whole-file byte reader and its digest gate."""
-    from prismaquant.tessera_joint_aura import _read_verified_wire_blob
-    path=Path(binding['path']);size=binding.get('bytes',path.stat().st_size)
-    if size>512<<20:raise ValueError('native metadata/file exceeds bounded read')
-    return _read_verified_wire_blob({'wire':str(path),'record':{
-        'blob_bytes':size,'blob_sha256':binding['sha256']}})[0]
-
-
 def bind_strict_inputs():
     from prismaquant.staged_tier_policy import activate_staged_tier_policy
     from prismaquant.staged_lease import resolve_sealed_readset,load_sealed_readset

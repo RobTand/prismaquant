@@ -67,13 +67,12 @@ def load_mtp_cost(path, *, expected_sha256=None) -> MtpCostInput:
 
 
 MERGE_SCHEMA = "prismaquant.glm_mtp_cost.merge.v1"
-WIRE_BINDING_SCHEMA = "prismaquant.glm_mtp_priced_wires.v1"
 
 
 def merge_mtp_costs(payloads, *, sources=()) -> dict:
     """One payload from several priced on the same MTP probe (PQ #1409).
 
-    A rung is priced where it is measured, and one quantum prices one Tessera
+    A rung is priced where it is measured, and one quantum prices one measured
     rate: GLM-5.3's routed E4M3 is attested at R896 and its routed BF16 at
     R1024, so the layer's menu comes from two runs. The allocator reads one
     ``--mtp-joint-cost``. The parts must describe the same layer on the same
@@ -135,130 +134,6 @@ def merge_mtp_costs(payloads, *, sources=()) -> dict:
                       for index, payload in enumerate(payloads)],
         },
     }
-
-
-def _bound_payload(reference: Mapping, *, label: str) -> dict:
-    """Read an already published cost artifact only under its exact byte anchor."""
-    from .stage_inputs import read_bound as _read_bound
-
-    if (not isinstance(reference, Mapping) or set(reference) != {"path", "sha256"}
-            or not isinstance(reference["path"], str)
-            or not isinstance(reference["sha256"], str)
-            or len(reference["sha256"]) != 64):
-        raise ValueError(f"{label} needs an exact path and SHA-256 source")
-    payload = pickle.loads(_read_bound(dict(reference), label))
-    if not isinstance(payload, Mapping):
-        raise ValueError(f"{label} is not a cost payload")
-    return dict(payload)
-
-
-def enrich_mtp_cost_wires(payload: Mapping) -> dict:
-    """Join measured M3 wires through exact M4 anchors into an M6 cost copy.
-
-    This is offline metadata work. The historical M3/M4/M6 files and blob
-    directories stay unchanged. Every source is checked before its receipt is
-    used; the export intake remains responsible for hashing each selected blob.
-    """
-    from . import tessera_expert_projection as tep
-    from .tessera_formats import parse_tessera_format_name
-
-    if payload.get("schema") != SCHEMA:
-        raise ValueError(f"MTP cost payload must be {SCHEMA}")
-    provenance = payload.get("provenance", {})
-    if provenance.get("schema") != MERGE_SCHEMA or not isinstance(provenance.get("parts"), list):
-        raise ValueError("MTP priced-wire join needs the bound merged cost provenance")
-    parts = provenance["parts"]
-    if len(parts) < 2:
-        raise ValueError("MTP priced-wire join needs at least two bound parts")
-    receipts = {name: {} for name in payload["costs"]}
-    wire_roots = {name: {} for name in payload["costs"]}
-    bindings = {name: {} for name in payload["costs"]}
-    projection = None
-    seen = set()
-    seen_wires = set()
-    for index, part in enumerate(parts):
-        m4_ref = part.get("source")
-        m4 = _bound_payload(m4_ref, label=f"MTP M4 part {index}")
-        if (m4.get("schema") != SCHEMA or m4.get("mtp_layer") != payload["mtp_layer"]
-                or m4.get("groups") != payload["groups"]
-                or m4.get("params") != payload["params"]
-                or m4.get("source_dtype") != payload["source_dtype"]
-                or m4.get("provenance") != part.get("provenance")
-                or set(m4.get("costs", {})) != set(payload["costs"])):
-            raise ValueError(f"MTP M4 part {index} differs from merged cost provenance")
-        rungs = sorted({fmt for by_fmt in m4["costs"].values() for fmt in by_fmt})
-        if rungs != part.get("rungs"):
-            raise ValueError(f"MTP M4 part {index} rung roster differs from merged cost")
-        wire_rungs = sorted({fmt for by_fmt in m4.get("wire_bytes", {}).values() for fmt in by_fmt})
-        if wire_rungs != part.get("wire_rungs"):
-            raise ValueError(f"MTP M4 part {index} wire roster differs from merged cost")
-        anchors = m4["provenance"].get("tessera_joint_anchors", {})
-        m3 = _bound_payload(anchors.get("inputs", {}).get("merged_cost"),
-                            label=f"MTP M3 price {index}")
-        if m3.get("schema") != "prismaquant.tessera_campaign_cost.v1":
-            raise ValueError(f"MTP M3 price {index} has no campaign cost schema")
-        m3_projection = m3.get("provenance", {}).get(tep.PROJECTION_KEY)
-        try:
-            _source, units, _stacks = tep.carried_units(m3_projection)
-        except tep.ExpertProjectionError as exc:
-            raise ValueError(f"MTP M3 price {index} has no valid expert projection: {exc}") from exc
-        if projection is None:
-            projection = m3_projection
-        elif m3_projection != projection:
-            raise ValueError(f"MTP M3 price {index} changes the producer projection")
-        root = m3.get("provenance", {}).get("wire_dir")
-        if not isinstance(root, str) or not root:
-            raise ValueError(f"MTP M3 price {index} has no wire directory")
-        for name, by_fmt in m4["costs"].items():
-            for fmt, row in by_fmt.items():
-                cell = (name, fmt)
-                if cell in seen:
-                    raise ValueError(f"MTP {name}@{fmt} is priced by multiple parts")
-                seen.add(cell)
-                if payload["costs"].get(name, {}).get(fmt) != row:
-                    raise ValueError(f"MTP {name}@{fmt} differs from bound M4 price")
-        for name, by_fmt in m4["wire_bytes"].items():
-            if name not in payload["costs"]:
-                raise ValueError(f"MTP M4 part {index} serializes an unknown unit")
-            for fmt, wire_bytes in by_fmt.items():
-                cell = (name, fmt)
-                if cell in seen_wires:
-                    raise ValueError(f"MTP {name}@{fmt} wire is bound by multiple parts")
-                seen_wires.add(cell)
-                wire_bytes = _STORAGE.integer(wire_bytes, where=f"wire_bytes[{name}][{fmt}]", minimum=1)
-                if payload["wire_bytes"].get(name, {}).get(fmt) != wire_bytes:
-                    raise ValueError(f"MTP {name}@{fmt} differs from bound M4 wire")
-                if m3.get("costs", {}).get(name, {}).get(fmt, {}).get("wire_bytes") != wire_bytes:
-                    raise ValueError(f"MTP {name}@{fmt} wire bytes differ from the M3 price")
-                if name not in units:
-                    # A selected dense BF16 passthrough needs no expert wire.
-                    continue
-                parsed = parse_tessera_format_name(fmt)
-                if parsed is None:
-                    raise ValueError(f"MTP {name}@{fmt} has no projected Tessera wire")
-                family, q256 = parsed
-                record = m3.get(tep.EXPERT_WIRES_KEY, {}).get(name, {}).get(fmt)
-                try:
-                    checked = tep.check_expert_wire_receipt(
-                        record, name=name, unit=units[name], q256=int(q256),
-                        grid=family.payload_grid().name)
-                    tep.locate_expert_wire(checked, name=name, wire_dir=Path(root))
-                except tep.ExpertProjectionError as exc:
-                    raise ValueError(f"MTP {name}@{fmt} lacks its priced wire: {exc}") from exc
-                if wire_bytes != checked["blob_bytes"]:
-                    raise ValueError(f"MTP {name}@{fmt} wire bytes differ from the M3 price")
-                receipts[name][fmt] = checked
-                wire_roots[name][fmt] = root
-                bindings[name][fmt] = {"m4": dict(m4_ref),
-                                       "m3": dict(anchors["inputs"]["merged_cost"])}
-    if seen != {(name, fmt) for name, by_fmt in payload["costs"].items() for fmt in by_fmt}:
-        raise ValueError("MTP bound parts do not cover the merged priced cells")
-    if seen_wires != {(name, fmt) for name, by_fmt in payload["wire_bytes"].items() for fmt in by_fmt}:
-        raise ValueError("MTP bound parts do not cover the merged wire cells")
-    return {**payload, "mtp_expert_projection": projection,
-            "mtp_expert_wires": receipts, "mtp_expert_wire_roots": wire_roots,
-            "mtp_expert_source_bindings": bindings,
-            "mtp_expert_wire_binding_schema": WIRE_BINDING_SCHEMA}
 
 
 def _mtp_probe(payload) -> tuple[str, dict]:
@@ -406,32 +281,9 @@ def _unit_rows(payload, eligible=None, *, rung_allowability=None, quality_prices
     return rows, {rung: sorted(units) for rung, units in sorted(unattested.items())}
 
 def _recompute_recorded_quality(payload, recorded):
-    """Recompute proposal prices from their actual bound anchors before export."""
-    from .rung_allowability import (_producer_api, qualified_cost_scope,
-                                   qualified_rung_quality, require_quality_result_matches)
-    from .tessera_formats import parse_tessera_format_name
-    prices = {}
-    producer = None
-    for unit, by_rung in recorded.items():
-        for name, expected in by_rung.items():
-            family, rung = parse_tessera_format_name(name)
-            lower, upper = expected["anchors"]
-            rows = payload["costs"][unit]
-            left, right = rows[family.format_name(lower)], rows[family.format_name(upper)]
-            if producer is None:
-                producer = _producer_api()
-            actual = qualified_rung_quality(producer, family.name, rung,
-                lower_rung=lower, upper_rung=upper,
-                lower_value=left["predicted_dloss"], upper_value=right["predicted_dloss"],
-                lower_scope=qualified_cost_scope(left, family=family.name, unit=unit,
-                                                format_name=family.format_name(lower)),
-                upper_scope=qualified_cost_scope(right, family=family.name, unit=unit,
-                                                format_name=family.format_name(upper)))
-            require_quality_result_matches(actual, expected, where="MTP quality price")
-            if actual["provenance"]["unit"] != unit:
-                raise ValueError("MTP canonical quality differs from its actual bound unit")
-            prices.setdefault(unit, {})[name] = {"predicted_dloss": actual["value"]}
-    return prices
+    if recorded:
+        raise ValueError("retired producer prices cannot establish MTP quality")
+    return {}
 
 
 class MtpMenuRefused(ValueError):
@@ -561,26 +413,6 @@ def select_mtp_rungs(payload: Mapping, *, byte_budget: int, constants: Mapping,
                                h_source="joint_aura_mtp_head_self_kl")
     chosen = dict(part.split("=", 1) for part in result.rung.name.split("|"))
     assignment = {unit: chosen[group] for group, members in groups.items() for unit in members}
-    selected_wires = {}
-    parts = payload.get("provenance", {}).get("parts", [])
-    if any(isinstance(part.get("source"), Mapping) and
-           "sha256" in part["source"] for part in parts):
-        # The original cost remains a valid historical input. For bound M4
-        # parts, however, a selected Tessera cell must retain its exact M3
-        # receipt and root or export would have to encode unpriced bytes.
-        payload = enrich_mtp_cost_wires(payload)
-        priced = {key: {} for key in ("mtp_expert_wires", "mtp_expert_wire_roots",
-                                      "mtp_expert_source_bindings")}
-        for name, fmt in assignment.items():
-            if fmt == _BF16:
-                continue
-            for key in priced:
-                try:
-                    priced[key][name] = payload[key][name][fmt]
-                except KeyError as exc:
-                    raise ValueError(f"MTP {name}@{fmt} has no {key}") from exc
-        selected_wires = {"mtp_expert_projection": payload["mtp_expert_projection"],
-                          **priced, "mtp_expert_wire_binding_schema": WIRE_BINDING_SCHEMA}
     return {
         "schema": RECORD_SCHEMA,
         "objective": probe["objective"]["objective"],
@@ -606,104 +438,8 @@ def select_mtp_rungs(payload: Mapping, *, byte_budget: int, constants: Mapping,
            if rung_allowability is not None else {}),
         "assignment": assignment,
         **({"canonical_quality": quality_provenance} if quality_provenance else {}),
-        **selected_wires,
     }
 
 
-def backfill_mtp_selection_wires(
-    layer_config: Mapping, cost_path: MtpCostInput | str | Path,
-) -> dict:
-    """Return a new allocation config with bound wires for its existing MTP choice.
-
-    This checks the recorded choice against the measured cost and every unit's
-    config. It does not invoke an allocator or change a body/MTP assignment.
-    A path starts a fresh intake; an owned input retains the original read.
-    """
-    from . import format_registry as fr
-    from . import mtp_rung_selection as canon
-
-    cost = cost_path if isinstance(cost_path, MtpCostInput) else load_mtp_cost(cost_path)
-    payload = enrich_mtp_cost_wires(cost.payload)
-    meta = layer_config.get("__prismaquant__", {})
-    record = meta.get("mtp_selection", {})
-    if (record.get("schema") != RECORD_SCHEMA or
-            record.get("cost_path") != cost.path or
-            record.get("mtp_layer") != payload["mtp_layer"] or
-            record.get("units") != len(payload["costs"])):
-        raise ValueError("MTP selection does not name the bound cost and unit roster")
-    probe_sha256, probe = _mtp_probe(payload)
-    if (record.get("probe_identity_sha256") != probe_sha256 or
-            record.get("objective") != probe["objective"]["objective"]):
-        raise ValueError("MTP selection probe differs from the bound cost")
-    chosen = record.get("rung_by_group")
-    if (not isinstance(chosen, Mapping) or set(chosen) != set(payload["groups"]) or
-            record.get("rung") != "|".join(f"{group}={chosen[group]}"
-                                            for group in sorted(chosen))):
-        raise ValueError("MTP selection rung differs from the bound groups")
-    fixed = record.get("fixed_formats")
-    if fixed is not None:
-        if (not isinstance(fixed, Mapping) or not set(fixed) <= set(chosen)
-                or any(chosen[group] != fmt for group, fmt in fixed.items())):
-            raise ValueError("MTP selected rung differs from fixed group formats")
-    assignment = {unit: chosen[group] for group, members in payload["groups"].items()
-                  for unit in members}
-    if len(assignment) != len(payload["costs"]) or set(assignment) != set(payload["costs"]):
-        raise ValueError("MTP selection groups do not partition the bound cost")
-    quality_prices = _recompute_recorded_quality(payload, record.get("canonical_quality", {}))
-    rows, _unattested = _unit_rows(payload, quality_prices=quality_prices)
-    menu, _incomplete = canon.group_product_menu(
-        {group: tuple(members) for group, members in payload["groups"].items()},
-        rows, params=payload["params"])
-    priced = next((entry for entry in menu if entry.name == record["rung"]), None)
-    if (priced is None or priced.resident_bytes != record.get("resident_bytes") or
-            priced.bits != record.get("bits") or priced.E != record.get("E") or
-            priced.resident_bytes > record.get("byte_budget", -1)):
-        raise ValueError("MTP selection price differs from the bound measured menu")
-    for name, fmt in assignment.items():
-        if layer_config.get(name) != fr.get_format(fmt).autoround_config():
-            raise ValueError(f"MTP {name} config differs from its recorded selection")
-    selected = {key: {} for key in ("mtp_expert_wires", "mtp_expert_wire_roots",
-                                    "mtp_expert_source_bindings")}
-    for name, fmt in assignment.items():
-        if fmt == _BF16:
-            continue
-        for key in selected:
-            try:
-                selected[key][name] = payload[key][name][fmt]
-            except KeyError as exc:
-                raise ValueError(f"MTP {name}@{fmt} has no bound {key}") from exc
-    enriched_record = {**record, "mtp_joint_cost_sha256": cost.sha256,
-                       "mtp_expert_projection": payload["mtp_expert_projection"],
-                       **selected, "mtp_expert_wire_binding_schema": WIRE_BINDING_SCHEMA}
-    return {**layer_config, "__prismaquant__": {**meta, "mtp_selection": enriched_record}}
-
-
-def _main() -> None:
-    """Backfill a completed allocation to a new path without rerunning M6."""
-    import argparse
-    from .cost_stage_checkpoint import publish_new_bytes
-
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--layer-config", required=True)
-    parser.add_argument("--mtp-joint-cost", required=True)
-    parser.add_argument("--output", required=True)
-    args = parser.parse_args()
-    if Path(args.output).resolve() == Path(args.layer_config).resolve():
-        parser.error("output must be a new path, not the historical layer config")
-    source = json.loads(Path(args.layer_config).read_text())
-    result = backfill_mtp_selection_wires(source, args.mtp_joint_cost)
-    raw = (json.dumps(result, separators=(",", ":"), allow_nan=False) + "\n").encode()
-    if not publish_new_bytes(Path(args.output), raw):
-        parser.error("output already exists; refusing overwrite")
-    print(json.dumps({"output": args.output, "sha256": bytes_sha256hex(raw),
-                      "selected_expert_wires": len(result["__prismaquant__"]["mtp_selection"][
-                          "mtp_expert_wires"])}))
-
-
-if __name__ == "__main__":
-    _main()
-
-
-__all__ = ["SCHEMA", "RECORD_SCHEMA", "MERGE_SCHEMA", "WIRE_BINDING_SCHEMA",
-           "MtpCostInput", "load_mtp_cost", "merge_mtp_costs", "enrich_mtp_cost_wires", "select_mtp_rungs",
-           "backfill_mtp_selection_wires"]
+__all__ = ["SCHEMA", "RECORD_SCHEMA", "MERGE_SCHEMA", "MtpCostInput",
+           "load_mtp_cost", "merge_mtp_costs", "select_mtp_rungs"]

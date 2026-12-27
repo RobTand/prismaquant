@@ -3,7 +3,7 @@ name = "pq-joint-quanta-rs"
 version = "0.1.0"
 edition = "2024"
 publish = false
-description = "Optional native PPS draw for prismaquant/tessera_campaign_table.py (PQ #5661)"
+description = "PPS sampling for draw_stack_sample in prismaquant/calibration_census.py"
 
 [workspace]
 

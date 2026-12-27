@@ -59,7 +59,7 @@ receipt:
 `05952743bfada4bbd9158717f8f1c5ad4973fc69c3123bd42bb7f3e5ec4a85ce`.
 
 Evidence root:
-`/mnt/shared/tessera-measurements/joint-resume-empty-lease-20260907/`.
+`joint-resume-empty-lease-20260907/`.
 `red-verified-01.json` and `green-verified-01.json` bind terminal records and
 actual logs. No frozen production source/checkpoint bytes were changed and no
 GPU work or performance measurement was repeated.

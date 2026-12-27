@@ -9,7 +9,6 @@ from prismaquant import joint_adjoint_checkpoints as checkpoints
 from prismaquant.staged_manifest import load_staged_manifest
 from prismaquant.staged_tier_policy import active_policy, TierPolicyRefused, staged_tier_policy_test_context
 from prismaquant.staged_whole_file import read_staged_whole_file
-from prismaquant.tessera_joint_aura import _read_verified_wire_blob
 from staged_native_fixtures import bind, native_staged_state, publish_inputs, sha
 from test_native_strict_reader_contract import _forbid_source, _shard
 from test_native_strict_app_consumers import _checkpoint
@@ -42,11 +41,10 @@ def test_equal_sized_sources_keep_their_own_bytes_and_never_adopt_a_changed_obje
     for path in sources:
         path.unlink()
     def read(index):
-        return _read_verified_wire_blob({'wire': str(sources[index]),
-            'record': {'blob_bytes': len(payloads[index]), 'blob_sha256': sha(payloads[index])}})
+        return read_staged_whole_file(sources[index], sha(payloads[index]), label='wire')
     with staged_tier_policy_test_context('ssd'):
         for index, raw in enumerate(payloads):
-            assert read(index) == (raw, sha(raw))
+            assert read(index) == raw
         before = resolver.report()['bytes_from_stage']
         extent = load_staged_manifest(binding['path'], binding['sha256']).extents[0]
         obj = Path(extent.object_path)

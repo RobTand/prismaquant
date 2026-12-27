@@ -1,6 +1,5 @@
 """Certified explicit metadata validation; default dev reuse covered separately."""
 import hashlib
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -8,8 +7,6 @@ import sys
 import types
 
 import pytest
-
-pytestmark = pytest.mark.fleet_data
 
 
 def _canonical(value):
@@ -20,10 +17,8 @@ def _canonical(value):
 def prepared(tmp_path, monkeypatch):
     import g3_prepared_source as p
     monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "0")
-    owner_file = Path(os.environ.get(
-        'G3_TEST_CACHE_OWNER',
-        '/mnt/shared/tessera-measurements/t8-nextarm-source-preparation-20261005/'
-        'sources/tessera-owner/src/tessera/source_digest_cache.py'))
+    from prismaquant import streamed_model_identity
+    owner_file = Path(streamed_model_identity.__file__)
     cls = p.load_cache_owner({'path': str(owner_file), 'sha256': p.sha256_file(owner_file)})
     root = tmp_path / 'model'
     root.mkdir()

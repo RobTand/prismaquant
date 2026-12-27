@@ -1,6 +1,6 @@
 {
  "schema": "prismaquant.w3.pool_read_ceiling_arms.v2",
- "root": "/storage_pool/shared/tessera-measurements/glm-canonical-census-20260908/workspace/calibration-cache",
+ "root": "/storage_pool/shared/prismaquant-measurements/glm-canonical-census-20260908/workspace/calibration-cache",
  "bytes_target_per_arm": 8589934592,
  "note": "forward-and-back reader sweep; each arm a disjoint prefix of a distinct completed expert row not read by run 01",
  "arms": [

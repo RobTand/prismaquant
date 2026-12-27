@@ -28,7 +28,7 @@ close #1293, replace the genuine GPU pilot, change numerical/default/serving
 contracts, or supply a performance/energy claim.
 
 Validation uses the pinned project environment on dl380g10: Python3.14.4,
-torch2.11CPU, Transformers5.16.1, PB95a59051/Tesserab40c93cb, CPU1/4GiB per
+torch2.11CPU, Transformers5.16.1, PB95a59051, CPU1/4GiB per
 shard, native threads1, priority-10 and CUDA disabled. All tests/compile ran
 through the published PrismaBuild tools. Reports and complete unambiguous
 terminal/CAS metadata are in `/home/rob/tmp/astra-resume-20261002/pq_spill/`.

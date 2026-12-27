@@ -25,14 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 transformers = pytest.importorskip("transformers")
 
 from prismaquant import streamed_model_identity as cs_identity
-
-
-def _llama_config_dict():
-    try:
-        from transformers import LlamaConfig
-    except ImportError:
-        pytest.skip("no LlamaConfig in installed transformers")
-    return LlamaConfig().to_dict()
+from source_identity_validate_fixtures import _build_cache, _checkpoint, _runner
 
 
 @pytest.fixture(scope="module")
@@ -47,51 +40,10 @@ def llama_config_json():
     ).to_dict())
 
 
-def _checkpoint(tmp_path, config_json):
-    root = tmp_path / "ckpt"
-    root.mkdir()
-    (root / "config.json").write_text(config_json)
-    (root / "model.safetensors.index.json").write_text(json.dumps({
-        "metadata": {"total_size": 196608},
-        "weight_map": {"a.weight": "a.safetensors",
-                       "b.weight": "b.safetensors"},
-    }))
-    shards = {}
-    for name, payload in (("a.safetensors", b"a" * 65536),
-                          ("b.safetensors", b"b" * 131072)):
-        path = root / name
-        path.write_bytes(payload)
-        shards[name] = path
-    return root, shards
-
-
-@pytest.fixture
-def checkpoint(tmp_path):
-    return _checkpoint(tmp_path, json.dumps(_llama_config_dict()))
-
-
 @pytest.fixture
 def small_checkpoint(tmp_path, llama_config_json):
     root, shards = _checkpoint(tmp_path, llama_config_json)
     return root, shards, dict(json.loads(llama_config_json), _name_or_path=str(root))
-
-
-def _runner(shard_paths, config_dict):
-    return SimpleNamespace(
-        model=SimpleNamespace(config=SimpleNamespace(
-            to_dict=lambda: dict(config_dict))),
-        context=SimpleNamespace(
-            weight_ckpt={},
-            weight_shard={name: str(path)
-                          for name, path in shard_paths.items()}))
-
-
-def _build_cache(root, shards, config_dict):
-    cache = root / "identity-cache.json"
-    identity = cs_identity.build_streamed_model_identity(
-        _runner(shards, config_dict), str(root), identity_cache_path=cache)
-    assert cache.is_file()
-    return cache, identity
 
 
 def test_text_only_end_to_end_agrees_with_runner_derivation(small_checkpoint):

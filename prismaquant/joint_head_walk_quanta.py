@@ -1,6 +1,6 @@
 """PB-publishable verification quanta for the joint head walk (#765).
 
-The head walk (``tessera_joint_aura.load_measured_anchor_input``) verifies one
+The head walk verifies one
 unit at a time -- identity reads plus checksums over wire blobs -- and, since
 #754, banks each verified unit under the campaign's own checkpoint machinery
 with commitment in the roster's one deterministic order. What it still does
@@ -51,9 +51,9 @@ QUANTUM_SCHEMA = "prismaquant.joint_head_walk_quanta.v1"
 # and a resume re-verifies the banked prefix against the bytes it was banked
 # from before trusting one row of it.
 HEAD_WALK_STAGE = "joint head walk"
-HEAD_WALK_STATE_SCHEMA = "prismaquant.tessera_joint_aura.head_walk_unit.v1"
-HEAD_WALK_JOURNAL_SCHEMA = "prismaquant.tessera_joint_aura.head_walk.v1"
-PREPARED_SCHEMA = "prismaquant.tessera_joint_aura.prepared.v3"
+HEAD_WALK_STATE_SCHEMA = "prismaquant.joint_aura.head_walk_unit.v1"
+HEAD_WALK_JOURNAL_SCHEMA = "prismaquant.joint_aura.head_walk.v1"
+PREPARED_SCHEMA = "prismaquant.joint_aura.prepared.v3"
 # Compare an encoded render with the decoded wire to verify the encode.
 # A render made from the wire can only verify the round trip.
 RENDER_COMPARISON_BY_ORIGIN = {

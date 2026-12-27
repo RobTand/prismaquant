@@ -19,19 +19,12 @@ counterexample: `a.py: b"first\0b.py\0second"` and the two entries
 `a.py: b"first"`, `b.py: b"second"` contribute identical bytes. The compatibility
 suite retains this fact rather than silently hardening the qualification
 protocol. A migration changes producer/consumer qualification bytes and belongs
-to the coordinator/Tessera owner; #1774 changes neither protocol nor pin.
+to the protocol owner; #1774 changes neither protocol nor pin.
 
 ## Callers
 
 - `runtime_provenance._source_digest`: Path-order keys and source suffix filter
   are unchanged; only incremental record encoding delegates.
-- `tessera_reader._source_tree`: Path-order discovery, regular-file and symlink
-  fences, complete-package refusal, and resolved per-file identity map are
-  unchanged. Existing raw-byte identities use `bytes_sha256hex`.
-- Associated `ArtifactReader.bytes`, `_source_tree_identity` member digests,
-  `_package_source` installed-file map and `_ReaderSourceLoader.get_code` use that same plain-byte owner. Declared source
-  comparisons, artifact mismatch refusals, loader AST restrictions and JSON
-  serialization profiles are unchanged. No serving runtime is imported.
 
 ## Verification
 

@@ -1,8 +1,6 @@
 """The whole-artifact byte budget: stamp, reader, and final recursive stat.
 
-Carried out of ``test_cb_serialization_contract.py`` when the retired codebook
-lane's tests were archived on 2026-09-25 (#1304). The budget is
-lane-independent: the allocator writes the stamp, and the compressed-tensors
+The allocator writes the stamp (#1304). The compressed-tensors
 and GGUF exporters enforce it (``prismaquant/footprint.py``).
 """
 from __future__ import annotations

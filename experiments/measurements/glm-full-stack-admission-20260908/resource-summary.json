@@ -2,7 +2,7 @@
   "admitted_rows": 132,
   "box_memory_gib": 104,
   "census": {
-    "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/workspace/census.json",
+    "path": "glm-canonical-census-20260908/workspace/census.json",
     "sha256": "b63f7bf6c4320714b4ceb38fbd6996e032e0f0c9b82ac2a30a8337d846e358fd"
   },
   "declined_rows": [],
@@ -186,18 +186,17 @@
   },
   "groups_per_row": 1,
   "resource_inspection": {
-    "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/full-stack-admission-inspection-01/resource-inspection.json",
+    "path": "glm-canonical-census-20260908/full-stack-admission-inspection-01/resource-inspection.json",
     "sha256": "d66555b4895bd63da5c87eca104d38da34c48903fc10de5bb5018edd6e22b307"
   },
   "rows_per_box_fit_check": 1,
   "schema": "prismaquant.glm_full_stack_admission_inspection.v1",
   "scope": "No model/capture tensor payload reads, capture issuance, plan publication, probe or native execution; source headers and census only.",
   "source_files": {
-    "prismaquant/autoscale.py": "de2ac600ad7a881f427121cb49ca673e3780a94170a566b8fa50caeebcbbeb10",
-    "tools/dispatch_tessera_campaign.py": "04451226b798f2c24f6a1d96527db90b09584b8933875443b159defa90a5fd09"
+    "prismaquant/autoscale.py": "de2ac600ad7a881f427121cb49ca673e3780a94170a566b8fa50caeebcbbeb10"
   },
   "source_spec": {
-    "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/reuse-plan-01/anchor-spec.draft.json",
+    "path": "glm-canonical-census-20260908/reuse-plan-01/anchor-spec.draft.json",
     "scope": "Existing draft consulted only for resource fields; no menu/budget or execution approval.",
     "sha256": "1e485f20bc234fbf01e580c0b63bd88d74f802bac7d7a6f8e94e31ce29d5e413"
   },

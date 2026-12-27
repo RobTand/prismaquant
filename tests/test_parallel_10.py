@@ -22,13 +22,13 @@ from prismaquant.sequence_group_sharding import batch_row_ranges, mask_targets, 
 from tests.pact_campaign_checkout import put  # noqa: F401
 from tests.priced_model_screen import priced_model_screen  # noqa: F401
 
-W, A8, A4 = "TESSERA_BF16_K1_R1024", "TESSERA_E4M3_K1_R1024@e4m3_per_row_unfloored_t2", "URTQ1_KA4_M0000"
+W, A8, A4 = "PQ_BF16_R1024", "PQ_FP8_R1024@e4m3_per_row_unfloored_t2", "URTQ1_KA4_M0000"
 WAIT = 60  # A failure bound for a worker that never signals. No assertion reads a clock.
 
 
 def last_first(run, items, replicas, devices, **options):
     """The real pool, but each item of a window can only end after the item behind it."""
-    from prismaquant.tessera_calibration_forward import replica_windows
+    from prismaquant.calibration_forward import replica_windows
 
     items = list(items)
     done, count = [Event() for _ in items], len(replicas)
@@ -405,14 +405,10 @@ def test_replica_guards_admit_only_what_every_device_and_the_one_host_hold():
 
 @pytest.fixture
 def stage1_case(tmp_path, monkeypatch, put, draw):  # noqa: F811
-    """One dense or one grouped expert shard of the tiny DeepSeek-V4.1 teacher, with real Tessera wires."""
+    """One dense or one grouped expert shard of the tiny DeepSeek-V4.1 teacher, with native PQX candidates."""
     from safetensors.torch import save
-    from tessera.export import encode_linear_planes, served_recipe
-    from tessera.fixture_build import fixture_build
-    from tessera.tensor_digest import tensor_identity
     from prismaquant.pact_campaign_io import write
     from prismaquant.tensor_digests import token_ids_int32_sha256
-    from prismaquant.tessera_formats import get_tessera_family
     from tests.native_source_contract_fixtures import producer_cpu_guard
 
     model, fit = draw
@@ -424,25 +420,13 @@ def stage1_case(tmp_path, monkeypatch, put, draw):  # noqa: F811
     parents = {"gate": "gate_up_proj", "up": "gate_up_proj", "down": "down_proj"}
     roles = {"gate_up_proj": ("gate", "up"), "down_proj": ("down",)}
     units = {f"{stack}.{e}.{role}": dict(expert=e, tensor=f"{stack}.{e}.{role}.weight") for e in range(4) for role in parents}
-    blocks = [dict(module=stack, members=list(units), candidate_formats=[[f, f] for f in (W, A8)]),
-              dict(module=dense, members=[dense], candidate_formats=[[f, f] for f in (W, A8)])]
+    blocks = [dict(module=stack, members=list(units), candidate_formats=[[f, f] for f in ("FP8_E4M3", "BF16")]),
+              dict(module=dense, members=[dense], candidate_formats=[[f, f] for f in ("FP8_E4M3", "BF16")])]
     topology = put("topology", dict(blocks=blocks))
-    plan = dict(topology_sha256=topology["sha256"], fixed_members={}, stacks={stack: dict(layer=5)}, source_keys={dense: dense + ".weight"},
+    plan = dict(lane="pqx", topology_sha256=topology["sha256"], fixed_members={}, stacks={stack: dict(layer=5)}, source_keys={dense: dense + ".weight"},
                 experts=dict(implementation="prismaquant_grouped", sequence_batch=2), expert_units=units)
     files, image = {"teacher": "a" * 64}, "capture@sha256:" + "a" * 64
-    weights = {f"{stack}.{e}.{role}": getattr(experts, parent)[e].chunk(len(roles[parent]), 0)[roles[parent].index(role)]
-               for e in range(4) for role, parent in parents.items()} | {dense: model.get_submodule(dense).weight}
     catalog = {}
-    with fixture_build():
-        for fmt in (W, A8):
-            grid = get_tessera_family(fmt.split("_R")[0]).payload_grid()
-            for name, weight in weights.items():
-                recipe = served_recipe(grid, 1024, "dense" if name == dense else "routed_moe")
-                blob = encode_linear_planes(weight.float(), name=name, grid=grid, q256=1024, **vars(recipe))[0].blob
-                pin = write(tmp_path, f"{fmt[:14]}-{name}", blob)
-                catalog.setdefault(fmt, {})[name] = dict(
-                    file=pin["path"], blob_bytes=len(blob), blob_sha256=pin["sha256"], source_wire_sha256=pin["sha256"],
-                    identity=dict(source=tensor_identity(weight), recipe=dict(q256=1024, **recipe.to_config())))
     guard = producer_cpu_guard(tmp_path, monkeypatch)
     profile = SimpleNamespace(live_to_recipe_name=str, hidden_streams=lambda c: c.hc_mult,
                               packed_expert_parent_for_projection=parents.__getitem__, packed_expert_projection_names=roles.__getitem__)
@@ -470,7 +454,7 @@ def stage1_case(tmp_path, monkeypatch, put, draw):  # noqa: F811
                     calibration=put(f"cal-{tag}", dict(fit_ids_sha256=token_ids_int32_sha256(fit), fit_tokens=fit.numel())))
         spec["route_capture"] = put(f"capture-{tag}", dict(inputs=spec, routing_traces=spec["routing_traces"]))
         held = {fmt: {n: row for n, row in rows.items() if n in members} for fmt, rows in catalog.items()}
-        specs[tag] = spec | dict(wire_shard=put(f"shard-{tag}", dict(inputs=spec, catalog=held)))
+        specs[tag] = spec | dict(wire_shard=put(f"shard-{tag}", dict(inputs=spec, catalog=held, pools=[str(tmp_path)])))
         return specs[tag]
 
     def run(kind, name, peers=0, mask=None, folds=None, **changes):
@@ -509,15 +493,15 @@ def test_sparse_swiglu_shard_prices_only_the_gate(stage1_case):
 
     full = campaign_json(stage1_case.run("experts", "full")["sensitivity.json"])
     gate = "model.layers.5.ffn.experts.0.gate"
-    sparse = stage1_case.run("experts", "sparse", peers=1, unit_formats={gate: [W]})
+    sparse = stage1_case.run("experts", "sparse", peers=1, unit_formats={gate: ["FP8_E4M3"]})
     cost = campaign_json(sparse["sensitivity.json"])
-    assert cost["per_unit"] == {gate: {W: full["per_unit"][gate][W]}}
+    assert cost["per_unit"] == {gate: {"FP8_E4M3": full["per_unit"][gate]["FP8_E4M3"]}}
     assert cost["sequences_with_gradient"] == {gate: full["sequences_with_gradient"][gate]}
     assert cost["sequences_with_gradient"][gate] > 0 and "unrouted_units" not in cost
 
 
 def test_stage1_peers_refuse_a_bounded_run_and_an_eager_stack(stage1_case):
-    bounds = {"model.layers.4.attn.wo_b": {W: 1.0}}
+    bounds = {"model.layers.4.attn.wo_b": {"FP8_E4M3": 1.0}}
     with pytest.raises(ValueError, match="splits by unit, not by sequence"):
         stage1_case.run("dense", "bounded", 1, early_stop_bounds=bounds)
     stage1_case.model.model.layers[5].ffn.experts.config._experts_implementation = "eager"
@@ -649,24 +633,6 @@ def test_discrete_copies_use_their_own_stream_and_event(monkeypatch, unified):
     else:
         assert log == [("prepare", 0, "copies"), ("record", "copies"), ("wait", "main", "event-2"), ("lifetime", "main"),
                        ("lifetime", "main"), ("synchronize", "copies")]
-
-
-@pytest.mark.parametrize("packed", [False, True])
-def test_cap_one_and_batched_experts_publish_the_same_files(tmp_path, monkeypatch, packed):
-    """The cap-one path now prefetches. Its bytes equal an inline encode without any worker."""
-    from tests.dag_fixtures.pact_campaign_wire_fp8 import expert_source
-
-    run, units, _ = expert_source(tmp_path, packed)
-    threads, prepare = set(), wire._prepare_chunk
-    monkeypatch.setattr(wire, "_prepare_chunk", lambda *a, **k: threads.add(get_ident()) or prepare(*a, **k))
-    ahead = run(1, tmp_path / "ahead")
-    assert get_ident() not in threads
-    threads.clear()
-    monkeypatch.setattr(wire, "_prefetch_chunks", lambda chunks, prepare, device, **_: (prepare(c) for c in chunks))
-    inline = run(1, tmp_path / "inline")
-    assert threads == {get_ident()} and wire.codec.encoded(ahead) == wire.codec.encoded(inline)
-    a, b = ({p.name: p.read_bytes() for p in (tmp_path / d).iterdir()} for d in ("ahead", "inline"))
-    assert a == b and len([n for n in a if n.endswith(".tessera")]) == len(units)
 
 
 def wire_role(digest, **fields):
@@ -969,6 +935,42 @@ def test_stage1_pqx_escapes_only_the_flipped_row_candidate(stage1_case, put):  #
     assert not cells[A4]["guard"]["reasons"] and "row=1 sign-flip" in cells[A4]["wire_health"]
     assert "wire_health" not in cells["FP8_E4M3"]
 
+    from prismaquant.pact_campaign_jobs import join_stage1
+    base = stage1_case.root
+    shard = campaign_json(result["shard.json"])
+    spec = shard["inputs"]
+    shard["cache"]["path"] = str(root / shard["cache"]["path"])
+    shard["sensitivity"]["path"] = str(root / shard["sensitivity"]["path"])
+    complete = put("complete", shard)
+    join_stage1(spec | dict(shards=[complete]), base, base / "joined")
+    table = campaign_json((base / "joined/catalog.json").read_bytes())["catalog"]
+    assert table.keys() == {A4} and table[A4][name]["sha256"] == cells[A4]["wire_sha256"]
+
+    def refuse(request, error):
+        with pytest.raises(ValueError, match=error):
+            join_stage1(request, base, base / "refused")
+        assert not (base / "refused").exists()
+
+    for fmt, key, value in ((A4, "cache_size", 1), (A4, "cache_key", cells[A4]["cache_key"] | dict(seed=0)),
+                            ("FP8_E4M3", "wire_sha256", 1), ("FP8_E4M3", "render", "cache")):
+        cost = read_pin(root, ref)
+        cost["per_unit"][name][fmt][key] = value
+        changed = dict(shard, sensitivity=put("changed-" + key, cost))
+        refuse(spec | dict(shards=[put("bad-" + key, changed)]),
+               "B2 cache pin differs from catalog" if fmt == A4 else "invalid native B2 observation")
+
+    # The same wire with an explicit shape has a different producer record.
+    cache = read_pin(base, shard["cache"])
+    cache["catalog"][A4][name]["shape"] = cells[A4]["shape"]
+    other = dict(shard, cache=put("shaped-cache", cache))
+    refuse(spec | dict(shards=[put("unpinned", other)]), "different PQX producer pin")
+
+    producer = read_pin(base, spec["wire_shard"]) | cache
+    other["inputs"] = dict(spec, wire_shard=put("shaped-producer", producer))
+    shaped = put("shaped", other)
+    join_stage1(spec | dict(shards=[shaped]), base, base / "shaped-join")
+    refuse(spec | dict(shards=[complete, shaped], unit_formats={name: list(cells)}), "conflicting Stage 1 wire")
+
 
 def storage(tensors):
     """The bytes of the distinct buffers behind some tensors."""
@@ -1035,8 +1037,8 @@ def test_stage1_binds_its_shards_to_the_routes_and_the_draw(stage1_case, monkeyp
             return part
         lose.clear()
         total = part.terms["total"]
-        n = min(len(total[unit, f]) for f in (W, A8))
-        cut = {(unit, f): total[unit, f][1:] for f in (W, A8)}
+        n = min(len(total[unit, f]) for f in ("FP8_E4M3", "BF16"))
+        cut = {(unit, f): total[unit, f][1:] for f in ("FP8_E4M3", "BF16")}
         return part._replace(terms=part.terms | dict(total=total | cut), seen=part.seen | {unit: n - 1})
     monkeypatch.setattr(probe, "measure_b2", edited)
     first = stage1_case.run("experts", "whole", 1)
@@ -1105,45 +1107,6 @@ def test_stage1_refuses_a_replica_of_another_numeric_class(stage1_case, monkeypa
 
 # --- R2: the wire inputs, the pooled check and the catalog
 
-def test_one_weighted_input_stays_within_its_charge(tmp_path, monkeypatch):
-    """Three output-weighted slices of one tensor share its metric. Real prepared tensors, distinct live storage."""
-    from safetensors.torch import save_file
-    from tessera.export import ActivationSource
-    from tests.dag_fixtures.pact_campaign_wire_fp8 import FMT, partition_members
-    from torch.utils._pytree import tree_iter
-
-    rows, cols, gen = 96, 256, torch.Generator().manual_seed(73)
-    keys = {f"model.layers.{i}.qkv_proj": f"model.layers.{i}.qkv_proj.weight" for i in range(2)}
-    save_file({k: torch.randn(rows, cols, generator=gen).bfloat16() for k in keys.values()}, tmp_path / "w.safetensors")
-    plan = dict(model=str(tmp_path), tensor_parallel=1, format_entries={}, source_keys=keys, producer_modules=dict(m="m"),
-                runtime_modules=dict(m="m"), stacks={}, expert_units={})
-    parts = {v: partition_members(k, [v], {v: rows}, [32, 32, 32]) for k, v in keys.items()}
-    diags = {k: torch.rand(rows, generator=gen) + 0.5 for k in keys}
-    activation = ActivationSource({k: torch.eye(cols) for k in keys}, dict(text_sha256="a" * 64, fit_tokens=2, fit_ids_sha256="b" * 64),
-                                  hout_diags=diags, refit_objective="hessian")
-    prefetch, seen = wire._prefetch_chunks, []
-
-    def measured(chunks, prepare, device, *, charge, limit, admit):
-        def one(chunk):
-            data = prepare(chunk)
-            weights = [row[3]["row_weight"] for row in data]
-            name = keys_of[chunk[0][1]]
-            assert all(torch.equal(w, diags[name][32 * j:32 * (j + 1)]) for j, w in enumerate(weights)) and len(weights) == 3
-            seen.append((charge(chunk), storage([t for t in tree_iter(data) if isinstance(t, torch.Tensor)]), limit))
-            return data
-        yield from prefetch(chunks, one, device, charge=charge, limit=limit, admit=admit)
-    keys_of = {v: k for k, v in keys.items()}
-    monkeypatch.setattr(wire, "_dense_roles", lambda *a: (parts, {}))
-    monkeypatch.setattr(wire, "_wire_chunk_budget", lambda _: 8 * cols * (rows + cols))
-    monkeypatch.setattr(wire, "_prefetch_chunks", measured)
-    encoded = []
-    monkeypatch.setattr(wire, "_encode_chunk", lambda inputs, recipes, slots, *a, **k: encoded.extend(row[-1][0] for row in inputs))
-    with pytest.raises(ValueError, match="incomplete wire roles for m"):  # The encoder double publishes nothing.
-        wire._encode_module(plan, {}, tmp_path, tmp_path, "cpu", "m", list(keys), [FMT], activation, ({}, dict.fromkeys(keys.values(), "w.safetensors")))
-    assert encoded == [(i, 0, j) for i in range(2) for j in range(3)] and len(seen) == 2
-    assert all(live <= charge for charge, live, _ in seen) and sum(live for _, live, _ in seen) <= seen[0][2]
-
-
 def test_prefetch_reads_the_memory_of_the_moment(monkeypatch):
     monkeypatch.setattr(wire, "ordered_io_windows", submit_inline)
     live, beside = [], {}
@@ -1169,18 +1132,6 @@ def test_wire_room_counts_the_spare_blocks_and_keeps_an_eighth_free(monkeypatch)
     monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device: 90)
     monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device: 40)
     assert wire._wire_room("cuda", 250) and not wire._wire_room("cuda", 251)
-
-
-def test_every_producer_path_asks_for_the_second_input(tmp_path, monkeypatch):
-    from tests.dag_fixtures.pact_campaign_wire_fp8 import expert_source
-
-    run, *_ = expert_source(tmp_path, False)
-    asked = []
-    monkeypatch.setattr(wire, "_wire_room", lambda device, nbytes: asked.append(nbytes) or False)
-    refused = run(1, tmp_path / "refused")
-    assert len(asked) == 8 and min(asked) >= 8 * 32 * 64 + (8 + 16) * 32**2  # Nine units: each one after the first asks.
-    monkeypatch.setattr(wire, "_wire_room", lambda device, nbytes: True)
-    assert wire.codec.encoded(refused) == wire.codec.encoded(run(1, tmp_path / "admitted"))
 
 
 def copy_streams(monkeypatch, log):
@@ -1358,55 +1309,28 @@ def test_an_unpinned_entry_states_no_byte_digest(pqx_catalog):
     assert cells["b"][pqx_catalog.fmt]["wire_sha256"] is None
 
 
-@pytest.mark.parametrize("fault", [None, "unit", "missing file", "changed file"])
-def test_mtp_publishes_no_pin_for_an_incomplete_catalog(tmp_path, monkeypatch, fault):
-    from prismaquant import tessera_serving_runtime_pin
-    from prismaquant.digests import bytes_sha256hex
-
-    plan = dict(mtp_plan=dict(members=dict(m=["q", "k"]), formats=dict(m="f")), topology_sha256="T")
-    spec = dict(plan_inputs="P", topology=dict(sha256="T"))
-    members = ["q"] if fault == "unit" else ["q", "k"]
-
-    def encode(*_a, **_k):
-        out = {}
-        for name in members:
-            digest = bytes_sha256hex(name.encode())
-            if (fault, name) != ("missing file", "k"):
-                (tmp_path / name).write_bytes(b"x" if (fault, name) == ("changed file", "k") else name.encode())
-            out[name] = dict(blob_bytes=1, blob_sha256=digest, source_wire_sha256=digest, rel_path=name, identity={})
-        return dict(f=out)
-    for name, double in dict(require_spark_host=lambda: None, measured_environment=lambda *a: None, read_pin=lambda *a: plan,
-                             _wire_activations=lambda *a, **k: nullcontext(lambda module: None), _wire_checkpoint=lambda *a: None,
-                             _encode_module=encode).items():
-        monkeypatch.setattr(wire, name, double)
-    monkeypatch.setattr(tessera_serving_runtime_pin, "require_pinned_tessera_runtime", lambda: None)
-    pinned = tmp_path / "wire-shard.pin.json"
-    if fault:
-        with pytest.raises((ValueError, FileNotFoundError)):
-            wire.wire_mtp(spec, tmp_path, tmp_path, device="cpu")
-        assert not pinned.exists() and not (tmp_path / "wire-shard.json").exists()
-    else:
-        wire.wire_mtp(spec, tmp_path, tmp_path, device="cpu")
-        assert pinned.exists()
 
 
 def test_an_added_producer_platform_is_refused_without_a_key_error(monkeypatch):
-    """A supported platform still needs a qualified producer."""
-    from prismaquant import pact_campaign_io
+    from prismaquant import pact_campaign_io as io
 
     image = "repo/wire@sha256:" + "a" * 64
     environment = dict(producers=dict.fromkeys(("aarch64-cuda", "x86_64-cuda"), image), serving=dict(image=image))
+    plan = dict(lane="pqx", environment=environment)
+    spec = dict(environment=environment, image=image)
     asked = []
+
     def refuse(placement, *, operation, platform):
         asked.append((operation, platform, placement))
         raise ValueError(placement["placement_reason"])
-    monkeypatch.setattr(pact_campaign_io, "require_worker_host", refuse)
-    plan, spec = dict(environment=environment), dict(environment=environment)
+
+    monkeypatch.setattr(io, "require_worker_host", refuse)
     with pytest.raises(ValueError, match="requires a qualified x86_64-cuda producer"):
-        wire._wire_provenance(plan, spec | dict(producer_platform="x86_64-cuda"))
-    with pytest.raises(ValueError):
-        wire._wire_provenance(plan, spec | dict(producer_platform="aarch64-cuda"))
+        io.require_wire_host("x86_64-cuda")
+    with pytest.raises(ValueError, match="require a Spark"):
+        io.require_wire_host("aarch64-cuda")
     assert asked[0][:2] == ("wire-shard", "x86_64-cuda") and asked[0][2]["allowed_hosts"] == []
-    assert asked[1][2] is pact_campaign_io.WIRE_PLACEMENT["aarch64-cuda"]
-    with pytest.raises(ValueError, match="missing wire producer platform"):
-        wire._wire_provenance(plan, spec | dict(producer_platform="riscv-cuda"))
+    assert asked[1][2] is io.WIRE_PLACEMENT["aarch64-cuda"]
+    assert io.expected_wire_producer(plan, dict(spec, producer_platform="aarch64-cuda"))["gpu_arch"] == "sm_121"
+    with pytest.raises(ValueError, match="platform pin"):
+        io.expected_wire_producer(plan, dict(spec, producer_platform="riscv-cuda"))

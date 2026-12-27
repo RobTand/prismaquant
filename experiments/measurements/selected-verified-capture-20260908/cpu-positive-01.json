@@ -18,18 +18,14 @@
     "summary": "70 passed, 16 warnings in 6.22s"
   },
   {
-    "files": [
-      "tests/test_tessera_calibration_cache.py"
-    ],
+    "retained_files": [],
     "ran": true,
     "returncode": 0,
     "shard": 2,
     "summary": "34 passed, 14 warnings in 7.59s"
   },
   {
-    "files": [
-      "tests/test_tessera_selected_source.py"
-    ],
+    "retained_files": [],
     "ran": true,
     "returncode": 0,
     "shard": 3,
@@ -54,9 +50,7 @@
     "summary": "20 passed, 14 warnings in 6.21s"
   },
   {
-    "files": [
-      "tests/test_tessera_campaign_resume.py"
-    ],
+    "retained_files": [],
     "ran": false,
     "returncode": 137,
     "shard": 6,

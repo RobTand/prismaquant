@@ -17,8 +17,8 @@ REVALIDATED_COMMIT = "914bf79807120fa60f433714e95cffd44b917d92"
 
 # Keep the #2540 snapshot immutable. A separately reviewed integration snapshot
 # admits main's surrounding refactors, not arbitrary changes to callers/owners.
-# All six retained raw-hashlib calls are unchanged. The new file-range/JSON
-# recipes still own none of their acquisition or BLAKE2b result contracts.
+# Three calls still use hashlib. Two moved to the incremental digest owner.
+# The cache docstring edits at 61310ae75 leave all five call locations unchanged.
 # Each identity is (Git blob, SHA-256); no historical Git objects are needed.
 MANIFEST_SOURCE_BLOBS = {
     "prismaquant/perturbed_x_cache.py": (
@@ -33,10 +33,6 @@ MANIFEST_SOURCE_BLOBS = {
         "5c364c5d7c8fadf78ad9917668e72e1262546278",
         "98406374a7859e9a1b9e490671432372ad5dbe84a7a58c2b3c34377125af2037",
     ),
-    "prismaquant/tessera_census_cache.py": (
-        "a7e64371421c65c16b3c587c8034b5a15336963e",
-        "3914f446032630aeb20dd5517c1875f4453d7a024d7a820c7e6e483e2f958e7c",
-    ),
 }
 # Reviewed native-migration pins, not refreshed historical evidence:
 # perturbed_x_cache: native lifecycle migration in 02c35277f and filename owner
@@ -48,12 +44,12 @@ MANIFEST_SOURCE_BLOBS = {
 # tensor_digests: the additive retained token owner route from 58a2db300.
 # PQ #3040 adds JSON profiles, unframed SHA-256, and a tensor payload view.
 # PQ #3031/#3033/#3036 add five JSON profiles; no guarded caller changes.
-# The six guarded callers still own their read, write, and seed contracts.
+# The five retained calls keep their read, write, and seed contracts.
+# The digest owner pins record the source at 958068fae.
 # perturbed_x_cache, PQ #3421: the unreachable landing wait, ram branches and
 # declared_size are deleted; the five retained raw-hashlib calls are unchanged.
 # G3 re-review against main f6c99e8ed: the six SCOPES/IDS and their raw
 # hashlib calls are identical; no retained site was deleted or archived.
-# Reproducer and per-site evidence: flux-migration/pq-tessera/evidence/p4-gfix/.
 # Future changed pins require a per-file --reason and print the source diff.
 # perturbed_x_cache, PQ #5489: replaces _VerifiedBufferReader with shared
 # MemoryViewReader and routes _direct_io_alignment through descriptor_statx;
@@ -83,16 +79,18 @@ MANIFEST_SOURCE_BLOBS = {
 # #6514: _require_scratch_root, _mount, and _nfs_over_rdma delegate to mount_facts. The guarded functions match the base.
 # #6433 Page advice uses durable=False after the file sync. Working entries defer the directory sync until checkpoint publication. All guarded digest functions match the base.
 # #6514: digests.py adds bytes_sha512digest; all guarded callers are unchanged.
+# #6492 renames the capture cache, updates activation docs and moves capture hashing to tensor_digests.
+# The guarded readers and seed functions are unchanged.
+# #6492: tensor_digests.py declares import numpy for Tensor.numpy() under Bazel; all guarded digest functions are unchanged.
 CURRENT_SOURCE_BLOBS = {'prismaquant/activation_cache_io.py': ('a953acf0c27eaf4a125e9a2d37b82162d1ebd9b5',
                                         '389f18ee607471274330f06f7a56fe2be1419c2782999aa26c504352ca8e992d'),
- 'prismaquant/perturbed_x_cache.py': ('f897f90ac55f8b9777800855020b0e5ea1201313',
-                                      'fcbf505623caaf3394c8d33bf7355fe77a4751e7cfe67d3314f049d3b11e069e'),
- 'prismaquant/digests.py': ('54b142f948b38af2c03ba0613584fac94f7c1c25',
-                            '59600608d153f2dc31f2f9caf9fa83d682ac2d5990f0aa9a45c01ec98acb3a4d'),
- 'prismaquant/tensor_digests.py': ('9f9d37ddda938868f2a71ea33b4ea1b8f1596f09',
-                                   '4535fa85e1665d2186996f8e258c6491f319abaedc97d5679a1663abed8ec0c1'),
- 'prismaquant/tessera_census_cache.py': ('2f8143e6af37a0c49ec223b14873cdbdc8f9d44d',
-                                         '7ba5d7ba64fb617910fdaa16ee1923189454b5b26d9c198abd13cbef0414c143')}
+ 'prismaquant/perturbed_x_cache.py': ('a4009a31b793dc46fd7874a3fb73bbc34bfe11f0',
+                                      '61dccd42e7461e04f546ff433927a17e03f4155157bb4ca88962354cee93d9e4'),
+ 'prismaquant/digests.py': ('f642abfc9cf1f2dd69b02cd3f8b299cec2e89a4b',
+                            '9ad83d2812eae80e3a7688e5cbd47ef14f618f4099f88ace903ad52422b4c7e5'),
+ 'prismaquant/tensor_digests.py': ('80f1db1c8bba6b07550a967f6d7449bc97d8ebc9',
+                                   'e5c5cac9841adb126fe366e951a70c6e639f250fc58ec97012ae139f5b3e7823'),
+}
 
 # The original producer test is archived, not runnable current coverage. Keep its
 # historical evidence string below and check the active calibration-hash oracle.
@@ -118,10 +116,6 @@ IDS = {
     "hashlib:prismaquant/perturbed_x_cache.py::_read_exact_entry@2117:14": (
         "guarded-read",
         "tests/test_exact_activation_entry_read_amplification.py::test_prefetch_reads_each_entry_once",
-    ),
-    "hashlib:prismaquant/tessera_census_cache.py::_verify_dense_blob@245:13": (
-        "consumed-size",
-        "tests/test_tessera_census_cache.py::test_same_size_changed_blob_refuses_at_export_intake_or_under_hash_blobs",
     ),
     "hashlib:prismaquant/perturbed_x_cache.py::_seed_from@2405:13": (
         "scientific-seed",
@@ -251,7 +245,7 @@ def test_manifest_records_no_exact_owner(retained_rows):
 
 
 def test_manifest_keeps_gap_dispositions(census_refresh, retained_rows):
-    """The #2540 snapshot records all six no-owner decisions as retentions, not gaps."""
+    """The #2540 snapshot records the five surviving decisions as retentions, not gaps."""
     indexed = json.loads(retained_rows)
     for call_id in IDS:
         _assert_retention(indexed[call_id])
@@ -354,4 +348,3 @@ def test_retention_pin_rejects_unbound_evidence(retained_rows, field, value):
     row["retention_evidence"][field] = value
     with pytest.raises(AssertionError):
         _assert_retention(row)
-

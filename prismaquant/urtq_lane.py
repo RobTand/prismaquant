@@ -24,6 +24,32 @@ def pqx_format(fmt):
     return trellis_lane(fmt) is not None or fmt in NATIVE_LEAF_FORMATS
 
 
+def restamp_topology(payload, profile, *, input_sha256=None):
+    from .serving_scope import restamp_unit_topology
+
+    return restamp_unit_topology(payload, profile, input_sha256=input_sha256)
+
+
+def uniform_control_dominance(grid, q256, shape_multiset, *, expected_control_bits=None):
+    """Check exact wire bits. Each higher rate adds words to every tile at fixed scale and marker costs."""
+    from .pqx_spec import exl3_linear_bytes, q256_to_rate
+
+    price = {CODEBOOK: urtq_linear_bytes, exl3_lane.CODEBOOK: exl3_linear_bytes}.get(grid)
+    if price is None:
+        raise ValueError(f"unsupported PQX control grid {grid!r}")
+    rate = q256_to_rate(q256, allow_extended=grid == CODEBOOK)
+    bits = 0
+    for rows, cols, count in shape_multiset:
+        if type(count) is not int or count <= 0:
+            raise ValueError("a control shape needs a positive count")
+        bits += 8 * count * price(cols, rows, rate).disk_bytes
+    if not bits:
+        raise ValueError("an empty control has no priced shapes")
+    if expected_control_bits is not None and bits != expected_control_bits:
+        raise ValueError(f"control manifest bits {expected_control_bits} disagree with priced wire bits {bits}")
+    return None
+
+
 def _urtq_parse_rung(fmt):
     return FAMILY, 16 * urtq_rate(parse_urtq_format_name(fmt)).words
 

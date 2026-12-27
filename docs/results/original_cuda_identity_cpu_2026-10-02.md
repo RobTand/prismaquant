@@ -33,7 +33,7 @@ are controls. The runner-free original identity equals the unchanged legacy
 source-checkpoint identity for the same fixture bytes, preserving v1 semantics.
 
 The final published PB integration used Python 3.14.4, Torch 2.11.0+cpu,
-Transformers 5.16.1, PB 95a59051d48cda82eea7927f31870c6c862d7174 and Tessera
+Transformers 5.16.1, PB 95a59051d48cda82eea7927f31870c6c862d7174 and producer
 b40c93cb73745097e57a1ba4cf5b9eee166c759a on dl380g10. It collected 318 outcomes:
 286 passed, 32 explicit CUDA skips, zero missing and eight green shards.
 Native threads were bounded to one; each shard reserved four CPUs and 8 GiB
@@ -44,8 +44,8 @@ Exact commands and complete reconciliation are retained in
 `/home/rob/tmp/astra-resume-20261002/quality-next/original-cuda-identity-final.json`.
 The command used published `tools/pbtest.py`, `--shards 8 --workers-per-shard 4
 --threads-per-shard 1 --cpus-per-shard 4 --mem-gb 8 --timeout-s 480
---test-timeout-s 120 --wait-s 1200`, and the exact interpreter
-`/home/rob/venvs/pq-pb95a59051-tessera-b40c93cb/bin/python`. The report names all
+--test-timeout-s 120 --wait-s 1200`, and
+the Python environment with build pins `95a59051` and `b40c93cb`. The report names all
 19 test files and every skip reason. Compilation used published `pbrun.py`
 and `python -m py_compile` for the four touched production modules and five
 touched/new test modules (action 41fd02a9b49c9a1a757f5aa7251ba4a2b36d8f0bbdff99e828f3ca7549f9c275).
@@ -100,7 +100,7 @@ controls. The complete final population is 87 outcomes, not 87 device passes.
 
 Published pbtest reserved cpu2/mem4GiB/native1 per action, timeout240s and
 per-test60s, with no GPU demand or host pin; PB placed both on dl380g10. The
-same pinned Python3.14.4/Torch2.11.0+cpu/Transformers5.16.1/PB95a59051/Tesserab40
+same pinned Python3.14.4/Torch2.11.0+cpu/Transformers5.16.1/PB95a59051
 environment was used. Source snapshots name parent77ccf40f and input SHA256s
 `e1fcb34cbfb30aed1ae8ccd45c92dddfc67eea6cc2f5adabeaa17854dabf8196` and
 `1134d7147bee287c8c5fd7bf0a67f17795f0888ad8a5ef4c483702a2d56a7ceb`.

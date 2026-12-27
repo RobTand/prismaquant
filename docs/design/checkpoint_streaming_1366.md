@@ -51,7 +51,7 @@ research default would invalidate this comparison.
 
 | Existing reference | SHA-256 |
 |---|---|
-| `/mnt/shared/tessera-measurements/ws-ra-1291/prof-1/plan.json` | `ca6fa52e03e619e947ab60daf313080dd47e3b89ee8d4fa5ec10f4976b4fc60f` |
+| `ws-ra-1291/prof-1/plan.json` | `ca6fa52e03e619e947ab60daf313080dd47e3b89ee8d4fa5ec10f4976b4fc60f` |
 | `.../prof-1/records/layer-007.json` | `70b9e8d554df4b83d646fba881b0c521ddd75c27ba37f5c0dd5c406713efb7b8` |
 | `.../prof-1/stage-b-spec.v9-render-profile-1348.json` | `eaed705cb666bdaf12b558455caea77e923699a30ac73d42377ccba6464946f2` |
 | Original bound Stage A slice | `99301ad3655f3dbfe80a05dc1ab1dc9f5d547715b9f928fd11fadff69f5d27e1` |

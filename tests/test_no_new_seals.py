@@ -88,14 +88,10 @@ MODULES = (
     "prismaquant/stage_a_chain_seed.py",
     "prismaquant/stage_a_chain_split.py",
     "prismaquant/stage_inputs.py",
-    "prismaquant/tessera_acquisition_inputs.py",
-    "prismaquant/tessera_campaign_scope.py",
-    "prismaquant/tessera_campaign_table.py",
-    "prismaquant/tessera_joint_aura.py",
-    "prismaquant/tessera_joint_eval_panel.py",
+    "prismaquant/joint_eval_panel.py",
     "tools/dispatch_joint_quanta.py",
-    "tools/tessera_campaign_container.py",
-    "tools/tessera_campaign_namespace.py",
+    "prismaquant/pact_campaign_container.py",
+    "tools/pact_campaign_namespace.py",
     "tools/regenerate_joint_quanta.py",
 )
 
@@ -122,11 +118,11 @@ ALLOWLIST = {
         1, RESOURCE, "runtime group and tensor ceilings equal the launch-bound declaration"),
     ("tools/dispatch_joint_quanta.py", "parse_pilot_selector"): (
         1, INTEGRITY, "explicit pilot selection bytes reproduce the caller's pinned digest"),
-    ("tools/tessera_campaign_container.py", "staged_input_environment"): (
+    ("prismaquant/pact_campaign_container.py", "staged_input_environment"): (
         1, INTEGRITY, "the staged manifest names the declared scientific read contract"),
-    ("tools/tessera_campaign_container.py", "native_admission"): (
+    ("prismaquant/pact_campaign_container.py", "native_admission"): (
         1, INTEGRITY, "saved native launch bytes reproduce the authenticated launch digest"),
-    ("tools/tessera_campaign_container.py", "run_owned_container"): (
+    ("prismaquant/pact_campaign_container.py", "run_owned_container"): (
         1, STRUCTURE, "actual container ID, image, CPU affinity and device roster match admission"),
     ("tools/dispatch_joint_quanta.py", "Gateway.status"): (
         1, STRUCTURE, "the saved native handle names the exact persisted job and launch receipt"),
@@ -300,33 +296,20 @@ ALLOWLIST = {
         1, AMBIGUOUS, "a record's Stage A slice against the proof for its layer"),
     ("tools/dispatch_joint_quanta.py", "_read_bound_slice"): (
         1, INTEGRITY, "slice bytes against the digest"),
-    ("prismaquant/tessera_campaign_table.py", "selection_stack_samples"): (
-        1, INTEGRITY, "the declared sampling-size vector digest matches the replayed draw"),
-    ("prismaquant/tessera_campaign_scope.py", "_bound_digest"): (
-        1, INTEGRITY, "a file's bytes against its bound digest"),
-    ("prismaquant/tessera_campaign_scope.py", "verify_joint_campaign_scope"): (
-        1, STRUCTURE, "the campaign identity has the expected schema"),
-    ("prismaquant/tessera_campaign_table.py", "merge_checkpoint"): (
-        2, AMBIGUOUS, "rows merged into one checkpoint agree on identity and unit inputs"),
-    ("prismaquant/tessera_campaign_table.py", "_merge_acquisition_settings"): (
-        1, WALL, "each acquisition wire record names the checkpoint unit weight that produced it"),
-    ("prismaquant/tessera_campaign_table.py", "check_acquisition_identity"): (
-        1, WALL, "authenticated locator-independent controls, cost/run/probe and current regime "
-        "agree across real rows and plan; only raw request provenance uses seal_check"),
     # Opt-in #1986 namespace ownership only; no general source/calibration gate.
-    ("tools/tessera_campaign_namespace.py", "prepare_namespace_requests"): (
+    ("tools/pact_campaign_namespace.py", "prepare_namespace_requests"): (
         2, INTEGRITY, "the explicit original roster and container-content input bindings "
         "must reproduce the independently supplied namespace preparation inputs"),
-    ("tools/tessera_campaign_namespace.py", "validate_namespace_request"): (
+    ("tools/pact_campaign_namespace.py", "validate_namespace_request"): (
         1, INTEGRITY, "the materialized request reproduces its immutable namespace request digest"),
-    ("tools/tessera_campaign_namespace.py", "namespace_publication_record"): (
+    ("tools/pact_campaign_namespace.py", "namespace_publication_record"): (
         1, STRUCTURE, "the published namespace contains exactly its explicitly selected request roster"),
-    ("tools/tessera_campaign_namespace.py", "require_namespace_publication"): (
+    ("tools/pact_campaign_namespace.py", "require_namespace_publication"): (
         1, INTEGRITY, "the row binding reproduces the durable namespace ownership digest"),
     # Pre-existing adapter integrity checks newly covered by this lint.
-    ("tools/tessera_campaign_container.py", "inspect_or_load"): (
+    ("prismaquant/pact_campaign_container.py", "inspect_or_load"): (
         1, INTEGRITY, "the image archive bytes reproduce the explicitly declared content digest"),
-    ("tools/tessera_campaign_container.py", "main"): (
+    ("prismaquant/pact_campaign_container.py", "main"): (
         1, INTEGRITY, "the inspected Docker image content reproduces its declared content digest"),
     ("tools/regenerate_joint_quanta.py", "_load_json"): (
         1, INTEGRITY, "bytes against the pinned digest"),
@@ -345,19 +328,15 @@ ALLOWLIST = {
         "in both modes; they are not resumable-run seals or CUDA qualification"),
     ("prismaquant/stage_inputs.py", "bound"): (
         1, INTEGRITY, "an artifact's bytes against the digest it was bound under"),
-    ("prismaquant/tessera_joint_aura.py", "seed_source_identity_cache"): (
+    ("prismaquant/joint_statistics_replay.py", "seed_source_identity_cache"): (
         2, INTEGRITY, "the existing or copied cache file's bytes against that file's own checksum"),
-    ("prismaquant/tessera_joint_aura.py", "load_measured_anchor_input.verify_files"): (
-        1, INTEGRITY, "wire bytes against the encoded blob's own checksum"),
-    ("prismaquant/tessera_joint_eval_panel.py", "load_eval_draw"): (
+    ("prismaquant/joint_eval_panel.py", "load_eval_draw"): (
         1, INTEGRITY, "loaded int64 token bytes against the draw artifact's own token digest"),
-    # Moved unchanged from tessera_expert_projection.py, which this lint never
+    # Moved unchanged from the former projection module, which this lint never
     # scanned, when stage_inputs.py joined the campaign path (PQ #1555).
     ("prismaquant/stage_inputs.py", "require_source_identity"): (
         1, STRUCTURE, "a producer source identity record carries exactly the four "
         "declared keys; a shape check, not a seal"),
-    ("prismaquant/tessera_joint_aura.py", "require_encoder_source_reuse_record"): (
-        1, STRUCTURE, "a reuse record names two different encoder seals"),
     ("tools/dispatch_joint_quanta.py", "_dispatch"): (
         1, INTEGRITY, "a reused PB result belongs to the exact quantum request bytes recorded at its submission"),
     ("tools/dispatch_joint_quanta.py", "_container_wrap"): (
@@ -391,7 +370,7 @@ ALLOWLIST = {
         1, INTEGRITY, "manifest bytes against their digest"),
     ("prismaquant/joint_cost_read_schedule.py", "load_joint_cost_read_schedule"): (
         2, AMBIGUOUS, "the read schedule's plan and prepared bindings against the running "
-        "ones; reached only by tessera_joint_aura run --cost-read-manifest, which no "
+        "ones; reached only by the joint cost run --cost-read-manifest, which no "
         "dispatcher passes (ambiguous, #1147 report)"),
     ("prismaquant/joint_cost_read_schedule.py", "_bind_runtime"): (
         1, WALL, "the schedule's window partition digest against the partition the running "
@@ -421,9 +400,6 @@ ALLOWLIST = {
         1, STRUCTURE, "without a head slice, the plan's max_gpu_bytes against its own bound "
         "policy: one plan's internal agreement. The head slice's sealed limit is a "
         "seal_check"),
-    ("prismaquant/tessera_acquisition_inputs.py", "_metadata_input"): (
-        1, INTEGRITY, "request or cost bytes checked against their own supplied SHA256; "
-        "read and declaration race fences remain correctness checks"),
 }
 
 _NAMES = re.compile(r"sha256|identity|digest|max_\w*bytes|gpu_bytes|^limits?$|ceiling",
@@ -563,7 +539,7 @@ def test_d32_consumers_add_no_run_identity_refusals():
     # admit own-byte digests, complete numeric structure and same-vector probe
     # coordinates, never recorded-versus-running provenance refusal.
     scopes = {
-        'prismaquant/tessera_calibration_cache.py': {
+        'prismaquant/calibration_capture_cache.py': {
             'CaptureMetadataOwner.__init__': 1,
             'CaptureMetadataOwner._assert_unchanged': 0,
             'prefetch_capture': 4,  # manifest bytes, owned manifest binding, sealed census bytes for unrouted experts, entry bytes

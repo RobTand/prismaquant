@@ -90,6 +90,12 @@ def _same_identity(left, right, keys):
     return all(left["plan"].get(key) == right["plan"].get(key) for key in keys)
 
 
+def _implementation():
+    validator = digest(Path(__file__).with_name("sparse_rate_adaptive.py"))
+    return {"family_transfer_sha256": digest(__file__),
+            "curve_validation_sha256": validator, "audit_region_correction_sha256": validator}
+
+
 def freeze_protocol(plan_paths, out, *, preselection_path=None, preexposed_rates=None,
                     preexposed_metadata=None):
     """Freeze the eight independent curve pieces before GPU measurement.
@@ -106,11 +112,11 @@ def freeze_protocol(plan_paths, out, *, preselection_path=None, preexposed_rates
         preselection = {"sha256": digest(preselection_path), "payload": _load(preselection_path)}
     bf, e4l, e4r, e4i = (refs[key] for key in ("bf_source", "e4_left", "e4_right", "e4_interior"))
     e2l, e2r, e2i, e2t = (refs[key] for key in ("e2_left", "e2_right", "e2_interior", "e2_terminal"))
-    _require(bf["plan"]["family"] == "TESSERA_BF16_K1", "bf_source must be BF16")
+    _require(bf["plan"]["family"] == "PQ_BF16", "bf_source must be BF16")
     _require(e4l["plan"]["family"] == e4r["plan"]["family"] == e4i["plan"]["family"]
-             == "TESSERA_E4M3_K1", "E4 plans must be E4M3")
+             == "PQ_FP8", "E4 plans must be E4M3")
     _require(e2l["plan"]["family"] == e2r["plan"]["family"] == e2i["plan"]["family"]
-             == e2t["plan"]["family"] == "TESSERA_E2M1_K2", "E2 plans must be E2M1")
+             == e2t["plan"]["family"] == "PQ_FP4", "E2 plans must be E2M1")
     common = ("qname", "source_identity", "calibration_identity")
     _require(all(_same_identity(bf, ref, common) for ref in refs.values()),
              "plans differ in qname, source or calibration identity")
@@ -181,9 +187,7 @@ def freeze_protocol(plan_paths, out, *, preselection_path=None, preexposed_rates
         "plans": {role: {"sha256": refs[role]["sha256"], "payload": refs[role]["plan"]}
                   for role in ROLES},
         "preselection": preselection,
-        "implementation": {"family_transfer_sha256": digest(__file__),
-                             "curve_validation_sha256": digest(Path(__file__).with_name("sparse_rate_adaptive.py")),
-                             "audit_region_correction_sha256": digest(Path(__file__).with_name("collect_complete_rate_curve.py"))},
+        "implementation": _implementation(),
         "prediction_families": {
             "e4": {"forms": ["affine_bf_from_paired_endpoints", "rate_linear_delta_from_bf"],
                    "target_roster": bf_rates, "audit_role": "e4_interior"},
@@ -221,14 +225,12 @@ def load_protocol(path):
                  and isinstance(ref.get("sha256"), str) and len(ref["sha256"]) == 64,
                  f"protocol plan {role} hash differs")
     impl = value.get("implementation", {})
-    _require(impl == {"family_transfer_sha256": digest(__file__),
-                      "curve_validation_sha256": digest(Path(__file__).with_name("sparse_rate_adaptive.py")),
-                      "audit_region_correction_sha256": digest(Path(__file__).with_name("collect_complete_rate_curve.py"))},
+    _require(impl == _implementation(),
              "protocol implementation bytes differ")
-    _require(value["plans"]["bf_source"]["payload"].get("family") == "TESSERA_BF16_K1"
-             and all(value["plans"][role]["payload"].get("family") == "TESSERA_E4M3_K1"
+    _require(value["plans"]["bf_source"]["payload"].get("family") == "PQ_BF16"
+             and all(value["plans"][role]["payload"].get("family") == "PQ_FP8"
                      for role in ("e4_left", "e4_right", "e4_interior"))
-             and all(value["plans"][role]["payload"].get("family") == "TESSERA_E2M1_K2"
+             and all(value["plans"][role]["payload"].get("family") == "PQ_FP4"
                      for role in ("e2_left", "e2_right", "e2_interior", "e2_terminal")),
              "protocol family roles are invalid")
     value["protocol_sha256"] = claimed

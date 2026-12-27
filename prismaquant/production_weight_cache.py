@@ -211,13 +211,6 @@ def _render_base_format(fmt: str) -> str:
     Upper-casing is this module's one normalizer for a format identity: it
     also spells the cache filenames, the manifest keys and the render-score
     records, so the render base has to agree with them and it stays as it is.
-    Enumerated over the whole registry (80 rows + 3 aliases), it changes the
-    spelling of exactly one registered name -- ``INT4_W4A16_g128``, the only
-    mixed-case row -- and no other name, alias or Tessera rung.  That one name
-    is not made unresolvable HERE, though: it is unresolvable because case was
-    decided at each caller instead of in the registry, so the fix is in
-    ``format_registry.canonical_format_name``, which now resolves a name
-    case-insensitively as its last probe (#218).  Do not paper over it here.
     """
     from .lane_spec import weight_format_name
 
@@ -2456,7 +2449,7 @@ def _render_score_record(
     # Which activation quantizer the row is scored under is the SPEC's answer
     # (``static_activation_contract``), not its name's (#205):
     #
-    #   * served-measurement contract (a Tessera W4A4 rung): the served oracle
+    #   * served-measurement contract: the served oracle
     #     at the unit's calibrated G, no pre-clip (the clamp lives in G), and
     #     the record keeps the maximum and the G it was priced at.  A unit
     #     with no maximum refuses by name -- there is no dynamic serving path
@@ -2635,7 +2628,7 @@ def _format_uses_static_activation_clip(fmt: str) -> bool:
 
     True for a format whose serving contract is a calibrated STATIC per-unit
     activation scale (``FormatSpec.static_activation_contract``, read from the
-    spec -- a Tessera W4A4 rung answers yes with no "NVFP4" in its name).
+    spec).
     MXFP8/FP8 dynamic serving computes activation scales at runtime, so
     applying a calibrated maximum to those formats prices the wrong kernel
     contract.  Whether the maximum is applied as a pre-clip or as the G of the
@@ -2652,10 +2645,7 @@ def _formats_need_static_activation_max(formats) -> bool:
     """Whether a cache fill over ``formats`` must measure per-unit max|x|.
 
     The fill collects the calibrated activation maximum only when some
-    requested format is served under a static per-unit activation scale; it
-    used to ask ``"NVFP4" in formats``, which a Tessera-only fill answered
-    "no" -- so its records could never retain a maximum and its assignment-KL
-    hooks never had a scale identity to price with (#205).
+    requested format uses a static per-unit activation scale.
     """
     return any(_format_uses_static_activation_clip(fmt) for fmt in formats)
 
@@ -3688,7 +3678,7 @@ def render_production_weight(
     from prismaquant import format_registry as fr
 
     fmt = fr.canonical_format_name(str(fmt).strip().upper())
-    # A lane format family that owns its byte path (Tessera's, for example)
+    # A lane format family that owns its byte path
     # is intercepted here, ahead of the format cascade, because the cascade's
     # terminal branch is the registry's ``quantize_dequantize`` -- for such a
     # family a weights-only *reconstruction*, not the decoded wire, and not
@@ -6054,8 +6044,6 @@ def fill_production_weight_cache(
     # Whether any requested format is served under a calibrated STATIC
     # activation scale, so the fill must measure per-unit max|x| (the scale
     # identity its records retain and the assignment-KL hooks price with).
-    # Read from the specs, not from ``"NVFP4" in`` the set: a Tessera W4A4
-    # rung is served under the same contract with a different name (#205).
     needs_static_activation_max = _formats_need_static_activation_max(fmt_set)
     # Store activations for every missing rendered format.  NVFP4 needs them
     # for GPTQ/JSO; FP8_DYNAMIC/FP8_E4M3 and explicit MX formats need them
@@ -8265,3 +8253,33 @@ def fill_packed_expert_cache_entries(
             flush=True,
         )
     return coverage
+
+
+def render_read_bound(data, *, max_render_bytes):
+    """Check every distinct render before allocating the read buffers."""
+    from .io_engine import ENGINE
+
+    renders = list(dict.fromkeys(cell["render"] for cell in data.cells.values()))
+    sizes = []
+    for start in range(0, len(renders), ENGINE.width):
+        pending = [ENGINE.submit(Path(path).stat) for path in renders[start:start + ENGINE.width]]
+        sizes.extend(future.result().st_size for future in pending)
+    maximum = max(sizes)
+    if not 0 < maximum <= max_render_bytes:
+        raise ValueError("original render shard exceeds the declared PWC read buffer budget")
+    return maximum
+
+
+def default_file_load_workers() -> int:
+    return max(1, min(4, len(os.sched_getaffinity(0))))
+
+
+def resolve_file_hash_workers(config: Mapping) -> int:
+    if "file_hash_workers" not in config:
+        return default_file_load_workers()
+    value = config["file_hash_workers"]
+    if type(value) is not int or value < 1:
+        raise ValueError("positive file_hash_workers required")
+    if value > len(os.sched_getaffinity(0)):
+        raise ValueError("file_hash_workers exceeds PB-assigned CPU affinity")
+    return value

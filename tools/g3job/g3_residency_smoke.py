@@ -42,10 +42,9 @@ def prepare_g3_range(manifest_path, out, source_root):
                    "read_plan": {"phases": [{"name": "smoke", "entry_indices": [0],
                         "bytes": entry["bytes"], "cumulative_bytes": entry["bytes"]}],
                         "read_bytes": entry["bytes"]}}
-    (out / "data-manifest.json").write_text(json.dumps(declaration))
+    (out / "read-manifest.json").write_text(json.dumps(declaration))
     (out / "range.json").write_text(json.dumps(spec))
     print(json.dumps({"directory": str(out), "range": spec}), flush=True)
-
 
 
 def main():

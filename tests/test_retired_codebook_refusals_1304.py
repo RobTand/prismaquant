@@ -1,10 +1,9 @@
 """Every reader of a persisted format name refuses a retired codebook rung (#1304).
 
-The Gridbook codebook lane (``NVFP4_CB_K*`` / ``FP8_CB_K*``) was retired on
-2026-09-02, and its format, cost and render code was archived on 2026-09-25 at
-``archive/gridbook_lane_2026-09-02``. A ``cost.pkl``, ``layer_config.json``,
-``selection.json`` or cache manifest written before that can still name one of
-those rungs. Each reader below must refuse such a name with
+The codebook lane retired on 2026-09-02. Its archive identifier is
+retired_codebook_lane_2026-09-02. Older cost tables, layer configurations,
+selections, and cache manifests can still name NVFP4_CB_K* or FP8_CB_K*.
+Each reader below must refuse such a name with
 ``RetiredFormatError`` pointing at the archive. It must never skip the row, and
 it must never re-render the unit to BF16.
 
@@ -16,7 +15,7 @@ carry their refusal test beside their other tests: the cache fill and lookup
 (``test_select_validated_frontier``), the union cache, the weight session and
 the perturbed-activation cache.
 
-The second half of the file is the other direction: no Tessera rung reaches a
+The second half of the file is the other direction: no live format reaches a
 retired codebook path, and the codebook-only paths named in #1304 are gone.
 """
 from __future__ import annotations
@@ -222,24 +221,19 @@ def test_retired_refusal_is_not_a_key_error():
 
 
 @pytest.mark.parametrize(
-    "name", ("TESSERA_NVFP4_K1_R4", "NVFP4", "FP8_DYNAMIC", "NVFP4_CB", "CB_K16")
+    "name", ("PQ_FP4_K1_R512", "NVFP4", "FP8_DYNAMIC", "NVFP4_CB", "CB_K16")
 )
 def test_non_codebook_names_do_not_hit_the_retired_refusal(name):
     assert not schemas.RETIRED_CODEBOOK_NAME_RE.fullmatch(name)
 
 
-TESSERA = (
-    "TESSERA_E2M1_K2_R896",
-    "TESSERA_E2M1_K1_R256",
-    "TESSERA_E4M3_K1_R512",
-    "TESSERA_E4M3_K1_R1024",
-)
+LIVE_FORMATS = ("EXL3_K3P5", "EXL3_K2", "FP8_E4M3", "NVFP4")
 #: The lane-spec activation globs the retired codebook lane declared.
 CODEBOOK_ACTIVATION_GLOBS = ("NVFP4_CB_*", "FP8_CB_*", "*_CB_K*")
 
 
-@pytest.mark.parametrize("name", TESSERA)
-def test_a_tessera_rung_never_reaches_a_codebook_path(name):
+@pytest.mark.parametrize("name", LIVE_FORMATS)
+def test_a_live_format_never_reaches_a_codebook_path(name):
     # The name gate every reader above goes through lets it pass.
     assert not schemas.RETIRED_CODEBOOK_NAME_RE.fullmatch(name)
     assert schemas.refuse_retired_codebook_format(name) is None
@@ -253,7 +247,7 @@ def test_a_tessera_rung_never_reaches_a_codebook_path(name):
     assert row["sidecar_payload_bytes"] == 0
     assert row["sidecar_identity_key"] is None
     # The AQUA A-side selects formats by lane-spec glob. A codebook glob
-    # cannot select a Tessera rung.
+    # cannot select a live format.
     assert not any(
         fnmatch.fnmatchcase(name, pat) for pat in CODEBOOK_ACTIVATION_GLOBS)
 
@@ -278,7 +272,7 @@ def test_the_codebook_only_paths_are_gone():
 @pytest.mark.parametrize("source", ["band_interpolated", "mixed"])
 def test_a_cost_row_stamped_by_the_retired_ladder_refuses(source):
     # The RD-ladder interpolation that stamped these was part of the codebook
-    # lane (#1345). The Tessera campaign's fitted rows keep their own stamp.
+    # lane (#1345). The campaign's fitted rows keep their own stamp.
     payload = {"costs": {QNAME: {"NVFP4": {
         "weight_mse": 1.0, "output_mse_measured": False,
         "cost_source": source}}}, "formats": ["NVFP4"]}
@@ -286,8 +280,9 @@ def test_a_cost_row_stamped_by_the_retired_ladder_refuses(source):
         schemas.validate_cost_payload(payload, "cost.pkl")
     assert fr.RETIRED_CODEBOOK_ARCHIVE in str(info.value)
     assert "cost.pkl" in str(info.value)
-    payload["costs"][QNAME]["NVFP4"]["cost_source"] = (
-        "tessera_campaign_interpolated")
+    from prismaquant.priced_cell import CAMPAIGN_INTERPOLATED_COST_SOURCE
+    assert CAMPAIGN_INTERPOLATED_COST_SOURCE == "campaign_interpolated"
+    payload["costs"][QNAME]["NVFP4"]["cost_source"] = CAMPAIGN_INTERPOLATED_COST_SOURCE
     schemas.validate_cost_payload(payload, "cost.pkl")
 
 

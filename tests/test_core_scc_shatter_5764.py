@@ -22,15 +22,11 @@ def test_core_library_owners():
     ):
         assert path not in cycles, f"{path} belongs to {cycles[path]}"
         assert rules[path.removesuffix(".py")] == [path]
-    if "prismaquant/serving_profiles.py" in cycles:
-        assert cycles["prismaquant/serving_profiles.py"] != cycles.get("prismaquant/tessera_lane.py")
 
 
 def test_core_imports():
     for source, forbidden in (
         (ROOT / "prismaquant/joint_served_activation.py", ("perturbed_x_cache",)),
-        (ROOT / "prismaquant/tessera_lane.py", ("allocator_candidates", "allocator_solver", "serving_profiles")),
-        (ROOT / "prismaquant/tessera_menu.py", ("serving_profiles",)),
         (ROOT / "prismaquant/shipcard.py", ("serving_profiles",)),
         (ROOT / "prismaquant/allocator_candidates.py", ("joint_aura",)),
     ):

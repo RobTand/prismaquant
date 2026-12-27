@@ -1,46 +1,15 @@
 #!/usr/bin/env python3
-"""G3: offline decoded-forward KL of a shipped Tessera artifact, on the sealed TR3 panel.
+"""Measure EXL3 and source KL on the sealed TR3 panel.
 
-The tr3-teacher-04 streamed transformers runner (experiments/build_glm_tr3_teacher.py, PQ
-7882eda3) is reused, not modified: the same build_streamed_causal_lm call, the same visit_panel,
-the same consume geometry, the same torch.profiler first-layer trace and the same
-CaptureObserver/Netdata telemetry.  The only addition is a proxy around the runner's
-visit_layer_batches: once a layer's source weights are resident and before its first window
-runs, every priced Tessera Linear of that layer is swapped for the decode of the shipped wire.
-
-Arms:
-  null    source weights through the glue: every installed slice is hash-checked against the
-          payload's source identity; nothing is substituted.  Fidelity (i).
-  a8_w    A8 export (TESSERA_E4M3_K1_R1024 everywhere), weights only.
-  a8_wa   A8 weights plus the served A side: fp8_per_token_dynamic QDQ on every Tessera GEMM input.
-  t8r_w   T8R export (the release pick), weights only.
-  t8r_wa  T8R weights plus the served A side.
-  a8_shared_src_{w,wa}   A8 pick with the shared experts kept as source BF16 (passthrough).
-  a8_routed_only_{w,wa}  A8 pick on the routed experts only; shared and dense kept as source BF16.
-          A passthrough unit is the installed source slice (verified by the layer's source gate,
-          never written by an earlier arm; plan_arms refuses an order that would need it back)
-          and gets no activation QDQ in the _wa arm: serving runs it as a BF16 GEMM on BF16
-          activations.  These four run only in a multi-arm pass.
-
-Byte integrity (every used unit, every arm): a source slice actually used must hash to the payload's
-source_weight.content_sha256; the decoded tensor,
-cast to bf16, must hash to the payload's rendered_weight.content_sha256 for the arm's format.
-Every hash of a layer is verified before that layer's first window runs; any mismatch aborts
-the run with no result.
-
-Scoring: raw fp32 logits of positions 0..2046, KL(teacher || candidate) in fp64 over all
-154,880 columns, unmasked (glm_tr3_full_vocab.token_kl), against tr3-teacher-04 and against
-TEACHER2 (tr3-teacher-exl3ref-01), each window's teacher array sha256-verified before use.
-
---pilot (G0): no forward.  Decode T8R layer 5's routed units and all of layer 10 on CUDA,
-hash-gate each, time the read/decode/copy/hash legs, check the framing restatement against
-tessera.fused.parse_fused, and check the CUDA QDQ against the pinned test's
-_kernel_arithmetic on its own input classes.
+Use the null arm for the source model or select picks from a v3 manifest.
+Each layer checks the source slices it uses and the BF16 bytes of each decoded
+unit before the first forward. The multi-arm pass reuses identical weights.
+Compare all 154,880 logits at positions 0 through 2046 against both teachers.
 """
+
 from __future__ import annotations
 
 import argparse
-import ast
 from contextlib import ExitStack
 import io
 import json
@@ -52,9 +21,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-PQ = Path(os.environ.get("G3_PQ_ROOT", "/pq"))
-TESSERA_SRC = os.environ.get("TESSERA_SRC", "/tessera/src")
-sys.path.insert(0, TESSERA_SRC)
+PQ = Path(os.environ.get("G3_PQ_ROOT", HERE.parents[1]))
 
 import numpy as np  # noqa: E402
 import torch  # noqa: E402
@@ -64,8 +31,6 @@ import g3_lib as L  # noqa: E402
 from g3_residency import read_g3_input, receipt as residency_receipt, finish_phase, close_reader
 from g3_arms import ARMS, SRC_KINDS, arm_wants, hook_skip, plan_arms, register_picks, source_indices
 from g3_source_reads import SourceReads
-# G3 uses this checkout's shared policy files at its harness seams.
-# The pinned numerical package needs no module overlay.
 from g3_pq_policy.digests import file_sha256hex as sha256_file
 from g3_pq_policy.dev_mode import dev_mode_enabled, seal_check, NOT_COMPUTED, dev_stamp
 from g3_pq_policy.digests import bytes_sha256hex, JsonProfile
@@ -80,8 +45,6 @@ EXL3_FORMAT = "EXL3"
 
 def emit_g3_progress(*a):
     print(f"[g3 {time.time() - T0:8.1f}s]", *a, flush=True)
-
-
 
 
 def sha_bytes(buf):
@@ -269,18 +232,15 @@ class WireReader:
 
     def _read(self, row):
         loc = row[self.arm + "_wire"]
-        root = self.roots.get(loc.get("root", self.arm))
+        if loc.get("root") != "exl3" or not loc.get("ranges"):
+            raise ValueError(f"{row['qname']}: expected an EXL3 range list")
+        root = self.roots.get("exl3")
         if not root:
-            raise SystemExit(f"{row['qname']}: wire root {loc.get('root', self.arm)!r} not given")
-        if "ranges" in loc:
-            # EXL3: the unit's stored tensors are not contiguous; the wire is their framing
-            # suh||svh||trellis||mcg, gated on the pre-pass sha256 before anything decodes it
-            blob = b"".join(L.read_range(os.path.join(root, sh), off, n) for sh, off, n in loc["ranges"])
-            if len(blob) != loc["member_bytes"] or sha_bytes(blob) != loc["wire_sha256"]:
-                raise L.HashGateError(f"{row['qname']}: EXL3 wire ({len(blob)} B) differs from the pre-pass framing")
-            return blob
-        off, n = L.member_location(loc)
-        return L.read_range(os.path.join(root, loc["shard"]), off, n)
+            raise SystemExit(f"{row['qname']}: EXL3 wire root not given")
+        blob = b"".join(L.read_range(os.path.join(root, sh), off, n) for sh, off, n in loc["ranges"])
+        if len(blob) != loc["member_bytes"] or sha_bytes(blob) != loc["wire_sha256"]:
+            raise L.HashGateError(f"{row['qname']}: EXL3 wire ({len(blob)} B) differs from the pre-pass framing")
+        return blob
 
     def schedule(self, layer):
         if layer in self.by_layer and layer not in self.pending:
@@ -307,7 +267,7 @@ class WireReader:
 
 # ------------------------------------------------------------------ the substitution proxy
 class Substitution:
-    def __init__(self, runner, arm, by_layer, roots, decoder, out, profile_layer):
+    def __init__(self, runner, arm, by_layer, roots, out, profile_layer):
         self.runner = runner
         self.arm = arm
         self.arm_key, self.wa = ARMS[arm]
@@ -316,7 +276,6 @@ class Substitution:
         self.decode_rows = {layer: [r for r, want in zip(rows, arm_wants(arm, rows)) if want is not None]
                             for layer, rows in by_layer.items()}
         self.reader = WireReader(self.arm_key, self.decode_rows, roots) if self.arm_key else None
-        self.decoder = decoder
         self.out = out
         self.profile_layer = profile_layer
         self.records = []
@@ -347,13 +306,13 @@ class Substitution:
             wait_s = dec_s = 0.0
             nbytes = 0
             selected = [(r, v) for r, v, want in zip(rows, views, arm_wants(self.arm, rows)) if want is not None]
-            for (r, v), f in zip(selected, futures):
+            for (r, v), f in zip(selected, futures, strict=True):
                 tw = time.perf_counter()
                 blob = f.result()
                 wait_s += time.perf_counter() - tw
                 nbytes += len(blob)
                 td = time.perf_counter()
-                dec = self.decoder(blob, device=v.device).to(torch.bfloat16)
+                dec = MultiInstaller.decode_unit(self.arm_key, r, blob, v.device).to(torch.bfloat16)
                 if tuple(dec.shape) != tuple(v.shape) or dec.dtype != v.dtype:
                     raise L.HashGateError(f"{r['qname']}: decoded {tuple(dec.shape)}/{dec.dtype} "
                                           f"!= executed {tuple(v.shape)}/{v.dtype}")
@@ -373,7 +332,7 @@ class Substitution:
         rec["hash_backpressure_s"] = self.hash.wait_s
         self.hash.wait_s = 0.0
         if self.wa:
-            self.remove_hooks = L.install_wa_hooks(mod, tp=L.TP_SERVED)
+            self.remove_hooks = L.install_wa_hooks(mod, tp=L.TP_SERVED, skip=hook_skip(self.arm, rows))
         rec["substitution_s"] = time.perf_counter() - t
         return rec
 
@@ -498,118 +457,8 @@ def close_arm_inputs(runner, hash_pool, teachers, wire_readers):
         cleanup.callback(runner.shutdown)
 
 
-# ------------------------------------------------------------------ pilot (G0)
-def pinned_kernel_namespace():
-    pin = Path(TESSERA_SRC).parent
-    route = ast.parse((pin / "tests" / "test_serving_fp8_route.py").read_text())
-    fp8_max = [ast.literal_eval(n.value) for n in route.body if isinstance(n, ast.Assign)
-               and any(getattr(t, "id", None) == "FP8_MAX" for t in n.targets)][0]
-    tree = ast.parse((pin / "tests" / "test_native_fp8_quant.py").read_text())
-    want = {"MIN_SCALE", "_e4m3_positive_values", "_bf16_exact", "_random", "_tiny_amax", "_outliers",
-            "_powers_of_two", "MIDPOINT_SCALES", "_midpoints", "CLASSES", "_kernel_arithmetic"}
-    body = [n for n in tree.body if (isinstance(n, ast.FunctionDef) and n.name in want) or
-            (isinstance(n, ast.Assign) and {getattr(t, "id", None) for t in n.targets} & want)]
-    ns = {"torch": torch, "FP8_MAX": fp8_max}
-    exec(compile(ast.Module(body=body, type_ignores=[]), "pinned", "exec"), ns)
-    return ns
-
-
-def run_pilot(args, m, by_layer, manifest_sha, decoder):
-    from tessera.fused import parse_fused
-    import tessera
-    out = Path(args.out)
-    out.mkdir(parents=True, exist_ok=False)
-    res = {"schema": "surrogate-diag.g3.pilot.v1", "manifest_sha256": manifest_sha,
-           "tessera": tessera.__file__, "torch": torch.__version__, "cuda": torch.version.cuda,
-           "device": torch.cuda.get_device_name(0), "hostname": os.uname().nodename, "argv": sys.argv}
-    # CUDA QDQ vs the pinned kernel restatement
-    ns = pinned_kernel_namespace()
-    qdq = {}
-    for name, make in ns["CLASSES"].items():
-        x = make().cuda()
-        q_k, s_k = ns["_kernel_arithmetic"](x)
-        q, s = L.fp8_per_token_dynamic(x)
-        qdq[name] = {"codes_differ": int((q.view(torch.uint8) != q_k.view(torch.uint8)).sum()),
-                     "scales_differ": int((s != s_k).sum())}
-    res["cuda_qdq_vs_pinned_kernel_arithmetic"] = qdq
-    emit_g3_progress("qdq", qdq)
-    roots = {"t8r": args.t8r_export, "a8": args.a8_export}
-    reader = WireReader("t8r", by_layer, roots, ahead=0)
-    hashp = HashPool(max_inflight_bytes=2 << 30, strict=False)
-    legs = []
-    framing = {"containers": 0, "agree": 0}
-    for layer, kinds in ((5, {"routed"}), (10, {"routed", "shared"})):
-        rows = [r for r in by_layer[layer] if r["kind"] in kinds]
-        t = time.perf_counter()
-        futs = [reader.pool.submit(reader._read, r) for r in rows]
-        blobs = [f.result() for f in futs]
-        read_s = time.perf_counter() - t
-        nbytes = sum(len(b) for b in blobs)
-        # framing restatement vs tessera on each distinct container of the layer
-        seen = set()
-        for r in rows:
-            loc = r["t8r_wire"]
-            if loc["tensor"] in seen:
-                continue
-            seen.add(loc["tensor"])
-            if len(seen) > 40 and r["kind"] == "routed":
-                continue
-            data = L.read_range(os.path.join(roots["t8r"], loc["shard"]), loc["offset"], loc["length"])
-            framing["containers"] += 1
-            framing["agree"] += int(L.unwrap_members(data) == {x.name: x.blob for x in parse_fused(data)})
-        torch.cuda.synchronize()
-        dec_times = []
-        t = time.perf_counter()
-        copy_s = 0.0
-        for r, blob in zip(rows, blobs):
-            td = time.perf_counter()
-            dec = decoder(blob, device="cuda").to(torch.bfloat16)
-            torch.cuda.synchronize()
-            dec_times.append(time.perf_counter() - td)
-            tc = time.perf_counter()
-            hashp.submit(dec, r["t8r_rendered_sha256"], r["qname"])
-            copy_s += time.perf_counter() - tc
-            del dec
-        loop_s = time.perf_counter() - t
-        th = time.perf_counter()
-        verified = hashp.drain()
-        drain_s = time.perf_counter() - th
-        total = time.perf_counter() - t
-        leg = {"layer": layer, "kinds": sorted(kinds), "units": len(rows), "wire_bytes": nbytes,
-               "read_s": read_s, "decode_loop_s": loop_s, "decode_s_sum": sum(dec_times),
-               "decode_s_p50": float(np.median(dec_times)), "decode_s_max": max(dec_times),
-               "to_host_s": copy_s, "hash_drain_s": drain_s, "hashes_verified": verified,
-               "decode_plus_hash_s": total, "decoded_bytes": hashp.bytes,
-               "hash_mismatches": len(hashp.mismatches), "hash_mismatch_examples": hashp.mismatches[:10],
-               "formats": sorted({r["t8r_format"] for r in rows}),
-               "cuda_max_allocated": torch.cuda.max_memory_allocated()}
-        hashp.bytes = 0
-        hashp.mismatches = []
-        legs.append(leg)
-        emit_g3_progress("pilot leg", {k: v for k, v in leg.items() if k != "formats"})
-    res["legs"] = legs
-    res["framing_vs_parse_fused"] = framing
-    units = sum(x["units"] for x in legs)
-    per_unit = sum(x["decode_plus_hash_s"] for x in legs) / units
-    per_byte_read = sum(x["read_s"] for x in legs) / sum(x["wire_bytes"] for x in legs)
-    res["extrapolation"] = {
-        "units_all": 36423, "decode_plus_hash_s_per_unit": per_unit,
-        "decode_plus_hash_s_all_units": per_unit * 36423,
-        "wire_read_s_per_gb": per_byte_read * 1e9,
-        "note": "only source slices actually used by a requested arm are source-hashed; "
-                "this pilot extrapolation is not an end-to-end I/O, residency, power or speed measurement"}
-    write_g3_record(res, out / "pilot.json")
-    emit_g3_progress("pilot extrapolation", res["extrapolation"])
-    ok = (all(v["codes_differ"] == 0 and v["scales_differ"] == 0 for v in qdq.values())
-          and framing["agree"] == framing["containers"]
-          and all(x["hash_mismatches"] == 0 for x in legs))
-    res["ok"] = ok
-    write_g3_record(res, out / "pilot.json")
-    return 0 if ok else 1
-
-
 # ------------------------------------------------------------------ arm (G3)
-def run_arm(args, m, by_layer, manifest_sha, decoder):
+def run_arm(args, m, by_layer, manifest_sha):
     sys.path.insert(0, str(PQ))
     sys.path.insert(0, str(PQ / "tools"))
     sys.path.insert(0, str(PQ / "experiments"))
@@ -654,7 +503,6 @@ def run_arm(args, m, by_layer, manifest_sha, decoder):
               "manifest_sha256": manifest_sha, "hostname": os.uname().nodename,
               "container_content_sha256": os.environ.get("PRISMAQUANT_CONTAINER_CONTENT_SHA256"),
               "torch": torch.__version__, "transformers": transformers.__version__,
-              "tessera": sys.modules["tessera"].__file__ if "tessera" in sys.modules else None,
               "source_model_identity_sha256": identity_sha,
               "producer_identity_equals_teacher04": producer == t04["producer_identity"],
               "producer_identity": producer, "argv": sys.argv}
@@ -662,9 +510,7 @@ def run_arm(args, m, by_layer, manifest_sha, decoder):
     kl_rows = {"teacher04": [], "teacher2": []}
     per_window = []
     started = time.monotonic()
-    sub = Substitution(runner, args.arm, by_layer,
-                       {"t8r": args.t8r_export, "a8": args.a8_export, "wirecache": args.wire_cache},
-                       decoder, out, args.profile_layer)
+    sub = Substitution(runner, args.arm, by_layer, {"exl3": args.exl3_dir}, out, args.profile_layer)
     try:
         if runner.context.max_cache_slots != 2 or runner.prefetch_lookahead != 1 or not runner.require_prefetched_residency:
             raise SystemExit("runner is not teacher-04's two-slot resident prefetch policy")
@@ -747,22 +593,13 @@ def run_arm(args, m, by_layer, manifest_sha, decoder):
 
 
 # ------------------------------------------------------------------ multi-arm single pass
-# One streamed source read serves every arm.  The runner's visit_layer_batches is given the 25
-# panel windows once per arm (arm-major), so each arm keeps its own 25 hidden states; per layer
-# the visitor source-gates the installed slices once, then for each arm installs that arm's
-# weights, runs the arm's 25 windows and removes its A-side hooks.  An arm decodes only the rows
-# whose installed rendered identity differs from its own (W and W+A arms share weights; the
-# law-fit pick shares 26,850 rendered identities with T8R and 3,460 with A8), so a row it does
-# not decode was hash-gated, earlier in the same layer, against the identical identity, and no
-# forward writes a weight.
-
+# Each layer reads the source once. The plan reuses rendered weights with the same digest.
 class MultiInstaller:
     """Source gate once per layer; per arm, decode-and-gate the rows the plan names."""
 
-    def __init__(self, runner, arms, by_layer, plan, roots, decoder, decode_threads):
+    def __init__(self, runner, arms, by_layer, plan, roots, decode_threads):
         self.runner, self.arms, self.by_layer, self.plan = runner, arms, by_layer, plan
         self.hash = HashPool(max_inflight_bytes=2 << 30)
-        self.decoder = decoder
         self.decode_pool = ENGINE
         self.window = 2 * decode_threads
         self.readers = {}
@@ -780,12 +617,13 @@ class MultiInstaller:
         self.records = []
         self.wire_bytes = 0
 
-    def decode_unit(self, key, row, blob, device):
-        """Use the shared EXL3 decoder or the pinned Tessera reader for the row's format."""
-        if row.get(key + "_format") == EXL3_FORMAT:
-            out_f, in_f = row[key + "_rendered_shape"]
-            return g3_exl3.decode_wire(blob, in_f, out_f, device=device)
-        return self.decoder(blob, device=device)
+    @staticmethod
+    def decode_unit(key, row, blob, device):
+        fmt = row.get(key + "_format")
+        if fmt != EXL3_FORMAT:
+            raise ValueError(f"unsupported G3 wire format {fmt!r} for {key}")
+        out_f, in_f = row[key + "_rendered_shape"]
+        return g3_exl3.decode_wire(blob, in_f, out_f, device=device)
 
     def prefetch(self, layer):
         for r in self.readers.values():
@@ -1041,7 +879,7 @@ def multi_visit_layer(layer, forward_batch, profiler, *, runner, inst, keeper, b
     return rec
 
 
-def run_multi(args, arms, m, by_layer, manifest_sha, decoder):
+def run_multi(args, arms, m, by_layer, manifest_sha):
     """All arms in one streamed source pass; one result.json per arm in the single-arm schema."""
     sys.path.insert(0, str(PQ))
     sys.path.insert(0, str(PQ / "tools"))
@@ -1095,8 +933,6 @@ def run_multi(args, arms, m, by_layer, manifest_sha, decoder):
             "manifest_sha256": manifest_sha, "hostname": os.uname().nodename,
             "container_content_sha256": os.environ.get("PRISMAQUANT_CONTAINER_CONTENT_SHA256"),
             "torch": torch.__version__, "transformers": transformers.__version__,
-            "tessera": sys.modules["tessera"].__file__ if "tessera" in sys.modules else None,
-            "decoder": getattr(decoder, "__qualname__", type(decoder).__name__),
             "decode_threads": args.decode_threads,
             "source_model_identity_sha256": identity_sha,
             "producer_identity_equals_teacher04": producer == t04["producer_identity"],
@@ -1106,10 +942,7 @@ def run_multi(args, arms, m, by_layer, manifest_sha, decoder):
     kl_rows = {a: {"teacher04": [], "teacher2": []} for a in arms}
     per_window = {a: [] for a in arms}
     started = time.monotonic()
-    inst = MultiInstaller(runner, arms, by_layer, plan,
-                          {"t8r": args.t8r_export, "a8": args.a8_export, "wirecache": args.wire_cache,
-                           "exl3": args.exl3_dir},
-                          decoder, args.decode_threads)
+    inst = MultiInstaller(runner, arms, by_layer, plan, {"exl3": args.exl3_dir}, args.decode_threads)
     layer_records = []
     try:
         if runner.context.max_cache_slots != 2 or runner.prefetch_lookahead != 1 or not runner.require_prefetched_residency:
@@ -1247,28 +1080,23 @@ def exl3_cuda_preflight(args, arms, m):
             continue
         reader = WireReader(key, {}, {"exl3": args.exl3_dir})
         for r in rows:
-            out_f, in_f = r[key + "_rendered_shape"]
-            dec = g3_exl3.decode_wire(reader._read(r), in_f, out_f, device="cuda").to(torch.bfloat16)
+            dec = MultiInstaller.decode_unit(key, r, reader._read(r), "cuda").to(torch.bfloat16)
             L.check_identity(dec, r[key + "_rendered_sha256"], f"{r['qname']} [EXL3 CUDA preflight]")
         reader.close()
-        emit_g3_progress("EXL3 CUDA preflight: 3 units decode on the GPU to the pre-pass identities", [r["qname"] for r in rows])
+        emit_g3_progress("EXL3 CUDA preflight verified", [r["qname"] for r in rows])
         return
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     g = p.add_mutually_exclusive_group(required=True)
-    g.add_argument("--arm", choices=sorted(ARMS))
-    g.add_argument("--pilot", action="store_true")
+    g.add_argument("--arm", help="null or a pick from the manifest")
     g.add_argument("--arms", help="comma-separated arms for one multi-arm source pass (null first)")
     p.add_argument("--decode-threads", type=int, default=3)
     p.add_argument("--run-tag", default="cold1")
     p.add_argument("--out", required=True)
     p.add_argument("--manifest", required=True)
     p.add_argument("--manifest-sha256", required=True)
-    p.add_argument("--t8r-export", required=True)
-    p.add_argument("--a8-export", required=True)
-    p.add_argument("--wire-cache", help="census wire cache (manifest v2 rows with root 'wirecache')")
     p.add_argument("--exl3-dir", help="the EXL3 reference artifact (manifest v3 rows with root 'exl3')")
     p.add_argument("--profile-layer", type=int, default=5)
     for name in ("model", "source-preparation", "source-preparation-sha256", "panel", "reference-binding", "reference-binding-sha256",
@@ -1278,36 +1106,28 @@ def main():
     p.add_argument("--arrays-root")
     p.add_argument("--cache-headroom-gb", type=float, default=12.)
     args = p.parse_args()
-    import tessera
-    from tessera.unit_artifact import read_unit_artifact
-    seal_check('Tessera import pin', TESSERA_SRC, tessera.__file__, where='G3',
-               same=tessera.__file__.startswith(TESSERA_SRC), refusal=SystemExit('Tessera import pin differs'))
     m, by_layer, msha = read_g3_manifest(args.manifest, args.manifest_sha256, None)
-    picks = register_picks(m) if m.get("schema") == "surrogate-diag.g3.unit_manifest.v3" else []
-    emit_g3_progress("manifest", msha, "rows", m["n_rows"], "tessera", tessera.__file__, "picks", picks)
-    if args.pilot:
-        raise SystemExit(run_pilot(args, m, by_layer, msha, read_unit_artifact))
     arms = args.arms.split(",") if args.arms else [args.arm]
+    picks = (m.get("picks") or []) if m.get("schema") == "surrogate-diag.g3.unit_manifest.v3" else []
+    selected = [name for name in picks if name + "_w" in arms or name + "_wa" in arms]
+    for arm in arms:
+        if arm in ARMS and arm != "null":
+            raise ValueError(f"unsupported G3 wire arm {arm!r}")
+    for name in selected:
+        formats = {row["pick"][name] for row in m["rows"]}
+        if not formats <= {"SOURCE", EXL3_FORMAT}:
+            raise ValueError(f"unsupported G3 wire formats for {name}: {sorted(map(str, formats))}")
+        if EXL3_FORMAT in formats and not args.exl3_dir:
+            p.error("an arm reads EXL3 reference units; --exl3-dir is required")
+    register_picks(dict(m, picks=selected))
+    if any(a not in ARMS for a in arms):
+        p.error(f"unknown arm in {arms}")
+    emit_g3_progress("manifest", msha, "rows", m["n_rows"], "picks", selected)
     missing = [n for n in ('model', 'panel', 'reference_binding', 'reference_binding_sha256',
                            "source_derivative_json", "source_derivative_sha256", "offload_folder",
                            "teacher", "teacher_sha256", "teacher2", "teacher2_sha256") if getattr(args, n) is None]
     if missing:
         p.error(f"an arm needs {missing}")
-    if any(a not in ARMS for a in arms):
-        p.error(f"unknown arm in {arms}")
-    if not args.arms and SRC_KINDS.get(arms[0]):
-        p.error(f"{arms[0]} keeps source passthrough units; it runs only in a multi-arm pass (--arms)")
-    if not args.exl3_dir and any(r.get(ARMS[a][0] + "_format") == EXL3_FORMAT for a in arms
-                                 if (ARMS[a][0] or "").startswith("pick_") for r in m["rows"]):
-        p.error("an arm reads EXL3 reference units; --exl3-dir is required")
-    if "lawfit" in {ARMS[a][0] for a in arms}:
-        if m.get("schema") != "surrogate-diag.g3.unit_manifest.v2" or any(
-                "lawfit_wire" not in r or "lawfit_rendered_sha256" not in r for r in m["rows"]):
-            p.error("a lawfit arm needs manifest v2 with every row's lawfit wire and rendered identity")
-        if m.get("lawfit_csv_sha256") != "2a1c7ddabcb2b14175fdad1e80359758bace0a43fa4ca7f491c651e63e6e2b4a":
-            p.error("manifest v2 is not bound to the pre-registered law-fit pick 2a1c7dda")
-        if any(r["lawfit_wire"]["root"] == "wirecache" for r in m["rows"]) and not args.wire_cache:
-            p.error("the law-fit pick reads wire-cache units; --wire-cache is required")
     sys.path.insert(0, str(PQ))
     sys.path.insert(0, str(PQ / "tools"))
     from experiments.glm_full_capture_profile import CaptureObserver
@@ -1316,11 +1136,11 @@ def main():
     telemetry = out.parent / (out.name + ".telemetry")
     with CaptureObserver(telemetry, profile_layers=()) as observer:
         write_g3_record([sample_netdata(h) for h in ("sparky", "sparklina")], telemetry / "before.json")
+        exl3_cuda_preflight(args, arms, m)
         if args.arms:
-            exl3_cuda_preflight(args, arms, m)
-            results, dirs = run_multi(args, arms, m, by_layer, msha, read_unit_artifact)
+            results, dirs = run_multi(args, arms, m, by_layer, msha)
         else:
-            results, dirs = {args.arm: run_arm(args, m, by_layer, msha, read_unit_artifact)}, {args.arm: out}
+            results, dirs = {args.arm: run_arm(args, m, by_layer, msha)}, {args.arm: out}
         write_g3_record([sample_netdata(h) for h in ("sparky", "sparklina")], telemetry / "after.json")
     telem = {"dir": telemetry.name, "status": observer.result["status"],
              "errors": observer.result.get("errors"),

@@ -14,12 +14,8 @@ only its two endpoints, R832 and R1088 (3.25–4.25 body bits/parameter).
 Binding expands that polynomial once; subsequent queries use Horner arithmetic.
 Exact anchors remain exact. Invalid values and extrapolation refuse.
 
-`tools/tessera_surface_replay.py` exposes the method through the existing
-receipt-bound replay, using the optional segment `shape_model` described in
-[the design](../design/tessera_anchored_replay.md). The same importer, currency
-and recipe checks, separate audits, measured overlays and group measurement
-requests apply. In that validation interface audits are additional measured
-points; it is not a campaign mode that automatically stops all units at two.
+The replay used separate audits, measured overlays and group measurement
+requests. Two anchors do not suffice for every unit.
 
 The compact dataset was extracted from all 132 planned completed `cost.pkl`
 files in `first-proof-anchor-preparation-05`. It contains 36,693 unit/family
@@ -168,7 +164,7 @@ requests and the existing production defaults.
 ## Reproduction and receipts
 
 Evidence root:
-`/mnt/shared/tessera-measurements/glm-canonical-census-20260908/sparse-rate-20260911`.
+`glm-canonical-census-20260908/sparse-rate-20260911`.
 `receipt-summary.json` binds the principal artifacts, verified terminal records,
 CAS result hashes, checkout snapshots and resource profiles.
 
@@ -223,10 +219,10 @@ measurement submitted from the ARM host was correctly refused at toolchain
 preflight (resubmitted from dl380g10). None counts as a pass or a performance
 sample. No final truth was used to revise the selected model after `final-01`.
 
-## Follow-up: Gridbook's logarithmic interpolation
+## Follow-up on shared logarithmic interpolation
 
 After the final results had been examined, Rob requested a comparison with the
-earlier Gridbook method. The original artifacts and frozen choice above remain
+earlier interpolation method. The original artifacts and frozen choice above remain
 unchanged; subsequent model comparisons are exploratory.
 
 `tools/dsv4_afast_campaign.py:89-133` records the hierarchical law
@@ -240,17 +236,11 @@ shared nonlinearity, not the logarithm's base. The archive also records
 measured audits and fallback, including down-projection failures; it did not
 establish an unconditional two-point guarantee.
 
-`prismaquant/expert_empirical_cost.py:894-996` carries a different Gridbook
-proposal: `D(K) = F + C*R(K)`, where `R(K)` sums the rate factors of the actual
-ceil-first subtable split. It models a nonzero floor and the split-phase
-variation that a smooth exponential misses. The smooth three-parameter floor
-law needs three anchors unless the decay shape is supplied independently.
-Neither Gridbook's modulo-four terms nor its fitted coefficients describe
-Tessera's encoding grammar.
+A second model uses a floor, `D(K) = F + C*R(K)`.
+It needs three anchors unless the decay shape is known independently.
+Do not transfer coefficients between families without checking rate geometry.
 
-The transferable idea is to use Tessera's own rate geometry. The campaign's
-resealed producer, `identity-reseal-20260911/producer-source-d403cc5a31`, uses
-`tessera/grammar.py:279-324` and `tessera/export.py:1786`: scalar column rates
+In the measured population, scalar column rates
 mix the two neighboring integers in exact proportions. This gives a known
 change of mixture at R1024 in the present band. It motivates a shared log
 shape with a hinge there and a floor-law comparison using the mean of
@@ -266,7 +256,7 @@ No final-layer fit, scoring or model selection was performed in this follow-up.
 | Development method | Mean relative error | p99 | Maximum |
 |---|---:|---:|---:|
 | Endpoint log chord | 2.765% | 6.908% | 62.699% |
-| Shared log shape with Tessera R1024 hinge, two anchors | 1.624% | 5.712% | 66.407% |
+| Shared log shape with R1024 hinge, two anchors | 1.624% | 5.712% | 66.407% |
 | Previously selected conditional value model | 0.512% | 4.065% | 73.357% |
 | Integer-rate mixture floor law, beta=2 | 0.486% | 4.041% | 73.756% |
 
@@ -281,10 +271,9 @@ floors on its covered population but still fails the accuracy screen badly.
 **Disposition: reuse the existing shared-shape machinery; do not adopt another
 model from this comparison.** The slight beta=2 mean/p99 difference versus the
 selected conditional model does not resolve its extreme tail. No additional
-model search or production change followed. The comparison and its cProfile
-artifacts are retained in `gridbook-transfer-development-02`. The earlier
-`-01` is superseded because its truth population did not exclude units lacking
-the required anchors. This is an accuracy comparison, not a timing claim.
+model search or production change followed. The first comparison omitted
+the anchor coverage filter. Only the corrected population supports this
+accuracy comparison.
 
 PrismaBuild action
 `770db46a523a50fdac43ba8375d2e22e274179c7fa7eee3cac8749efec2899d1`

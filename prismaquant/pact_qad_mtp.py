@@ -1,4 +1,4 @@
-"""Distill the MTP sidecar of a Tessera checkpoint against its own frozen body on on-policy token rows."""
+"""Distill the MTP sidecar against its frozen checkpoint body on policy-generated token rows."""
 from __future__ import annotations
 
 import argparse

@@ -11,10 +11,8 @@ from statistics import median, pstdev
 import numpy as np
 from scipy.optimize import brentq, isotonic_regression
 
-from .activation_operators import (
-    FAMILY_ACTIVATIONS, base_rate_format, candidate_activation, candidate_format, candidate_scale_group_k, resolve_activation_contract, weight_format,
-)
-from .digests import bytes_sha256hex, chunks_sha256hex
+from .activation_operators import FAMILY_ACTIVATIONS, candidate_format, candidate_scale_group_k, weight_format
+from .digests import chunks_sha256hex
 
 
 @dataclass(frozen=True)
@@ -27,66 +25,35 @@ class PACTDomain:
 
 
 def pact_rate_domain(entry, structure, activation_contract, *, projection=None) -> PACTDomain:
-    """Return every Tier 2 proposal rung the published rule and native layout permit."""
-    from inspect import signature
-    from tessera.errors import GrammarError
-    from tessera.expert_classes import validate_gate_up_schedule
-    from tessera.fragment_rates import FRAGMENT_RATES
-    from tessera.metadata import FP8_T2
-    from tessera.window_layout import WINDOW_GEMM_RATE_MAX
-    from .lane_eligibility import _allowable_rung_tables
+    """Enumerate offline PACT search rates. A serving device needs independent qualification."""
+    from .activation_operators import _PACT_RATE_BOUNDS
 
     family = entry["family"]
     if structure not in entry["structures"] or activation_contract not in entry["activation_contracts"]:
         raise ValueError(f"unsupported {family} structure or activation contract")
-    tables = _allowable_rung_tables(entry, family)
-    routed = structure == "routed_moe"
-    arity = entry["allowable_rungs"]["code_arity"]
-    kwargs = {"arity": arity} if "arity" in signature(validate_gate_up_schedule).parameters else {}
-    rates = []
-    for q, table in tables.items():
-        if q % 16 or routed and max(table) > WINDOW_GEMM_RATE_MAX:
-            continue
-        if routed and activation_contract == FP8_T2 and (q % 256 or q // 256 not in FRAGMENT_RATES):
-            continue
-        if routed and arity > 1 and projection != "down_proj":
-            try:
-                validate_gate_up_schedule(q, q, 256, **kwargs)
-            except GrammarError:
-                continue
-        rates.append(q)
-    return PACTDomain(family, tuple(rates), ())
+    if family not in _PACT_RATE_BOUNDS:
+        raise ValueError(f"unknown precision family {family!r}")
+    low, high = _PACT_RATE_BOUNDS[family]
+    return PACTDomain(family, tuple(range(low, high + 1, 16)))
 
 
 def sparse_pact_anchors(domain: PACTDomain, *, qualified_rates=None) -> tuple[int, ...]:
     """Probe both ends of the active band and the low-rate scale-plane knee."""
     knees = {
-        "TESSERA_E2M1_K2": (128, 256, 384, 512, 640, 768, 896, 1024),
-        "TESSERA_E4M3_K1": (256, 384, 512, 640, 768, 896, 1024, 1408, 1792, 2048),
-        "TESSERA_BF16_K1": (256, 384, 512, 640, 768, 896, 1024, 1536, 2048, 2816, 3584),
+        "PQ_FP4": (128, 256, 384, 512, 640, 768, 896, 1024),
+        "PQ_FP8": (256, 384, 512, 640, 768, 896, 1024, 1408, 1792, 2048),
+        "PQ_BF16": (256, 384, 512, 640, 768, 896, 1024, 1536, 2048, 2816, 3584),
     }
     rates = domain.rates if qualified_rates is None else tuple(q for q in domain.rates if q in qualified_rates)
     if len(rates) <= 8:
         return rates
-    anchors = {rates[0], rates[-1], *set(knees[domain.family]).intersection(rates)}
+    anchors = {rates[0], rates[-1], *set(knees.get(domain.family, ())).intersection(rates)}
     if len(anchors) == 2:
         anchors.add(min(rates[1:-1], key=lambda q: abs(2 * q - rates[0] - rates[-1])))
     return tuple(sorted(anchors))
 
 
-def _parse_format_lane(fmt: str) -> tuple[str, str, int]:
-    if not isinstance(fmt, str) or not fmt.startswith("TESSERA_"):
-        raise ValueError(f"unknown Tessera catalog format {fmt!r}")
-    base = weight_format(fmt)
-    fam, sep, rate_str = base_rate_format(base).rpartition("_R")
-    if not sep or not rate_str.isdigit() or (len(rate_str) > 1 and rate_str.startswith("0")):
-        raise ValueError(f"unknown Tessera catalog format {fmt!r}")
-    if fam not in FAMILY_ACTIVATIONS:
-        raise ValueError(f"unknown Tessera catalog format {fmt!r}")
-    operator = resolve_activation_contract(fam, candidate_activation(fmt))
-    if candidate_format(base, operator) != fmt:
-        raise ValueError(f"noncanonical Tessera catalog format {fmt!r}")
-    return fam, operator, int(rate_str)
+from .pact_campaign_roles import format_lane as _parse_format_lane
 
 
 def require_b2_measurement(row):
@@ -153,11 +120,9 @@ def observation_lower(row):
 
 @lru_cache
 def continuous_domain(family, structure, activation_contract, projection=None):
-    from .tessera_runtime_contract import installed_runtime_snapshot
-
-    snapshot = installed_runtime_snapshot()
-    snapshot.require_exact_pin()
-    return pact_rate_domain(snapshot.published_formats[family], structure, activation_contract, projection=projection)
+    return pact_rate_domain(dict(family=family, structures=("dense", "routed_moe"),
+                                 activation_contracts=FAMILY_ACTIVATIONS.get(family, (None,))),
+                            structure, activation_contract, projection=projection)
 
 
 @dataclass(frozen=True)
@@ -473,34 +438,30 @@ class WireCatalog:
 
     def __init__(self, catalog, directory, lut_units=()):
         self.directory = directory
-        self.lut_units = lut_units
+        if lut_units:
+            raise ValueError("shared alphabet wire catalogs are retired")
         self.catalog = catalog
         self.cells = {}
         self.blobs = {}
 
-    def _blob(self, part, table):
+    def _blob(self, part):
         from os import fstat
 
         path = self.directory / part["rel_path"]
         size, digest = part["blob_bytes"], part["blob_sha256"]
         from .pact_wire_catalog import stored_bytes
-        key = path, size, digest, table, stored_bytes(part)
+        key = path, size, digest, stored_bytes(part)
         if key not in self.blobs:
             try:
                 with path.open("rb") as stream:
-                    raw = stream.read() if table else None
-                    actual = bytes_sha256hex(raw) if table else chunks_sha256hex(iter(lambda: stream.read(1 << 20), b""))
+                    actual = chunks_sha256hex(iter(lambda: stream.read(1 << 20), b""))
                     actual_size = fstat(stream.fileno()).st_size
             except FileNotFoundError:
                 self.blobs[key] = None
             else:
                 if actual_size != size or actual != digest:
                     raise ValueError(f"{path}: physical wire size or digest differs from catalog")
-                table_key = None
-                if table:
-                    from tessera.unit_codec import parse_unit_metadata, served_table_sha256
-                    table_key = served_table_sha256(parse_unit_metadata(raw))
-                self.blobs[key] = stored_bytes(part), table_key
+                self.blobs[key] = stored_bytes(part), None
         return self.blobs[key]
 
     def require_observed_identity(self, unit, fmt, digest):
@@ -515,10 +476,9 @@ class WireCatalog:
         key = unit, weight
         if key not in self.cells:
             from .pact_wire_catalog import physical_wire_copies
-            table = (unit, weight.rsplit("_R", 1)[0]) in self.lut_units
             verified = []
             for alternatives in physical_wire_copies(self.catalog, fmt, unit):
-                copies = [self._blob(p, table) for p in alternatives]
+                copies = [self._blob(p) for p in alternatives]
                 verified.append(next((v for v in copies if v is not None), None))
             self.cells[key] = tuple(verified) if verified and None not in verified else None
         return self.cells[key]

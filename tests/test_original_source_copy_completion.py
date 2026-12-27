@@ -8,7 +8,7 @@ import weakref
 import pytest
 import torch
 
-from prismaquant import layer_streaming as ls, tessera_calibration_cache as cc
+from prismaquant import layer_streaming as ls, calibration_capture_cache as cc
 from test_capture_original_material import material, _owner, _forget_state  # noqa: F401
 from test_streaming_source_pages import FakeCudaTensor
 

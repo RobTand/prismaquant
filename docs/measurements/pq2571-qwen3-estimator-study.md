@@ -34,10 +34,10 @@ Run stdout logs (under `/mnt/shared/prismabuild-fleet/pb-queue/`):
 
 Result tables:
 
-- Draw 1: `/mnt/shared/tessera-measurements/pq1962-sol-20261002/pair2/float32.json`,
-  `/mnt/shared/tessera-measurements/pq1962-sol-20261002/bf16-complete3/bfloat16.json`.
-- Draw 2: `/mnt/shared/tessera-measurements/pq1962-sol-20261002/pq2571-draw7100-float32.json`,
-  `/mnt/shared/tessera-measurements/pq1962-sol-20261002/pq2571-draw7100-bfloat16.json`.
+- Draw 1: `pq1962-sol-20261002/pair2/float32.json`,
+  `pq1962-sol-20261002/bf16-complete3/bfloat16.json`.
+- Draw 2: `pq1962-sol-20261002/pq2571-draw7100-float32.json`,
+  `pq1962-sol-20261002/pq2571-draw7100-bfloat16.json`.
 - Per-action stdout logs live under
   `/mnt/shared/prismabuild-fleet/pb-queue/attempts/<key>/.../00000001.stdout.*.log`.
 

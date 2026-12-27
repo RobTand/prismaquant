@@ -21,7 +21,7 @@ from prismaquant.staged_whole_file import read_staged_whole_file
 ORIGIN_ACTION = 'dbd593f0c895b37d559a89e28516a1901a5bdd560e496db86815b829c589200e'
 PAYLOAD_SHA256 = '270673121a107f98c4eb10f5e4cf317cb6f7b36afb3621bf2aac1a4f374c61ae'
 RATES = (832, 960, 1024, 1088)
-FAMILIES = ('TESSERA_E4M3_K1', 'TESSERA_BF16_K1')
+FAMILIES = ('PQ_FP8', 'PQ_BF16')
 UNITS = tuple(f'model.language_model.layers.{layer}.mlp.down_proj' for layer in range(3))
 
 

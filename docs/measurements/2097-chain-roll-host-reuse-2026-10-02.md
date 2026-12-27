@@ -34,10 +34,10 @@ PB's box window records the executing x86 host separately.
 
 The published PB generation was `d028dfee920b-1790960385-1d815cff72d1`.
 All runs were CPU-only, priority -10, with explicit 600-second deadlines,
-1 native thread per worker and PB affinity preserved. The interpreter was
-`/home/rob/venvs/pq-pb95a59051-tessera-b40c93cb/bin/python`:
+1 native thread per worker and PB affinity preserved. The run used
+the Python environment with build pins `95a59051` and `b40c93cb`:
 Python 3.14.4, torch 2.11.0+cpu, transformers 5.16.1. Pin guards verified
-44 PB files at `95a59051d48cda82eea7927f31870c6c862d7174` and 102 Tessera
+44 PB files at `95a59051d48cda82eea7927f31870c6c862d7174` and 102 producer
 files at `b40c93cb73745097e57a1ba4cf5b9eee166c759a`.
 
 | Check | Full action key | Result |
@@ -109,7 +109,7 @@ python3 /mnt/shared/prismabuild-fleet/repo/tools/pbrun.py \
   --measurement --cpus 1 --demand mem_gb=4 --priority -10 --timeout-s 600 \
   --env OMP_NUM_THREADS=1 --env MKL_NUM_THREADS=1 --env OPENBLAS_NUM_THREADS=1 \
   --env PYTHONDONTWRITEBYTECODE=1 --env PYTHONPATH=. --env CUDA_VISIBLE_DEVICES= \
-  -- /home/rob/venvs/pq-pb95a59051-tessera-b40c93cb/bin/python \
+  -- "$PYTHON" \
   -m experiments.roll_host_reuse_profile --out /path/to/fresh/owned/evidence
 ```
 
@@ -118,7 +118,7 @@ Final changed-code regression gate:
 ```bash
 python3 /mnt/shared/prismabuild-fleet/repo/tools/pbtest.py \
   --checkout /home/rob/tmp/astra-resume-20261002/pq_stageb_io/wt \
-  --python /home/rob/venvs/pq-pb95a59051-tessera-b40c93cb/bin/python --tag x86 \
+  --python "$PYTHON" --tag x86 \
   --workers-per-shard 2 --threads-per-shard 1 --cpus-per-shard 2 --mem-gb 6 \
   --priority -10 --timeout-s 600 --test-timeout-s 90 \
   tests/test_roll_host_reuse_2097.py tests/test_chain_roll_overlap.py

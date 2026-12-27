@@ -11,7 +11,7 @@
     "--transport",
     "pool",
     "--cwd",
-    "/home/rob/tessera-runs/measurement-208-183-2026-09-05/pq208",
+    "measurement-208-183-2026-09-05/pq208",
     "--measurement",
     "--gpu",
     "--exclusive",
@@ -41,7 +41,7 @@
     "--manifest",
     "experiments/pq87_validation_manifest.json",
     "--out",
-    "/mnt/shared/tessera-runs/measurement-208-183-2026-09-05/pq208-run-01"
+    "measurement-208-183-2026-09-05/pq208-run-01"
   ],
   "started": 1788657592.7814236,
   "returncode": 0,
@@ -53,5 +53,6 @@
     "calibration/xdom-fit-v1.jsonl": "/home/rob/dq-runs/calibration/xdom-fit-v1.jsonl",
     "calibration/xdom-gate-v1.jsonl": "/home/rob/dq-runs/calibration/xdom-gate-v1.jsonl"
   },
-  "git_status_after": ""
+  "git_status_after": "",
+  "extract": {"source_commit": "71aa1559124fafe11ba94c6034b97f45341c0f44", "source_sha256": "3239dfa27386627237af4c338ccbd4301dc9501e8c322c1e2ffd69587bbe717e", "scope": "Historical extract. Execution identities and verdicts refer to the original evidence only."}
 }

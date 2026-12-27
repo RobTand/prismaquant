@@ -9,7 +9,7 @@ bbrun.py wait INVOCATION_ID [--max-wait SECONDS] [--log-file PATH]
 bbrun.py artifacts INVOCATION_ID [--fetch NAME --out PATH]
 bbrun.py --selftest
 
-TL3 uses cloud actions. PrismaBuild, PrismaQuant and Tessera use our self-hosted
+TL3 uses cloud actions. PrismaBuild and PrismaQuant use our self-hosted
 CPU pools, chosen by --arch, with no automatic cloud fallback. --cloud sends
 the actions to BuildBuddy's cloud executors; prequeue uses it for its cloud
 shards, and other callers need coordinator approval. Remote Bazel runners stay in cloud.
@@ -196,7 +196,7 @@ def refuse_artifact_logs(command, mode):
                 raise RemoteError('BEP, command and execution logs are forbidden in the artifacts directory')
 
 
-SELFHOSTED_REPOS = {'prismaquant', 'tessera', 'prismabuild'}
+SELFHOSTED_REPOS = {'prismaquant', 'prismabuild'}
 
 
 def repo_name(repo):
@@ -1892,7 +1892,7 @@ def gate_window_selftest():
 def routing_selftest():
     from argparse import Namespace
     command = ['bazel', 'test', '//tests:test_remote_gate', '--config=remote', '--jobs=16']
-    for name in ['trustladderiii', 'prismaquant', 'prismabuild', 'tessera']:
+    for name in ['trustladderiii', 'prismaquant', 'prismabuild']:
         for arch in ['amd64', 'arm64']:
             args = Namespace(repo=f'https://github.com/RobTand/{name}.git', commit='a'*40,
                              branch='main', timeout=10, mode='test', command=command,
@@ -1958,7 +1958,7 @@ def full_history_selftest():
     from unittest.mock import patch
 
     commit = 'a' * 40
-    common = ['--repo', 'https://github.com/RobTand/tessera', '--commit', commit,
+    common = ['--repo', 'https://github.com/RobTand/prismaquant', '--commit', commit,
               '--branch', 'main', '--timeout', '10']
     command = ['bazel', 'test', '//tests:test_core', '--config=remote', '--jobs=16']
     with patch.object(uuid, 'uuid4', return_value=SimpleNamespace(hex='0' * 32)):

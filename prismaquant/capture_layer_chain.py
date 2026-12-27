@@ -1,7 +1,7 @@
 """Streamed calibration capture as retryable layer-chain quanta (PQ #1885).
 
 The streamed capture visits every source layer once, in order, and writes
-each layer's units through :class:`~prismaquant.tessera_calibration_cache.CaptureWriter`.
+each layer's units through :class:`~prismaquant.calibration_capture_cache.CaptureWriter`.
 On a large model that is one long row: an interruption can require replaying
 the traversal. Newly written entries are sealed without readback. This module cuts the
 same traversal at layer boundaries into PrismaBuild rows that run one after
@@ -17,7 +17,7 @@ another, each retryable on its own:
 * **Quanta, one per layer range ``[a, b)``, in order.** Each rebinds the
   generation as its own owner (``owners/capture-AAA-BBB.json``) and reads its
   source through a recording
-  :class:`~prismaquant.tessera_calibration_cache.CaptureSourceAuthentication`
+  :class:`~prismaquant.calibration_capture_cache.CaptureSourceAuthentication`
   bound to the prep: every file it consumes (the head shards and its own
   layers' shards, plus the small metadata files) is hashed once through the
   held descriptor its tensors are then read through, before its first tensor
@@ -207,7 +207,7 @@ def require_layer_tiling(ranges, *, num_layers=None) -> list[tuple[int, int]]:
 def source_fingerprints(source_root) -> dict:
     """The stat fingerprint of every file a capture identity hashes."""
     from .streamed_model_identity import _streamed_identity_stat_fingerprint
-    from .tessera_calibration_cache import capture_source_files
+    from .calibration_capture_cache import capture_source_files
     return {path.name: _streamed_identity_stat_fingerprint(path)
             for path in capture_source_files(source_root)}
 
@@ -281,7 +281,7 @@ def authenticate_quantum_source(capture_root, *, census_path, model, resource_ch
     the owner records the digest; every file it opens must still be the object
     the prep stat. The join binds what the quanta recorded.
     """
-    from .tessera_calibration_cache import record_capture_source
+    from .calibration_capture_cache import record_capture_source
     prep = read_prep(capture_root)
     census = json.loads(Path(census_path).read_text())
     if census.get("model") != str(model) or prep["source_root"] != str(model):
@@ -805,7 +805,7 @@ def recorded_source_digests(prep, fragments) -> dict:
     through (PQ #1896). Two quanta that read one file and recorded different
     digests read different bytes under one capture, and the join refuses.
     """
-    from .tessera_calibration_cache import RECORDING_RECEIPT_SCHEMA
+    from .calibration_capture_cache import RECORDING_RECEIPT_SCHEMA
     recorded, reader = {}, {}
     for fragment in fragments:
         receipt = fragment.get("source_authentication")
@@ -834,7 +834,7 @@ def join(capture_root, *, census_path) -> dict:
     """
 
     from .streaming_model import merge_selected_initialization_witnesses
-    from .tessera_calibration_cache import (
+    from .calibration_capture_cache import (
         CaptureWriter, record_capture_source, require_capture_initialization_contract, sha256)
     root = Path(capture_root).resolve()
     prep = read_prep(root)

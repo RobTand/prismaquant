@@ -6,7 +6,7 @@ from prismaquant.pact_campaign_receipt import _affine_record, _matches_prime, pa
 
 
 def affine_record(mid, widths, *, scale=1):
-    cell = dict(family="TESSERA_BF16_K1", structure="dense", activation_contract="bf16_unquantized",
+    cell = dict(family="PQ_BF16", structure="dense", activation_contract="bf16_unquantized",
                 module="q", phase="decode", launch=["symbol", "decoder"], scope_sha256="a"*64)
     anchors = {str(q): dict(q256=q, ms=ms, ci95_halfwidth_ms=h, trials_sha256=[f"{q:064x}"])
                for q, ms, h in zip((512, 768, 1024), (1, mid, 3), widths, strict=True)}

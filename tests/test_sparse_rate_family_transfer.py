@@ -42,8 +42,8 @@ def _sha(path):
 
 
 def _plan(tmp_path, role, family, rates, *, terminal=False):
-    activation = "fp8_per_token_dynamic" if family == "TESSERA_E4M3_K1" else (
-        "bf16_unquantized" if family == "TESSERA_BF16_K1" else "e2m1_group16_ue4m3_static")
+    activation = "fp8_per_token_dynamic" if family == "PQ_FP8" else (
+        "bf16_unquantized" if family == "PQ_BF16" else "e2m1_group16_ue4m3_static")
     value = {"schema": MEASUREMENT_PLAN_SCHEMA, "status": "frozen_before_measurement",
              "measurement_kind": "measured", "currency": CURRENCY, "curve_id": role,
              "qname": "model.layers.20.down_proj", "family": family,
@@ -89,14 +89,14 @@ def _replace_curve_value(curve_path, index, value):
 @pytest.fixture
 def fixture(tmp_path):
     specs = {
-        "bf_source": ("TESSERA_BF16_K1", [832, 833, 834], False, [10.0, 8.0, 6.0]),
-        "e4_left": ("TESSERA_E4M3_K1", [832], False, [14.0]),
-        "e4_right": ("TESSERA_E4M3_K1", [834], False, [10.0]),
-        "e4_interior": ("TESSERA_E4M3_K1", [833], False, [12.0]),
-        "e2_left": ("TESSERA_E2M1_K2", [832], False, [20.0]),
-        "e2_right": ("TESSERA_E2M1_K2", [895], False, [11.0]),
-        "e2_interior": ("TESSERA_E2M1_K2", [833, 894], False, [19.9, 11.1]),
-        "e2_terminal": ("TESSERA_E2M1_K2", [896], True, [99.0]),
+        "bf_source": ("PQ_BF16", [832, 833, 834], False, [10.0, 8.0, 6.0]),
+        "e4_left": ("PQ_FP8", [832], False, [14.0]),
+        "e4_right": ("PQ_FP8", [834], False, [10.0]),
+        "e4_interior": ("PQ_FP8", [833], False, [12.0]),
+        "e2_left": ("PQ_FP4", [832], False, [20.0]),
+        "e2_right": ("PQ_FP4", [895], False, [11.0]),
+        "e2_interior": ("PQ_FP4", [833, 894], False, [19.9, 11.1]),
+        "e2_terminal": ("PQ_FP4", [896], True, [99.0]),
     }
     plans, curves = {}, {}
     for role, (family, rates, terminal, values) in specs.items():
@@ -329,7 +329,7 @@ def curve(directory, values=None):
     rates = list(range(832, 1089))
     values = values or [100.0 - .25 * (rate - 832) for rate in rates]
     result = {"schema": CURVE_SCHEMA, "currency": CURRENCY, "curve_id": "test-curve",
-        "measurement_kind": "measured", "qname": "test.linear", "family": "TESSERA_E4M3_K1",
+        "measurement_kind": "measured", "qname": "test.linear", "family": "PQ_FP8",
         "activation_contract": "fp8_per_token_dynamic",
         "source_identity": {"model": "test", "weight_identity": "test", "producer": "test"},
         "calibration_identity": {"capture": "test"}, "recipe_identity": {"recipe": "test"},
@@ -746,7 +746,7 @@ def _complete_dataset_fixture():
         "values": np.asarray([[.5, .25, .125], [.4, .2, .1]], dtype=np.float64),
         "rates": rates,
         "qnames": np.asarray(["model.layers.0.mlp.down_proj", "model.layers.1.mlp.down_proj"]),
-        "families": np.asarray(["TESSERA_E4M3_K1", "TESSERA_E4M3_K1"]),
+        "families": np.asarray(["PQ_FP8", "PQ_FP8"]),
         "activation_contracts": np.asarray(["fp8", "fp8"]),
         "layers": np.asarray([0, 1], dtype=np.int64),
         "roles": np.asarray(["dense", "dense"]),
@@ -908,11 +908,11 @@ def _cell(family, rate, value, wire, seconds, *, measured=True):
     return {
         "output_mse": value,
         "output_mse_measured": measured,
-        "cost_source": "tessera_campaign_measured" if measured else "tessera_campaign_interpolated",
+        "cost_source": "campaign_measured" if measured else "campaign_interpolated",
         "currency": CURRENCY,
-        "tessera_provenance": "measured" if measured else "interpolated",
-        "tessera_family": family,
-        "tessera_body_rate_q256": rate,
+        "provenance": "measured" if measured else "interpolated",
+        "family": family,
+        "body_rate_q256": rate,
         "activation_contract": "w8a8-dynamic-e4m3-channel",
         **({"wire_bytes": wire, "encode_seconds": seconds} if measured else {}),
     }
@@ -920,10 +920,10 @@ def _cell(family, rate, value, wire, seconds, *, measured=True):
 
 def _payload(qname, cells, *, model="fixture-model", commit="fixture-commit"):
     return {
-        "schema": "prismaquant.tessera_campaign_cost.v1", "currency": CURRENCY,
+        "schema": "prismaquant.campaign_cost.v1", "currency": CURRENCY,
         "costs": {qname: cells},
         "provenance": {
-            "model": model, "tessera_commit": commit,
+            "model": model, "encoder_commit": commit,
             "identity_migration": [{"new_pins": {"prismaquant_source_sha256": "a" * 64,
                                                      "encoder_source_sha256": "b" * 64}}],
             "calibration_cache": {"sha256": "c" * 64, "path": "/fixture/capture.json"},
@@ -952,7 +952,7 @@ def _write_fixture(tmp_path, rows, *, model="fixture-model"):
         "expert_targets": [qname for qname in counts if ".experts." in qname],
     }
     plan_path, census_path = workspace / "plan.json", workspace / "census.json"
-    plan = {"schema": "prismaquant.tessera_campaign_plan.v1", "census": str(census_path), "rows": plan_rows}
+    plan = {"schema": "prismaquant.campaign_plan.v1", "census": str(census_path), "rows": plan_rows}
     plan_path.write_text(json.dumps(plan, sort_keys=True))
     census_path.write_text(json.dumps(census, sort_keys=True))
     return plan_path, census_path
@@ -1110,7 +1110,7 @@ def _audit_data():
     values = np.asarray([[4.0, 2.0, 1.0], [3.0, 1.5, .75], [8.0, 4.0, 2.0],
                          [9.0, 5.0, 2.5], [8.0, 4.0, 2.0], [16.0, 8.0, 4.0]])
     # bytes = bpp * 2048 / 8 = rate exactly for each scalar.
-    return {"qnames": np.asarray(qnames), "families": np.asarray(["TESSERA_E4M3_K1"] * 6),
+    return {"qnames": np.asarray(qnames), "families": np.asarray(["PQ_FP8"] * 6),
             "activation_contracts": np.asarray(["fp8"] * 6), "roles": np.asarray(["expert"] * 6),
             "structures": np.asarray(["gate_proj", "up_proj", "down_proj"] * 2),
             "layers": np.asarray(layers, dtype=np.int64),

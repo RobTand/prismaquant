@@ -9,7 +9,6 @@ from types import SimpleNamespace
 import pytest
 
 from tools import check_readset_coverage as coverage
-from tools import provision_tessera_pin as provision
 from tools import publish_artifact as publish
 
 
@@ -47,7 +46,3 @@ def test_readset_loader_keeps_its_pin_and_refusal(tmp_path):
     assert coverage._load_json(str(path), hashlib.sha256(path.read_bytes()).hexdigest()) == {"a": "é"}
     with pytest.raises(ValueError, match=f"does not hash to {'0' * 64}"):
         coverage._load_json(str(path), "0" * 64)
-
-
-def test_provision_contract_digest_is_the_owner_bytes_digest():
-    assert provision.bytes_sha256hex(b"{}\n") == hashlib.sha256(b"{}\n").hexdigest()

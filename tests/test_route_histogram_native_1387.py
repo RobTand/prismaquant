@@ -2,7 +2,7 @@
 and a format summary names every route its units take (PQ #1289).
 
 Principle 12: every published size or quality claim carries the artifact's
-route histogram beside the bpp. Until #1387 only a Tessera allocation wrote
+route histogram beside the bpp. Until #1387 only a rate allocation wrote
 ``serving_lane_provenance``; a native compressed-tensors allocation wrote none,
 so its card could not carry ``build.route_histogram`` and ``verify`` could not
 owe it. Until #1289 a format whose dense and routed units took different routes
@@ -13,12 +13,11 @@ from __future__ import annotations
 import json
 import pickle
 import sys
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from unittest.mock import ANY, patch
 
 import pytest
 
-from frontier_receipt_fixtures import fixture_kl_receipt
 
 import prismaquant.allocator as alloc
 import prismaquant.allocator_candidates as ac
@@ -39,8 +38,8 @@ from prismaquant.shipcard import (
 # ---------------------------------------------------------------------------
 # #1289: one format, two structures, two routes
 # ---------------------------------------------------------------------------
-_FORMAT = "TESSERA_E2M1_K2_R896"
-_PROFILE = "tessera_research_sm121"
+_FORMAT = "EXL3_K3P5"
+_PROFILE = "fixture"
 
 
 @dataclass(frozen=True)
@@ -61,7 +60,7 @@ class _Context:
 
 def _lane(structure: str) -> ResolvedServingLane:
     return ResolvedServingLane(
-        lane_id=f"tessera-{structure}",
+        lane_id=f"pqx-{structure}",
         format=_FORMAT,
         activation_contract="W4A4",
         fallback_route=f"native-{structure}",
@@ -204,8 +203,7 @@ def test_a_native_allocation_writes_serving_lane_provenance(monkeypatch, tmp_pat
     assert prov is not None, sorted(meta)
     assert prov["units_total"] == len(_NAMES)
     assert prov["route_status_counts"] == {"no_declared_lane": len(_NAMES)}
-    # The recipe's scope stays a Tessera-only claim.
-    assert "tessera_serving_scope" not in meta
+    assert "serving_scope" not in meta
 
 
 # ---------------------------------------------------------------------------
@@ -273,23 +271,6 @@ def test_recompute_from_the_bare_assignment_equals_the_allocators_report(
         assert recomputed["by_format"] == call["report"]["by_format"]
         assert recomputed["activation_pricing_branches"] == {
             "unrecorded": recomputed["units_total"]}
-
-
-def test_recompute_refuses_a_scoped_tessera_assignment(monkeypatch):
-    """A scoped Tessera unit prices differently with and without its serving
-    context, and a bare assignment has no context. Deriving would guess."""
-    from prismaquant.tessera_menu import TESSERA_LANE_ID
-
-    lane = ResolvedServingLane(
-        lane_id=TESSERA_LANE_ID, format=_FORMAT, activation_contract="W4A4",
-        fallback_route="native", fused_mid_m_backed=False,
-        fused_mid_m_rungs=(), fused_mid_m_range=None,
-        runtime_version="test-runtime", rungs_source="test-contract",
-        route_status="backed", route_status_source="test-contract",
-        requires_serving_context=True)
-    monkeypatch.setattr(ac, "serving_lane_route", lambda *a, **kw: lane)
-    assert ac.recompute_serving_lane_provenance(
-        {"unit.a": _FORMAT}, _PROFILE) is None
 
 
 def test_recompute_refuses_any_lane_that_requires_a_serving_context(
@@ -441,6 +422,30 @@ def test_a_historical_native_card_without_the_marker_still_verifies(tmp_path):
 # ---------------------------------------------------------------------------
 # #1387: the validated-frontier selector must not refuse the new provenance
 # ---------------------------------------------------------------------------
+def fixture_kl_receipt(receipt):
+    from pathlib import Path
+    from prismaquant.digests import DIRECT_UTF8_STRICT
+    from prismaquant.layer_config import RESOLVED_ASSIGNMENT_SCHEMA
+
+    digest = DIRECT_UTF8_STRICT.sha256
+    checkpoint = dict(schema="prismaquant.source_checkpoint.identity.v1", metadata=[],
+                      shards=[dict(name="model.safetensors", size=32, sha256="b" * 64)])
+    inputs = dict(kl_scope="last_token", draw_digest="a" * 32, cache_sha256="c" * 64, render_files=[],
+                  source_binding=dict(schema="prismaquant.source_model_binding.v1",
+                                      checkpoint=dict(checkpoint, content_sha256=digest(checkpoint)),
+                                      effective_dtype="torch.bfloat16"))
+    rows = []
+    for raw in receipt["results"]:
+        row = dict(raw, kl_scope="last_token")
+        rows.append(row)
+        source = json.loads(Path(row["path"]).read_text())
+        resolved = dict(source, schema=RESOLVED_ASSIGNMENT_SCHEMA, assignment=source["assignment"],
+                        assignment_sha256=row["assignment_sha256"])
+        payload = dict(resolved, measurement_inputs=inputs)
+        row.update(resolved_assignment_payload=payload, resolved_assignment_payload_sha256=digest(payload))
+    return dict(receipt, calibration=dict(kl_scope="last_token", calib_hash="a" * 32), results=rows)
+
+
 def _run_selector(tmp_path, meta):
     assignment = {
         "model.layers.0.self_attn.q_proj": "NVFP4",
@@ -504,22 +509,10 @@ def test_selector_drops_stale_provenance_when_no_profile_is_named(tmp_path):
     assert "serving_lane_provenance" not in meta
 
 
-# --- Moved from tests/test_route_histogram_card_1377.py (#6031). ---
-# A Tessera ship record carries the artifact's route histogram (PQ #1377).
-#
-# Principle 12: every published size or quality claim carries the artifact's
-# route-status and activation-contract histogram, in the same table as the bpp.
-# The allocator writes that histogram into the recipe's metadata
-# (``serving_lane_provenance``); the exporter copies its counts onto the card as
-# ``build.route_histogram``; ``verify`` replays their shape and refuses a Tessera
-# card that carries none.
-
-#: The shape of the GLM-5.3 scoped allocation's provenance (#1377): every
-#: Tessera unit backed behind a serve flag, and the plain-BF16 picks with no
-#: declared lane.
+# The synthetic export profile declares a route histogram for every allocation.
 PROVENANCE = {
     "schema": "prismaquant.serving_lane_route.v1",
-    "target_profile": "tessera",
+    "target_profile": "pqx",
     "serving_runtime_version": "0.1.0",
     "units_total": 36547,
     "route_status_counts": {"backed_with_serve_flag": 36309, "no_declared_lane": 238},
@@ -530,7 +523,7 @@ PROVENANCE = {
 }
 
 
-def _card(tmp_path, *, lane="tessera", build=None):
+def _card(tmp_path, *, lane="pqx", build=None):
     model_dir = tmp_path / "exported"
     model_dir.mkdir()
     (model_dir / "config.json").write_text(json.dumps({"model_type": "qwen3"}))
@@ -557,18 +550,29 @@ def test_a_recipe_without_provenance_has_no_claim():
     assert route_histogram_claim({}) is None
 
 
-def test_a_tessera_card_without_the_route_histogram_does_not_verify(tmp_path):
+@pytest.fixture
+def histogram_lane(monkeypatch):
+    from prismaquant import lane_declarations as lanes
+
+    load = lanes.load_lane_spec
+    profile = replace(load("pqx"), wired_architectures=frozenset({"qwen3"}), route_histogram_required=True)
+    monkeypatch.setattr(lanes, "load_lane_spec", lambda name: profile if name == "pqx" else load(name))
+    monkeypatch.setattr(lanes, "declared_lane_specs", lambda: (profile,))
+
+
+def test_a_card_without_the_declared_route_histogram_does_not_verify(tmp_path, histogram_lane):
     card = _card(tmp_path)
     assert _route_problems(card), verify(card)
 
 
-def test_a_tessera_card_with_the_route_histogram_verifies_it(tmp_path):
+def test_a_card_with_the_declared_route_histogram_verifies_it(tmp_path, histogram_lane):
     card = _card(tmp_path, build={"route_histogram": route_histogram_claim(PROVENANCE)})
     assert _route_problems(card) == []
 
 
-def test_the_obligation_survives_erasing_the_lane(tmp_path):
-    card = _card(tmp_path, lane=None, build={"export_container": "tessera"})
+def test_the_obligation_survives_erasing_the_lane(tmp_path, histogram_lane):
+    card = _card(tmp_path, lane=None, build={"export_container": "pqx"})
+    card.pop("lane")
     assert _route_problems(card)
 
 

@@ -8,8 +8,8 @@ import pytest
 from tools.pact_masked_replay import acquire, main, masked_replay
 
 
-LOW, MID, HIGH = (f"TESSERA_BF16_K1_R{q}" for q in (768, 832, 896))
-FP8 = "TESSERA_E4M3_K1_R768"
+LOW, MID, HIGH = (f"PQ_BF16_R{q}" for q in (768, 832, 896))
+FP8 = "PQ_FP8_R768"
 ALIAS = FP8 + "@e4m3_per_row_unfloored_t2"
 
 

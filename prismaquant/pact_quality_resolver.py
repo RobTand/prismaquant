@@ -9,7 +9,7 @@ from math import fsum, isfinite
 from types import MappingProxyType
 from typing import Any
 
-from .activation_operators import FP8_T2, NVFP4_T2, candidate_activation, candidate_format
+from .activation_operators import FP8_T2, NVFP4_T2, candidate_activation, candidate_format, format_operator, validate_pact_rate
 from .digests import canonical_json_sha256
 from .joint_aura_rows import JOINT_CURRENCY, PER_SEQUENCE, validate_joint_aura_entry
 from .pact_quality_types import (
@@ -17,6 +17,17 @@ from .pact_quality_types import (
 )
 
 _MODEL = "prismaquant.pact.second_moment.v1"
+
+
+def _default_route_contract(family, rung):
+    validate_pact_rate(family, rung)
+    if family in ("PQ_FP4", "PQ_FP4_K1"):
+        return "w4a4-nvfp4-e2m1-group16-ue4m3"
+    if family == "PQ_FP8":
+        return "w8a8-dynamic-e4m3-channel"
+    if family == "PQ_BF16":
+        return "w16a16-bf16-channel"
+    raise ValueError(f"no default activation route for {family}")
 
 
 def _quality_digest(value):
@@ -52,7 +63,7 @@ class QualityScopeKey:
     def from_validated_row(cls, row, *, family=None, served_structure=None, served_recipe=None,
                            layout=None, activation_contract=None):
         """Bind the measured cell and its probe coordinates to the admitted recipe."""
-        from .tessera_formats import parse_tessera_format_name, tessera_serving_route
+        from .pact_campaign_roles import format_lane
 
         for name, value in (("family", family), ("served_structure", served_structure), ("layout", layout)):
             if not isinstance(value, str) or not value.strip():
@@ -63,11 +74,11 @@ class QualityScopeKey:
         if "error" in row or not validate_joint_aura_entry(row):
             raise ValueError("not_measured_joint_aura")
         operator, probe = row["joint_operator_identity"], row["probe_identity"]
-        parsed = parse_tessera_format_name(operator["format"])
-        if parsed is None or parsed[0].name != family:
+        actual_family, _, rung = format_lane(operator["format"])
+        if actual_family != family:
             raise ValueError("anchor_scope_mismatch")
         selected = candidate_activation(operator["format"])
-        contract = selected or tessera_serving_route(parsed[0], rung=parsed[1]).contract
+        contract = selected or _default_route_contract(family, rung)
         if operator["activation"].get("activation_contract") != selected:
             raise ValueError("activation_contract_mismatch")
         if activation_contract is not None and activation_contract != contract:
@@ -107,7 +118,7 @@ class QualityScopeKey:
 
 
 def _fit_scoped_surface(scope, rates, rows):
-    from .tessera_rate_surface import SecondMomentRateSurface, TesseraFormatError, second_moment_probe_stats
+    from .rate_surface import SecondMomentRateSurface, RateSurfaceError, second_moment_probe_stats
 
     if len(rates) < 2:
         raise ValueError("insufficient_anchors")
@@ -124,7 +135,7 @@ def _fit_scoped_surface(scope, rates, rows):
         residual = tuple(c["total"] - a for c, a in zip(components, values))
         try:
             energy, cross, loss, ang = second_moment_probe_stats(values, residual, divisor=probe_count)
-        except TesseraFormatError as exc:
+        except RateSurfaceError as exc:
             raise ValueError("nonfinite_anchor_moments") from exc
         if not (isfinite(energy) and isfinite(cross) and isfinite(loss) and isfinite(ang)):
             raise ValueError("nonfinite_anchor_moments")
@@ -136,8 +147,10 @@ def _fit_scoped_surface(scope, rates, rows):
         losses.append(loss)
         angular.append(ang)
     # Per-sequence squares sum within a draw. Only the independent probes divide the loss.
+    # The surface checks the arithmetic operator. The scope binds the served route.
+    _, activation_operator = format_operator(scope.candidate(rates[0]))
     return SecondMomentRateSurface(
-        scope.unit, scope.family, scope.layout, JOINT_CURRENCY, scope.activation_contract,
+        scope.unit, scope.family, scope.layout, JOINT_CURRENCY, activation_operator,
         probe_count, fsum(a * a for a in activation), rates, tuple(energies), tuple(crosses),
         tuple(rows[q]["predicted_dloss_stderr"] for q in rates), tuple(losses), tuple(angular),
     )
@@ -212,7 +225,7 @@ class ScopedSecondMomentResolver:
             self._measured[q] = price
 
     def _prepare_loo(self, refs, observed, ceiling):
-        from .tessera_rate_surface import leave_one_anchor_out
+        from .rate_surface import leave_one_anchor_out
 
         report = leave_one_anchor_out(self._surface, observed_dloss=observed)
         if not report["interior_anchors"]:
@@ -237,8 +250,6 @@ class ScopedSecondMomentResolver:
         return tuple(self._menu) if unit == self._scope.unit and scope in (None, self._scope) else ()
 
     def resolve(self, unit: str, fmt: str, scope: QualityScopeKey | None = None) -> QualityPrice | QualityGap:
-        from .tessera_formats import tessera_serving_route
-
         scope = self._scope if scope is None else scope
         if scope != self._scope or unit != scope.unit:
             return QualityGap(unit, fmt, "quality", "scope_mismatch", scope.digest)
@@ -255,7 +266,8 @@ class ScopedSecondMomentResolver:
         lo, hi = self._rates[i - 1:i + 1]
         bracket = (self._measured[lo], self._measured[hi])
         try:
-            contract = candidate_activation(fmt) or tessera_serving_route(scope.family, rung=q).contract
+            selected = candidate_activation(fmt)
+            contract = selected or _default_route_contract(scope.family, q)
             if contract != scope.activation_contract:
                 return self._gap(fmt, "activation_contract_mismatch")
             moments = self._surface.predict_components(q)

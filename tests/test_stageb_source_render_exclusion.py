@@ -81,11 +81,11 @@ def _insert_parent_entry(parent, phase_name, entry):
 def _mixed_parent(parent):
     _insert_parent_entry(parent, "layer-3", {
         "path": f"{RENDER_DIR}/model_language_model_layers_9_mlp_experts_0"
-                "_down_proj__TESSERA_BF16_K1_R1024.pt",
+                "_down_proj__PQ_BF16_R1024.pt",
         "offset": 0, "bytes": 64, "sha256": None})
     _insert_parent_entry(parent, "layer-2", {
         "path": f"{RENDER_DIR}/model_language_model_layers_8_mlp_gate_proj"
-                "__TESSERA_BF16_K1_R1024.pt",
+                "__PQ_BF16_R1024.pt",
         "offset": 0, "bytes": 48, "sha256": None})
     _insert_parent_entry(parent, "layer-2", {
         "path": EVIL_SIBLING, "offset": 0, "bytes": 32, "sha256": None})

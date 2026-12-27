@@ -94,7 +94,7 @@ def _producer(evidence, capture):
              'original producer source snapshot differs')
     _verify_cas_receipt(receipt, snapshot, output)
     command = request['params']['command']
-    _require(command[:3] == ['python3', '-m', 'tools.tessera_campaign_container'], 'original producer wrapper differs')
+    _require(command[:3] == ['python3', '-m', 'prismaquant.pact_campaign_container'], 'original producer wrapper differs')
     spec = json.loads(command[command.index('--spec')+1])
     _require(spec['container'].get('content_sha256') == ORIGINAL_IMAGE_CONTENT_SHA256, 'original requested image differs')
     containers, completions = [], []
@@ -107,7 +107,7 @@ def _producer(evidence, capture):
                 row = json.loads(line)
             except ValueError:
                 continue
-            if row.get('schema') == 'prismaquant.tessera_campaign_container.v1':
+            if row.get('schema') == 'prismaquant.pact_campaign_container.v1':
                 containers.append(row)
     _require(len(containers) == 1 and containers[0].get('image_content_sha256') == ORIGINAL_IMAGE_CONTENT_SHA256,
              'original actual container content is absent or differs')
@@ -214,7 +214,7 @@ def _verify_native_schedule(result, *, diagnostic):
 
 
 def _verify(record, *, capture, derivative):
-    from .tessera_calibration_cache import require_capture_contract
+    from .calibration_capture_cache import require_capture_contract
     _require(isinstance(record, dict) and set(record) ==
              {'schema', 'version', 'capture', 'derivative_identity_sha256', 'producer', 'forward_equivalence'},
              'closed compatibility receipt required')
@@ -354,7 +354,7 @@ def execute_issuance_plan(binding, *, issue=False):
     if issue:
         _require(not Path(plan['output']).exists(), 'receipt output already exists')
     if not pending:
-        from .tessera_calibration_cache import require_capture_contract
+        from .calibration_capture_cache import require_capture_contract
         require_capture_contract(plan['capture']['path'], expected_sha256=plan['capture']['sha256'])
         _producer(plan['producer'], plan['capture'])
     config_data = _issuance_static_inputs(plan)

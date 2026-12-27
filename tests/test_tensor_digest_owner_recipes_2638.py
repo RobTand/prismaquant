@@ -25,28 +25,24 @@ FP32_STREAM_GOLDEN = "1734fdd19dfd458a6e40bbfb030be6e84e4b0614b0cca857a6e8b6c593
 FP32_STREAM_LIST_GOLDEN = "b9c80b5adeca450753a16950c3cc655d271f7bef7a485bc83f112b72fef21d37"
 
 REPO = Path(__file__).resolve().parents[1]
-TOKEN_SCOPE = "hashlib:prismaquant/tessera_hessian.py::token_ids_sha256"
 # Canonical JSON identity after the token route, native migration, and sealed
 # buffer digest consolidation. Retained byte-contract goldens stay fixed.
 # #3457 drops three same-name helper entries of its deleted modules.
 # #5467 consolidates _optional_str into contract_checks.py; primitive_digest_sites unchanged.
 # #3061 (#6076) drops _integer and two _reject_duplicate_members owners; primitive_digest_sites unchanged.
 # #3061 (#6082) consolidates the joint-aura transition lifecycle helpers; primitive_digest_sites unchanged at 199.
-# #1301/#2544 closure ratchets primitive_digest_sites from 199 to the 37 retained scopes audited in
-# docs/audits/digest_closure_audit_2544.json and same_name_helpers from 105 to 90.
-# #3061 removes _io_counters and shrinks _json to its two readers: 89 groups.
-TOKEN_ONLY_BASELINE_SHA256 = "74b6258bda5ae0c953566b799517ffdcace2c4339c0b63395cca0094a5433df5"
+# After removal of six retired sites, the #2544 audit retains 30 scopes.
+# Removal of the memory sampler leaves 68 groups of helpers with the same name.
+TOKEN_ONLY_BASELINE_SHA256 = "5599cd556bb0dc78652ef2ae4e86ee693bb28ddd86b26de23ec50476d6f4db7b"
 # Supplied main 6d8288ad had 277 primitive scopes. The migration removed
 # retired PB tooling in 8c336f2e3, 728a6e8fd, a4cf01ccc, adaf3d9f6,
 # 989eaa5fc and cb07374d5. 3ffa08ae7 consolidated SealedBuffer.seal;
 # 0c56ce19c removed its allowance. PrismaSnap removal drops seven scopes
 # from the supplied-main list, including the retired cluster campaign main.
-# #3448 drops the four scopes of its deleted probe-resume modules.
-MAIN_SCOPES_SHA256 = "3fc8e85296ae0bf9e0f3b7861cbc346d855efa082fab64d3c444a24eab9f1c21"
+# #3448 drops four probe-resume scopes. The memory sampler removal drops two JSON scopes.
+MAIN_SCOPES_SHA256 = "ffb1e6ba7630051574eb5f3a5967856f2f220b47291726c7a9f653c8d28c8c7f"
 DIGEST_LEAF_SCOPES = {
     "hashlib:stage_a_chain_seed.py::tensor_payload_sha256",
-    "hashlib:tessera_export_lane.py::hessian_capture_sha256",
-    "hashlib:inspect_t4_binding.py::main",
     "hashlib:band_serial_handoff_live_pair.py::prepare",
     "hashlib:prismaquant_runtime_snapshot.py::_closure_sha256",
     "hashlib:serve_fingerprint.py::_canonical_sha256",
@@ -64,18 +60,15 @@ MIGRATION_REMOVED_SCOPES = {
     "hashlib:tools/capture_glm_routing_replay.py::main",
     "hashlib:tools/glm_mtp_capture.py::projection_phase",
     "hashlib:tools/materialize_wikitext_corpus.py::main",
-    'hashlib:prismaquant/tessera_census_cache.py::_verify_dense_blob',
     "hashlib:prismaquant/io_engine.py::SealedBuffer.seal",
     "hashlib:prismaquant/joint_forward_resume.py::_read",
     "hashlib:tools/build_t4_recovery_request.py::sha",
-    "hashlib:tools/derive_tessera_progress_grace.py::sha256",
     "hashlib:tools/pwc_window_load_bench.py::_leaves",
     "hashlib:tools/pwc_window_load_bench.py::run_quantum",
     "hashlib:tools/pwc_window_load_bench.py::run_setup",
     "hashlib:tools/pwc_window_load_bench.py::run_window",
     "hashlib:tools/stagea_produced_live_cycle.py::_digest",
     "sorted-json:prismaquant/allocator.py::main",
-    "sorted-json:prismaquant/native_receipt_table.py::emit_native_receipt_table",
     "sorted-json:prismaquant/prismabuild_progress.py::commit",
     "sorted-json:prismaquant/prismabuild_progress.py::declare_export_wait",
     "sorted-json:prismaquant/prismabuild_progress.py::declare_staged_wait",
@@ -83,7 +76,6 @@ MIGRATION_REMOVED_SCOPES = {
     "sorted-json:prismaquant/select_validated_frontier.py::main",
     "sorted-json:prismaquant/stage_a_retirement.py::apply_retirement",
     "sorted-json:tools/build_t4_recovery_request.py::main",
-    "sorted-json:tools/derive_tessera_progress_grace.py::main",
     "sorted-json:tools/pwc_window_load_bench.py::run_window",
 }
 DEVICES = ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
@@ -133,13 +125,13 @@ def test_the_int32_token_stream_has_no_headers_or_batch_delimiters(device):
                   *_token_batches(device)]) == INT32_TOKEN_STREAM_GOLDEN
 
 
-def test_the_hessian_wrapper_delegates_to_the_owner(monkeypatch):
+def test_the_calibration_wrapper_delegates_to_the_owner(monkeypatch):
     """The consumer passes the original batches without conversion or copies."""
-    from prismaquant import tensor_digests, tessera_hessian
+    from prismaquant import calibration_data, tensor_digests
 
     _token_owner()
     batches = _token_batches()
-    assert tessera_hessian.token_ids_sha256(batches) == INT32_TOKEN_STREAM_GOLDEN
+    assert calibration_data.token_ids_sha256(batches) == INT32_TOKEN_STREAM_GOLDEN
     calls = []
 
     def owner(value):
@@ -147,7 +139,7 @@ def test_the_hessian_wrapper_delegates_to_the_owner(monkeypatch):
         return "owner-result"
 
     monkeypatch.setattr(tensor_digests, "token_ids_int32_sha256", owner)
-    assert tessera_hessian.token_ids_sha256(batches) == "owner-result"
+    assert calibration_data.token_ids_sha256(batches) == "owner-result"
     assert len(calls) == 1 and calls[0] is batches
 
 
@@ -156,7 +148,8 @@ def test_tensor_owner_exports_only_the_reviewed_recipes():
     assert {n.name for n in owner.body if isinstance(n, ast.FunctionDef)} == {
         "_host", "_raw", "tensor_host_bytes", "tensor_identity",
         "tensor_value_stamp", "tensor_sha256", "tensor_hash_update", "token_ids_int32_sha256",
-        "tensor_payload_buffer",
+        "tensor_payload_buffer", "_capture_tensor_hasher", "zero_float32_square_digest",
+        "digest_host_tensor", "capture_tensor_identity",
     }
 
 
@@ -185,22 +178,20 @@ def test_token_route_removes_only_enumerated_main_baseline_scopes():
     main_sites = json.loads((REPO / 'tests/fixtures/digest_main_scopes_2638.json').read_text())
     canonical_main = json.dumps(main_sites, separators=(',', ':')).encode()
     assert hashlib.sha256(canonical_main).hexdigest() == MAIN_SCOPES_SHA256
-    assert len(main_sites) == len(set(main_sites)) == 241
-    # Match by suffix rather than a literal ``tools/...`` path string so
-    # ``tools/ci/build_files.py`` does not infer a spurious data dependency.
-    package_scope, = (site for site in main_sites if site.endswith("/generate_transition_rewrites.py::_package_digest"))
+    assert len(main_sites) == len(set(main_sites)) == 204
     leaf_scopes = {
         site for site in main_sites
         if f"{site.partition(':')[0]}:{site.rsplit('/', 1)[-1]}" in DIGEST_LEAF_SCOPES
     }
     assert len(leaf_scopes) == len(DIGEST_LEAF_SCOPES)
-    removals = {TOKEN_SCOPE, package_scope, *MIGRATION_REMOVED_SCOPES, *leaf_scopes}
+    removals = {*MIGRATION_REMOVED_SCOPES, *leaf_scopes}
     assert removals <= set(main_sites)
     audit = json.loads((REPO / "docs/audits/digest_closure_audit_2544.json").read_text())
     retained = {row["scope"] for row in audit["retained_scopes"]}
-    assert set(baseline["primitive_digest_sites"]) <= set(main_sites) - removals
+    live = retained & set(main_sites)
+    assert live.isdisjoint(removals) and len(live) == 30
     assert set(baseline["primitive_digest_sites"]) == retained
-    assert len(baseline["primitive_digest_sites"]) == 37
+    assert len(baseline["primitive_digest_sites"]) == 30
     canonical = json.dumps(baseline, sort_keys=True, separators=(",", ":")).encode()
     assert hashlib.sha256(canonical).hexdigest() == TOKEN_ONLY_BASELINE_SHA256, (
         "regenerate the reviewed native baseline after classifying source removals; "

@@ -380,11 +380,14 @@ def test_release_refuses_a_size_mode_merged_export_and_a_writable_tree(tmp_path)
     codec, write = controller.codec, controller.write
     manifest = dict(export_identity=dict(options=dict(verify_digests=False)),
                     merged_from=[dict(index=0, path="part-0", output_sizes={"model.safetensors": 7})])
-    ref = write(tmp_path / "arm", "tessera_serving_manifest.json", codec.encoded(manifest))
+    ref = write(tmp_path / "arm", "serving_manifest.json", codec.encoded(manifest))
     binding = write(tmp_path, "binding.json", codec.encoded(dict(manifest_sha256=ref["sha256"], files={
         "part-00000-model.safetensors": 7})))
     package = write(tmp_path, "pinned.json", codec.encoded(dict(exports=[dict(checkpoint="arm", binding=binding)])))
+    from prismaquant.pact_campaign_plan import require_merged_partition
     with pytest.raises(ValueError, match="digest-sealed"):
+        require_merged_partition(manifest, require_digests=True)
+    with pytest.raises(ValueError, match="legacy exported frames cannot be verified"):
         controller._verify_package(tmp_path / "revisions", dict(package, path=str(tmp_path / package["path"])))
     # A reused release tree must keep the seal that the controller installed.
     result = tmp_path / "1/result"
@@ -489,28 +492,29 @@ def test_saved_status_and_replay_need_no_live_job_or_local_ledger(tmp_path, monk
     assert len(backend.jobs) == 1
 
 
-@pytest.mark.parametrize("held", [False, True])
-def test_actual_per_case_binding_refuses_prefill_without_changing_decode(tmp_path, held):
+def test_actual_per_case_binding_refuses_prefill_without_changing_decode(tmp_path):
     from dataclasses import asdict
     from prismaquant import pact_campaign_reconcile as controller
     from prismaquant.dag_reconciler import CampaignStatus
-    from tests.pact_v2_fixtures import BLEND, P, build_menu_case, pin, price
+    from prismaquant.pact_campaign_mixed import pqx_block_options
+    from prismaquant.pact_v2_binder import PQX_BYTE_SCOPE, decode_workload
+    from tests.pact_v2_fixtures import BLEND, WIDE, pin
 
-    menu = build_menu_case(tmp_path)
-    if held:
-        next(row for row in menu.wire["checkpoint_rows"] if row["phase"] == P)["price"] = price(0, hold=True)
-    else:
-        edges = menu.wire["boundary_rows"]
-        edges.remove(next(row for row in edges if row["phase"] == P))
-    data = menu.inputs()
-    decode = dict(workload=asdict(data["workload"]), objective="decode_ms", caps=asdict(data["caps"]))
+    units = {"x": dict(structure="dense", in_features=128, out_features=128)}
+    costs = {"x": {"EXL3_K4": dict(b2=1, phase_ms={"1": 1})}}
+    blocks = list(pqx_block_options(units, costs, gated=True, degree=1, phase_ms={}))
+    fixed = dict(fixed_wire=0, fixed_resident=[0])
+    schedule = dict(lane="pqx", byte_scope=PQX_BYTE_SCOPE, units=units, blocks=blocks, fixed=fixed, **fixed)
+    decode = dict(workload=asdict(decode_workload()), objective="decode_ms", caps=asdict(WIDE))
     mix = dict(decode, objective="workload_ms", workload=asdict(BLEND))
-    spec = dict(scope=asdict(pin(tmp_path, "scope", data["expected_scope"])),
-                receipt=asdict(data["receipt"]), schedule=asdict(data["schedule"]), cases=dict(decode=decode, mix=mix))
+    spec = dict(schedule=asdict(pin(tmp_path, "schedule", schedule)), goal="optimum", limits={},
+                cases=dict(decode=decode, mix=mix))
+    with pytest.raises(ValueError, match="without a commingling receipt"):
+        controller.coverage(spec | {"receipt": {}})
     missing = controller.coverage(spec)
     assert missing.keys() == {"mix"} and missing["mix"]["objective"] == "workload_ms"
     why, = missing["mix"]["errors"]
-    assert (f"{P} active_set" in why and "hold" in why) if held else (f"{P} edge" in why and "missing" in why)
+    assert "PQX phases must match workload M values" in why
     result = controller.campaign_snapshot(dict(nodes=["solve"]), CampaignStatus(coverage=missing), tmp_path)
     assert result["exit_code"] == 5 and result["reason"] == "INSUFFICIENT_COVERAGE"
     assert controller.coverage(dict(spec, cases=dict(decode=decode))) == {}

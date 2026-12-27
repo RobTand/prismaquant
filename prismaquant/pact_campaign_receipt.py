@@ -228,15 +228,9 @@ def _read_paired_ab_ms(source, base, *, phase, lane, op, scope, require_pinned_a
         if expected_runtime is not None:
             require(exact_json_equals(rt, expected_runtime), "routed fit census runtime differs from Stage 2 scope")
         else:
-            require(exact_json_equals(rt.get("tp"), degree)
-                    and rt.get("contract_sha256") == scope.contract_sha256
-                    and rt.get("tessera_commit") == scope.tessera_commit
-                    and rt.get("image_digest") == scope.runtime_image_digest
-                    and rt.get("serving_source_sha256") == scope.serving_source_sha256
-                    and rt.get("execution_mode") == scope.execution_mode
-                    and rt.get("graph_mode", "none") == scope.graph_mode
-                    and bool(rt.get("forward_compiled", False)) == scope.forward_compiled
-                    and rt.get("decode_once") == scope.tessera_e4m3_decode_once
+            from .pact_campaign_gold import matches_serving_scope
+
+            require(exact_json_equals(rt.get("tp"), degree) and matches_serving_scope(rt, scope)
                     and rt.get("flags") == dict(scope.runtime_flags),
                     "routed fit census runtime differs from Stage 2 scope")
         rec = census_doc.get("launch_records", {}).get(phase, {}).get(module)
@@ -936,8 +930,8 @@ def assemble_stage2(spec, base, output):
         timing_rule="slowest_rank_paired_cuda_events", workload_denominator="input_tokens_per_operator_invocation",
         tensor_parallel=len(ranks), phases=phase_shapes, operators=operators,
         routing_histogram=histogram, structure="routed_moe" if histogram else "dense", runtime_flags=runtime["flags"],
-        runtime_image_digest=runtime["image_digest"],tessera_commit=runtime["tessera_commit"],contract_sha256=runtime["contract_sha256"],
-        execution_mode=runtime["execution_mode"],tessera_serve_mode="resident",tessera_e4m3_decode_once=runtime["decode_once"],
+        runtime_image_digest=runtime["image_digest"], contract_sha256=runtime["contract_sha256"],
+        execution_mode=runtime["execution_mode"], serve_mode=runtime.get("serve_mode", "resident"),
         forward_compiled=forward_compiled,profile_sha256=spec["plan_inputs"]["sha256"],protocol_sha256=evidence["protocol"]["sha256"],
         routing_trace_sha256=evidence.get("routing_traces",{}).get("sha256"),required_fused_strata=spec.get("required_fused_strata", spec["scope"].get("required_fused_strata", [])))
     if graph_mode != "none":
@@ -965,7 +959,7 @@ def assemble_stage2(spec, base, output):
     scope = expected | measured
     parsed=ComminglingScope.parse(scope)
     _, _, contract, image = require_campaign_runtime(
-        parsed.tessera_commit, parsed.contract_sha256, parsed.serving_source_sha256,
+        runtime["pqx_commit"], parsed.contract_sha256, parsed.serving_source_sha256,
         parsed.runtime_image_digest, image=parsed.runtime_image)
     require_plan_serving_image(plan, image, contract=contract)
     require_contract_native_extensions(binaries, contract)

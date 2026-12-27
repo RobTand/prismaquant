@@ -86,7 +86,7 @@ def test_anchored_zero_is_retained_but_the_guard_keeps_full_strength():
     for entry in (
         {"predicted_dloss": 0.0},
         {"predicted_dloss": 0.0,
-         "cost_source": priced_cell.TESSERA_INTERPOLATED_COST_SOURCE},
+         "cost_source": priced_cell.CAMPAIGN_INTERPOLATED_COST_SOURCE},
         _anchored_entry(predicted_dloss=0.0, fisher_application_count=2),
         {k: v for k, v in _anchored_entry(predicted_dloss=0.0).items()
          if k != "cost_currency"},
@@ -162,32 +162,32 @@ def test_the_flag_is_not_documented_as_an_activation_error_model():
         "documented on the admission predicate must be re-derived")
 
 
-# One Tessera family per activation route, at several rates each. Until
-# 2026-09-25 this bound was asserted over the codebook families' K ladders;
-# that lane was archived (#1304), and Tessera's rate ladders are the live
-# within-family ladders an anchored row prices.
-_TESSERA_LADDERS = {
-    "E2M1_K2": ("TESSERA_E2M1_K2_R512", "TESSERA_E2M1_K2_R896"),
-    "E2M1_K1": ("TESSERA_E2M1_K1_R256", "TESSERA_E2M1_K1_R512"),
-    "E4M3_K1": (
-        "TESSERA_E4M3_K1_R512", "TESSERA_E4M3_K1_R896", "TESSERA_E4M3_K1_R1024",
-    ),
-}
+@pytest.mark.parametrize("family,expected", [
+    ("PQ_FP4", "e2m1_group16_ue4m3_static"), ("PQ_FP8", "fp8_per_token_dynamic")])
+def test_activation_path_is_constant_across_rate_within_each_family(family, expected):
+    from prismaquant.pact_platform_tiers import format_operator
+
+    for rate in (512, 896, 1024):
+        assert format_operator(f"{family}_R{rate}") == (family, expected)
 
 
-@pytest.mark.parametrize("family", sorted(_TESSERA_LADDERS))
-def test_activation_path_is_constant_across_rate_within_each_family(family):
-    """The bound on the standing limitation, asserted rather than assumed.
+def test_fp4_k1_has_an_arithmetic_spec_but_no_pact_rate():
+    from prismaquant.activation_operators import validate_pact_rate
+    from prismaquant.pact_platform_tiers import tier_admits_family, tier_admits_format
 
-    Blindness that is constant within a family cannot reorder that family's
-    rungs; it can only move the family-choice margin. If a future rung breaks
-    this, the limitation stops being merely a family-margin question.
-    """
-    paths = {
-        bool(fr.get_format(name).act_quant_changes_input)
-        for name in _TESSERA_LADDERS[family]
-    }
-    assert len(paths) == 1, (family, paths)
+    family = "PQ_FP4_K1"
+    refusal = "unknown precision family 'PQ_FP4_K1'"
+    with pytest.raises(ValueError, match=refusal):
+        validate_pact_rate(family, 896)
+    with pytest.raises(ValueError, match=refusal):
+        tier_admits_family("blackwell", family)
+    with pytest.raises(ValueError, match=refusal):
+        tier_admits_format("blackwell", "PQ_FP4_K1_R896")
+    with pytest.raises(ValueError, match=refusal):
+        fr.parse_family_rung("PQ_FP4_K1_R768")
+    spec = fr.get_format("PQ_FP4_K1_R768")
+    assert (spec.family, spec.exact_bits_per_param, spec.producer_eligible) == (family, 3, False)
+    assert spec.static_activation_contract.measured_as_served
 
 
 def test_terminals_keep_the_passthrough_contract_not_the_aura_branch():

@@ -17,6 +17,8 @@ from functools import partial as _partial
 from pathlib import Path
 
 from . import joint_catalog_schema as _catalog
+from .activation_operators import format_family
+from .contract_checks import exact_json_equals, strict_json_loads
 from .cost_stage_checkpoint import canonical_json_sha256, publish_new_bytes
 from .dev_mode import dev_mode_enabled, dev_warning, seal_check
 from .digests import (
@@ -40,25 +42,8 @@ SCHEMA = "prismaquant.joint_catalog_extension.v2"
 #: extension can be created from the first sealed band. v1 documents still
 #: verify: their receipt's header must equal the header a slice carries.
 SCHEMA_V1 = "prismaquant.joint_catalog_extension.v1"
-#: v3 (PQ #1126) is v2 plus ``original_campaign_scope``, written only when the
-#: bound run header seals ``campaign_scope: null`` (R13 ran without a
-#: forward-recovery capsule under a plan that declares no scope). The scope is
-#: derived once, at creation, from the original plan by the one scope builder
-#: (``prismaquant.tessera_campaign_scope.joint_campaign_scope``, which re-hashes
-#: every artifact the plan binds) against the frozen campaign identity file.
-#: A header that seals its scope keeps producing v2 bytes: the sealed scope
-#: rules, and nothing is embedded over it.
-SCHEMA_V3 = "prismaquant.joint_catalog_extension.v3"
 SCHEMA_V4 = "prismaquant.joint_catalog_extension.v4"
-HEADER_SCHEMAS = (SCHEMA, SCHEMA_V3, SCHEMA_V4)
-DERIVED_SCOPE_SCHEMA = "prismaquant.joint_catalog_extension.derived_scope.v1"
-DERIVED_SCOPE_RULE = "sealed_null_derived_from_original_plan"
-#: The artifacts a campaign scope names, where a joint plan binds them by
-#: path and digest. Consumers compare these stated bindings; only creation
-#: re-hashes the bytes.
-SCOPE_ARTIFACT_BINDINGS = (("inputs", "census"), ("inputs", "campaign_plan"),
-                           ("inputs", "merged_checkpoint"), ("calibration_input",),
-                           ("canonical_capture",))
+HEADER_SCHEMAS = (SCHEMA, SCHEMA_V4)
 INPUTS = ("original_plan", "original_prepared", "extended_plan", "extended_prepared")
 # These select candidate artifacts or their output namespace; every other
 # plan field, including the entire execution/derivative policy, stays exact.
@@ -73,8 +58,9 @@ _VERIFIED_PAIR = {}
 _VERIFIED_ENCODER_PROOFS = {}
 _SELECTED_CATALOG = {}
 ADOPTION_SCHEMA = "prismaquant.joint_catalog_source_adoption.v1"
+EXPERT_WIRES_KEY = "expert_wires"
 #: The one added format of every catalog before PQ #1432 (the R13 A4 build).
-R13_ADDED_FORMAT = "TESSERA_E2M1_K2_R896"
+R13_ADDED_FORMAT = "PQ_FP4_R896"
 
 
 #: Files whose stat fence drifted but whose content re-hashed to the recorded
@@ -100,7 +86,7 @@ def _fence_drift(stat, recorded, content_sha256, message):
     unprivileged tool can undo. A hard link added to or dropped from the
     same inode is the measured case (PQ #1495: 4,320 of 36,288 overlay
     wires, every one ctime-only, every one byte-identical to its recorded
-    blob_sha256; PQ #1519: the links were Tessera stub and prep wire
+    blob_sha256; PQ #1519: the links were producer stub and prep wire
     directories built from the same union campaign). So a stat mismatch is
     "unproven", not "changed". A size change is a content change and
     refuses here, without hashing, and so does an artifact with no recorded
@@ -260,8 +246,7 @@ def _seal(expected, actual, message, *, same=None):
 
 
 def _read_catalog_wire_contract():
-    from .tessera_legal_domain import packaged_contract_payload
-    return packaged_contract_payload()
+    raise ValueError("a catalog extension requires an explicit format contract")
 
 
 added_format_recipe = _partial(_catalog.added_format_recipe, _read_catalog_wire_contract)
@@ -317,30 +302,21 @@ class EncoderAdoptionValidation:
 
     def verify(self, adoption, *, fmt):
         _require(self._active, "adoption validation is outside its operation")
-        from .tessera_campaign_reseal import unit_kind, reseal_rate_family
-        _same(adoption.get("schema"), ADOPTION_SCHEMA, "encoder adoption schema")
-        reference, candidate = adoption["reference_encoding_identity"], adoption["candidate_encoding_identity"]
-        bound = adoption.get("encoder_source_proof")
-        # A cell with no proof keys on None, so a stratum's dev-mode stamp is
-        # printed once per operation, not once per cell.
-        key = (None if bound is None else bound["path"], None if bound is None else bound["sha256"],
-               reference.get("encoder_source_sha256"),
-               candidate.get("encoder_source_sha256"), reference.get("encoder_fixture_id"),
-               candidate.get("encoder_fixture_id"), unit_kind(candidate.get("unit", '')), reseal_rate_family(fmt))
+        key = (dev_mode_enabled(), *_adoption_coordinates(adoption, fmt))
         if key not in self._proofs:
             result = validated_encoder_adoption(adoption, fmt=fmt)
-            self._proofs[key] = result
             for path, digest, fence in result["fences"]:
-                self._fences[path, digest] = fence
+                _same(self._fences.setdefault((path, digest), fence), fence,
+                      "encoder proof dependency changed during operation")
+            self._proofs[key] = result
         return self._proofs[key]
 
     def catalog(self, bound):
         _require(self._active, "adoption validation is outside its operation")
         key = (bound["path"], bound["sha256"])
         if key not in self._catalogs:
-            document = _json(bound, "selected candidate catalog")
-            self._catalogs[key] = document
             self._fences[key] = _bound_stat_fence(Path(bound["path"]))
+            self._catalogs[key] = _json(bound, "selected candidate catalog")
         return self._catalogs[key]
 
     def __exit__(self, kind, error, traceback):
@@ -352,92 +328,168 @@ class EncoderAdoptionValidation:
         return False
 
 
-def _unproven_adoption(stratum):
-    """The result of an adoption no reseal proof covers, admitted in dev mode only."""
-    return {"proof": None, "producer_package": None, "dependencies": [], "fences": (),
-            "encoder_source_proof_covered": False, "stratum": list(stratum)}
+def unit_kind(name):
+    _require(isinstance(name, str) and name, "encoder proof requires a unit name")
+    return "routed" if ".experts." in name else "dense"
 
 
-def validated_encoder_adoption(adoption, *, fmt):
-    """Authenticate the existing migration's semantics and all proof dependencies.
-
-    This never substitutes an encoder seal. It binds the exact old/new source
-    pair and fixture, reuses the owning reseal proof validator, and retains
-    inode/size/mtime/ctime fences for every dependency before memoized reuse.
-    The producer package is a declaration; Tessera independently hashes that
-    complete package before using its historical identity factory.
-
-    ``fmt`` is the added candidate's format; the proof must cover its
-    ``(unit kind, format family)`` stratum. Whether a proof covers the
-    candidate's encoder-source migration is a seal (PQ #1147, PQ #1432): no
-    proof, a proof for another source pair and a proof that does not cover
-    the stratum each go through ``seal_check``. Certified mode refuses; dev
-    mode prints one ``[DEV-MODE]`` line and admits the cell with
-    ``encoder_source_proof_covered: False`` and no producer package. The exact
-    source-seal and fixture shapes, the fixture equality with the reference
-    cell, and a named proof's bytes and internal consistency stay walls in
-    both modes.
-    """
-    from .tessera_campaign_reseal import load_bundle, unit_kind, reseal_rate_family, Refused
-
-    _same(adoption.get("schema"), ADOPTION_SCHEMA, "encoder adoption schema")
-    reference, candidate = adoption["reference_encoding_identity"], adoption["candidate_encoding_identity"]
+def _adoption_coordinates(adoption, fmt):
+    _require(isinstance(adoption, dict) and adoption.get("schema") == ADOPTION_SCHEMA,
+             "encoder adoption schema differs or uses a retired proof format")
+    reference, candidate = adoption.get("reference_encoding_identity"), adoption.get("candidate_encoding_identity")
+    _require(isinstance(reference, dict) and isinstance(candidate, dict), "encoder adoption identities are missing")
     old, new = reference.get("encoder_source_sha256"), candidate.get("encoder_source_sha256")
-    for value in (old, new):
-        _require(is_sha256hex(value), "encoder adoption needs exact source seals")
+    _require(is_sha256hex(old) and is_sha256hex(new), "encoder adoption needs exact source seals")
     fixture = reference.get("encoder_fixture_id")
     _require(is_sha256hex(fixture), "encoder adoption needs an exact fixture identity")
     _same(fixture, candidate.get("encoder_fixture_id"), "adopted encoder fixture")
     proof = adoption.get("encoder_source_proof")
-    stratum = (unit_kind(candidate["unit"]), reseal_rate_family(fmt))
-    migration = f"{stratum[0]}:{stratum[1]} encoder source {old} -> {new}"
-    if proof is None:
-        _seal("a reseal proof covering " + migration, None,
-              "added candidate names no encoder source proof for " + migration, same=False)
-        return _unproven_adoption(stratum)
-    key = (proof["path"], proof["sha256"], _bound_stat_fence(Path(proof["path"])), old, new, fixture, stratum)
+    if proof is not None:
+        _require(isinstance(proof, dict) and set(proof) == {"path", "sha256"}
+                 and isinstance(proof["path"], str) and is_sha256hex(proof["sha256"]),
+                 "encoder proof needs a bound path and SHA256")
+    family = format_family(fmt)
+    _require(fmt.startswith(family + "_R") and fmt.rpartition("_R")[2].isdigit(),
+             "encoder proof requires a rate format")
+    return old, new, fixture, (unit_kind(candidate.get("unit")), family), (
+        None if proof is None else (proof["path"], proof["sha256"]))
+
+
+def _reseal_arm_cells(arm, result, pins, fixture):
+    """Bind the measured comparison to its encoder transition and fused stages."""
+    comparison = result.get("comparison", result)
+    _require(comparison["kind"] == "comparison" and comparison["ok"] is True
+             and comparison["identity_matches_with_pins_substituted"] is True,
+             "encoder proof comparison did not pass")
+    pq, encoder = "prismaquant_source_sha256", "encoder_source_sha256"
+    old, new = comparison["old_pins"], comparison["new_pins"]
+    for side, block in (("old", old), ("new", new)):
+        _require(set(block) == {pq, encoder} and is_sha256hex(block[pq]), "encoder proof arm pins invalid")
+        _same(block[encoder], pins[side][encoder], "encoder proof arm source")
+    same_tree = old == pins["old"] and new == pins["new"]
+    if not same_tree:
+        _require(pins["old"][pq] == pins["new"][pq] and old[pq] == new[pq] and old[encoder] != new[encoder],
+                 "encoder proof cross-tree arm must change only the encoder")
+    _require(arm.get("pin_scope") in (None, "same-tree" if same_tree else "cross-tree"),
+             "encoder proof arm pin scope differs")
+    _same(sorted(comparison.get("dropped_settings") or ()), sorted(pins.get("drop_settings", ())),
+          "encoder proof dropped settings")
+    cells = comparison["cells"]
+    _require(isinstance(cells, list) and cells, "encoder proof arm has no measured cells")
+    if old[encoder] != new[encoder]:
+        counts = result["fused_engagement"]["summary"]
+        _require(type(counts["encode_windows"]) is int and counts["encode_windows"] > 0,
+                 "encoder proof has no encode window")
+        for stage, field, value in (("stage1", "recipe_body", "tcq"), ("stage2", "recipe_plane", "lut16")):
+            admitted, fused = counts[stage + "_admitted"], counts[stage + "_fused"]
+            _require(type(admitted) is int and type(fused) is int and min(admitted, fused) >= 0
+                     and counts.get(stage + "_counts_agree", True) is True and (stage != "stage1" or admitted == fused),
+                     f"encoder proof {stage} counts disagree")
+            _require(all(cell.get(field) for cell in cells), f"encoder proof arm lacks {field}")
+            if any(cell[field] == value for cell in cells):
+                _require(min(admitted, fused) > 0, f"encoder proof never ran fused {stage}")
+        for key in ("stage1_refused", "stage2_refused", "stage2_tripped", "stage2_nonfinite"):
+            _require(type(counts[key]) is int and counts[key] == 0, "encoder proof failed " + key)
+    for cell in cells:
+        _require(cell["ok"] is True and cell["byte_identical"] is True and cell["encoder_fixture_id"] == fixture
+                 and is_sha256hex(cell["blob_sha256"]) and type(cell["blob_bytes"]) is int and cell["blob_bytes"] > 0,
+                 "encoder proof cell is not byte-identical under the fixture")
+        family = format_family(cell["format_name"])
+        _same(cell["family"], family, "encoder proof cell family")
+        _require(type(cell["body_rate_q256"]) is int, "encoder proof cell rate must be an integer")
+        _same(cell["format_name"], f'{family}_R{cell["body_rate_q256"]}', "encoder proof cell rate")
+        yield dict(cell, kind=unit_kind(cell["qname"]))
+
+
+def _verified_reseal_bundle(proof):
+    """Authenticate the bundle and read its fixture and each arm under the same stat fences."""
+    key = proof["path"], proof["sha256"]
     cached = _VERIFIED_ENCODER_PROOFS.get(key)
-    if cached is not None and cached["fences"] == tuple(
-            (b["path"], b["sha256"], _bound_stat_fence(Path(b["path"]))) for b in cached["dependencies"]):
-        return copy.deepcopy(cached)
-    document = _json(proof, "encoder source proof")
-    if not (_seal(old, document.get("pins", {}).get("old", {}).get("encoder_source_sha256"),
-                  "encoder proof old source")
-            and _seal(new, document.get("pins", {}).get("new", {}).get("encoder_source_sha256"),
-                      "encoder proof new source")):
-        return _unproven_adoption(stratum)
-    _require(document.get("arms"), "encoder proof has no measured comparison arms")
-    try:
-        checked = load_bundle(proof["path"], document["pins"])
-    except Refused as error:
-        raise ValueError("joint catalog extension: encoder proof refused: " + str(error)) from error
-    covered = stratum in checked["covered"]
-    if not _seal(list(stratum), sorted(list(s) for s in checked["covered"]),
-                 "encoder proof does not cover the added candidate stratum", same=covered):
-        return _unproven_adoption(stratum)
-    fixture_record = document.get("fixture_id", {})
-    fixture_bound = {"path": fixture_record.get("result"), "sha256": fixture_record.get("result_sha256")}
-    observed = _json(fixture_bound, "encoder fixture proof")
-    _require(observed.get("kind") == "fixture_id" and observed.get("ok") is True
-             and observed.get("fixture_id_equal") is True, "encoder fixture proof did not pass")
-    _same(set((observed.get("encoder_source_sha256") or {}).values()), {old, new}, "fixture proof source pair")
-    _same(set((observed.get("encoder_fixture_ids") or {}).values()), {fixture}, "fixture proof identity")
-    _same(set((fixture_record.get("ids") or {}).values()), {fixture}, "bundled fixture identity")
-    dependencies = [dict(proof), fixture_bound] + [
-        {"path": arm["result"], "sha256": arm["result_sha256"]} for arm in document["arms"]]
-    for bound in dependencies:
-        _read_bound(bound, "encoder proof dependency")
-    source = document.get("source_checks", {}).get("encoder", {})
-    _same(source.get("sha256"), new, "declared candidate producer source")
-    _require(isinstance(source.get("tree"), str) and Path(source["tree"]).is_absolute(),
+    if cached and all(_bound_stat_fence(Path(path)) == fence for path, _, fence in cached["fences"]):
+        return cached
+    dependencies, fences = [], []
+
+    def read_dependency(bound):
+        path, digest = bound["path"], bound["sha256"]
+        _require(isinstance(path, str) and Path(path).is_absolute() and is_sha256hex(digest),
+                 "encoder proof dependency requires an absolute path and SHA256")
+        dependencies.append(dict(bound))
+        fences.append((path, digest, _bound_stat_fence(Path(path))))
+        return strict_json_loads(_read_bound(bound, "encoder proof dependency"),
+                                 duplicate=lambda k: ValueError(f"encoder proof repeats {k}"),
+                                 constant=lambda k: ValueError(f"encoder proof has nonfinite {k}"))
+
+    document = read_dependency(proof)
+    _same(document.get("schema"), "prismaquant.reseal_proof_bundle.v1", "encoder proof schema")
+    _require(document.get("ok") is True and document.get("encoder_fixture_id_equal") is True,
+             "encoder proof does not certify the migration")
+    pins = document["pins"]
+    for side in ("old", "new"):
+        block = pins[side]
+        _require(set(block) == {"prismaquant_source_sha256", "encoder_source_sha256"}
+                 and all(map(is_sha256hex, block.values())), "encoder proof source pins invalid")
+    sources = {side: pins[side]["encoder_source_sha256"] for side in ("old", "new")}
+    fixture_record = document["fixture_id"]
+    fixture = fixture_record["ids"]["old"]
+    _require(is_sha256hex(fixture), "encoder proof fixture identity invalid")
+    _same(fixture_record["ids"], {"old": fixture, "new": fixture}, "bundled fixture identity")
+    observed = read_dependency({"path": fixture_record["result"], "sha256": fixture_record["result_sha256"]})
+    _require(observed["kind"] == "fixture_id" and observed["ok"] is True and observed["fixture_id_equal"] is True,
+             "encoder fixture proof did not pass")
+    _same(observed["encoder_source_sha256"], sources, "fixture proof source pair")
+    _same(observed["encoder_fixture_ids"], fixture_record["ids"], "fixture proof identity")
+    arms = document["arms"]
+    _require(isinstance(arms, list) and arms, "encoder proof has no measured comparison arms")
+    cells = []
+    for arm in arms:
+        result = read_dependency({"path": arm["result"], "sha256": arm["result_sha256"]})
+        cells.extend(_reseal_arm_cells(arm, result, pins, fixture))
+    _require(type(document["min_cells"]) is int and type(document["cell_count"]) is int
+             and 0 < document["min_cells"] <= len(cells) == document["cell_count"]
+             and exact_json_equals(document["cells"], cells), "encoder proof cells differ from measured arms")
+    strata = {}
+    for cell in cells:
+        strata.setdefault(cell["kind"], {}).setdefault(cell["family"], []).append(cell["body_rate_q256"])
+    _require(exact_json_equals(document["strata"], strata), "encoder proof strata differ from measured cells")
+    source = document["source_checks"]["encoder"]
+    _same(source["sha256"], sources["new"], "declared candidate producer source")
+    _require(isinstance(source["tree"], str) and Path(source["tree"]).is_absolute(),
              "encoder proof has no bound candidate producer package")
-    result = {"proof": dict(proof), "producer_package": {"path": source["tree"], "sha256": new},
-              "dependencies": dependencies,
-              "fences": tuple((b["path"], b["sha256"], _bound_stat_fence(Path(b["path"]))) for b in dependencies),
-              "encoder_source_proof_covered": True, "stratum": list(stratum)}
+    for path, _, fence in fences:
+        _same(_bound_stat_fence(Path(path)), fence, "encoder proof dependency changed during verification")
+    result = dict(sources=sources, fixture=fixture, covered={(k, f) for k in strata for f in strata[k]},
+                  producer_package={"path": source["tree"], "sha256": sources["new"]},
+                  dependencies=dependencies, fences=tuple(fences))
     _VERIFIED_ENCODER_PROOFS.clear()
     _VERIFIED_ENCODER_PROOFS[key] = result
-    return copy.deepcopy(result)
+    return result
+
+
+def validated_encoder_adoption(adoption, *, fmt):
+    """A dev waiver can admit an uncovered source pair or stratum, but cannot certify it."""
+    old, new, fixture, stratum, _ = _adoption_coordinates(adoption, fmt)
+    proof = adoption.get("encoder_source_proof")
+    unproven = dict(proof=None, producer_package=None, dependencies=[], fences=(),
+                    encoder_source_proof_covered=False, stratum=list(stratum))
+    if proof is None:
+        migration = f"{stratum[0]}:{stratum[1]} encoder source {old} -> {new}"
+        _seal("a reseal proof covering " + migration, None,
+              "added candidate names no encoder source proof for " + migration, same=False)
+        return unproven
+    try:
+        bundle = _verified_reseal_bundle(proof)
+    except (KeyError, AttributeError, TypeError, OSError) as error:
+        raise ValueError(f"joint catalog extension: invalid encoder proof: {error}") from error
+    _same(bundle["fixture"], fixture, "fixture proof identity")
+    covered = bundle["covered"]
+    if not (_seal(old, bundle["sources"]["old"], "encoder proof old source")
+            and _seal(new, bundle["sources"]["new"], "encoder proof new source")
+            and _seal(list(stratum), sorted(map(list, covered)),
+                      "encoder proof does not cover the added candidate stratum", same=stratum in covered)):
+        return dict(unproven, fences=bundle["fences"])
+    return dict(proof=dict(proof), producer_package=dict(bundle["producer_package"]),
+                dependencies=copy.deepcopy(bundle["dependencies"]), fences=bundle["fences"],
+                encoder_source_proof_covered=True, stratum=list(stratum))
 
 
 def require_selected_catalog_cell(data, name, fmt, *, validation=None, fences=None):
@@ -536,9 +588,9 @@ def verify_catalog_pair(inputs):
         _same(policy["calibration_input"], old["calibration_input"], "served-group calibration")
         bindings += [new_plan["served_activation_policy"], policy["census"]]
     fences = tuple((b["path"], b["sha256"], _bound_stat_fence(Path(b["path"]))) for b in bindings)
-    key = (dev_mode_enabled(), fences)
-    if key in _VERIFIED_PAIR:
-        cached = _VERIFIED_PAIR[key]
+    pair_key = (dev_mode_enabled(), fences)
+    if pair_key in _VERIFIED_PAIR:
+        cached = _VERIFIED_PAIR[pair_key]
         if cached["proof_fences"] == tuple((path, digest, _bound_stat_fence(Path(path)))
                                             for path, digest, _fence in cached["proof_fences"]):
             return dict(cached["evidence"])
@@ -684,7 +736,7 @@ def verify_catalog_pair(inputs):
     # not deserialize both large PWCs 45 times. Every dependency keeps the bound
     # reader's inode/size/mtime/ctime fence; drift revalidates from bytes.
     _VERIFIED_PAIR.clear()
-    _VERIFIED_PAIR[key] = {"evidence": evidence, "proof_fences": tuple(sorted(proof_fences))}
+    _VERIFIED_PAIR[pair_key] = {"evidence": evidence, "proof_fences": tuple(sorted(proof_fences))}
     return dict(evidence)
 
 
@@ -717,119 +769,25 @@ def _check_capture(header, inputs, original):
     return plan
 
 
-def _plan_scope_bindings(plan):
-    """The five artifacts a scope names, exactly as the original plan states them."""
-    bound = {}
-    for keys in SCOPE_ARTIFACT_BINDINGS:
-        value = plan
-        for key in keys:
-            value = value.get(key) if isinstance(value, dict) else None
-        _require(isinstance(value, dict) and set(value) == {"path", "sha256"},
-                 "original plan binds no " + ".".join(keys))
-        bound[keys[-1]] = dict(value)
-    return bound
+def count_render_origins(origins):
+    """Report every origin and comparison, including zero counts."""
+    from collections import Counter
+    from .joint_head_walk_quanta import RENDER_COMPARISON_BY_ORIGIN as comparisons
+
+    counts = Counter(origins)
+    _require(counts.keys() <= comparisons.keys(), "unknown prepared render origin")
+    return {"render_origins": {origin: counts[origin] for origin in comparisons},
+            "render_comparisons": {kind: counts[origin] for origin, kind in comparisons.items()}}
 
 
-def derive_original_campaign_scope(original_plan, campaign_identity):
-    """The original campaign's scope, derived once from the original plan (PQ #1126).
-
-    The one scope builder, ``joint_campaign_scope``, reads the plan's bound
-    census and campaign plan and re-hashes every artifact the scope names,
-    the merged checkpoint included; ``verify_joint_campaign_scope`` then holds
-    it to the frozen campaign identity, field for field, and to the
-    ``complete_campaign`` kind. The stamp is the one the dispatcher puts on
-    every campaign-scoped submission: the scope plus the identity file's
-    digest. This is the whole cost, paid at creation; consumers recheck the
-    embedded block against the plan's stated digests and the identity file.
-    """
-    from prismaquant.tessera_campaign_scope import (COMPLETE_CAMPAIGN_SCOPE, ScopeRefused, verify_joint_campaign_scope)
-    _require(isinstance(campaign_identity, dict) and set(campaign_identity) == {"path", "sha256"},
-             "the frozen campaign identity needs a bound path and SHA256")
-    plan = _json(original_plan, "original plan")
-    campaign = _json(campaign_identity, "frozen campaign identity")
-    try:
-        scope = verify_joint_campaign_scope(
-            plan, require_scope=COMPLETE_CAMPAIGN_SCOPE, campaign=campaign,
-            label="catalog extension: original plan " + original_plan["sha256"][:12])
-    except ScopeRefused as exc:
-        raise ValueError("joint catalog extension: the original plan's campaign scope "
-                         f"refused: {exc}") from exc
-    scope = {**scope, "campaign_identity_sha256": campaign_identity["sha256"]}
-    return {"schema": DERIVED_SCOPE_SCHEMA, "rule": DERIVED_SCOPE_RULE, "scope": scope,
-            "derived_from": {"original_plan": dict(original_plan),
-                             "campaign_identity": dict(campaign_identity),
-                             "require_scope": COMPLETE_CAMPAIGN_SCOPE,
-                             "bound_artifacts": _plan_scope_bindings(plan)}}
-
-
-def _check_derived_scope(block, inputs, plan):
-    """Recheck an embedded derived scope the cheap way, and return it.
-
-    The bytes it cost to derive are not re-read here. What is rechecked: the
-    block names this extension's original plan and the ``complete_campaign``
-    kind; its artifact bindings are the plan's stated ones; the identity file
-    it binds (a few hundred bytes, re-hashed) carries every frozen identity
-    field the scope carries, and its digest is the scope's stamp; the kind,
-    window and sequence-length fields are the plan's; the checkpoint digest
-    and the declared roster counts are the plan's. The parent's own scope,
-    sealed in every record, is what the effective scope is then compared
-    with, byte for byte, at every site.
-    """
-    from prismaquant.tessera_campaign_scope import (CAMPAIGN_IDENTITY_FIELDS, CAMPAIGN_IDENTITY_SCHEMA, CAMPAIGN_SCOPE_SCHEMA, COMPLETE_CAMPAIGN_SCOPE)
-    _require(isinstance(block, dict), "derived campaign scope block is not a mapping")
-    _same(block.get("schema"), DERIVED_SCOPE_SCHEMA, "derived scope schema")
-    _same(block.get("rule"), DERIVED_SCOPE_RULE, "derived scope rule")
-    derived = block.get("derived_from")
-    _require(isinstance(derived, dict), "derived scope names no derivation")
-    _same(derived.get("original_plan"), inputs["original_plan"], "derived scope original plan")
-    _same(derived.get("require_scope"), COMPLETE_CAMPAIGN_SCOPE, "derived scope required kind")
-    _same(derived.get("bound_artifacts"), _plan_scope_bindings(plan), "derived scope artifact bindings")
-    scope = block.get("scope")
-    _require(isinstance(scope, dict) and scope, "derived scope is empty")
-    identity_bound = derived.get("campaign_identity")
-    campaign = _json(identity_bound, "frozen campaign identity")
-    _same(campaign.get("schema"), CAMPAIGN_IDENTITY_SCHEMA, "frozen campaign identity schema")
-    for field in CAMPAIGN_IDENTITY_FIELDS:
-        _same(scope.get(field), campaign.get(field), "derived scope " + field)
-    _same(scope.get("campaign_identity_sha256"), identity_bound["sha256"], "derived scope identity stamp")
-    _same(scope.get("schema"), CAMPAIGN_SCOPE_SCHEMA, "derived scope schema")
-    _same(scope.get("kind"), COMPLETE_CAMPAIGN_SCOPE, "derived scope kind")
-    _same(scope.get("selection_sha256"), None, "derived scope selection")
-    _same(scope.get("window_count"), scope.get("campaign_window_count"), "derived scope window count")
-    execution = plan.get("execution") or {}
-    _same(scope.get("window_count"), execution.get("n_calib_samples"), "derived scope evaluated windows")
-    _same(scope.get("calib_seqlen"), execution.get("calib_seqlen"), "derived scope sequence length")
-    _require(plan.get("joint_eval") is None, "original plan evaluates a diagnostic panel")
-    plan_inputs = plan.get("inputs") or {}
-    _same(scope.get("campaign_checkpoint_sha256"), plan_inputs["merged_checkpoint"]["sha256"],
-          "derived scope campaign checkpoint")
-    _same((scope.get("source_unit_count"), scope.get("campaign_group_count")),
-          (plan_inputs.get("required_source_units"), plan_inputs.get("required_campaign_groups")),
-          "derived scope declared roster counts")
-    return scope
-
-
-def _effective_run_identity(document, header, inputs, plan):
-    """The run identity consumers compare with the campaign's.
-
-    The sealed one when the run sealed a scope; otherwise the sealed identity
-    with the extension's derived scope in place of the null, admitted only
-    because the extension binds exactly this run header and the plan it
-    sealed (``_check_capture``). A null with no derivation stays a null, which
-    no campaign scope equals.
-    """
+def _sealed_catalog_identity(document, header):
+    """Use only the scope sealed by Stage A."""
     identity = header["run_identity"]
-    block = document.get("original_campaign_scope")
-    if identity.get("campaign_scope") is not None:
-        _require(block is None, "the original run sealed its campaign scope; "
-                 "a derived scope over a sealed one is refused")
-        return identity
-    if not _seal(None, identity.get("campaign_scope"),
-                 "the original run sealed no campaign scope and the extension derives none; "
-                 "create it with the frozen campaign identity (--campaign-identity)",
-                 same=document.get("schema") in (SCHEMA_V3, SCHEMA_V4) and block is not None):
-        return identity
-    return {**identity, "campaign_scope": _check_derived_scope(block, inputs, plan)}
+    _require(document.get("original_campaign_scope") is None,
+             "a derived campaign scope cannot replace the Stage A scope")
+    _seal(None, identity.get("campaign_scope"), "the original run sealed no campaign scope",
+          same=identity.get("campaign_scope") is not None)
+    return identity
 
 
 def create_extension(*, inputs, adjoint_capture, output, publish=None, campaign_identity=None):
@@ -842,34 +800,16 @@ def create_extension(*, inputs, adjoint_capture, output, publish=None, campaign_
     the default is ``publish_new_bytes``. The Stage B preparation passes its
     produced-output writer (PQ #1070).
 
-    In certified mode, a run header with a null scope requires the frozen
-    ``campaign_identity`` file (PQ #1126). The extension records the scope
-    that :func:`derive_original_campaign_scope` derives from the original plan.
-    Format-only extensions use v2 with a sealed scope or v3 with a derived scope.
-    Extensions that add fresh units use v4.
+    Extensions that add fresh units use v4. Other extensions use v2.
     """
+    _require(campaign_identity is None, "the Stage A header must seal its own campaign scope")
     evidence = verify_catalog_pair(inputs)
     header = _run_header(_json(adjoint_capture, "original adjoint capture"))
-    plan = _check_capture(header, inputs, _json(inputs["original_prepared"], "original prepared"))
+    _check_capture(header, inputs, _json(inputs["original_prepared"], "original prepared"))
     document = {"schema": SCHEMA, "inputs": inputs, "adjoint_run_header": header,
         "adjoint_run_header_sha256": canonical_json_sha256(header, where="original Stage A run header"),
         "evidence": evidence}
-    if header["run_identity"].get("campaign_scope") is None and dev_mode_enabled():
-        # Deriving the scope re-hashes every artifact it names, the merged
-        # checkpoint included, only to seal it: dev mode does no seal-only
-        # work (PQ #1147) and publishes the v2 bytes with the null scope.
-        dev_warning("the original run sealed no campaign scope (PQ #1126); the scope is "
-                    "not derived (sealing is off, PQ #1147) and the extension keeps "
-                    "the null scope")
-    elif header["run_identity"].get("campaign_scope") is None:
-        _require(campaign_identity is not None,
-                 "the original run sealed no campaign scope (PQ #1126); bind the frozen campaign "
-                 "identity (--campaign-identity, --campaign-identity-sha256) so the scope is "
-                 "derived from the original plan")
-        block = derive_original_campaign_scope(inputs["original_plan"], campaign_identity)
-        # The creator holds its own block to the consumers' check before publishing it.
-        _check_derived_scope(block, inputs, plan)
-        document.update(schema=SCHEMA_V3, original_campaign_scope=block)
+    _sealed_catalog_identity(document, header)
     if "extended_unit_roster_sha256" in evidence:
         document["schema"] = SCHEMA_V4
     raw = indent2_json_file_bytes(document)
@@ -896,8 +836,8 @@ def require_extension(bound, *, run_header, plan_sha256, prepared_sha256, unit_r
     """Independently check the pair and return the effective original run identity.
 
     The extension must bind the exact ``run_header`` from the slice, band
-    or receipt. The result keeps the capture roster and supplies the derived
-    scope if the extension has one. If the caller supplies ``unit_roster``,
+    or receipt. The result keeps the capture roster and sealed scope.
+    If the caller supplies ``unit_roster``,
     compare it with the roster of the extended preparation.
     """
     document = _json(bound, "catalog extension")
@@ -920,8 +860,8 @@ def require_extension(bound, *, run_header, plan_sha256, prepared_sha256, unit_r
           canonical_json_sha256(run_header, where="Stage A run header"),
           "original Stage A run header")
     original = _json(inputs["original_prepared"], "original prepared")
-    plan = _check_capture(header, inputs, original)
-    identity = _effective_run_identity(document, header, inputs, plan)
+    _check_capture(header, inputs, original)
+    identity = _sealed_catalog_identity(document, header)
     extended_roster_digest = None
     if schema == SCHEMA_V4 or not dev_mode_enabled():
         evidence = verify_catalog_pair(inputs)
@@ -941,16 +881,13 @@ def require_extension(bound, *, run_header, plan_sha256, prepared_sha256, unit_r
 
 
 def extension_campaign_identity(document):
-    """Return the frozen campaign identity binding for a derived scope, if present."""
-    block = (document.get("original_campaign_scope")
-             if document.get("schema") in (SCHEMA_V3, SCHEMA_V4) else None)
-    if block is None:
-        return None
-    return dict(block["derived_from"]["campaign_identity"])
+    """Only original Stage A scopes are supported."""
+    _require(document.get("original_campaign_scope") is None, "derived campaign scope is retired")
+    return None
 
 
 def _open_hessian_reference(path):
-    from .tessera_calibration_cache import open_hessian_reference
+    from .calibration_capture_cache import open_hessian_reference
     return open_hessian_reference(path)
 
 
@@ -958,23 +895,12 @@ _overlay_hessian_commitments = _partial(_catalog._overlay_hessian_commitments, _
 
 
 def admitted_hessian_capture_seals(costs, *, references=None) -> frozenset:
-    """Non-primary capture seals a uniform cost table admits, from the gate.
-
-    The seals ``row_capture_sha256`` maps per row (PQ #1270: content-equal
-    captures under several seals). The table's own (primary) seal is NOT
-    included: rows carrying it pass against the provenance by equality, and
-    a row under any other seal refuses unless the gate mapped it here.
-    Raises ``ValueError`` with the gate's text when the table mixes
-    identities -- readers catch that and refuse with their own per-row texts.
-    """
-    from .tessera_menu import assert_uniform_hessian_identity
-
-    identity = assert_uniform_hessian_identity(costs, references=references)
-    seals = set()
-    for per_format in (identity.get("row_capture_sha256") or {}).values():
-        seals.update(per_format.values())
-    seals.discard(None)
-    return frozenset(seals)
+    """Only the primary capture can establish the identity of a measured row."""
+    identities = {tuple((row.get("hessian_identity") or {}).get(key) for key in
+                        ("supplied", "capture_sha256", "text_sha256", "fit_ids_sha256", "fit_tokens"))
+                  for by_format in costs.values() for row in by_format.values()}
+    _require(len(identities) <= 1, "mixed Hessian identities")
+    return frozenset()
 
 
 def attach_candidate_overlay(data, bound, *, verify_payloads=False, defer_render_hashes=False,
@@ -1002,7 +928,7 @@ def attach_candidate_overlay(data, bound, *, verify_payloads=False, defer_render
     admission, with the cumulative count of overlay cells admitted. The
     loader uses it to keep this phase's progress on its cadence (#1518).
     """
-    from .tessera_expert_projection import EXPERT_WIRES_KEY
+
     catalog = _json(bound, "candidate overlay")
     view = catalog_view(catalog)
     original = _json(catalog["old_prepared"], "overlay original prepared")
@@ -1056,6 +982,7 @@ def attach_candidate_overlay(data, bound, *, verify_payloads=False, defer_render
         data.payload["costs"][name][fmt] = copy.deepcopy(scalar)
         if name in data.payload.get(EXPERT_WIRES_KEY, {}):
             data.payload[EXPERT_WIRES_KEY][name][fmt] = copy.deepcopy(cell["record"])
+
         admitted += 1
         if progress is not None:
             progress(admitted, f"{name}@{fmt}")
@@ -1098,12 +1025,12 @@ def attach_candidate_overlay(data, bound, *, verify_payloads=False, defer_render
             anchor = row["anchor"]
             scalar = costs["costs"][name][fmt]
             _require(scalar.get("output_mse_measured") is True
-                     and scalar.get("cost_source") == "tessera_campaign_measured"
-                     and scalar.get("tessera_provenance") == "measured"
+                     and scalar.get("cost_source") == "campaign_measured"
+                     and scalar.get("cost_provenance") == "measured"
                      and scalar.get("currency") == "output_mse_under_route_activation_contract",
                      "overlay candidate is not a measured historical row")
-            for target, source in (("output_mse", "dloss"), ("tessera_family", "family"),
-                                   ("tessera_body_rate_q256", "body_rate_q256"),
+            for target, source in (("output_mse", "dloss"), ("rate_family", "family"),
+                                   ("body_rate_q256", "body_rate_q256"),
                                    ("activation_contract", "activation_contract"),
                                    ("activation_quantized", "activation_quantized"),
                                    ("input_global_scale", "input_global_scale"), ("wire_bytes", "wire_bytes")):
@@ -1165,15 +1092,9 @@ def main(argv=None):
                         help="validate proposed metadata, without creating capture-reuse authority")
     parser.add_argument("--adjoint-capture")
     parser.add_argument("--adjoint-capture-sha256")
-    parser.add_argument("--campaign-identity", default=None,
-                        help="the frozen campaign identity file; required when the original "
-                             "run sealed campaign_scope null (PQ #1126)")
-    parser.add_argument("--campaign-identity-sha256", default=None)
     parser.add_argument("--out")
     args = parser.parse_args(argv)
     inputs = json.loads(Path(args.inputs).read_bytes())
-    if bool(args.campaign_identity) != bool(args.campaign_identity_sha256):
-        parser.error("--campaign-identity and --campaign-identity-sha256 go together")
     if args.check_catalog_only:
         if args.adjoint_capture or args.adjoint_capture_sha256 or args.out:
             parser.error("catalog-only validation takes no capture or publication path")
@@ -1183,11 +1104,9 @@ def main(argv=None):
         return 0
     if not args.adjoint_capture or not args.adjoint_capture_sha256 or not args.out:
         parser.error("capture path, SHA256 and fresh output path are required to create an extension")
-    identity = (None if args.campaign_identity is None else
-                {"path": str(Path(args.campaign_identity).resolve()), "sha256": args.campaign_identity_sha256})
     result = create_extension(inputs=inputs,
         adjoint_capture={"path": args.adjoint_capture, "sha256": args.adjoint_capture_sha256},
-        output=args.out, campaign_identity=identity)
+        output=args.out)
     print(DIRECT_ASCII_SPACED_LAX.text(result))
     return 0
 

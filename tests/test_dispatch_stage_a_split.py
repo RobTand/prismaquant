@@ -25,7 +25,7 @@ from prismaquant.joint_adjoint_checkpoints import adjoint_space
 from prismaquant.stage_a_produced_output import build_boundary_template, DECLARATION_FLAG
 from staged_native_fixtures import native_staged_state
 from prismaquant.stage_a_chain_resume import chain_state_path
-from prismaquant.tessera_joint_aura import HEAD_WALK_INPUT_KEYS
+from prismaquant.joint_head_walk_quanta import HEAD_WALK_INPUT_KEYS
 
 from stage_a_spool_spec import stage_a_plan
 from test_stage_a_chain_resume import (  # noqa: F401  (autouse fixture)
@@ -147,7 +147,7 @@ def _envelope(row):
 
 
 def test_native_stage_a_row_requires_walltime(sealed):
-    from prismaquant.tessera_campaign_rows import validate_row
+    from prismaquant.campaign_rows import validate_row
 
     row = _envelope(sealed["document"]["rows"][0]).copy()
     del row["timeout_s"]

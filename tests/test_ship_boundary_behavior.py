@@ -26,6 +26,7 @@ pytestmark = pytest.mark.usefixtures("synthetic_graph_lane")
 import prismaquant.validate_quantized_model as vqm
 from graph_lane_fixtures import synthetic_graph_lane
 
+
 _REFUSED_URL = "http://127.0.0.1:1"
 
 
@@ -402,7 +403,7 @@ def _full_card(tmp_path, producer_check_names, **record_kwargs):
     card = open_shipcard(model_dir, build={})
     sha = card["model_sha"]
     slots = card["slots"]
-    for slot in REQUIRED_SLOTS:
+    for slot in (*REQUIRED_SLOTS, "native_export.graph"):
         if slot == "ship_gate":
             slots[slot] = _ship_gate_record(
                 sha, producer_check_names, source=str(model_dir), **record_kwargs)

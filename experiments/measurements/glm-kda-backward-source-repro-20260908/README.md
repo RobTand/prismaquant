@@ -68,7 +68,7 @@ Reproduction command, submitted through PB with the resource bounds above:
 
 ```sh
 /home/rob/venvs/pq-cpu312/bin/python -m experiments.glm_kda_backward_source_repro \
-  --out /mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-original-graph-implementation-01/cpu-kda-source-repro-02/result.json
+  --out glm-canonical-census-20260908/joint-original-graph-implementation-01/cpu-kda-source-repro-02/result.json
 ```
 
 ## Proposed correction and compatibility contract — not implemented
@@ -108,14 +108,14 @@ The integration should be explicit and opt-in, with these existing owners:
    and actual modeling source are distinct from the original native baseline.
 3. Extend `joint_aura.source_execution_identity` through the profile contract
    to bind this derivative identity and actual dispatch, alongside its current
-   attention/expert selectors. Bind it before `tessera_joint_aura` preparation
+   attention/expert selectors. Bind it before joint preparation
    and before `aura_cost` constructs `joint_probe_identity`; existing exact
    preparation/resume comparisons then refuse old derivative statistics and
    mixed runs. Recheck the execution identity at the existing per-layer gate.
    New statistics use a new producer/probe identity and destination. Do not
    repurpose the historical empty-lease source transition or relabel old costs.
 4. Keep the canonical capture as the original, immutable producer artifact.
-   `tessera_calibration_cache.capture_identity` and `prefetch_capture` retain
+   `capture_identity` and `prefetch_capture` retain
    their exact source/runtime/initialization/completeness checks. A separate
    consumer compatibility receipt should bind its original manifest digest,
    original runtime/source, corrected derivative identity, nonpositive gate

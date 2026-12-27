@@ -34,7 +34,7 @@ from prismaquant.allocator_candidates import (
 )
 from prismaquant.priced_cell import (
     cost_entry_activation_pricing_branch,
-    TESSERA_INTERPOLATED_COST_SOURCE,
+    CAMPAIGN_INTERPOLATED_COST_SOURCE,
     cost_entry_is_band_interpolated,
     cost_entry_predicted_dloss,
     cost_entry_source,
@@ -47,7 +47,7 @@ import math
 # interpolated. Until 2026-09-25 these were four consecutive rungs of the
 # retired NVFP4 codebook ladder (K12..K15; archived, #1304), stamped
 # ``band_interpolated``, which now refuses (``test_a_retired_ladder_row_refuses``).
-# The Tessera campaign's fitted rows take the same branch under their own
+# The campaign's fitted rows take the same branch under their own
 # stamp, so the rule is pinned here with that stamp on the four
 # activation-quantizing rungs of the live ``mx`` family. The pricing never
 # reads a rung's bytes, so their order is only a label order.
@@ -97,7 +97,7 @@ def _ladder_rows(ratio: float) -> dict:
     — which is what ``_ladder_metric_fit`` writes, and what the banked shards
     contain (``weight_mse``, ``output_mse``, ``rel_output_mse``,
     ``output_mse_measured: false``, and an interpolated ``cost_source``, now
-    the Tessera campaign's; no ``predicted_dloss``).
+    the campaign's; no ``predicted_dloss``).
     """
     rows: dict[str, dict] = {}
     for rung in _RUNGS:
@@ -106,8 +106,8 @@ def _ladder_rows(ratio: float) -> dict:
         if rung in _INTERPOLATED_RUNGS:
             row["rel_output_mse"] = 0.1 * ratio * weight_mse
             row["output_mse_measured"] = False
-            row["cost_source"] = TESSERA_INTERPOLATED_COST_SOURCE
-            row["tessera_family"] = _FAMILY
+            row["cost_source"] = CAMPAIGN_INTERPOLATED_COST_SOURCE
+            row["rate_family"] = _FAMILY
         else:
             row["n_activation_rows"] = 64
         rows[rung] = row
@@ -182,13 +182,13 @@ def test_the_row_still_says_exactly_what_it_said_about_itself():
     """Only the number's USE changed, never its claims."""
     stats, costs = _tables()
     entry = costs[_DOWN_PROJ]["MXFP8_E5M2"]
-    assert entry["cost_source"] == TESSERA_INTERPOLATED_COST_SOURCE
+    assert entry["cost_source"] == CAMPAIGN_INTERPOLATED_COST_SOURCE
     assert entry["output_mse_measured"] is False
     # The provenance guard (constraint: not weakened) still classifies it.
     assert cost_entry_is_band_interpolated(entry)
     # The cost-FIELD source keeps reporting the explicit provenance string...
     assert cost_entry_source(stats[_DOWN_PROJ], entry, "MXFP8_E5M2") == (
-        TESSERA_INTERPOLATED_COST_SOURCE)
+        CAMPAIGN_INTERPOLATED_COST_SOURCE)
     # ...and "is a real measurement behind this row" is still answered no.
     assert not cost_entry_uses_measured_output_mse(
         stats[_DOWN_PROJ], entry, "MXFP8_E5M2")
@@ -237,7 +237,7 @@ def test_a_zero_output_mse_placeholder_still_takes_the_weight_only_branch(
         "output_mse": 0.0,
         "rel_output_mse": 0.0,
         "output_mse_measured": False,
-        "cost_source": TESSERA_INTERPOLATED_COST_SOURCE,
+        "cost_source": CAMPAIGN_INTERPOLATED_COST_SOURCE,
         "predicted_dloss": _weight_mse("MXFP8_E5M2"),
     }
     priced = cost_entry_predicted_dloss(
@@ -265,14 +265,14 @@ def test_a_retired_ladder_row_refuses(source, output_mse):
         "output_mse_measured": False,
         "cost_source": source,
     }
-    with pytest.raises(RetiredFormatError, match="gridbook_lane"):
+    with pytest.raises(RetiredFormatError, match="retired_codebook_lane_2026-09-02"):
         cost_entry_activation_pricing_branch(
             _stats_entry(), entry, "MXFP8_E5M2", pricing)
-    with pytest.raises(RetiredFormatError, match="gridbook_lane"):
+    with pytest.raises(RetiredFormatError, match="retired_codebook_lane_2026-09-02"):
         cost_entry_predicted_dloss(
             _stats_entry(), entry, format_name="MXFP8_E5M2",
             activation_pricing=pricing)
-    with pytest.raises(RetiredFormatError, match="gridbook_lane"):
+    with pytest.raises(RetiredFormatError, match="retired_codebook_lane_2026-09-02"):
         cost_entry_is_band_interpolated(entry)
 
 
@@ -291,7 +291,7 @@ def test_the_ucb_hedge_conversion_removes_every_member_hedge():
         "predicted_dloss": 1.0e-4,
         "predicted_dloss_stderr": 2.0e-5,
         "output_mse_measured": False,
-        "cost_source": TESSERA_INTERPOLATED_COST_SOURCE,
+        "cost_source": CAMPAIGN_INTERPOLATED_COST_SOURCE,
     }
     weight_only = {k: v for k, v in interpolated.items() if k != "output_mse"}
     for row in (interpolated, weight_only):
@@ -306,7 +306,7 @@ def test_the_ucb_hedge_conversion_removes_every_member_hedge():
 # ---------------------------------------------------------------------------
 #
 # prismaquant #615. The GLM-5.3 Flash E4M3 allocation picked
-# layers.{0,2}.mlp.{gate,up}_proj at interpolated TESSERA_E4M3_K1_R1026, a
+# layers.{0,2}.mlp.{gate,up}_proj at interpolated PQ_FP8_R1026, a
 # 0.34% predicted gain over measured R1024 against a measured
 # leave-one-anchor-out error of 0.168 log2, and the census manifest then
 # refused the export: the rung has no measured wire. The guard the docs said
@@ -321,32 +321,32 @@ _CENSUS_GATE = "model.language_model.layers.0.mlp.gate_proj"
 _CENSUS_UP = "model.language_model.layers.0.mlp.up_proj"
 _CENSUS_ROWS = {
     _CENSUS_GATE: {
-        "TESSERA_E4M3_K1_R832": (6.568958269781433e-06, 20488192, True),
-        "TESSERA_E4M3_K1_R960": (4.176926571138513e-06, 23633920, True),
-        "TESSERA_E4M3_K1_R1000": (3.3746392472655855e-06, 24616960, False),
-        "TESSERA_E4M3_K1_R1024": (2.9692697959641614e-06, 25206784, True),
-        "TESSERA_E4M3_K1_R1026": (2.9592090667764175e-06, 25255936, False),
-        "TESSERA_E4M3_K1_R1088": (2.6636753318598494e-06, 26779648, True),
-        "TESSERA_BF16_K1_R1024": (1.7195825421367772e-06, 25223168, True),
-        "TESSERA_BF16_K1_R1026": (1.708709278092314e-06, 25272320, False),
+        "PQ_FP8_R832": (6.568958269781433e-06, 20488192, True),
+        "PQ_FP8_R960": (4.176926571138513e-06, 23633920, True),
+        "PQ_FP8_R1000": (3.3746392472655855e-06, 24616960, False),
+        "PQ_FP8_R1024": (2.9692697959641614e-06, 25206784, True),
+        "PQ_FP8_R1026": (2.9592090667764175e-06, 25255936, False),
+        "PQ_FP8_R1088": (2.6636753318598494e-06, 26779648, True),
+        "PQ_BF16_R1024": (1.7195825421367772e-06, 25223168, True),
+        "PQ_BF16_R1026": (1.708709278092314e-06, 25272320, False),
     },
     _CENSUS_UP: {
-        "TESSERA_E4M3_K1_R832": (7.395995756572423e-06, 20488192, True),
-        "TESSERA_E4M3_K1_R960": (4.592295226757415e-06, 23633920, True),
-        "TESSERA_E4M3_K1_R1000": (3.6464070725970356e-06, 24616960, False),
-        "TESSERA_E4M3_K1_R1024": (3.1751654508601255e-06, 25206784, True),
-        "TESSERA_E4M3_K1_R1026": (3.163383422190777e-06, 25255936, False),
-        "TESSERA_E4M3_K1_R1088": (2.819041886444514e-06, 26779648, True),
-        "TESSERA_BF16_K1_R1024": (2.0141892491665203e-06, 25223168, True),
-        "TESSERA_BF16_K1_R1026": (2.0011594897739525e-06, 25272320, False),
+        "PQ_FP8_R832": (7.395995756572423e-06, 20488192, True),
+        "PQ_FP8_R960": (4.592295226757415e-06, 23633920, True),
+        "PQ_FP8_R1000": (3.6464070725970356e-06, 24616960, False),
+        "PQ_FP8_R1024": (3.1751654508601255e-06, 25206784, True),
+        "PQ_FP8_R1026": (3.163383422190777e-06, 25255936, False),
+        "PQ_FP8_R1088": (2.819041886444514e-06, 26779648, True),
+        "PQ_BF16_R1024": (2.0141892491665203e-06, 25223168, True),
+        "PQ_BF16_R1026": (2.0011594897739525e-06, 25272320, False),
     },
 }
 #: leave_one_anchor_out[unit][family]["max_abs_log2_error"] from the same table.
 _CENSUS_LOO_BANDS = {
-    _CENSUS_GATE: {"TESSERA_E4M3_K1": 0.16782182781580038,
-                   "TESSERA_BF16_K1": 0.23847425908406586},
-    _CENSUS_UP: {"TESSERA_E4M3_K1": 0.1803783836655495,
-                 "TESSERA_BF16_K1": 0.23379736289017633},
+    _CENSUS_GATE: {"PQ_FP8": 0.16782182781580038,
+                   "PQ_BF16": 0.23847425908406586},
+    _CENSUS_UP: {"PQ_FP8": 0.1803783836655495,
+                 "PQ_BF16": 0.23379736289017633},
 }
 _CENSUS_GROUP = {("fused", "model.language_model.layers.0.mlp"):
                  (_CENSUS_GATE, _CENSUS_UP)}
@@ -360,9 +360,9 @@ def _census_world(units=(_CENSUS_GATE,)):
             fmt: {
                 "output_mse": mse,
                 "output_mse_measured": measured,
-                "cost_source": ("tessera_campaign_measured" if measured
-                                else "tessera_campaign_interpolated"),
-                "tessera_family": fmt.rsplit("_R", 1)[0],
+                "cost_source": ("campaign_measured" if measured
+                                else "campaign_interpolated"),
+                "rate_family": fmt.rsplit("_R", 1)[0],
             }
             for fmt, (mse, _bytes, measured) in rows.items()
         }
@@ -392,24 +392,24 @@ def test_census_loo_band_drops_r1026_within_holdout_error():
 
     candidates, costs, loo = _census_world()
     rows = _CENSUS_ROWS[_CENSUS_GATE]
-    r1024 = rows["TESSERA_E4M3_K1_R1024"][0]
-    r1026 = rows["TESSERA_E4M3_K1_R1026"][0]
-    r1000 = rows["TESSERA_E4M3_K1_R1000"][0]
-    r960 = rows["TESSERA_E4M3_K1_R960"][0]
-    band = _CENSUS_LOO_BANDS[_CENSUS_GATE]["TESSERA_E4M3_K1"]
+    r1024 = rows["PQ_FP8_R1024"][0]
+    r1026 = rows["PQ_FP8_R1026"][0]
+    r1000 = rows["PQ_FP8_R1000"][0]
+    r960 = rows["PQ_FP8_R960"][0]
+    band = _CENSUS_LOO_BANDS[_CENSUS_GATE]["PQ_FP8"]
     assert abs(math.log2(r1024 / r1026)) < 0.005 < band
     assert abs(math.log2(r1000 / r1024)) == pytest.approx(0.185, abs=1e-3)
 
     kept = drop_census_interpolated_within_loo(candidates, costs, loo)
     menu = _menu(kept, _CENSUS_GATE)
     # Measured R1024 is smaller in bytes and 0.005 log2 away, inside 0.168.
-    assert "TESSERA_E4M3_K1_R1026" not in menu
+    assert "PQ_FP8_R1026" not in menu
     # Same shape in the other family: measured BF16 R1024 vs its R1026.
-    assert "TESSERA_BF16_K1_R1026" not in menu
+    assert "PQ_BF16_R1026" not in menu
     # R1000 is 0.185 log2 from R1024, outside the band (and R1024 is larger
     # in bytes); the measured rungs no larger in bytes are R832 and R960, and
     # R960 is 0.308 log2 away. A genuine trade stays on the menu.
-    assert "TESSERA_E4M3_K1_R1000" in menu
+    assert "PQ_FP8_R1000" in menu
     assert {fmt for fmt, (_m, _b, measured) in rows.items() if measured} <= menu
 
     # The band is what decides R1000: widen it past R960's distance and it
@@ -418,7 +418,7 @@ def test_census_loo_band_drops_r1026_within_holdout_error():
     wide = {unit: {family: dict(record, max_abs_log2_error=0.31)
                    for family, record in by_family.items()}
             for unit, by_family in loo.items()}
-    assert "TESSERA_E4M3_K1_R1000" not in _menu(
+    assert "PQ_FP8_R1000" not in _menu(
         drop_census_interpolated_within_loo(candidates, costs, wide),
         _CENSUS_GATE)
 
@@ -432,16 +432,16 @@ def test_census_loo_band_is_conjunctive_across_fused_members():
     both = drop_census_interpolated_within_loo(
         candidates, costs, loo, fused_groups=_CENSUS_GROUP)
     for unit in (_CENSUS_GATE, _CENSUS_UP):
-        assert "TESSERA_E4M3_K1_R1026" not in _menu(both, unit)
+        assert "PQ_FP8_R1026" not in _menu(both, unit)
 
     # up_proj's R1026 sits 0.0054 log2 from its R1024. With a band below that,
     # only gate_proj is dominated at R1026.
     narrow = {unit: {family: dict(record) for family, record in by.items()}
               for unit, by in loo.items()}
-    narrow[_CENSUS_UP]["TESSERA_E4M3_K1"]["max_abs_log2_error"] = 0.001
+    narrow[_CENSUS_UP]["PQ_FP8"]["max_abs_log2_error"] = 0.001
     alone = drop_census_interpolated_within_loo(candidates, costs, narrow)
-    assert "TESSERA_E4M3_K1_R1026" not in _menu(alone, _CENSUS_GATE)
-    assert "TESSERA_E4M3_K1_R1026" in _menu(alone, _CENSUS_UP)
+    assert "PQ_FP8_R1026" not in _menu(alone, _CENSUS_GATE)
+    assert "PQ_FP8_R1026" in _menu(alone, _CENSUS_UP)
 
     # Aggregation offers the group only names every member carries, so a
     # per-member drop would remove R1026 from the group although up_proj is
@@ -449,11 +449,11 @@ def test_census_loo_band_is_conjunctive_across_fused_members():
     report = {}
     grouped = drop_census_interpolated_within_loo(
         candidates, costs, narrow, fused_groups=_CENSUS_GROUP, report=report)
-    assert "TESSERA_E4M3_K1_R1026" in _menu(grouped, _CENSUS_GATE)
-    assert "TESSERA_E4M3_K1_R1026" in _menu(grouped, _CENSUS_UP)
+    assert "PQ_FP8_R1026" in _menu(grouped, _CENSUS_GATE)
+    assert "PQ_FP8_R1026" in _menu(grouped, _CENSUS_UP)
     # BF16 R1026 is dominated on both members, so it still drops.
     for unit in (_CENSUS_GATE, _CENSUS_UP):
-        assert "TESSERA_BF16_K1_R1026" not in _menu(grouped, unit)
+        assert "PQ_BF16_R1026" not in _menu(grouped, unit)
     assert report["census_loo_band"]["kept_by_group_conjunction"] == 1
 
 
@@ -463,17 +463,17 @@ def test_census_fused_members_require_a_common_measured_witness(common_witness):
 
     units = (_CENSUS_GATE, _CENSUS_UP)
     _, costs, loo = _census_world(units)
-    interpolated = "TESSERA_E4M3_K1_R1026"
-    shared = "TESSERA_E2M1_K2_R1024"
+    interpolated = "PQ_FP8_R1026"
+    shared = "PQ_FP4_R1024"
     witnesses = {
-        _CENSUS_GATE: {"TESSERA_BF16_K1_R1024"},
-        _CENSUS_UP: {"TESSERA_E4M3_K1_R1024"},
+        _CENSUS_GATE: {"PQ_BF16_R1024"},
+        _CENSUS_UP: {"PQ_FP8_R1024"},
     }
     candidates = {}
     for unit, fmts in witnesses.items():
         if common_witness:
             fmts.add(shared)
-            costs[unit][shared] = {"cost_source": "tessera_campaign_measured"}
+            costs[unit][shared] = {"cost_source": "campaign_measured"}
         candidates[unit] = [Candidate(interpolated, 4.1, 110, 1.0)] + [
             Candidate(fmt, 4.0, 100, 1.0) for fmt in sorted(fmts)
         ]
@@ -518,7 +518,7 @@ def test_build_candidates_preserves_interpolated_runtime_route_across_families()
     from prismaquant.allocator_candidates import build_candidates
 
     _, costs, loo = _census_world()
-    measured, interpolated = "TESSERA_BF16_K1_R1024", "TESSERA_E4M3_K1_R1026"
+    measured, interpolated = "PQ_BF16_R1024", "PQ_FP8_R1026"
     specs = [fr.get_format(fmt) for fmt in (measured, interpolated)]
     rows = {spec.name: dict(
         costs[_CENSUS_GATE][spec.name], output_mse=1e-6,
@@ -528,7 +528,7 @@ def test_build_candidates_preserves_interpolated_runtime_route_across_families()
     ) for spec in specs}
     stats = {_CENSUS_GATE: {"in_features": 12288, "out_features": 4096,
                             "n_params": 12288 * 4096, "h_trace": 2.0}}
-    options = {"census_loo": loo, "tessera_menu_mode": "research"}
+    options = {"census_loo": loo, "rate_menu_mode": "research"}
     default = build_candidates(stats, {_CENSUS_GATE: rows}, specs, **options)
     assert _menu(default.admitted, _CENSUS_GATE) == {measured, interpolated}
     assert _menu(default.candidates, _CENSUS_GATE) == {measured}
@@ -578,9 +578,9 @@ def test_census_loo_band_runtime_mode_validates_loo_and_is_noop_on_stock():
     ):
         bad_loo = copy.deepcopy(loo)
         if record == "absent_family":
-            del bad_loo[_CENSUS_GATE]["TESSERA_E4M3_K1"]
+            del bad_loo[_CENSUS_GATE]["PQ_FP8"]
         else:
-            bad_loo[_CENSUS_GATE]["TESSERA_E4M3_K1"] = record
+            bad_loo[_CENSUS_GATE]["PQ_FP8"] = record
         with pytest.raises(CensusLooBandError,
                            match="no finite leave_one_anchor_out max_abs_log2_error"):
             drop_census_interpolated_within_loo(
@@ -611,9 +611,9 @@ def test_census_loo_band_refuses_interpolated_cell_without_loo_record(record):
             candidates, measured, None) is candidates
         return
     if record == "absent_family":
-        del loo[_CENSUS_GATE]["TESSERA_E4M3_K1"]
+        del loo[_CENSUS_GATE]["PQ_FP8"]
     else:
-        loo[_CENSUS_GATE]["TESSERA_E4M3_K1"] = record
+        loo[_CENSUS_GATE]["PQ_FP8"] = record
     with pytest.raises(CensusLooBandError,
                        match="no finite leave_one_anchor_out max_abs_log2_error"):
         drop_census_interpolated_within_loo(candidates, costs, loo)
@@ -649,7 +649,7 @@ def test_census_loo_band_prints_its_own_report_line(capsys, monkeypatch):
     lines = [line for line in capsys.readouterr().out.splitlines()
              if line.startswith("[alloc] census LOO band guard:")]
     assert len(lines) == 1, lines
-    assert ("dropped 2 of 3 interpolated Tessera candidate(s) on 1 unit(s)"
+    assert ("dropped 2 of 3 interpolated rate candidate(s) on 1 unit(s)"
             in lines[0])
     assert "measured leave_one_anchor_out max_abs_log2_error" in lines[0]
     assert "stricter than --loo-gate" in lines[0]
@@ -675,7 +675,7 @@ def test_census_loo_band_prints_its_own_report_line(capsys, monkeypatch):
              for name in names}
     menu_report = {}
     ac.build_candidates(stats, stock, [fr.REGISTRY["NVFP4"], fr.REGISTRY["BF16"]],
-                        tessera_menu_report=menu_report, census_loo=loo,
+                        rate_menu_report=menu_report, census_loo=loo,
                         census_loo_groups=_CENSUS_GROUP).candidates
     assert seen["loo"] is loo
     assert seen["fused_groups"] is _CENSUS_GROUP

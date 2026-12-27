@@ -3,14 +3,17 @@ from __future__ import annotations
 
 import json
 import re
+import stat
 from collections.abc import Mapping
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
-from .digests import is_sha256hex
+from .contract_checks import checkpoint_index_json
+from .digests import file_sha256hex, is_sha256hex
+from .file_identity import file_stat_signature
 
 
 CHECKPOINT_IDENTITY_FIELDS = (
-    "model_sha", "weight_content_sha256", "tessera_serving_manifest_sha256",
+    "model_sha", "weight_content_sha256", "serving_manifest_sha256",
 )
 FORBIDDEN_LOAD_ENV_VARS = (
     "VLLM_MODEL_REDIRECT_PATH", "VLLM_USE_MODELSCOPE", "VLLM_ALLOW_RUNTIME_LORA_UPDATING",
@@ -106,7 +109,7 @@ def parse_checkpoint_identity(identity: object) -> dict[str, str]:
     if not isinstance(identity, Mapping):
         raise ValueError("missing checkpoint_identity")
     for name in CHECKPOINT_IDENTITY_FIELDS:
-        if (name != "tessera_serving_manifest_sha256" or name in identity) and not is_sha256hex(identity.get(name)):
+        if (name != "serving_manifest_sha256" or name in identity) and not is_sha256hex(identity.get(name)):
             raise ValueError(f"checkpoint_identity.{name} must be a lowercase SHA-256")
     if set(identity).difference(CHECKPOINT_IDENTITY_FIELDS):
         raise ValueError("unexpected checkpoint_identity fields")
@@ -117,7 +120,7 @@ def snapshot_content_digests(snapshot: Mapping) -> dict[str, str]:
     manifest = snapshot.get("manifest_summary")
     fields = {
         "weight_content_sha256": snapshot.get("weight_content_sha256"),
-        "tessera_serving_manifest_sha256": snapshot.get("manifest_sha256") or (
+        "serving_manifest_sha256": snapshot.get("manifest_sha256") or (
             manifest.get("manifest_sha256") if isinstance(manifest, Mapping) else None
         ),
     }
@@ -126,3 +129,122 @@ def snapshot_content_digests(snapshot: Mapping) -> dict[str, str]:
 
 def checkpoint_identity_from_snapshot(snapshot: Mapping) -> dict[str, str]:
     return parse_checkpoint_identity({"model_sha": snapshot.get("model_sha"), **snapshot_content_digests(snapshot)})
+
+
+class SourceSnapshot:
+    """Keep source file identities stable from hashing through consumption."""
+
+    def __init__(self, source: Path, fingerprint):
+        self._source = Path(source)
+        self._fingerprint = fingerprint
+        self._directory = self._directory_identity()
+        self._files = {}
+
+    def _directory_identity(self):
+        device, inode, _, mtime, ctime = file_stat_signature(self._source.stat())
+        return device, inode, mtime, ctime
+
+    def watch(self, path: Path) -> None:
+        if path not in self._files:
+            self._files[path] = self._fingerprint(path)
+
+    def require_unchanged(self) -> None:
+        path = self._source
+        try:
+            if self._directory_identity() != self._directory:
+                raise ValueError(f"source changed during export: {path}")
+            for path, expected in self._files.items():
+                if self._fingerprint(path) != expected:
+                    raise ValueError(f"source changed during export: {path}")
+        except OSError as exc:
+            raise ValueError(f"source changed during export: {path}") from exc
+
+
+def _ci_stat(path):
+    return file_stat_signature(path.stat())
+
+
+def source_inventory(source: Path, *, snapshot: SourceSnapshot | None = None) -> dict:
+    """Check the index against every named shard, or read all unindexed shards."""
+    from .streamed_identity_cache import indexed_checkpoint_tensors
+    from .streamed_model_identity import checkpoint_shard_headers
+
+    source = Path(source)
+    view = snapshot or SourceSnapshot(source, _ci_stat)
+    index = source / "model.safetensors.index.json"
+    declared = {}
+    unindexed = []
+    if index.exists():
+        view.watch(index)
+        # Check repeated JSON keys before the grouping reader projects the index.
+        declared = checkpoint_index_json(index.read_bytes())["weight_map"]
+        names = set()
+        for name in declared.values():
+            if not isinstance(name, str):
+                raise ValueError(f"shard must be a local filename: {name!r}")
+            names.add(name)
+        for name in sorted(names):
+            if Path(name).name != name or name in ("", ".", ".."):
+                raise ValueError(f"shard must be a local filename: {name!r}")
+            view.watch(source / name)
+        if not declared:
+            raise ValueError("source has no safetensors tensors")
+        groups = indexed_checkpoint_tensors(source)
+        if declared != {key: path.name for path, names in groups.items() for key in names}:
+            raise ValueError("source index changed during inventory")
+    else:
+        unindexed = sorted(path.name for path in source.glob("*.safetensors"))
+        for name in unindexed:
+            view.watch(source / name)
+    headers = checkpoint_shard_headers(source, declared, unindexed=unindexed)
+    tensors = {}
+    for name in sorted(headers):
+        for tensor in sorted(headers[name].keys() - {"__metadata__"}):
+            if tensor in tensors:
+                raise ValueError(f"source tensor appears twice: {tensor}")
+            tensors[tensor] = name
+    if not tensors:
+        raise ValueError("source has no safetensors tensors")
+    view.require_unchanged()
+    return tensors
+
+
+def source_identity(source: Path, *, workers=None, digest_cache=None,
+                    snapshot: SourceSnapshot | None = None, verify_digests: bool = True) -> dict:
+    """Bind all metadata by content. Only shard payloads can use cached proofs."""
+    from .streamed_model_identity import _hash_source_shards
+
+    source = Path(source)
+    view = snapshot or SourceSnapshot(source, _ci_stat)
+    tensors = source_inventory(source, snapshot=view)
+    config = source / "config.json"
+    view.watch(config)
+    auxiliary = sorted(path for path in source.iterdir()
+                       if path.name.endswith((".json", ".txt", ".jinja", ".model")))
+    for path in auxiliary:
+        view.watch(path)
+    metadata = {path.name: file_sha256hex(path) for path in auxiliary}
+    paths = [source / name for name in sorted(set(tensors.values()))]
+    result = {"config_sha256": metadata[config.name], "auxiliary_sha256": metadata}
+    if verify_digests:
+        hash_file = digest_cache.sha256 if digest_cache is not None else file_sha256hex
+
+        def hash_shard(path, before):
+            digest = hash_file(path)
+            if _ci_stat(path) != before:
+                raise ValueError(f"source shard changed while hashing: {path}")
+            return digest
+
+        hashes = _hash_source_shards([(path, _ci_stat(path)) for path in paths],
+                                     workers=workers, hash_one=hash_shard)
+        result["files"] = dict(zip((p.name for p in paths), hashes, strict=True))
+    else:
+        sizes = {}
+        for path in paths:
+            status = path.stat()
+            if not stat.S_ISREG(status.st_mode):
+                raise ValueError(f"{path}: not a regular file")
+            sizes[path.name] = status.st_size
+        result.update(files=sizes, file_digest="st_size")
+    view.require_unchanged()
+    return dict(result, tensors=tensors)

@@ -69,7 +69,7 @@ The warm-up helper is `experiments/server_cache_prime.py`. Exact file plans,
 commands, per-file results, `/proc` counters, Netdata series for all three
 hosts, and CAS/source audits are under:
 
-`/mnt/shared/tessera-measurements/glm-canonical-census-20260908/server-read-investigation-01/`
+`glm-canonical-census-20260908/server-read-investigation-01/`
 
 PB actions are `6871ff44168539853c2d3573133823f4648996fd24f900dbb91808daa50ebb9c`
 (warm-up), `d388343d6dfdb0be5697c8dd1432e26dbe2e7c7bb8003a6de1b02fb5febdfae1`

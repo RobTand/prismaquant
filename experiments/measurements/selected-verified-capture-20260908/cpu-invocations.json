@@ -87,23 +87,6 @@
   },
   {
     "action_key": "385f62dcdd109c5a17f163203f52d303fe9a6ba843e1e8a57718afe4864950d8",
-    "command": [
-      "env",
-      "TMPDIR=/home/rob/tmp",
-      "OMP_NUM_THREADS=1",
-      "MKL_NUM_THREADS=1",
-      "OPENBLAS_NUM_THREADS=1",
-      "TORCH_NUM_THREADS=1",
-      "PYTHONPATH=src:experiments",
-      "/home/rob/venvs/pq-cpu312/bin/python",
-      "-m",
-      "pytest",
-      "-q",
-      "--no-header",
-      "-p",
-      "no:cacheprovider",
-      "tests/test_tessera_calibration_cache.py"
-    ],
     "resources": {
       "cpu": 1,
       "mem_gb": 4
@@ -216,23 +199,6 @@
   },
   {
     "action_key": "7814eecd02a9fb7aef948103fe8aeb1537b9ec066b5a5073cb02657bc091e9e0",
-    "command": [
-      "env",
-      "TMPDIR=/home/rob/tmp",
-      "OMP_NUM_THREADS=1",
-      "MKL_NUM_THREADS=1",
-      "OPENBLAS_NUM_THREADS=1",
-      "TORCH_NUM_THREADS=1",
-      "PYTHONPATH=src:experiments",
-      "/home/rob/venvs/pq-cpu312/bin/python",
-      "-m",
-      "pytest",
-      "-q",
-      "--no-header",
-      "-p",
-      "no:cacheprovider",
-      "tests/test_tessera_campaign_resume.py"
-    ],
     "resources": {
       "cpu": 1,
       "mem_gb": 4
@@ -257,23 +223,6 @@
   },
   {
     "action_key": "84295ea5ec267b5014c1a9c7d25f1faf0b10f015239f94f7d36fa74454e2d038",
-    "command": [
-      "env",
-      "TMPDIR=/home/rob/tmp",
-      "OMP_NUM_THREADS=1",
-      "MKL_NUM_THREADS=1",
-      "OPENBLAS_NUM_THREADS=1",
-      "TORCH_NUM_THREADS=1",
-      "PYTHONPATH=src:experiments",
-      "/home/rob/venvs/pq-cpu312/bin/python",
-      "-m",
-      "pytest",
-      "-q",
-      "--no-header",
-      "-p",
-      "no:cacheprovider",
-      "tests/test_tessera_selected_source.py"
-    ],
     "resources": {
       "cpu": 1,
       "mem_gb": 4
@@ -300,13 +249,6 @@
   },
   {
     "action_key": "b6752697968a0818ad9a8dd8fa9270020f212a4880e0709fb97727d624e135d0",
-    "command": [
-      "/home/rob/venvs/pq-cpu312/bin/python",
-      "-m",
-      "pytest",
-      "-q",
-      "tests/test_tessera_campaign_fanout.py"
-    ],
     "resources": {
       "cpu": 1,
       "mem_gb": 4
@@ -376,15 +318,6 @@
   },
   {
     "action_key": "f2967423efd578862f3e5d634dca329318b69605249eef806534a9afd7ab3d6a",
-    "command": [
-      "/home/rob/venvs/pq-cpu312/bin/python",
-      "-m",
-      "py_compile",
-      "prismaquant/tessera_campaign.py",
-      "prismaquant/autoscale.py",
-      "tools/dispatch_tessera_campaign.py",
-      "tests/test_selected_verified_capture.py"
-    ],
     "resources": {
       "cpu": 1,
       "mem_gb": 4
@@ -409,23 +342,6 @@
   },
   {
     "action_key": "f2e22ec4352190831f0f27a618a4669601bb771092e68fbb43da84d5fad7de75",
-    "command": [
-      "env",
-      "TMPDIR=/home/rob/tmp",
-      "OMP_NUM_THREADS=1",
-      "MKL_NUM_THREADS=1",
-      "OPENBLAS_NUM_THREADS=1",
-      "TORCH_NUM_THREADS=1",
-      "PYTHONPATH=src:experiments",
-      "/home/rob/venvs/pq-cpu312/bin/python",
-      "-m",
-      "pytest",
-      "-q",
-      "--no-header",
-      "-p",
-      "no:cacheprovider",
-      "tests/test_tessera_campaign_resume.py"
-    ],
     "resources": {
       "cpu": 1,
       "mem_gb": 12
@@ -493,14 +409,6 @@
   },
   {
     "action_key": "fac8659196710650facd4df2bf9cfd559c2dcd5fb79a4827bd96ebe8caff2c1b",
-    "command": [
-      "/home/rob/venvs/pq-cpu312/bin/python",
-      "-m",
-      "pytest",
-      "-q",
-      "tests/test_selected_verified_capture.py",
-      "tests/test_tessera_campaign_resume.py::test_main_refuses_unbound_checkpoint_before_accepting_anchors"
-    ],
     "resources": {
       "cpu": 1,
       "mem_gb": 4

@@ -6,15 +6,16 @@ from itertools import groupby
 from math import lcm
 from pathlib import Path
 
+from .activation_operators import format_family
 from .commingling_receipt import OperatorScope, exact_receipt_json
 from .digests import DIRECT_ASCII_STRICT as codec, IncrementalSha256, file_sha256hex, is_sha256hex
 from .io_engine import _digest_verify_workers, ordered_io_windows
 from .pact_campaign_io import (
     Wave2CRecords, campaign_case_inputs, campaign_json, campaign_label, campaign_solve_json, catalog_roles, pin, pinned_bytes, read_pin, recorded_wave2c,
-    recorded_trace_digests, require, role_digest, source_model_accounting, trace_digests, wire_health, write,
+    wire_health, recorded_trace_digests, recorded_wave2c_runtime, require, role_digest, source_model_accounting, trace_digests, write,
 )
 from .pact_campaign_mixed import require_producer_catalog, frame_key, modeled_frame, wire_cells
-from .pact_campaign_plan import block_owners, deployed, manifest_format, require_merged_partition, require_tessera_plan, sidecar_formats
+from .pact_campaign_plan import block_owners, deployed, manifest_format, refuse_retired_plan, require_merged_partition, sidecar_formats
 from .pact_campaign_ranks import campaign_rank_count, producer_fit, require_campaign_fit_ranks
 from .pact_campaign_receipt import (
     _matches_prime, _phase_trials, combined_backings, compiled_decode_phase_names, ep_arm_evidence, slowest_rank_trials,
@@ -22,13 +23,13 @@ from .pact_campaign_receipt import (
 from .pact_campaign_roles import EMBEDDING_OWNERS, EDITIONS, OPTIONAL_HEADS, block_format_key, tier_admits, validate_role_formats
 from .pact_checkpoint_files import catalog_stored_blobs, reconcile_wire_bytes, require_priced_alphabets, sidecar_price
 from .pact_embedding import (
-    HOST_BF16_FORMAT, RAW_EMBEDDING_FORMATS, embedding_menu, encoded_rank_bytes, host_pinned_record, is_mcw1_format,
-    lookup_cost, module_carry_bytes,
+    HOST_BF16_FORMAT, RAW_EMBEDDING_FORMATS, embedding_menu, host_pinned_record, lookup_cost,
 )
-from .pact_platform_tiers import PLATFORM_TIERS, allowed_formats_for_tier, format_family, platform_tier, resolve_unified_memory
+from .pact_platform_tiers import PLATFORM_TIERS, allowed_formats_for_tier, platform_tier, resolve_unified_memory
 from .pact_v2_binder import PhysicalSchedule, ReplayBindingCache, WorkloadSpec, replay_pareto_v2, verify_frontier_v2
 from .pact_v2_cli import replay_proposal_bytes
 from .pact_v2_promotion import frontier_observations, whole_model_bpp
+from .shipcard_slots import SERVING_MANIFEST_FILENAME
 
 
 def file_ref(path):
@@ -680,8 +681,12 @@ def report_campaign(spec, base, output, *, spec_base=None, replay_recipe=None):
         # Keep the original producer references when replaying its file format.
         spec_base = spec_base or base
         provenance = {k: file_ref(spec_base / path) for k, path in history["files"].items()}
-        for old, current in (("receipt", "receipt"), ("shared_catalog", "catalog"), ("runtime_contract", "runtime_contract")):
+        for old, current in (("receipt", "receipt"), ("shared_catalog", "catalog")):
             require(provenance[old]["sha256"] == inputs[current]["sha256"], f"recorded {old} differs")
+        _, digest = recorded_wave2c_runtime(replay_recipe)
+        require(receipt["scope"]["contract_sha256"] == digest
+                and recorded_wave2c_runtime({"price": inputs})[1] == digest
+                and recorded_wave2c_runtime({"price": provenance})[1] == digest, "recorded runtime contract differs")
         recorded_cost = read_pin(base, provenance["b2"])
         require(recorded_cost["per_unit"] == combined, "combined B2 differs")
         historical_caps = read_pin(base, provenance["caps"])
@@ -719,7 +724,7 @@ def report_campaign(spec, base, output, *, spec_base=None, replay_recipe=None):
                 gate_trace_sha256=receipt["evidence"]["gate_trace"]["sha256"])
             result["mtp"] = dict(research_only=True, measurements=write(output, "mtp_measurements.json", raw), tiers=picks)
     write(output, "stage3_frontier_summary.json", codec.encoded(dict(schema=spec["summary_schema"], inputs=provenance,
-        scope_digest=priced["scope_digest"], decode_once=priced["decode_once"], **anchors,
+        scope_digest=priced["scope_digest"], **anchors,
         tracks={str(track): dict(**result, cases=cases, schedule=schedule)})))
 
 
@@ -1066,8 +1071,7 @@ def _campaign_prices(spec, base):
     fixed = topology["fixed_wire_manifest"]
     for edition, (prices, _, _, _) in variants.items():
         allowed = None if prices.get("allowed_formats") is None else set(prices["allowed_formats"])
-        require(allowed is None or all(tier_admits(edition, fmt, fixed=fmt in fixed.values() or fmt in RAW_EMBEDDING_FORMATS
-                                                   or is_mcw1_format(fmt))
+        require(allowed is None or all(tier_admits(edition, fmt, fixed=fmt in fixed.values() or fmt in RAW_EMBEDDING_FORMATS)
                                        for fmt in allowed),
                 f"{edition} declares an excluded format")
         for module, fmt in fixed.items():
@@ -1080,7 +1084,7 @@ def _campaign_prices(spec, base):
                         if all(tier_admits(edition, f, fixed=module in EMBEDDING_OWNERS) for f in row[3].values())}
             require(menus[edition][module] == expected and (
                 allowed is None or all(set(row[3].values()) <= allowed for row in expected.values())),
-                f"{edition} must keep its measured Tessera menu")
+                f"{edition} must keep its measured menu")
             keys.extend(f"{fmt}/{module}" for fmt in expected)
         for key in keys:
             require(black["frames"][key] == prices["frames"][key], f"edition frame evidence differs at {key}")
@@ -1185,31 +1189,7 @@ def _catalog_parallelism(plan, topology, fit=None):
 
 
 def _catalog_source(spec, spec_base, priced):
-    from .pact_campaign_offload import authenticated_fixed_source, mtp_source_identities
-
-    base = Path(priced["input_directory"])
-    inputs = priced["inputs"]
-    plan = read_pin(base, inputs["plan_inputs"])
-    require_tessera_plan(plan, "catalog packaging")
-    _catalog_parallelism(plan, read_pin(base, inputs["topology"]))
-    require(plan["topology_sha256"] == inputs["topology"]["sha256"]
-            and plan["engine_options"].get("language_model_only") is True
-            and not plan["engine_options"].get("speculative_config"), "catalog requires a text-only Stage 3 baseline")
-    catalog = read_pin(base, inputs["catalog"])
-    require(catalog["plan_inputs"]["sha256"] == inputs["plan_inputs"]["sha256"], "wire catalog plan differs")
-    source_files = read_pin(base, catalog["source_files"])
-    identities, config = authenticated_fixed_source(plan, source_files)
-    fixed = dict(bytes=plan["fixed_source_bytes"], tensors=identities,
-                 ple_weight_map=plan["shared_files"].get("weight_map", {}))
-    if plan.get("file_backed_tables") and fixed["ple_weight_map"]:
-        hashes = {k: row["sha256"] for k, row in plan["shared_files"]["files"].items()}
-        require(set(hashes.values()) <= set(source_files.values()), "offloaded shard differs from source SHA-256")
-        fixed["ple_shards"] = hashes
-    if set(RAW_EMBEDDING_FORMATS).intersection((emb := plan.get("embedding", {})).get("formats", ())):
-        fixed["lookup_source"] = identities.pop(emb["tensor"])
-    if (override := spec.get("mtp_source")) is not None:
-        fixed["mtp_source"], fixed["tensors"] = mtp_source_identities(plan, spec_base, override, source_files, identities)
-    return plan, config, fixed, catalog
+    refuse_retired_plan("catalog packaging")
 
 
 def _sidecar_shard(parts, expected):
@@ -1253,7 +1233,7 @@ def _authenticate_frames(spec, base, catalog, recipe, priced, plan, topology, sh
         arm = min(spec["exports"], key=lambda a: a["binding"]["sha256"])
         binding = read_pin(base, arm["binding"])
         checkpoint = base / arm["checkpoint"]
-        manifest = read_pin(checkpoint, dict(path="tessera_serving_manifest.json", sha256=binding["manifest_sha256"]))
+        manifest = read_pin(checkpoint, dict(path=SERVING_MANIFEST_FILENAME, sha256=binding["manifest_sha256"]))
         headers = {}
     for (block, fmt), name in (shards | pinned).items():
         row = recipe["shards"][name]
@@ -1269,30 +1249,8 @@ def _authenticate_frames(spec, base, catalog, recipe, priced, plan, topology, sh
             continue
         (native, module), = row["modules"].items()
         require((native, row.get("runtime_module", native)) == owners[block], f"frame owner differs at {name}")
-        if block in EMBEDDING_OWNERS and block not in sidecars:
-            price = priced["frames"][f"{fmt}/{block}"]
-            tp = plan["tensor_parallel"]
-            emb = plan["embedding"]
-            carry = module_carry_bytes(module)  # an MCW1 kind 1 shard holds the carries that Stage 2 priced
-            expected_tp = encoded_rank_bytes(emb, fmt, carry)
-            tp_bytes = module["resident_bytes_by_rank"]  # TP-sharded; world rank r holds shard r % tp
-            world = tp * (plan.get("expert_parallel", 1) if plan.get("stacks") else 1)
-            require(isinstance(tp_bytes, list) and len(tp_bytes) == tp and tp_bytes == expected_tp
-                    and carry == price.get("carry_blob_bytes_by_rank")
-                    and [tp_bytes[r % tp] for r in range(world)] == price["lookup_resident"],
-                    "embedding shard rank bytes differ")
-            for arm in spec["exports"]:
-                export = read_pin(base, arm["binding"])
-                directory = base / arm["checkpoint"]
-                doc = read_pin(directory, dict(path="tessera_serving_manifest.json", sha256=export["manifest_sha256"]))
-                if doc["modules"].get(native) == module:
-                    parts = tensor_parts(directory, export["tensors"], row["tensors"], {})
-                    digests = _sidecar_shard(parts, catalog.shards[name]["sha256"])
-                    require_sidecar_frames(priced, {block: module | dict(source_module=native, format=fmt)}, digests)
-                    break
-            else:
-                raise ValueError("missing embedding export in the spec")
-        elif block in sidecars:
+        require(block not in EMBEDDING_OWNERS or block in sidecars, "unsupported embedding shard format")
+        if block in sidecars:
             require(codec.encoded(module) == codec.encoded(manifest["modules"][native]),
                     f"sidecar manifest differs from the spec at {name}")
             parts = tensor_parts(checkpoint, binding["tensors"], row["tensors"], headers)
@@ -1367,7 +1325,7 @@ def authenticate_catalog_recipe(spec_path, catalog, recipe):
     for arm in spec.get("exports", ()):
         binding = read_pin(base, arm["binding"])
         manifest = read_pin(base / arm["checkpoint"],
-                            dict(path="tessera_serving_manifest.json", sha256=binding["manifest_sha256"]))
+                            dict(path=SERVING_MANIFEST_FILENAME, sha256=binding["manifest_sha256"]))
         if "merged_from" in manifest:
             require_merged_partition(manifest, binding["files"], require_digests=True)
     _authenticate_frames(spec, base, catalog, recipe, priced, plan, topology, shards)

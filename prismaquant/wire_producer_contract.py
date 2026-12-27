@@ -1,11 +1,9 @@
 """Image and source pins shared by the wire launcher, encoder and reader."""
-from pathlib import Path
 import re
 
 
 WIRE_GPU_ARCH = {"aarch64-cuda": "sm_121", "x86_64-rocm": "gfx1201", "x86_64-cuda": "sm_86"}
 PRODUCER_IMAGE_ENV = "PACT_WIRE_PRODUCER_IMAGE"
-TESSERA_PRODUCER_TARGET = Path("/tessera-producer")
 
 
 def wire_producer_images(planned, environment):
@@ -32,7 +30,7 @@ def require_wire_serving_image(planned, image):
 
 
 def probed_wire_gpu_arch(torch_module) -> str:
-    """Measure the visible GPU ISA token without importing Tessera's serving package."""
+    """Measure the visible GPU ISA token without importing the serving package."""
     if getattr(getattr(torch_module, "version", None), "hip", None):
         name = getattr(torch_module.cuda.get_device_properties(0), "gcnArchName", None)
         if not isinstance(name, str) or not name.strip():

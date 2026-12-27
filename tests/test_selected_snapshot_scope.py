@@ -85,7 +85,7 @@ def test_glm_snapshot_preserves_source_bytes_without_head_or_unrelated_reads(
     from prismaquant.cost_streaming import build_streamed_causal_lm
     from prismaquant.model_profiles.glm5_next import Glm5NextProfile
     from prismaquant.routed_experts import profile_declared_packed_expert_projections
-    from prismaquant.tessera_calibration_cache import CaptureSourceAuthentication
+    from prismaquant.calibration_capture_cache import CaptureSourceAuthentication
 
     reference, source = glm_checkpoint
     profile = Glm5NextProfile()
@@ -111,7 +111,7 @@ def test_glm_snapshot_preserves_source_bytes_without_head_or_unrelated_reads(
     # tensors, not the whole layer (RobTand/prismaquant#1491). The source
     # hash is charged once per file it opens, in source_preparation; this
     # checkpoint is one file.
-    from prismaquant.tessera_calibration_cache import SOURCE_HASH_BLOCK_BYTES
+    from prismaquant.calibration_capture_cache import SOURCE_HASH_BLOCK_BYTES
     hash_window = 2*SOURCE_HASH_BLOCK_BYTES
     assert selected['phases']['resident_anchors']['source_validation_bytes'] < (
         whole['phases']['resident_anchors']['source_validation_bytes'])

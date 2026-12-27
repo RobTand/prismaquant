@@ -1,5 +1,5 @@
 {
-  "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-statistics-scale-01/native-01/window_1.trace.json",
+  "path": "glm-canonical-census-20260908/joint-statistics-scale-01/native-01/window_1.trace.json",
   "sha256": "b5ac02f8211f9728e39e2f56e7c251703660ce0916cc60b974109371da829220",
   "bytes": 124669841,
   "event_count": 393927,

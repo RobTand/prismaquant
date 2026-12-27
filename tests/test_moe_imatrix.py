@@ -299,24 +299,6 @@ def test_missing_router_is_loud(ckpt, tmp_path):
             m2, act_dir, {}, profile=_IdentityProfile(), device="cpu")
 
 
-# Two tests were deleted here on 2026-09-02, with the Gridbook codebook lane
-# (archive/gridbook_lane_2026-09-02/):
-#
-# `test_export_skeleton_expert_packing` pinned
-# `export_nvfp4_cb._pack_skeleton_experts`, the CB exporter's per-expert ->
-# packed skeleton bridge. That exporter module is archived. The equivalent
-# bridge for the surviving lanes lives in `layer_streaming.py` and is covered
-# by its own tests.
-#
-# `test_nvfp4_cb_profile_denies_stock_formats_on_packed_experts` pinned the
-# `nvfp4_cb` serving profile's dense-only stock-CT delegation: stock NVFP4/FP8
-# denied on rank-3 packed expert stacks, CB rungs allowed on both. That
-# serving profile is archived and it was the only spec in the repo that ever
-# admitted a CB rung, so the assertion has no profile to make it against.
-# Re-pointing it at `vllm_packed_moe` -- which denies CB rungs outright --
-# would have turned a capability loss into a green assertion.
-
-
 def test_load_tensors_dequantizes_fp8_with_serialized_scale_contract(tmp_path, weight_block_cache):
     """An FP8-source MoE checkpoint carries block-wise `weight_scale_inv`
     companions; `_load_tensors` must fulfill that contract (exact block

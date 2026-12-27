@@ -20,7 +20,7 @@ The moved owner has 774 lines; provenance has 78. The caller inventory covers
 16 application files with 20 import sites, five tools with seven sites,
 four experiment helpers with four sites, and 44 test files with 49 sites.
 The remaining experiment and tool changes correct dynamic digest-pinning
-hooks and document or profile the new owner. The only Tessera Joint AURA
+hooks and document or profile the new owner. The only producer Joint AURA
 source change is its producer-source import. No other repository changes.
 
 The numerical reverse passes, incoming cotangent routes, residency guards,

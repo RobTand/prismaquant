@@ -53,7 +53,7 @@ both arms. This reference is bounded measurement state only.
 existing `selected_anchor_resources.v2` owner, original source headers and file
 lengths. Source payload SHA256 values are copied from the frozen census producer
 roster; this resource calculation did not freshly read original payload bytes.
-The final resource file SHA256 is
+The original resource file had SHA256
 `272da75e558c3696f541cc754f8744fc9e929ea798494aa93b17a90e2a49c23a`.
 
 | Quantity | Bytes |
@@ -138,13 +138,12 @@ Final compile additionally includes explicit overlapping-I/O labels and final
 artifact seals added after the 30-test run; these are reporting fields.
 
 The external evidence directory is
-`/mnt/shared/tessera-measurements/glm-canonical-census-20260908/selected-source-authentication-ab-01`.
+`glm-canonical-census-20260908/selected-source-authentication-ab-01`.
 Its `pb-audit.json` independently verifies seven terminal records, cleanup,
 source CAS bytes, six successful result CAS blobs, canonical receipt hashes and
 actual action commands. The failed fixture's logs are retained. Broker resource
 credentials are excluded. `source-audit.json` compares compiled/tested snapshot
-bytes to the review tree and confirms unchanged runtime. `files.json` seals the
-retained bundle. [`native-plan.draft.json`](native-plan.draft.json) and
+bytes to the review tree and confirms unchanged runtime. The original file index covered the external bundle. [`native-plan.draft.json`](native-plan.draft.json) and
 [`native-invocation.draft.json`](native-invocation.draft.json) carry the concrete
 pending capture/freeze fields; neither has been submitted.
 

@@ -58,8 +58,8 @@ def test_observer_never_attempts_sudo_under_admission():
 
 
 def test_container_row_is_profiled_as_same_uid_child(tmp_path, monkeypatch):
-    original = ['python3', '-m', 'tools.tessera_campaign_container', '--spec', '{}',
-                '--', 'python3', '-u', '-m', 'prismaquant.tessera_campaign',
+    original = ['python3', '-m', 'prismaquant.pact_campaign_container', '--spec', '{}',
+                '--', 'python3', '-u', '-m', 'prismaquant.calibration_capture',
                 '--out', '/mnt/shared/owned/cost.pkl', '--units', '/mnt/shared/owned/units.json']
     launch = tmp_path / 'launch.json'
     launch.write_text(json.dumps({'argv': original}))

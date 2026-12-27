@@ -18,12 +18,8 @@ the reported peak belongs to that phase alone:
   menu ``str`` objects, and recompute the canonical identity digest. A digest
   that does not equal ``--expect-digest`` **refuses** with a nonzero exit,
   because a boolean in a log nobody compares is not an acceptance check.
-* ``loader`` -- run the real ``load_measured_anchor_input`` over the plan's
-  frozen inputs with ``verify_payloads=False`` and
-  ``require_existing_renders=True`` -- metadata only, no synthesis, no wire
-  read, no campaign write -- in a process that holds no other graph, so the
-  peak is the loader's own, including its parse and the metadata beyond it. A
-  refusal is reported as a refusal with the working set it reached, and exits 2.
+* The loader phase reads the bound catalog and existing render metadata.
+  It reports a refusal and exits 2 if any input fails admission.
 * ``both`` -- parse and seal, then **drop the parsed graph**, then load. The
   free is explicit and drops both names: ``identity`` is an alias into
   ``manifest``, so dropping only ``manifest`` leaves the whole identity block
@@ -99,7 +95,7 @@ def main(argv=None) -> int:
                         help="units whose menu strings are counted; 0 skips")
     parser.add_argument("--loader-plan", default=None,
                         help="resolved joint plan whose 'inputs' are handed to "
-                             "load_measured_anchor_input; required by --phase "
+                             "read_stage_renders; required by --phase "
                              "loader and both")
     args = parser.parse_args(argv)
 
@@ -156,20 +152,19 @@ def main(argv=None) -> int:
         plan_path = Path(args.loader_plan)
         inputs = _load_plan(plan_path)
         _report("loader.plan", inputs=sorted(inputs))
-        from prismaquant.tessera_joint_aura import load_measured_anchor_input
+        from prismaquant.joint_stage_b_head import read_stage_renders
 
         started = time.time()
         try:
-            data = load_measured_anchor_input(
-                inputs, verify_payloads=False, require_existing_renders=True,
-                log_every=0, progress_phase=None)
+            if Path(inputs["merged_checkpoint"]["path"]).resolve() != checkpoint.resolve():
+                raise ValueError("loader plan names a different checkpoint")
+            data = read_stage_renders(inputs)
         except Exception as exc:
             _report("loader.refused", elapsed_s=round(time.time() - started, 2),
                     refused_by=type(exc).__name__, reason=str(exc)[:600])
             return 2
         _report("loader.metadata_intake", elapsed_s=round(time.time() - started, 2),
-                units=len(data.formats_by_qname), cells=len(data.cells),
-                synthesized_now=data.synthesized_now)
+                units=len(data.formats_by_qname), cells=len(data.cells))
         del data
         gc.collect()
         _report("loader.graph_dropped")

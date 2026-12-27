@@ -11,7 +11,7 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
-from prismaquant import allocator, format_registry, tessera_rate_surface as surface
+from prismaquant import allocator, format_registry, rate_surface as surface
 from prismaquant.allocator_candidates import (
     aggregate_packed_serving_groups,
     build_candidates,
@@ -22,7 +22,6 @@ from prismaquant.allocator_candidates import (
 from prismaquant.allocator_solver import legal_formats_from_candidates, solve_with_promotion
 from prismaquant.assignment_space import AggregationPolicy, AssignmentSpace
 from prismaquant.model_profiles import DefaultProfile
-from prismaquant.tessera_formats import TesseraFormatError
 
 
 _FIXTURE = json.loads('''{"cost_row_fields":["predicted_dloss"],"formats":["NVFP4","FP8_E4M3"],"packed":{"dense":"model.layers.0.self_attn.o_proj","dense_losses":[20.0,1.0],"group_key":"model.layers.0.mlp.experts::packed","h_trace":1.0,"member_losses":[5.0,4.0],"members":["model.layers.0.mlp.experts.0.down_proj","model.layers.0.mlp.experts.1.down_proj"],"shape":[128,128]},"solve":{"allow_default_profile":true,"bit_precision":0.0001,"byte_budget":43016,"overshoot_tolerance":0.0,"profile":"default","tight_byte_budget":43015},"source":{"dtype":"bfloat16","immutable_shapes":{"lm_head.weight":[16,16],"model.embed_tokens.weight":[16,16]},"value":0.0},"transfer":{"budget_sensitivity":[0.5,0.75,1.0,1.25],"byte_budget":2100,"currency":"fixture_output_mse","draws":50,"experts":[0,1,2],"max_regret_pct":0.1,"projections":["down_proj"],"reference_q256":960,"sampled_experts":[0,1,2],"sampled_multipliers":{"1088":0.25,"832":4.0},"seed":7,"stacks":{"a":[1.0,2.0,4.0],"b":[2.0,4.0,8.0]},"unit_bytes":{"1088":1100,"832":700,"960":1000},"weights":null},"truths":{"base":[[7.0,1.0],[11.0,1.0]],"changed":[[20.0,1.0],[2.0,1.0]],"frontier_flip":[[1.0,7.0],[11.0,1.0]]},"units":{"model.layers.0.self_attn.o_proj":{"h_trace":1.0,"losses":{"FP8_E4M3":1.0,"NVFP4":7.0},"shape":[128,128]},"model.layers.1.self_attn.o_proj":{"h_trace":1.0,"losses":{"FP8_E4M3":1.0,"NVFP4":11.0},"shape":[256,128]}}}''')
@@ -190,7 +189,7 @@ def test_transfer_diagnostic_compatibility():
     assert result["passes"] is True
     assert result["predicted_assignment"] == {"a": 960, "b": 1088}
     assert result["sensitivity"]["0.5"] == {"byte_budget": 1050, "feasible": False}
-    with pytest.raises(TesseraFormatError) as error:
+    with pytest.raises(surface.RateSurfaceError) as error:
         surface.stack_transfer_regret_gate(records, **{**args, "draws": 49})
     assert str(error.value) == "draws must be an integer of at least 50 (the study's floor), got 49"
 
@@ -245,7 +244,7 @@ def test_production_gate_matches_cli_counterexample():
     assert tight["predicted_loss"] == pytest.approx(12)
     assert result["budget_sha256"] != tight["budget_sha256"]
     assert result["evidence_sha256"] == tight["evidence_sha256"]
-    with pytest.raises(TesseraFormatError, match="at least 50"):
+    with pytest.raises(surface.RateSurfaceError, match="at least 50"):
         gate(records, **{**args, "draws": 49})
     assert gate(records, **{**args, "byte_budget": 27663})["status"] == "infeasible"
     assert gate({"a": records["a"]}, **args)["status"] == "insufficient_evidence"
@@ -408,70 +407,3 @@ def test_packed_winner_completion_requests_only_missing_projections():
     assert full["status"] == "pass"
     assert full["predicted_assignment"] == dict.fromkeys(names, "FP8_E4M3")
     assert full.get("winner_completion") == []
-
-
-def test_campaign_transfer_scores_rebuild_tessera_frontiers(monkeypatch):
-    from types import SimpleNamespace
-
-    from prismaquant import allocator_candidates, production_scalar_solve
-    from prismaquant.tessera_campaign_table import CURRENCY
-
-    family = "TESSERA_E4M3_K1"
-    low, high = f"{family}_R832", f"{family}_R960"
-    name = _NAMES[0]
-    stats = {name: _stats((256, 256), 4.0)}
-    cap = 65536
-    costs = {name: {fmt: {
-        "output_mse": mse, "output_mse_measured": measured,
-        "cost_source": ("tessera_campaign_measured" if measured else "tessera_campaign_interpolated"),
-        "currency": CURRENCY, "tessera_family": family, "tessera_body_rate_q256": rate,
-        "hessian_identity": {"applied": True}, "activation_quantized": True,
-        "activation_contract": "fp8_per_token_dynamic",
-    } for fmt, rate, mse, measured in ((low, 832, 5.0, True), (high, 960, 1.0, False))}}
-    loo = {name: {family: {"max_abs_log2_error": 0.05}}}
-    # Supply admission for this CPU fixture only. Keep the allocator and byte accounting real.
-    monkeypatch.setattr(allocator_candidates, "candidate_rung_admission",
-                        lambda *_args, **_kwargs: SimpleNamespace(
-                            requires_serving_context=False, admits=lambda _mode: True))
-    cls = production_scalar_solve.ProductionScalarProblem
-    try:
-        problem = cls(stats, costs, (low, high), currency=CURRENCY, census_loo=loo,
-                      source_manifest={name: "BF16"})
-    except TypeError:
-        assert False, "The scalar problem must accept census evidence."
-    solve_scalar = production_scalar_solve.solve_scalar
-    menus = []
-
-    def capture(stats, candidates, *args, **kwargs):
-        menus.append({c.fmt for c in candidates[name]})
-        return solve_scalar(stats, candidates, *args, **kwargs)
-
-    monkeypatch.setattr(production_scalar_solve, "solve_scalar", capture)
-    for evidence, expected_menu, winner, expected_loss in (
-        (None, {low, high}, high, 2.0),
-        (24.0, {low}, low, 10.0),
-        (19.8, {low}, low, 10.0),
-        (4.0, {low, high}, high, 2.0),
-    ):
-        solve, score = problem.prepare(None if evidence is None else {name: {high: evidence}})
-        selected = solve(cap)
-        assert menus[-1] == expected_menu
-        assert selected.assignment == {name: winner}
-        assert score(selected.assignment) == expected_loss
-        if evidence is not None:
-            assert score({name: high}) == pytest.approx(evidence / 2)
-    records = {stack: replace(
-        record, currency=CURRENCY, reference_q256=832,
-        reference_mse={e: {"down_proj": 20 * v / 7} for e, v in enumerate((1, 2, 4))},
-        sampled_mse={960: {e: {"down_proj": 4 * v / 7} for e, v in enumerate((1, 2, 4))}},
-    ) for stack, record in _records().items()}
-    result = surface.production_stack_transfer_regret_gate(
-        records, problem=problem, population={name: [("a", e, "down_proj") for e in range(3)]},
-        format_rates={low: 832, high: 960}, byte_budget=cap, budget_sensitivity=(1.0,),
-        draws=50, seed=7)
-    assert result["predicted_assignment"] == {name: high}
-    assert result["predicted_loss"] == pytest.approx(2.0)
-    assert result["regrets_pct"] == [0.0] * 50
-    assert problem.evidence_inputs()["costs"] == costs
-    with pytest.raises(allocator_candidates.CensusLooBandError):
-        cls(stats, costs, (low, high), currency=CURRENCY)

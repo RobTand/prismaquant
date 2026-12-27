@@ -29,14 +29,11 @@ These are inventory leads for #1386, not permission to merge identities:
   the sorted newline recipe described in that issue's lead list.
 - `joint_stage_b_head.roster_sha256`, lines 103-107: canonical JSON of a
   mapping from names to format lists. It is **not** a name-only roster.
-- `tessera_joint_aura.load_measured_anchor_input`, line 1098: the same ordered
-  newline construction, written into a head-walk journal identity. This large
-  loader is outside this first two-module slice.
 - `production_weight_cache._qname_set_sha256`, lines 3979-3988: coerces each
   element through `str` before sorting. Its input policy is distinct, and the
   cache/IO workstream also owns changes to this module.
 
-All four are load-bearing; none may collapse onto another encoding without
+These encodings are load-bearing; none may collapse onto another encoding without
 an explicit migration decision. PACT, MTP export, kernel qualification pins,
 and the source-tree framing families remain outside this slice.
 
@@ -56,7 +53,7 @@ Pre-change recording: PB action
 `bccfdcdf1edad5e6a7fef020eef0b29f2a9db42ea8dbb341d56251316a898df8`.
 
 The real stored-value test reads this exact record without modifying it:
-`/mnt/shared/tessera-measurements/glm-campaign-takeover-20260913/allocation/joint-panel/layer-quanta/layer-000.json`.
+`glm-campaign-takeover-20260913/allocation/joint-panel/layer-quanta/layer-000.json`.
 Its `campaign.prepared_path` names the prepared input. The test compares both
 roster helpers over those 36,423 names with the stored `unit_roster_sha256`,
 `4da42b8df5cbf1720406ef7f4c19ac5b7f11bdc5e0f51d0fef6378970a1ee6ea`.

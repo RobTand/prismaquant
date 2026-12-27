@@ -1,23 +1,9 @@
 # Sample-parallel incremental probe
 
-> **STATUS 2026-09-02: UNAVAILABLE — the lane it was built for is retired.**
->
-> This document describes the design accurately and is kept for that reason,
-> but the lane does not run today. `prepare-run-contract` and the per-worker
-> source census below were both built on
-> `prismaquant.rtx4090_artifact_census` — the strict-Ada FP8-CB campaign's
-> closed Qwen3.8-27B layout — which went to
-> `archive/gridbook_lane_2026-09-02/` when Rob retired the Gridbook codebook
-> lane. Nothing can mint a run contract, and
-> `incremental_probe.py --global-calibration-tensor` refuses up front rather
-> than admitting a pre-retirement contract with one leg of its identity replay
-> missing. Reviving sample parallelism means giving the census a
-> lane-independent source of truth. Recorded as debt D34 in
-> `docs/ARCHITECTURE.md`.
-
-Status: opt-in RTX 4090 producer lane, 2026-08-24. This is not a
-`run-pipeline.sh` default. The contract is implemented and CPU-tested; no
-campaign performance or quality claim is made until the reviewed GPU run.
+> **Historical design from 2026-08-24.** The source census producer retired
+> on 2026-09-02. The worker refuses `--global-calibration-tensor` because
+> it cannot verify the local source against the run contract. The commands
+> below record the original procedure.
 
 This lane partitions one immutable tokenized calibration tensor by sample.
 Every worker processes the complete text probe census. The merger accepts the
@@ -58,7 +44,7 @@ Sparklina.
 `prepare-run-contract` also requires a coordinator-local complete cache and
 stores its upstream portable streamed-model digest inside the portable source
 identity. A contract built by directly hashing indexed shards without that
-upstream bridge is refused before any worker starts. The RTX4090 burn later
+upstream bridge is refused before any worker starts. The consumer also
 validates each cache again against the live source fingerprints and semantic
 config and requires that portable upstream digest to match; path-bearing v1
 digests remain local cache provenance only.
@@ -277,7 +263,7 @@ SP_HOST_GID="$(id -g)"
 test "$SP_HOST_UID" -ne 0
 test -r /dev/nvidia0 && test -w /dev/nvidia0
 
-mkdir -p "$SP_RUN_HOST/coordinator" "$SP_RUN_HOST/burn" \
+mkdir -p "$SP_RUN_HOST/coordinator" \
   "$SP_WORKER_STATE_HOST/home" "$SP_WORKER_STATE_HOST/cache" \
   "$SP_WORKER_STATE_HOST/tmp" "$SP_WORKER_STATE_HOST/torchinductor" \
   "$SP_WORKER_STATE_HOST/triton"
@@ -286,9 +272,8 @@ mkdir -p "$SP_RUN_HOST/coordinator" "$SP_RUN_HOST/burn" \
 Define the launcher on each host. It replays the trusted host verifier before
 launch, starts by the immutable RepoDigest-qualified reference, and re-verifies
 the read-only snapshot inside the same container as a supplemental check. It
-removes `PYTHONPATH`, enables Python safe-
-path/no-user-site/no-bytecode modes, requires both Gridbook compilation switches,
-and enters only through the snapshot-owned source bootstrap:
+removes `PYTHONPATH` and uses the snapshot bootstrap with Python options
+`-P -B -s` to exclude unsafe paths, bytecode writes and user packages.
 
 ```bash
 sp_module() {
@@ -321,9 +306,6 @@ sp_module() {
     --env "PRISMAQUANT_PRODUCER_SNAPSHOT_ROOT=/pq" \
     --env "PRISMAQUANT_PRODUCER_IMAGE_DIGEST=$SP_IMAGE_DIGEST" \
     --env "PRISMAQUANT_STREAMED_MODEL_IDENTITY_CACHE=${PRISMAQUANT_STREAMED_MODEL_IDENTITY_CACHE:-}" \
-    --env PRISMAQUANT_CB_ENCODE_COMPILE=1 \
-    --env PRISMAQUANT_CB_ATOM_COMPILE=1 \
-    --env PRISMAQUANT_CB_COMPILE_FAIL_CLOSED=1 \
     --env PYTHONSAFEPATH=1 \
     --env PYTHONDONTWRITEBYTECODE=1 \
     --env PYTHONNOUSERSITE=1 \
@@ -491,119 +473,15 @@ sp_module prismaquant.sample_parallel_probe merge \
   --max-rows 1024
 ```
 
-The strict RTX4090 burn consumes the merged bundle directly. First derive the
-column weights from the exact captured probe object; do not use the generic
-pipeline harvester, which does not enter through this bundle contract:
-
-```bash
-sp_module prismaquant.rtx4090_fp8_burn derive-col-weights \
-  --sample-merge-bundle "$SP_RUN/merged" \
-  --output "$SP_RUN/cb_col_weights.pkl"
-```
-
-Create one execution attestation from the already closed sample run contract,
-the manifest of the mounted producer snapshot, and the registry RepoDigest
-verified by the host launcher. Then prepare the path-independent two-stripe
-plan on the coordinator using its locally validated source cache:
-
-```bash
-sp_module prismaquant.rtx4090_fp8_burn attest-execution \
-  --sample-run-contract "$SP_RUN/run-contract.json" \
-  --producer-snapshot /pq/.prismaquant-runtime-snapshot.json \
-  --launcher-image-digest "$PRISMAQUANT_PRODUCER_IMAGE_DIGEST" \
-  --output "$SP_RUN/burn/execution-attestation.json"
-
-sp_module prismaquant.rtx4090_fp8_burn prepare \
-  --model "$SP_MODEL" \
-  --probe "$SP_RUN/merged/probe.pkl" \
-  --col-weights "$SP_RUN/cb_col_weights.pkl" \
-  --dataset "$SP_DATASET" \
-  --source-identity "$SP_RUN/coordinator/source-identity-cache.json" \
-  --producer-snapshot /pq/.prismaquant-runtime-snapshot.json \
-  --execution-attestation "$SP_RUN/burn/execution-attestation.json" \
-  --launcher-image-digest "$PRISMAQUANT_PRODUCER_IMAGE_DIGEST" \
-  --sample-merge-commit "$SP_RUN/merged/commit.json" \
-  --activation-cache-dir "$SP_RUN/merged/activation_cache" \
-  --output-dir "$SP_RUN/burn/plan" \
-  --n-calib-samples 32 --calib-seqlen 1024 --calib-seed 42
-```
-
-Publish the merged bundle, column weights, attestation, and complete plan to
-both hosts byte-for-byte. On host `I` set `I=0` or `I=1`, retain its canonical
-`PRISMAQUANT_STREAMED_MODEL_IDENTITY_CACHE=/worker-state/source-identity-cache.json`,
-and measure exactly its assigned whole-layer stripe. Checkpoint/offload state is
-host-private; the receipt-bearing final stripe is common campaign state:
-
-```bash
-sp_module prismaquant.rtx4090_fp8_burn measure \
-  --model "$SP_MODEL" \
-  --probe "$SP_RUN/merged/probe.pkl" \
-  --col-weights "$SP_RUN/cb_col_weights.pkl" \
-  --dataset "$SP_DATASET" \
-  --source-identity "$SP_WORKER_STATE/source-identity-cache.json" \
-  --producer-snapshot /pq/.prismaquant-runtime-snapshot.json \
-  --execution-attestation "$SP_RUN/burn/execution-attestation.json" \
-  --launcher-image-digest "$PRISMAQUANT_PRODUCER_IMAGE_DIGEST" \
-  --sample-merge-commit "$SP_RUN/merged/commit.json" \
-  --activation-cache-dir "$SP_RUN/merged/activation_cache" \
-  --plan "$SP_RUN/burn/plan/campaign-plan.json" \
-  --stripe "$I" \
-  --checkpoint-dir "$SP_WORKER_STATE/burn-stripe-$I" \
-  --output "$SP_RUN/burn/stripe-$I.pkl"
-```
-
-The three compile switches are one closed producer input.  For every live CB
-render, the scorer uses `torch.compile` with Inductor, `fullgraph=True`,
-`dynamic=True`, and `suppress_errors=False`; each call must enter exactly one
-compiled backend dispatch or the stripe aborts.  A fully or partially resumed
-stripe may cover restored units transitively because the existing AURA loader
-has already checksummed and identity-validated each unit envelope against a
-manifest that binds these settings, the producer arm/snapshot, and the streamed
-source model.  The receipt separates live and restored unit/cell counts.  It
-marks the atom route `not_applicable` because this lattice campaign has
-`ldlq=false`/`ldlq_scope=none`; `PRISMAQUANT_CB_ATOM_COMPILE=1` is an
-identity-bound setting, not a claim that an atom kernel executed.
-
-After both receipt-bearing stripes are present on the coordinator, merge once
-and run the single exact-byte allocator. These stages revalidate the snapshot,
-plan, imatrix, source census, and disjoint stripe receipts; they do not render
-the nine imputed rungs:
-
-```bash
-sp_module prismaquant.rtx4090_fp8_burn merge \
-  --plan "$SP_RUN/burn/plan/campaign-plan.json" \
-  --producer-snapshot /pq/.prismaquant-runtime-snapshot.json \
-  --col-weights "$SP_RUN/cb_col_weights.pkl" \
-  --shards "$SP_RUN/burn/stripe-0.pkl" "$SP_RUN/burn/stripe-1.pkl" \
-  --output "$SP_RUN/burn/aura-merged.pkl"
-
-sp_module prismaquant.rtx4090_fp8_burn allocate \
-  --plan "$SP_RUN/burn/plan/campaign-plan.json" \
-  --producer-snapshot /pq/.prismaquant-runtime-snapshot.json \
-  --model "$SP_MODEL" \
-  --probe "$SP_RUN/merged/probe.pkl" \
-  --sample-merge-commit "$SP_RUN/merged/commit.json" \
-  --activation-cache-dir "$SP_RUN/merged/activation_cache" \
-  --col-weights "$SP_RUN/cb_col_weights.pkl" \
-  --merged "$SP_RUN/burn/aura-merged.pkl" \
-  --cost-output "$SP_RUN/burn/allocator-cost.pkl" \
-  --output-dir "$SP_RUN/burn/allocation" \
-  --threads 16
-```
-
 The committed outputs are `$SP_RUN/merged/probe.pkl`,
 `$SP_RUN/merged/activation_cache/`, and `$SP_RUN/merged/commit.json`.
 Downstream consumers enter through `validate_sample_parallel_merge_bundle`,
 which replays exact directory topology, commit/member hashes, closed merged
-probe rows, the activation manifest, and every activation tensor. Probe hashing
-and deserialization use the same `O_NOFOLLOW` descriptor; the RTX4090 burn
-consumes that captured object instead of reopening the pathname. Its lazy
-activation index holds the validated directory descriptor and compares every
-opened tensor/stamp with the captured committed manifest at use time. The RTX4090
-burn then joins the bundle's portable source-census digest to the additive
-path-neutral streamed-model content digest derived from each freshly validated
-host-local v1 identity cache before accepting it. Host-local path-bearing v1
-digests remain cache-validation provenance and are not compared across hosts.
+probe rows, the activation manifest, and every activation tensor. The reader hashes and deserializes the probe through one
+`O_NOFOLLOW` descriptor. The activation index keeps the validated directory
+descriptor and checks each tensor and stamp against the committed manifest.
+Consumers compare the portable source digest with the content digest from
+each validated host cache. The path-dependent v1 digests stay local.
 
 All model execution remains on the existing streamed model, layer cache,
 prefetch, and activation-cache paths. This lane adds no second residency or

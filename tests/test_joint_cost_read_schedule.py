@@ -59,7 +59,7 @@ def _manifest(completed=(), *, n_probes=4):
     digest = hashlib.sha256(json.dumps(partition, separators=(",", ":"),
                                        ensure_ascii=False).encode()).hexdigest()
     annotations = {
-        "entry_point": "prismaquant.tessera_joint_aura:run",
+        "entry_point": "prismaquant.joint_cost_quantum:run",
         "mode": "retained_cost_v2", "plan": "/mnt/shared/plan.json",
         "plan_sha256": PLAN_SHA, "prepared": "/mnt/shared/prepared.json",
         "prepared_sha256": PREPARED_SHA, "source_owner_cap_bytes": 100,

@@ -7,7 +7,6 @@ catches the defect is the semantic consumer rather than the checksum reader.
 """
 import copy
 import hashlib
-import json
 from pathlib import Path
 import re
 
@@ -16,23 +15,22 @@ import pytest
 from prismaquant.measured_runtime_prices import RuntimePriceError
 from prismaquant import full_engine_resource_report as consumer
 from prismaquant.full_engine_resource_report import (
-    DOMAINS, ENVELOPE_MEMBERS, PLACEMENT_OBLIGATION, REPORT_SCHEMA, REPORT_SCHEMA_V2, TERMS,
+    DOMAINS, ENVELOPE_MEMBERS, PLACEMENT_OBLIGATION, TERMS,
     consume_full_engine_resource_report, read_full_engine_resource_report,
 )
 
-from tests.full_engine_report_fixtures import (
+from tests.full_engine_resource_report_fixtures import (
     SUPPLIED, written, supplied, stepped, CLOSED_UNITS, CLOSED_FIXED_SCRATCH, CLOSED_CANDIDATE_SCRATCH,
-    CLOSED_LIVE_PEAK, CLOSED_STEPS, NON_STEP_ROWS, UNOWNED_NON_STEP_ROWS, closed_report, _simultaneous_peak_of)
+    CLOSED_LIVE_PEAK, CLOSED_STEPS, NON_STEP_ROWS, UNOWNED_NON_STEP_ROWS, closed_report, _simultaneous_peak_of,
+    STARTUP_BYTES, FIXED_ACTIVATION_BYTES, KV_BYTES, FIXED_TERM_BUDGET, STARTUP_SCOPE,
+    consume, kv_record, fixed_terms_report, _v2_with_admission,
+)
 
 MODULE = Path(consumer.__file__)
 
 
 def _placement_obligation(budget, peak):
     return None if budget is None or peak is None else max(budget, peak)
-
-
-def consume(tmp_path, report, **kwargs):
-    return consume_full_engine_resource_report(written(tmp_path, report), root=tmp_path, **kwargs)
 
 
 def mutated(mutate):
@@ -66,13 +64,13 @@ def test_the_consumer_recomputes_the_supplied_report_without_disagreeing_with_it
 def test_the_consumer_reads_the_artifact_and_never_the_serving_runtime():
     """The artifact travels; the code does not (AGENTS.md principle 5)."""
     source = MODULE.read_text(encoding="utf-8")
-    assert re.search(r"^\s*(import|from)\s+\S*tessera", source, flags=re.MULTILINE) is None
+    assert re.search(r"^\s*(import|from)\s+\S*pqx", source, flags=re.MULTILINE) is None
     assert "subprocess" not in source and "importlib" not in source
-    mentions = re.findall(r"tessera\S*", source)
+    mentions = re.findall(r"pqx\S*", source)
     assert mentions, "the schema the artifact declares about itself should be named"
     for mention in mentions:
         # Every mention is part of a schema identifier, never a module path.
-        assert re.match(r"tessera\.(full_engine_resource_report\.v[123]"
+        assert re.match(r"pqx\.(full_engine_resource_report\.v[123]"
                         r"|full_engine_resource_(identity|partition)\.v1"
                         r"|full_engine_(ownership_observation|dense_startup_check|rank_world)\.v1"
                         r"|native_moe_workspace\.v1)",
@@ -150,9 +148,9 @@ def test_a_changed_observed_live_peak_refuses_as_not_the_simultaneous_maximum(tm
 # Envelope and reader refusals, before any arithmetic.
 # --------------------------------------------------------------------------
 
-@pytest.mark.parametrize("schema", [None, "", "tessera.full_engine_resource_capture.v1",
-                                    "tessera.full_engine_raw_resource_ledger.v1",
-                                    "tessera.full_engine_resource_report.v4"])
+@pytest.mark.parametrize("schema", [None, "", "pqx.full_engine_resource_capture.v1",
+                                    "pqx.full_engine_raw_resource_ledger.v1",
+                                    "pqx.full_engine_resource_report.v4"])
 def test_a_foreign_schema_refuses(tmp_path, schema):
     report = supplied()
     if schema is None:
@@ -197,9 +195,9 @@ def test_a_nonfinite_numeric_field_refuses(tmp_path, literal):
 
 
 def test_a_duplicate_json_key_refuses(tmp_path):
-    raw = SUPPLIED.read_bytes().replace(b'"schema": "tessera.full_engine_resource_report.v1"',
-                                        b'"schema": "tessera.full_engine_resource_report.v1",'
-                                        b' "schema": "tessera.full_engine_resource_report.v1"', 1)
+    raw = SUPPLIED.read_bytes().replace(b'"schema": "pqx.full_engine_resource_report.v1"',
+                                        b'"schema": "pqx.full_engine_resource_report.v1",'
+                                        b' "schema": "pqx.full_engine_resource_report.v1"', 1)
     with pytest.raises(RuntimePriceError, match="duplicate JSON key"):
         consume_full_engine_resource_report(written(tmp_path, raw), root=tmp_path)
 
@@ -649,7 +647,7 @@ def test_a_kv_backing_is_classified_rather_than_left_unclassified(tmp_path):
 
 
 # --------------------------------------------------------------------------
-# The three fields tessera#450 added after this consumer froze its field sets:
+# The three fields the producer added after this consumer froze its field sets:
 # `partition.domains_source`, `partition.uncharged_allocations` and
 # `partition.scope.uncharged_allocation_count`.
 # --------------------------------------------------------------------------
@@ -706,7 +704,7 @@ def test_an_unknown_domains_source_refuses_rather_than_being_read_as_derived(tmp
 
 
 def test_the_supplied_report_carries_the_three_added_fields_and_still_recomputes(tmp_path):
-    """The fields tessera#450 added are declared here, so the frozen envelope
+    """The fields the producer added are declared here, so the frozen envelope
     reads instead of refusing every report the producer now builds."""
     report = supplied()
     assert report["partition"]["domains_source"] == "derived"
@@ -778,7 +776,7 @@ def test_the_reader_returns_the_report_it_validated(tmp_path):
 
 
 # --------------------------------------------------------------------------
-# Step-scoped ownership (tessera#451). A declared engine step is what licenses
+# Step-scoped ownership. A declared engine step is what licenses
 # the off-step class: without one, an allocation freed outside every unit
 # interval is unclassified, and with a partial one it stays unclassified,
 # because a row live during no *declared* step may be live during an
@@ -850,7 +848,7 @@ def test_an_allocation_live_during_no_declared_step_is_priced_but_never_charged(
 def test_an_off_step_allocation_no_census_saw_is_classified_without_an_owner(tmp_path):
     """An owner class is required exactly where a term reads one.
 
-    Tessera #478. A startup transient allocated and freed between two
+    A startup transient allocated and freed between two
     checkpoints is in no census, so it carries no owner category. Its lifetime
     is decided without one, and no composition term charges an off-step row --
     so requiring a class refused the whole report for a field nothing reads.
@@ -1107,73 +1105,11 @@ def test_the_off_step_price_moves_with_the_bytes_it_prices(tmp_path):
 # recomputable, and the rank scope a per-rank capture carries.
 # --------------------------------------------------------------------------
 
-STARTUP_ID = "0:1000:2"
-ACTIVATION_ID = "0:1300:1"
 KV_ID = "0:1100:1"
-STARTUP_BYTES = 1024
-WORKSPACE_SLOTS_BYTES = 512
-FIXED_ACTIVATION_BYTES = 512
-KV_BYTES = 2048
 #: The fixture's own fixed-resident charge: the row `closed_report` already
 #: carries (4096, never freed) plus the startup row this fixture adds at the
 #: ledger's first index.
 FIXED_RESIDENT_BYTES = 4096 + STARTUP_BYTES
-FIXED_TERM_BUDGET = 16680
-#: The producer's own scope sentences, restated so the fixture carries the
-#: producer's wording rather than a paraphrase. `full_engine_kv`'s read-only RPC
-#: emits the storage sentence; the startup record names the sample the native
-#: operator's own resource pass takes after `lock_workspace()`.
-KV_STORAGE_SCOPE = "actual shared CUDA backing storage, deduplicated by device/address/size"
-KV_SCOPE = ("actual stock resolved KV descriptors and policy; physical storage is "
-            "independently deduplicated")
-STARTUP_SCOPE = ("torch.cuda.memory_allocated() after process_weights_after_loading and "
-                 "lock_workspace(), beside the receipt's resident figure")
-
-
-def kv_record(**overrides):
-    """One rank's KV observation in the shape ``inspect_worker_kv`` emits.
-
-    The coordinates are the read-only RPC's own -- ``num_blocks``, one page size
-    per cache group, the deduplicated ``storage`` block and the scheduler's
-    ``resolved_limits`` -- and the record is an open mapping, so the rest of the
-    RPC's descriptors travel beside them exactly as the runtime publishes them.
-    """
-    storages = [{"device_type": "cuda", "device_id": 0, "address": 4096,
-                 "bytes": KV_BYTES, "owners": ["kv_cache.0"]}]
-    record = {
-        "num_blocks": 2,
-        "tensors": [{"size": KV_BYTES, "layers": 1, "layer_stride": KV_BYTES,
-                     "block_stride": KV_BYTES // 2, "offset": 0}],
-        "group_page_size_bytes": [KV_BYTES // 2],
-        "storage": {"views": [{"owner": "kv_cache.0", "device_type": "cuda", "device_id": 0,
-                               "address": 4096, "bytes": KV_BYTES, "storage_offset_bytes": 0,
-                               "view_extent_bytes": KV_BYTES, "shape": [KV_BYTES // 2, 1],
-                               "stride": [1, 1], "dtype": "torch.uint8"}],
-                    "storages": storages,
-                    "unique_physical_storage_bytes": sum(row["bytes"] for row in storages),
-                    "scope": KV_STORAGE_SCOPE},
-        "resolved_limits": {"max_model_len": 4096, "max_num_seqs": 1,
-                            "max_num_batched_tokens": 1, "tensor_parallel_size": 1},
-        "runtime_admission": True,
-        "scope": KV_SCOPE,
-    }
-    record.update(overrides)
-    return record
-
-
-def startup_record(*, rank=0, receipt_resident_bytes=None, workspace_resident_bytes=None,
-                   locked=True, **overrides):
-    """One rank's resident-after-load observation, hand-computed by this fixture."""
-    receipt = 4096 + STARTUP_BYTES if receipt_resident_bytes is None else receipt_resident_bytes
-    slots = WORKSPACE_SLOTS_BYTES if workspace_resident_bytes is None else workspace_resident_bytes
-    record = {"rank": rank,
-              "memory_allocated_bytes": receipt + slots,
-              "receipt_resident_bytes": receipt,
-              "workspace_resident_bytes": slots,
-              "workspace_locked": locked,
-              "scope": STARTUP_SCOPE}
-    record.update(overrides)
-    return record
 
 
 def _move_kv_ledger(report, delta):
@@ -1193,69 +1129,6 @@ def _move_kv_ledger(report, delta):
             entry["bytes"] += delta
     observations["torch_observed_live_peak_bytes"] = _simultaneous_peak_of(
         observations["torch_allocations"])
-    return report
-
-
-def fixed_terms_report(*, rank=None, world_size=None, runtime_manifest_sha256="a" * 64,
-                       model_sha256="a" * 64, workload_sha256="a" * 64, startup=True, kv=True,
-                       kv_geometry=True, startup_bytes=STARTUP_BYTES):
-    """A capture whose four fixed terms are recomputable, hand-computed here.
-
-    `closed_report` plus the two observations the startup and cache domains
-    close on: a fixed-owned allocation at the ledger's first index named by a
-    startup record, and the KV backing the fixture already carries named by a
-    KV observation whose own geometry multiplies out. Every number below is
-    this fixture's own arithmetic rather than the consumer's, so a
-    disagreement is the consumer's finding and not a restatement of its answer.
-
-    ``rank``/``world_size`` add the optional rank scope a per-rank capture
-    carries. ``startup=False``/``kv=False`` leave an observation out, which is
-    the state the axis refuses in; ``kv_geometry=False`` names the backing with
-    a geometry that does not multiply out to the allocation's own extent.
-    """
-    rows = [(STARTUP_ID, 0, None, startup_bytes, "outside_units", "fixed", "resident", None),
-            (ACTIVATION_ID, 12, 40, FIXED_ACTIVATION_BYTES, "escapes_unit", "fixed",
-             "activation", None)]
-    report = closed_report(steps=CLOSED_STEPS, rows=rows)
-    observations = report["observations"]
-    # The engine-side sample the producer's own contract names: allocated bytes
-    # after load and lock, the receipt's resident figure and its workspace slot
-    # storage. The receipt figure is this fixture's ledger sum, so the two sides
-    # cross-check instead of restating each other.
-    observations["worker_startup_records"] = (
-        [startup_record(rank=0 if rank is None else rank,
-                        receipt_resident_bytes=4096 + startup_bytes)] if startup else None)
-    record = kv_record()
-    if not kv_geometry:
-        record["storage"]["unique_physical_storage_bytes"] = KV_BYTES + 2
-    observations["kv_observations"] = [record] if kv else None
-    domains = report["partition"]["domains"]
-    for name, evidence, present in (("worker_startup", "worker_startup_records", startup),
-                                    ("cache_capacity", "kv_observations", kv)):
-        domains[name] = ({"state": "closed", "evidence": [evidence], "reason": None} if present
-                         else {"state": "open", "evidence": [],
-                               "reason": f"this capture observes no {evidence}"})
-    if startup and kv:
-        terms = {"fixed_resident": 4096 + startup_bytes,
-                 "candidate_resident": {"unit.a": 0, "unit.b": 1600},
-                 "fixed_activation": FIXED_ACTIVATION_BYTES,
-                 "candidate_activation": {"unit.a": 500, "unit.b": 900},
-                 "fixed_scratch": CLOSED_FIXED_SCRATCH,
-                 "candidate_scratch": dict(CLOSED_CANDIDATE_SCRATCH),
-                 "fixed_kv": KV_BYTES}
-        for block in (report["partition"], report["derived"]):
-            block["terms"] = copy.deepcopy(terms)
-        for scope in (report["partition"]["scope"], report["derived"]["scope"]):
-            scope["unavailable_terms"] = []
-            scope["expressible"] = True
-        report["derived"]["scalar_budget_bytes"] = (
-            FIXED_TERM_BUDGET + startup_bytes - STARTUP_BYTES)
-    if rank is not None:
-        report["identity"]["run"].update(rank=rank, world_size=world_size)
-    report["identity"]["run"]["model_sha256"] = model_sha256
-    report["identity"]["run"]["runtime_manifest_sha256"] = runtime_manifest_sha256
-    report["identity"]["run"]["workload_sha256"] = workload_sha256
-    report["partition"]["identity"] = copy.deepcopy(report["identity"]["run"])
     return report
 
 
@@ -1447,33 +1320,6 @@ def test_a_rank_scope_is_all_or_nothing_and_inside_its_world(tmp_path, scope, di
 # observations; the producer verdict is a witness, never the value.
 # --------------------------------------------------------------------------
 
-def _v2ified(report):
-    """The synthetic v1 capture re-enveloped as a v2 report.
-
-    Apart from the envelope the bytes are the producer-emitted synthetic
-    capture, so this exercises the v2 reader shapes without inventing a
-    measurement.  The fixture provenance still marks it synthetic.
-    """
-    report = copy.deepcopy(report)
-    report["schema"] = REPORT_SCHEMA_V2
-    report["partition"]["observer_allocations"] = []
-    report["partition"]["scope"]["observer_allocation_count"] = 0
-    report["derived"]["scope"]["observer_allocation_count"] = 0
-    return report
-
-
-def _v2_with_admission(report):
-    """The supplied synthetic capture closes only the history domain."""
-    report = _v2ified(report)
-    report["derived"].update(
-        admission=dict(closed=["history_join"], open=[name for name in DOMAINS if name != "history_join"],
-                       refused=[], domains={name: "closed" if name == "history_join" else "open" for name in DOMAINS},
-                       expressible=False, unclassified_allocation_count=1, uncharged_allocation_count=0,
-                       verdict="open", reason="synthetic", scope="partition.domains and partition.scope"),
-        fixed_resources={"state": "inexpressible"}, timing_terms=None)
-    return report
-
-
 def test_recomputed_admission_matches_the_observations(tmp_path):
     verdict = consume(tmp_path, _v2_with_admission(supplied()))
     assert verdict.open_domains == ("worker_startup", "external_closure", "provenance_admission",
@@ -1593,8 +1439,8 @@ def test_current_producer_reservation_observations_read_without_admitting(tmp_pa
 def _dense_reservation_report():
     report = _v2_with_admission(supplied())
     report["observations"].update(allocator_config="unset", owner_views={
-        "schema": "tessera.full_engine_ownership_observation.v1",
-        "dense_startup_check": {"schema": "tessera.full_engine_dense_startup_check.v1",
+        "schema": "pqx.full_engine_ownership_observation.v1",
+        "dense_startup_check": {"schema": "pqx.full_engine_dense_startup_check.v1",
                                 "rank": 0, "memory_allocated_bytes": 100,
                                 "memory_reserved_bytes": 160}})
     report["derived"].update(reserved_peak_bytes=160, reservation_slack_peak_bytes=60,
@@ -1641,7 +1487,7 @@ def test_startup_reservation_rejects_partial_fields_and_foreign_rank(tmp_path):
 
 def test_an_unknown_partition_schema_refuses_by_name(tmp_path):
     def mutate(report):
-        report["partition"]["schema"] = "tessera.full_engine_resource_partition.v2"
+        report["partition"]["schema"] = "pqx.full_engine_resource_partition.v2"
     with pytest.raises(RuntimePriceError, match="unsupported partition schema"):
         consume(tmp_path, mutated(mutate))
 

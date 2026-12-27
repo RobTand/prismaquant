@@ -75,7 +75,7 @@
             "bytes": 1346,
             "sha256": "67cd9f9672eb989f0dc5ab5f2de5e2b4cbbb2d2062b742d9a7788183ec09e2c5"
           },
-          "actual_output": "{\"schema\": \"prismaquant.tessera_campaign_container.v1\", \"requested_image\": \"prismaquant-glm-producer:content-qualified-20260908\", \"image_id\": \"sha256:9f9b9f05b17531399ba66dc6415b054cf5d68c82270626d0e9150e75c808435f\", \"image_content_sha256\": \"eb8592abd71390231b49aba119e36f02ad91ea867b06df1c67af3833004d07bd\", \"declared_content_sha256\": \"eb8592abd71390231b49aba119e36f02ad91ea867b06df1c67af3833004d07bd\", \"uid\": 1000, \"gid\": 1000}\n.............................................                            [100%]\n=============================== warnings summary ===============================\n../usr/local/lib/python3.12/dist-packages/torch/jit/_script.py:365: 14 warnings\n  /usr/local/lib/python3.12/dist-packages/torch/jit/_script.py:365: DeprecationWarning: `torch.jit.script_method` is deprecated. Please switch to `torch.compile` or `torch.export`.\n    warnings.warn(\n\ntests/test_glm_full_capture_profile.py::test_observer_keeps_exact_cuda_capture_and_original_batch_order\n  /usr/local/lib/python3.12/dist-packages/torch/profiler/profiler.py:300: UserWarning: Warning: Profiler clears events at the end of each cycle. Only events from the current cycle will be reported. To keep events across cycles, set acc_events=True.\n    _warn_once(\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n45 passed, 15 warnings in 8.82s\n"
+          "retained_actual_output_excerpt": ".............................................                            [100%]\n=============================== warnings summary ===============================\n../usr/local/lib/python3.12/dist-packages/torch/jit/_script.py:365: 14 warnings\n  /usr/local/lib/python3.12/dist-packages/torch/jit/_script.py:365: DeprecationWarning: `torch.jit.script_method` is deprecated. Please switch to `torch.compile` or `torch.export`.\n    warnings.warn(\n\ntests/test_glm_full_capture_profile.py::test_observer_keeps_exact_cuda_capture_and_original_batch_order\n  /usr/local/lib/python3.12/dist-packages/torch/profiler/profiler.py:300: UserWarning: Warning: Profiler clears events at the end of each cycle. Only events from the current cycle will be reported. To keep events across cycles, set acc_events=True.\n    _warn_once(\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n45 passed, 15 warnings in 8.82s"
         }
       ],
       "actual_failure_output": null,
@@ -84,7 +84,7 @@
   ],
   "native_proof": [
     {
-      "result": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/timed-observer-01/native-pytest-01/test_native_timed_cuda_window_0/attempt-4778195e75b04ed98f9c8af0a2b0288c/result.json",
+      "result": "glm-canonical-census-20260908/timed-observer-01/native-pytest-01/test_native_timed_cuda_window_0/attempt-4778195e75b04ed98f9c8af0a2b0288c/result.json",
       "result_sha256": "4dfd2999685e32f4086e7921856766c28d358ff2f8901c077ee98f49836ddc06",
       "record": {
         "call_index": 0,

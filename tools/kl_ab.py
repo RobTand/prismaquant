@@ -5,9 +5,8 @@ R15. §7.4's rule ("A/B arms must have identical extension residency; conf-KL
 deltas under ~+-20% across differing serving stacks are not evidence") was prose
 with nothing enforcing it, and the mechanism is dated and measured: on the 27B,
 the same artifact read 0.01134 vs 0.01328 conf-KL (+-17%) keyed purely on whether
-one lane's CUDA `.so` was resident during the dump.  (That reading was taken on
-the Gridbook lane, retired 2026-09-02 -- archive/gridbook_lane_2026-09-02/ --
-but the mechanism belongs to the loader, not to any one lane.)
+one lane's CUDA `.so` was resident during the dump. The measurement used
+the codebook lane before its retirement on 2026-09-02.
 
     python3 tools/kl_ab.py A.json B.json
     python3 tools/kl_ab.py A.json B.json --metric ppl
@@ -31,10 +30,10 @@ legacy bare metric JSONs (no manifest or fingerprints) compare as before with a
 warning because there is no attestation to replay.
 
 Where one arm maps a pinned native extension the other does not, and the
-pinned Tessera runtime publishes a substitute decoder for that absence
+pinned runtime publishes a substitute decoder for that absence
 (``when_unavailable``), the refusal names it (PrismaQuant #142): that arm
 measured the substitute -- or never served -- and the drift band is not the
-reading. The note is conditional on the arm having served a Tessera artifact,
+reading. The note is conditional on the arm having served an artifact that requires this extension,
 which the manifest cannot prove, so it says so rather than asserting it.
 """
 from __future__ import annotations
@@ -188,46 +187,15 @@ def _validated_attestation(
     return recorded_performance, recorded_serve, manifest, None
 
 
-def _native_extension_status_problem(
-    manifest: Mapping[str, Any],
-) -> str | None:
-    """Replay the manifest's expected-vs-found extension block, if carried.
-
-    ``native_extension_status`` is a deterministic projection of
-    ``resident_extensions`` through the tool-carried rows, so a manifest
-    whose block disagrees with the replay is stale or tampered with.  A
-    manifest that predates the key carries no block and is simply legacy:
-    its fingerprints still validate, because the block is excluded from
-    both.  Rows the current tool knows and the manifest does not are
-    likewise ignored -- an older manifest beside a newer pin is still
-    evidence about the rows it does carry, and the §7.4 refusal below fires
-    on ``resident_extensions`` either way.
-    """
-    if not isinstance(manifest, Mapping) or "native_extension_status" not in manifest:
+def _native_extension_status_problem(manifest: Mapping[str, Any]) -> str | None:
+    """Older manifests omit the status. No current contract attests an extension."""
+    if "native_extension_status" not in manifest:
         return None
     carried = manifest["native_extension_status"]
     if not isinstance(carried, list):
         return "native_extension_status is not a list"
-    try:
-        expected = {row["module_name_prefix"]: row
-                    for row in native_extension_status(
-                        manifest.get("resident_extensions"))}
-    except Exception as exc:
-        return f"native_extension_status cannot be replayed: {exc}"
-    for row in carried:
-        if not isinstance(row, Mapping):
-            return "native_extension_status carries a non-object row"
-        prefix = row.get("module_name_prefix")
-        if prefix not in expected:
-            return (
-                f"native_extension_status carries {prefix!r}, which the "
-                "current tool rows do not publish"
-            )
-        if dict(row) != dict(expected[prefix]) or type(row.get("resident")) is not bool:
-            return (
-                f"native_extension_status for {prefix!r} disagrees with "
-                "resident_extensions"
-            )
+    if carried != native_extension_status(manifest.get("resident_extensions")):
+        return "native_extension_status cannot be replayed against the current contract"
     return None
 
 
@@ -277,7 +245,7 @@ def _substitute_decoder_notes(
     it keeps serving on a NAMED substitute decoder, measured nothing about
     the lane at all -- at any delta.
 
-    The reading is conditional on the arm having served a Tessera artifact
+    The reading is conditional on the arm having served an artifact that requires this extension
     (a stock serve is missing the same library and ran its own decoder), so
     the note says which arm, which library, and what the pinned table
     publishes, rather than asserting which decoder ran.
@@ -323,8 +291,8 @@ def _substitute_decoder_notes(
         notes.append(
             f"  !! {missing} is missing {prefix} (resident in "
             f"{label_a if missing == label_b else label_b}): the pinned "
-            f"Tessera runtime publishes when_unavailable {{{rendered}}}. If "
-            f"{missing} was serving a Tessera artifact, it measured nothing "
+            f"runtime publishes when_unavailable {{{rendered}}}. If "
+            f"{missing} was serving an artifact that requires this extension, it measured nothing "
             "about the lane at all -- it ran the substitute decoder, or "
             "never served -- at any delta.")
     return notes

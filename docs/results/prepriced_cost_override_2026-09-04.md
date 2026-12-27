@@ -9,7 +9,7 @@ wire or promotion threshold changes.
 `COST_PATH_OVERRIDE` now passes the actual original supplied path to the
 allocator and bypasses the entire incompatible local/render/AURA cost-builder
 and finalization stage. The new read-only intake module delegates to the
-existing schema, currency, research-acceptance and Tessera Hessian identity
+existing schema, currency, research-acceptance and Hessian identity
 owners. Explicit supplied payload mode must match requested `COST_MODE`.
 Explicit producer model references must all exactly match the requested model
 reference; this is not checkpoint-content attestation.
@@ -25,7 +25,7 @@ Two defects encountered in owning validation rules were fixed separately:
 
 - Cost schema now refuses nonfinite cost signals instead of accepting NaN or
   infinities that can enter allocator comparison/objective arithmetic.
-- Cost currency discovery recognizes actual Tessera format rows through the
+- Cost currency discovery recognizes actual format rows through the
   existing grammar. Usable rows with absent or unknown campaign currency no
   longer evade the currency owner simply because their stamp is wrong.
 
@@ -37,7 +37,7 @@ remain error rows; no unavailable measurement is fabricated.
 All tests were dispatched through PrismaBuild, CPU-only Sparky, 1 reserved
 CPU / 4 GiB, `CUDA_VISIBLE_DEVICES=''`, with both thread-count environment
 knobs set to one. No CUDA-gated surface was covered. The existing cu130 venv
-used the immutable reviewed Tessera `1221d2a` source archive (SHA-256
+used the immutable reviewed producer `1221d2a` source archive (SHA-256
 `b4755a30d60974ec2758c2060fc4d3954f2e1b7c7bb11602a05f0b783ba60bc8`).
 
 Initial red action
@@ -76,7 +76,7 @@ queue; source input semantics and measurement artifacts were preserved.
 ## Existing endpoint fixture integration
 
 The stronger currency owner exposed three existing scope-test fixtures whose
-synthetic Tessera rows omitted campaign currency/mode. The previously passing
+synthetic cost rows omitted campaign currency/mode. The previously passing
 file was shown red at that exact missing-stamp boundary (**3 failed, 18 passed**,
 action prefix `13a7c8c2187c`), then corrected using the campaign's own constants
 without relaxing source gates. The complete endpoint file then passed **21/0/0**,

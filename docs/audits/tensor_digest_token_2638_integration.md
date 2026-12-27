@@ -37,15 +37,15 @@ OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 CUDA_VISIBLE_DEVICES=
   -c pytest.ini --basetemp="$PAPERCLIP_TASK_SCRATCH_DIR/cpu-tmp/pytest-pinned" \
   --timeout=120 --tb=short -q tests/test_tensor_digest_owner_recipes_2638.py \
   tests/test_tensor_digests_1384.py tests/test_guarded_read_digest_retention_2637.py \
-  tests/test_tessera_campaign.py tests/test_duplication_baseline.py
+  tests/test_calibration_hessians.py tests/test_duplication_baseline.py
 ```
 
 Result: **126 passed, 14 skipped**, exit 0, 137.75s, 14 torch JIT warnings.
-Python 3.14.4, torch 2.11.0+cpu, transformers 5.17.0; installed Tessera Git
+Python 3.14.4, torch 2.11.0+cpu, transformers 5.17.0; installed producer Git
 identity matches `aaa417003f0ee690e8ace138acd18df7f9531369`.
 Log SHA256: `db5a60f6cf4a30975827c3b1ecef9e7988c3f80595e639d098195d3f6940ee4c`.
 The initial stale `/home/rob/venvs/pq-cpu312` run had **112 passed, 14 skipped,
-14 failed** in 177.49s: every failure required the absent `tessera.metadata` API.
+14 failed** in 177.49s: every failure required the absent producer metadata API.
 Its log SHA256 is `921e8d0e1b1dfc92efbbb84c2a533778afe3c2e7e85657920d285990c76fba4b`.
 The retry changed to the pinned installed environment; no production workaround,
 shared environment mutation or acceptance weakening was made.
@@ -99,12 +99,12 @@ as current-source evidence. Only those two production diffs were applied.
 | File | Pre-port Git blob | Pre-port SHA256 |
 | --- | --- | --- |
 | `prismaquant/tensor_digests.py` | `5c364c5d7c8fadf78ad9917668e72e1262546278` | `98406374a7859e9a1b9e490671432372ad5dbe84a7a58c2b3c34377125af2037` |
-| `prismaquant/tessera_hessian.py` | `55f1af290bdf84eeee156e04d16f13f12c372c6e` | `3eba21f2e10d374891c19ce52dc0188f5dee8eccf28a4c43cc63730e4db267ec` |
+| `prismaquant/calibration_data.py` | `55f1af290bdf84eeee156e04d16f13f12c372c6e` | `3eba21f2e10d374891c19ce52dc0188f5dee8eccf28a4c43cc63730e4db267ec` |
 
 | File | Post-port Git blob | Post-port SHA256 |
 | --- | --- | --- |
 | `prismaquant/tensor_digests.py` | `0777758650869edc365cbf545280250e6fa175f2` | `8baeaf7541a23481b9d233a7c65ee5f679f4fcc248c004e83ad0ca16ea8ee50a` |
-| `prismaquant/tessera_hessian.py` | `a800f254c0b619ff317485aeb8bffc3b877121d4` | `3fc303e9de4b3639700c42dc3bba2f0bbeab888a3cf5053e8cad33642d940d75` |
+| `prismaquant/calibration_data.py` | `a800f254c0b619ff317485aeb8bffc3b877121d4` | `3fc303e9de4b3639700c42dc3bba2f0bbeab888a3cf5053e8cad33642d940d75` |
 
 Identities were computed with `git hash-object` and `sha256sum` on final production
 bytes. The owner is byte-for-byte the retained commit's owner.
@@ -112,7 +112,7 @@ bytes. The owner is byte-for-byte the retained commit's owner.
 ## Route and preservation
 
 Exactly one recipe is added: `tensor_digests.token_ids_int32_sha256`.
-`tessera_hessian.token_ids_sha256` lazily imports it and delegates once with the
+`calibration_data.token_ids_sha256` lazily imports it and delegates once with the
 original batches object. Per-batch int32 conversion, CPU transfer, NumPy logical
 C-order bytes and caller fold order are unchanged, without headers or delimiters.
 The empty stream hashes zero bytes. The consumer owns no tensor-byte conversion.
@@ -131,12 +131,12 @@ integration issue; census decisions remain with the retention-audit sibling.
 `python tools/duplication_inventory.py --write-baseline` ran through `run_tests`
 and reported 276 primitive sites (277 before integration). Inspection of the
 retained generated output exposed pre-existing list-order differences involving
-`tessera_census_union` entries: no site or helper membership changes beyond the
+the former census union entries: no site or helper membership changes beyond the
 intended deletion. A follow-up diagnostic canonical-identity assertion against
 raw regeneration failed (`813e13b66775b7ce1f751c4eed7d197294f446eb51b9d859284ddba582ac38d0`),
 because of that ordering. The shipped baseline preserves base list order and
 all other sections, deleting only
-`hashlib:prismaquant/tessera_hessian.py::token_ids_sha256`.
+`hashlib:prismaquant/calibration_data.py::token_ids_sha256`.
 Its canonical JSON SHA256 is
 `78d379bc79f16c8529736bdcc272a085ee6c2c21754d0d1887a5f73fd59249c9`;
 its raw SHA256 is `a3eb8d5200795210f01c58772ff0eab9ba6b08b248dbb5512f0835cbcc60fb71`.
@@ -147,7 +147,7 @@ cannot stat), so are not claimed as successful checks.
 
 ## CPU qualification
 
-Command: `python -m pytest --basetemp="$TMPDIR/pytest" -q tests/test_tensor_digest_owner_recipes_2638.py tests/test_tensor_digests_1384.py tests/test_guarded_read_digest_retention_2637.py tests/test_tessera_campaign.py tests/test_duplication_baseline.py`.
+Command: `python -m pytest --basetemp="$TMPDIR/pytest" -q tests/test_tensor_digest_owner_recipes_2638.py tests/test_tensor_digests_1384.py tests/test_guarded_read_digest_retention_2637.py tests/test_calibration_hessians.py tests/test_duplication_baseline.py`.
 Result: **126 passed, 14 skipped**, 14 torch JIT deprecation warnings, 161.69s.
 This includes the active campaign calibration-draw token oracle, independent
 stream/draw goldens, empty/noncontiguous/repartitioned streams, owner surface,

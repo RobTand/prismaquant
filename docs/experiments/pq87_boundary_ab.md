@@ -8,7 +8,7 @@ coordination; no quantized-artifact discrimination has been measured here.
 
 The first population is the local Qwen3-0.6B BF16 checkpoint. It is a small
 non-DeepSeek thinking model, so it tests the contributor's claim about the
-request contract without re-serving the retired 87 GB Gridbook artifact.
+request contract without re-serving the retired 87 GB artifact.
 It cannot reproduce that artifact's reported 83/180 result.
 
 Use the same immutable container image and live BF16 server for A/B:

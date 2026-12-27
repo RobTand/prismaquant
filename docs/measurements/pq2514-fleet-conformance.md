@@ -3,15 +3,7 @@
 - PrismaQuant revision at the run: `ebaa30df93d382857f4df5e2da879f3a45ae15f8`.
 - Worker hostname: `sparky`.
 - Interpreter: the Python of the supplied aarch64 TL3b worker virtual environment (CPython 3.12.3).
-- Packages: Torch `2.15.0+cpu`, Transformers `5.16.1`, Tessera Quant `0.1.0`.
-- The supplied TL3b worker environment includes pinned Tessera.
-  The development pin is `e89757b9e39866dd253ca76215c112226724921f` (`TESSERA_DEV_PIN_COMMIT`).
-- Pin identity: `installed_runtime_snapshot().sha256` of the installed Tessera package is
-  `e819d2e90c0b5fe27f11283890d1fec53054d88fbe29d7f9cc473a08682e7b5a`.
-  This digest is equal to `TESSERA_DEV_PIN_CONTRACT_SHA256`, the reviewed contract digest of the pin.
-- Limit: the install metadata gives a local directory source with no VCS commit.
-  That source directory was not present at the run. Thus the run cannot show the Tessera commit directly.
-  The digest identifies the contract bytes, not the installed commit.
+- The CPU check used Torch `2.15.0+cpu` and Transformers `5.16.1`. It cannot establish a serving runtime identity.
 
 ## Command
 

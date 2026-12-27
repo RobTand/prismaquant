@@ -562,7 +562,7 @@ def test_impacted_quarantined_rule_is_excluded_but_hosted_and_unknown_routes_are
             {'name': 'tags', 'stringListValue': ['manual', 'gate-lane-hosted']}]}},
         {'rule': {'name': quarantined, 'ruleClass': 'py_test', 'attribute': [
             {'name': 'tags', 'stringListValue': ['manual', 'gate-issue-3181']}]}},
-        {'sourceFile': {'name': '//tools:tessera_campaign_container.py'}},
+        {'sourceFile': {'name': '//prismaquant:pact_campaign_container.py'}},
         {'rule': {'name': '@@rules_python++pip+pq_pip_numpy//:pkg',
                   'ruleClass': 'py_library'}},
     ], 'amd64')
@@ -576,7 +576,7 @@ def test_impacted_quarantined_rule_is_excluded_but_hosted_and_unknown_routes_are
 
     decision = selection.compare_graphs({'hashes': tmp_path / 'base.json'},
         {'hashes': tmp_path / 'head.json', 'population': population},
-        {'tools/tessera_campaign_container.py'}, set(), tmp_path,
+        {'prismaquant/pact_campaign_container.py'}, set(), tmp_path,
         java='java', jar=tmp_path / 'v42.jar', root=tmp_path, runner=compare)
     if unknown:
         with pytest.raises(selection.SelectionError, match='outside the queried population'):
@@ -907,38 +907,6 @@ def test_modified_only_diff_selects_the_head_reverse_closure_without_bazel_diff(
     assert queries == [selection.MAIN_QUERY]
 
 
-@pytest.mark.parametrize('planning_history', [
-    'prismaquant/tessera_runtime/tessera_serving_runtime_pin.json',
-    'prismaquant/tessera_runtime_contract.py',
-], ids=['serving', 'development'], indirect=True)
-def test_tessera_pin_change_requires_v12_scope_proof_in_pr_plan(
-        tmp_path, planning_history, request, monkeypatch):
-    root, (base, head) = planning_history
-    pin = request.node.callspec.params['planning_history']
-    lane = '//tests:test_tessera_lane_v12'
-    consumer = '//tests:test_consumer'
-    rows = [
-        {'sourceFile': {'name': '//prismaquant:core.py'}},
-        {'sourceFile': {'name': '//' + pin.replace('/', ':', 1)}},
-        {'rule': {'name': consumer, 'ruleClass': 'py_test', 'ruleInput': ['//prismaquant:core.py']}},
-    ]
-
-    def plan(kind=None, tags=()):
-        targets = rows + ([{'rule': {'name': lane, 'ruleClass': kind,
-            'attribute': [{'name': 'tags', 'stringListValue': list(tags)}]}}] if kind else [])
-        population = selection.query_population(targets, 'amd64')
-        monkeypatch.setattr(selection, 'query_revision', lambda *args, **kwargs: {'population': population})
-        return selection.plan_revisions(root, tmp_path / 'private', base=base, head=head, mode='pr')
-
-    document = plan('py_test')
-    assert document['selection'] == 'impacted'
-    row = document['architectures']['amd64']
-    assert row['tests'] == [consumer, lane]
-    assert any(lane in shard for shard in row['shards'])
-    for kind, tags in [(None, ()), ('py_library', ()), ('py_test', ('manual',)),
-                       ('py_test', ('manual', 'gate-lane-hosted'))]:
-        with pytest.raises(selection.SelectionError, match=lane):
-            plan(kind, tags)
 
 
 @pytest.mark.parametrize('planning_history', ['added_test'], indirect=True)
@@ -1098,3 +1066,35 @@ def test_v42_impact_adapter_supplies_the_required_workspace_and_bazel(tmp_path):
         tmp_path / 'base.json', tmp_path / 'head.json', tmp_path / 'impacted.txt')
     assert command[command.index('--workspacePath') + 1] == str(tmp_path / 'head-source')
     assert command[command.index('--bazelPath') + 1] == str(tmp_path / 'pinned-bazel')
+
+@pytest.mark.parametrize('planning_history', [
+    'prismaquant/pqx_runtime.py',
+], indirect=True)
+def test_pqx_pin_change_requires_runtime_contract_in_pr_plan(
+        tmp_path, planning_history, request, monkeypatch):
+    root, (base, head) = planning_history
+    pin = request.node.callspec.params['planning_history']
+    lane = '//tests:test_pqx_vllm_pqx_contract'
+    consumer = '//tests:test_consumer'
+    rows = [
+        {'sourceFile': {'name': '//prismaquant:core.py'}},
+        {'sourceFile': {'name': '//' + pin.replace('/', ':', 1)}},
+        {'rule': {'name': consumer, 'ruleClass': 'py_test', 'ruleInput': ['//prismaquant:core.py']}},
+    ]
+
+    def plan(kind=None, tags=()):
+        targets = rows + ([{'rule': {'name': lane, 'ruleClass': kind,
+            'attribute': [{'name': 'tags', 'stringListValue': list(tags)}]}}] if kind else [])
+        population = selection.query_population(targets, 'amd64')
+        monkeypatch.setattr(selection, 'query_revision', lambda *args, **kwargs: {'population': population})
+        return selection.plan_revisions(root, tmp_path / 'private', base=base, head=head, mode='pr')
+
+    document = plan('py_test')
+    assert document['selection'] == 'impacted'
+    row = document['architectures']['amd64']
+    assert row['tests'] == [consumer, lane]
+    assert any(lane in shard for shard in row['shards'])
+    for kind, tags in [(None, ()), ('py_library', ()), ('py_test', ('manual',)),
+                       ('py_test', ('manual', 'gate-lane-hosted'))]:
+        with pytest.raises(selection.SelectionError, match=lane):
+            plan(kind, tags)

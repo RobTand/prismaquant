@@ -7,10 +7,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from prismaquant import tessera_joint_aura as bridge
-from prismaquant.tessera_joint_aura import _prepare_file_read_bound
-
-io_engine = bridge.io_engine  # the module object the helper reads ENGINE from
+from prismaquant import io_engine
+from prismaquant.production_weight_cache import render_read_bound
 
 
 @pytest.fixture
@@ -59,7 +57,7 @@ def test_shared_render_path_is_statted_once(tmp_path, monkeypatch):
         return original(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "stat", count_stat)
-    assert _prepare_file_read_bound(data, max_render_bytes=7) == 7
+    assert render_read_bound(data, max_render_bytes=7) == 7
     assert calls == {small: 1, large: 1}
 
 
@@ -68,11 +66,11 @@ def test_render_bound_rechecks_sizes_on_each_call(tmp_path):
     render.write_bytes(b"abc")
     data = SimpleNamespace(cells={"a": {"render": str(render)},
                                   "b": {"render": str(render)}})
-    assert _prepare_file_read_bound(data, max_render_bytes=7) == 3
+    assert render_read_bound(data, max_render_bytes=7) == 3
     render.write_bytes(b"1234567")
-    assert _prepare_file_read_bound(data, max_render_bytes=7) == 7
+    assert render_read_bound(data, max_render_bytes=7) == 7
     with pytest.raises(ValueError, match="original render shard exceeds"):
-        _prepare_file_read_bound(data, max_render_bytes=6)
+        render_read_bound(data, max_render_bytes=6)
 
 
 def test_missing_distinct_render_still_refuses(tmp_path):
@@ -83,7 +81,7 @@ def test_missing_distinct_render_still_refuses(tmp_path):
                                   "b": {"render": str(valid)},
                                   "c": {"render": str(missing)}})
     with pytest.raises(FileNotFoundError):
-        _prepare_file_read_bound(data, max_render_bytes=7)
+        render_read_bound(data, max_render_bytes=7)
 
 
 @pytest.mark.parametrize("width", [1, 2, 4])
@@ -123,7 +121,7 @@ def test_distinct_render_stats_overlap_up_to_the_engine_width(
 
     monkeypatch.setattr(engine, "submit", bounded_submit)
     monkeypatch.setattr(Path, "stat", tracked_stat)
-    assert _prepare_file_read_bound(data, max_render_bytes=7) == 7
+    assert render_read_bound(data, max_render_bytes=7) == 7
     assert len(threads) == len(paths) and caller not in threads
     assert peak == width
 
@@ -148,7 +146,7 @@ def test_first_seen_refusal_is_raised_when_a_later_path_fails_first(
 
     monkeypatch.setattr(Path, "stat", ordered_stat)
     with pytest.raises(FileNotFoundError) as refusal:
-        _prepare_file_read_bound(data, max_render_bytes=7)
+        render_read_bound(data, max_render_bytes=7)
     assert refusal.value.filename == str(first)
 
 
@@ -160,14 +158,14 @@ def test_render_bound_keeps_the_serial_maximum_and_refusals(
     _, data = _renders(tmp_path, sizes)
     engine_of(width)
     if expected is not None:
-        assert _prepare_file_read_bound(data, max_render_bytes=7) == expected
+        assert render_read_bound(data, max_render_bytes=7) == expected
     else:
         with pytest.raises(ValueError, match="original render shard exceeds"):
-            _prepare_file_read_bound(data, max_render_bytes=7)
+            render_read_bound(data, max_render_bytes=7)
 
 
 def test_no_render_refuses_before_any_engine_call(engine_of):
     engine = engine_of(2)
     with pytest.raises(ValueError, match=r"max\(\)"):
-        _prepare_file_read_bound(SimpleNamespace(cells={}), max_render_bytes=7)
+        render_read_bound(SimpleNamespace(cells={}), max_render_bytes=7)
     assert engine._pool is None

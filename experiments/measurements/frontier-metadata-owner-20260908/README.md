@@ -3,16 +3,13 @@
 Tracking issue: [#421](https://github.com/RobTand/prismaquant/issues/421).
 
 A new validated assignment could inherit the overwritten allocator recipe's
-Tessera wire/scale/population and serving/runtime claims. The selector now
+wire, scale, population and runtime claims. The selector now
 requires complete canonical assignment equality before carrying those fields;
 a changed assignment refuses before writing the layer config, assignment or
 summary. Equivalent format string/AutoRound dictionary spellings still match.
 The existing selected-payload CB and whole-artifact budget ownership is retained.
 
-This is a fail-closed repair. It does not add selected Tessera metadata to the
-allocator Pareto producer or the validator's resolved payload. Until that
-handoff is implemented, each Tessera recipe must use the allocator's own final
-metadata and selected-wire gates. No performance or serving claim is made.
+The repair did not change metadata production or qualify a serving route.
 
 PrismaBuild CPU qualification on dl380g10, Python 3.12 `pq-cpu312`, native
 OMP/MKL/OpenBLAS threads each 1, priority -10, no GPU:
@@ -34,7 +31,7 @@ OMP/MKL/OpenBLAS threads each 1, priority -10, no GPU:
 Terminal records, actual log digests, source bundle comparisons and native CAS
 receipt/result verification are in `pb-audit.json`. Failed red has no success
 CAS receipt. Full sanitized audit files and log locators remain under
-`/mnt/shared/tessera-measurements/glm-canonical-census-20260908/six-variant-recipe-intake-01/`.
+`glm-canonical-census-20260908/six-variant-recipe-intake-01/`.
 
 ## Root integration review
 
@@ -54,5 +51,5 @@ The combined documentation gates passed 19 tests across two PB CPU shards
 source snapshots differ from that integration only by the PB closure record;
 actual outputs and cleanup passed. The subsequent intake-only clarification
 distinguishes direct served candidate comparison from optional runtime-v2
-prediction, and calls the reviewed Tessera PR head a head rather than a merge.
+prediction. The review covered the proposed change before merge.
 No new GPU, export, probe or serving result is implied.

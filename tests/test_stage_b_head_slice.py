@@ -3,7 +3,7 @@
 The head intake runs once, in the metadata producer; each layer quantum's
 ``head`` phase declares its slice and the head files the slice binds, and the
 quantum reads nothing else from the campaign inputs. These tests cover the
-producer/consumer round trip on the Tessera campaign fixture, the refusals
+producer/consumer round trip on the campaign fixture, the refusals
 (another layer's slice, another preparation's slice, tampered bytes), the
 opened-path audit, the progress report, and the executable record diff.
 """
@@ -47,6 +47,19 @@ PROJECTION = {"name": "torch"}
 
 
 @pytest.fixture(autouse=True)
+def fixture_encoder(monkeypatch):
+    from prismaquant import joint_stage_b_head as bridge
+    from tests.campaign_sample_fixtures import installed_encoder_source_sha256
+
+    def verify(digest):
+        assert digest == installed_encoder_source_sha256()
+
+    check = bridge._check_stage_encoder
+    monkeypatch.setattr(bridge, "_check_stage_encoder", verify)
+    return check
+
+
+@pytest.fixture(autouse=True)
 def _offline_tier_policy():
     from prismaquant.staged_tier_policy import deactivate_staged_tier_policy_for_tests
     deactivate_staged_tier_policy_for_tests()
@@ -82,7 +95,7 @@ def _campaign(tmp_path):
     from prismaquant.aura_provenance import producer_package_sha256 as _aura_source_sha256
     from prismaquant.calibration_data import load_calibration_input
     from prismaquant.production_weight_cache import ProductionWeightCache
-    from prismaquant.tessera_joint_aura import load_measured_anchor_input
+    from prismaquant import joint_stage_b_head as bridge
 
     inputs, names, fmt, payload, _ = fixture(tmp_path)
     calib_path = _calibration(tmp_path)
@@ -100,21 +113,21 @@ def _campaign(tmp_path):
     census["attention_implementation"] = "eager"
     census_path.write_text(json.dumps(census))
     inputs["census"] = _bind(census_path)
-    data = load_measured_anchor_input(
-        inputs, require_existing_renders=True, verify_payloads=False,
-        progress_phase=None)
-    renders = {pair: cell["render"] for pair, cell in data.cells.items()}
+    data = bridge.read_stage_renders(inputs)
     cache = ProductionWeightCache(
-        weights=dict(renders), levers={},
+        weights={pair: cell["render"] for pair, cell in data.cells.items()}, levers={},
         metadata={"inputs": dict(inputs), "verified_cells": {
-            pair: {"render_file_sha256": _sha(path)} for pair, path in renders.items()}})
+            pair: {"render_origin": cell["render_origin"],
+                   "wire_sha256": cell["record"]["blob_sha256"],
+                   "render_file_sha256": _sha(cell["render"])}
+            for pair, cell in data.cells.items()}})
     cache.enable_lru(1 << 20)
     prepare = tmp_path / "run" / "prepare"
     prepare.mkdir(parents=True)
     pkl = prepare / "production.pkl"
     pkl.write_bytes(pickle.dumps(cache))
     completion = {
-        "schema": "prismaquant.tessera_joint_aura.prepared.v3", "status": "complete",
+        "schema": "prismaquant.joint_aura.prepared.v3", "status": "complete",
         "plan_sha256": PLAN_SHA, "implementation_sha256": _aura_source_sha256(),
         "reader_identity": None, "projection_backend": PROJECTION,
         "formats_by_qname": {n: list(v) for n, v in data.formats_by_qname.items()},
@@ -745,3 +758,12 @@ def test_certified_mode_refuses_a_slice_device_limit_the_plan_does_not_name(
     campaign["config"]["max_gpu_bytes"] = 1 << 30
     assert _run_to_the_device_envelope(campaign, binding, monkeypatch) == [
         ("cuda", 1 << 30)]
+
+
+def test_stage_intake_refuses_an_unverifiable_encoder(tmp_path, monkeypatch, fixture_encoder):
+    from prismaquant import joint_stage_b_head as bridge
+
+    inputs, *_ = fixture(tmp_path)
+    monkeypatch.setattr(bridge, "_check_stage_encoder", fixture_encoder)
+    with pytest.raises(ValueError, match="cannot verify a retired checkpoint encoder"):
+        bridge.read_stage_renders(inputs)

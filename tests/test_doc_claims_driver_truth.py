@@ -1,7 +1,7 @@
 """Doc/driver consistency for issues #164, #166, #167.
 
 Each test derives the fact from the code that owns it (run-pipeline.sh, the
-archive walls, the Tessera lane arm) and then asserts the document says the
+archive rules and export default) and then asserts the document says the
 same thing — never a re-typed roster either side could outgrow.
 """
 
@@ -41,7 +41,7 @@ def _defaults_block_claims(doc: str) -> dict[str, str]:
 def test_164_claude_shell_defaults_match_driver():
     """#164: CLAUDE.md must not promise TARGET_PROFILE / CB shell defaults the
     driver removed. TARGET_PROFILE is deliberately unset (re-vet R11); the CB
-    knobs lost shell defaults with the Gridbook lane (2026-09-02)."""
+    knobs have no shell defaults."""
     script = (ROOT / "prismaquant/run-pipeline.sh").read_text(encoding="utf-8")
     doc = (ROOT / "CLAUDE.md").read_text(encoding="utf-8")
 
@@ -105,7 +105,6 @@ def test_166_claude_polish_guarantee_is_historical():
         p.name
         for p in (ROOT / "prismaquant").glob("*.py")
         if re.search(r"^\s*(import|from)\s+.*polish", p.read_text(encoding="utf-8"), re.M)
-        and "tessera" not in p.name
         and p.name != "polish.py"
     ]
     assert not live_importers, f"live polish importers: {live_importers}"
@@ -139,36 +138,10 @@ def test_166_claude_polish_guarantee_is_historical():
     )
 
 
-def test_167_diagram2_names_tessera_container_fail_closed():
-    """#167: the driver has grown a real EXPORT_CONTAINER=tessera arm, so
-    DIAGRAM-2 must draw the Tessera container (fail-closed on the release pin)
-    instead of claiming no exporter exists behind the lane."""
+def test_diagram2_names_the_default_export_container():
     script = (ROOT / "prismaquant/run-pipeline.sh").read_text(encoding="utf-8")
     doc = (ROOT / "docs/ARCHITECTURE.md").read_text(encoding="utf-8")
-
-    # Code side, derived: the tessera arm exists in the driver.
-    assert 'EXPORT_CONTAINER" == "tessera"' in script
-    assert "prismaquant.tessera_export_lane" in script
-
-    # Doc side: locate the DIAGRAM-2 block and assert it no longer denies an
-    # exporter while asserting the fail-closed posture and drawing the box.
-    start = doc.index("DIAGRAM-2")
-    block = doc[start:start + 3000]
-    assert "no PrismaQuant exporter writes those bytes" not in block, (
-        "DIAGRAM-2 still claims no exporter writes Tessera bytes, "
-        "contradicting §9.4 and the driver's tessera arm"
-    )
-    assert "stays deliberately absent" not in block, (
-        "DIAGRAM-2 still keeps the Tessera lane deliberately absent"
-    )
-    assert "tessera" in block.lower(), "DIAGRAM-2 must name the Tessera lane"
-    mermaid = doc[doc.index("```mermaid", start):doc.index("```", doc.index("```mermaid", start) + 3) + 3]
-    assert "essera" in mermaid, (
-        "DIAGRAM-2's mermaid diagram must draw the Tessera container"
-    )
-    assert "fail-closed" in block or "fail_closed" in block or "PENDING" in block, (
-        "DIAGRAM-2 must say the Tessera container is fail-closed on the pin. "
-        "Until 2026-09-04 that pin was PENDING sentinels awaiting a release "
-        "tag; it is now an exact commit plus the packaged contract's digest, "
-        "so the word this looks for is the posture, not the sentinel"
-    )
+    start = doc.index("```mermaid", doc.index("DIAGRAM-2"))
+    diagram = doc[start:doc.index("```", start + 3)]
+    assert "compressed-tensors" in _shell_assign_defaults(script, "EXPORT_CONTAINER")
+    assert "compressed-tensors" in diagram

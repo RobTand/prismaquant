@@ -475,14 +475,8 @@ def plan_revisions(root, directory, *, base, head, mode, java=None, jar=None,
                                           java=java, jar=jar, root=root, bazel=bazel, runner=runner)
         except (SelectionError, OSError, ValueError, TypeError, subprocess.SubprocessError):
             decision = everything(['source or graph evidence unavailable'], population['tests'])
-    pin_change = mode == 'pr' and bool((changed | deleted) & {
-        'prismaquant/tessera_runtime/tessera_serving_runtime_pin.json',
-        'prismaquant/tessera_serving_pin_core.py',
-        'prismaquant/tessera_serving_runtime_pin.py',
-        'prismaquant/tessera_legal_domain.py',
-        'prismaquant/tessera_runtime_contract.py',
-    })
-    scope_test = '//tests:test_tessera_lane_v12'
+    pin_change = mode == 'pr' and 'prismaquant/pqx_runtime.py' in (changed | deleted)
+    scope_test = '//tests:test_pqx_vllm_pqx_contract'
     if pin_change and scope_test in population['tests']:
         decision['selected'] = sorted(set(decision['selected']) | {scope_test})
         if decision['selection'] == 'irrelevant':
@@ -502,7 +496,7 @@ def plan_revisions(root, directory, *, base, head, mode, java=None, jar=None,
     if pin_change:
         row = document['architectures']['amd64']
         if scope_test not in row['tests'] or not any(scope_test in shard for shard in row['shards']):
-            raise SelectionError(f'A Tessera pin change requires a runnable test: {scope_test}')
+            raise SelectionError(f'A PQX pin change requires a runnable test: {scope_test}')
     return document
 
 

@@ -72,7 +72,7 @@ def extended_roster(formats, added):
     formats = tuple(formats)
     added = (added,) if isinstance(added, str) else tuple(added)
     _require(bool(formats) and formats[-1] == "BF16", "base candidate roster must retain terminal BF16")
-    _require(len(set(added)) == len(added) and "BF16" not in added, "added candidates must be distinct Tessera formats")
+    _require(len(set(added)) == len(added) and "BF16" not in added, "added candidates must be distinct rate formats")
     _require(not set(added) & set(formats), "added candidate is already in the base roster")
     return (*formats[:-1], *sorted(added), "BF16")
 
@@ -80,9 +80,9 @@ def extended_roster(formats, added):
 def _family_attested_template(contract, family):
     """Validate and extract the rung-invariant attested wire template for ``family``."""
     rows = [row for row in contract.get("formats") or () if isinstance(row, dict) and row.get("family") == family]
-    _require(len(rows) == 1, f"the pinned Tessera contract publishes {len(rows)} format rows for {family}")
+    _require(len(rows) == 1, f"the pinned serving contract publishes {len(rows)} format rows for {family}")
     row = rows[0]
-    _require(row.get("kind") == "tessera_wire", f"{family} is not a Tessera wire family")
+    _require(row.get("kind") == "pqx_wire", f"{family} is not a PQX wire family")
     pattern = row.get("name_pattern")
     span = row.get("reader_rate_range_q256")
     step = row.get("reader_rate_step_q256")

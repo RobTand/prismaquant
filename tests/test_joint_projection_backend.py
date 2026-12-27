@@ -16,7 +16,9 @@ from prismaquant.joint_aura import SignedJointProjectionLease, arithmetic_identi
 from prismaquant.joint_aura_rows import joint_identity_sha256
 import hashlib
 from prismaquant import stage_inputs
-from prismaquant.tessera_joint_aura import load_joint_anchor_plan
+from prismaquant.digests import file_sha256hex
+from prismaquant.joint_head_walk_quanta import PREPARED_SCHEMA
+from prismaquant.joint_stage_b_head import read_joint_stage_plan
 from prismaquant.joint_aura import make_joint_probe_identity
 
 
@@ -136,7 +138,7 @@ def test_serialized_backend_identity_is_complete_and_changes_probe_contract():
 
 
 def test_legacy_v1_signed_rows_require_fresh_recomputation():
-    from test_joint_aura_assignment_diagnostics import _row
+    from joint_aura_diagnostics_fixtures import _row
     from prismaquant.joint_aura_rows import validate_joint_aura_entry
     # This test uses the same valid row fixture as assignment diagnostics.
     row = _row("model.layers.0.mlp.down_proj", [1.0, 2.0])
@@ -167,16 +169,8 @@ def test_prewarmer_device_scope_cannot_be_reused_for_another_device():
         backend.require_prewarmed_projection(fused, device='cuda:1')
 
 
-def _stub_device_envelope(monkeypatch, bridge):
-    """State the device envelope without a device (see tests/test_tessera_joint_aura.py)."""
-    monkeypatch.setattr(bridge, "_apply_device_envelope", lambda device, device_bytes, **kw: {
-        "enforced": False, "stub": True, "device": str(device),
-        "device_envelope_bytes": int(device_bytes)})
-
-
 def _plan(tmp_path):
-    from prismaquant.tessera_joint_aura import SCHEMA
-    return {'schema': SCHEMA, 'model': 'fixture', 'inputs': {}, 'output_root': str(tmp_path),
+    return {'schema': 'prismaquant.joint_aura.plan.v1', 'model': 'fixture', 'inputs': {}, 'output_root': str(tmp_path),
         'canonical_capture': {'path': 'fixture-capture', 'sha256': 'b' * 64},
         'calibration_input': {'path': 'fixture', 'sha256': 'a' * 64},
         'execution': {'n_calib_samples': 512, 'calib_seqlen': 512, 'probe_microbatch': 1,
@@ -189,104 +183,14 @@ def _plan(tmp_path):
 
 
 def test_plan_admits_reference_default_but_refuses_unknown_backend(tmp_path):
-    from prismaquant.tessera_joint_aura import load_joint_anchor_plan as _load_plan, _sha
     config = _plan(tmp_path)
     path = tmp_path / 'plan.json'
     path.write_text(json.dumps(config))
-    assert _load_plan(path, _sha(path)) == config
+    assert read_joint_stage_plan(path, file_sha256hex(path)) == config
     config['execution']['projection_backend'] = {'name': 'unqualified'}
     path.write_text(json.dumps(config))
     with pytest.raises(ValueError, match='unsupported joint projection backend'):
-        _load_plan(path, _sha(path))
-
-
-@pytest.mark.parametrize('legacy_schema', [True, False])
-@pytest.mark.usefixtures("empty_native_staged_inputs")
-def test_cost_refuses_legacy_or_backend_changed_preparation_before_cache_adoption(tmp_path, monkeypatch, legacy_schema):
-    # This remains a certified refusal; dev mode records a backend seal.
-    monkeypatch.setenv('PRISMAQUANT_DEV_MODE', '0')
-    from prismaquant import tessera_joint_aura as bridge, calibration_data, cost_streaming, gpu_guard
-    from prismaquant import streamed_model_identity as cost_streaming_identity
-    from prismaquant import model_profiles, aura_cost, joint_aura
-    monkeypatch.setattr(gpu_guard, 'require_cuda_hot_path', lambda *_: None)
-    _stub_device_envelope(monkeypatch, bridge)
-    monkeypatch.setattr(model_profiles, 'detect_profile', lambda _: object())
-    draw = dict(fit_ids_sha256='a' * 64, text_sha256='b' * 64, nsamples=512, seqlen=512, seed=0)
-    calibration = {'provenance': draw}
-    source = {'fixture': 'source-model-identity'}
-    execution = {'fixture': 'source-execution'}
-    data = SimpleNamespace(census={'model': 'fixture', 'attention_implementation': 'eager'},
-        payload={'provenance': {'hessian': {'calibration_identity': draw}}},
-        layer_render_bytes=lambda _: {0: 64}, formats_by_qname={'unit': ['BF16']}, cells={('unit', 'BF16'): {'render_origin': 'encoded'}},
-        unit_scope=None, render_mirror_root=None, synthesized_now=0,
-        head_walk_workers=None, head_walk_resumed_units=0)
-    monkeypatch.setattr(bridge, 'load_measured_anchor_input', lambda *_args, **_kwargs: data)
-    monkeypatch.setattr(calibration_data, 'load_calibration_input', lambda *_args, **_kwargs:
-        (torch.zeros((512, 512), dtype=torch.int64), calibration))
-    runner = SimpleNamespace(model=torch.nn.Module(), layer_index_for_qname=lambda _: 0, shutdown=lambda: None)
-    monkeypatch.setattr(cost_streaming, 'build_streamed_causal_lm', lambda *_args, **_kwargs: runner)
-    monkeypatch.setattr(cost_streaming_identity, 'build_streamed_model_identity', lambda *_args, **_kwargs: source)
-    monkeypatch.setattr(joint_aura, 'source_execution_identity', lambda _: execution)
-    monkeypatch.setattr(aura_provenance, 'producer_package_sha256', lambda: 'c' * 64)
-    monkeypatch.setattr(aura_cost, 'compute_aura_cost_streamed', lambda *_args, **_kwargs:
-        pytest.fail('foreign preparation reached the adjoint'))
-    monkeypatch.setattr(bridge.pickle, 'loads', lambda _: pytest.fail('foreign preparation adopted PWC'))
-    record = {'schema': 'prismaquant.tessera_joint_aura.prepared.v1' if legacy_schema else bridge.PREPARED_SCHEMA,
-        'status': 'complete', 'plan_sha256': 'd' * 64, 'implementation_sha256': 'c' * 64,
-        'source_model_identity': source, 'source_execution': execution, 'calibration_input': calibration,
-        'measured_cells': 1, 'reader_identity': None, 'projection_backend': {'name': 'foreign'},
-        'render_origins': {'encoded': 1, 'synthesized_from_wire': 0},
-        'render_comparisons': {'independent_render_vs_wire': 1, 'wire_round_trip_only': 0}}
-    path = tmp_path / 'prepared.json'
-    path.write_text(json.dumps(record))
-    with pytest.raises(ValueError, match='fresh prepare and recompute' if legacy_schema else 'prepared projection_backend'):
-        bridge.execute('run', _plan(tmp_path), plan_sha256='d' * 64,
-                       prepared={'path': str(path), 'sha256': bridge._sha(path)})
-    assert json.loads((tmp_path / 'run/results.json').read_text())['passed'] is False
-
-
-@pytest.mark.usefixtures("empty_native_staged_inputs")
-def test_the_gpu_pass_binds_the_digest_quantum_and_refuses_to_hash_its_source(tmp_path, monkeypatch):
-    """PQ #1374: a prepare hashed the whole source under its GPU reservation.
-    The pass now hands the identity build the plan's bound digest cache and a
-    refusal naming the CPU-only quantum, so nothing is hashed under the GPU."""
-    from prismaquant import tessera_joint_aura as bridge, calibration_data, cost_streaming, gpu_guard
-    from prismaquant import streamed_model_identity as cost_streaming_identity
-    from prismaquant import model_profiles
-    monkeypatch.setattr(gpu_guard, 'require_cuda_hot_path', lambda *_: None)
-    _stub_device_envelope(monkeypatch, bridge)
-    monkeypatch.setattr(model_profiles, 'detect_profile', lambda _: object())
-    draw = dict(fit_ids_sha256='a' * 64, text_sha256='b' * 64, nsamples=512, seqlen=512, seed=0)
-    data = SimpleNamespace(census={'model': 'fixture', 'attention_implementation': 'eager'},
-        payload={'provenance': {'hessian': {'calibration_identity': draw}}},
-        layer_render_bytes=lambda _: {0: 64}, formats_by_qname={'unit': ['BF16']},
-        cells={('unit', 'BF16'): {'render_origin': 'encoded'}},
-        unit_scope=None, render_mirror_root=None, synthesized_now=0,
-        head_walk_workers=None, head_walk_resumed_units=0, encoder_source_reuse=None)
-    monkeypatch.setattr(bridge, 'load_measured_anchor_input', lambda *_args, **_kwargs: data)
-    monkeypatch.setattr(calibration_data, 'load_calibration_input', lambda *_args, **_kwargs:
-        (torch.zeros((512, 512), dtype=torch.int64), {'provenance': draw}))
-    monkeypatch.setattr(bridge, '_prepare_source_owner', lambda *_args, **_kwargs: None)
-    runner = SimpleNamespace(model=torch.nn.Module(), layer_index_for_qname=lambda _: 0, shutdown=lambda: None)
-    monkeypatch.setattr(cost_streaming, 'build_streamed_causal_lm', lambda *_args, **_kwargs: runner)
-    seen = {}
-
-    class Reached(Exception):
-        pass
-
-    def identity(*_args, **kwargs):
-        seen.update(kwargs)
-        raise Reached
-    monkeypatch.setattr(cost_streaming_identity, 'build_streamed_model_identity', identity)
-    digests = tmp_path / 'digests.json'
-    digests.write_text('{}')
-    config = _plan(tmp_path)
-    config['source_digest_cache'] = {'path': str(digests), 'sha256': bridge._sha(digests)}
-    with pytest.raises(Reached):
-        bridge.execute('prepare', config, plan_sha256='d' * 64)
-    assert Path(seen['digest_cache_path']) == digests
-    assert 'identity --model fixture' in seen['refuse_uncovered']
-    assert 'source_digest_cache' in seen['refuse_uncovered']
+        read_joint_stage_plan(path, file_sha256hex(path))
 
 
 def test_repeated_row_admission_uses_prewarmed_metadata_without_file_io(monkeypatch):
@@ -301,50 +205,12 @@ def test_repeated_row_admission_uses_prewarmed_metadata_without_file_io(monkeypa
     joint_projection_contract.validate_projection_backend_identity(deepcopy(identity))
 
 
-def _campaign_runtime(monkeypatch, **changed):
-    qualification, _ = joint_projection_contract.projection_qualification()
-    actual = deepcopy(qualification['runtime'])
-    actual.update(changed)
-    monkeypatch.setattr(torch.cuda, 'is_available', lambda: True)
-    monkeypatch.setattr(torch.cuda, 'current_device', lambda: 0)
-    monkeypatch.setattr(backend, '_runtime_identity', lambda _: actual)
-    monkeypatch.setattr(backend.importlib.util, 'module_from_spec',
-                        lambda _: pytest.fail('unqualified runtime loaded code'))
-    return qualification, actual
-
-
-@pytest.mark.usefixtures("empty_native_staged_inputs")
-def test_identity_gate_refuses_before_the_head_phase_writes_any_render(tmp_path, monkeypatch):
-    """#553: the campaign paid 5h51m of head phase for a refusal it could make first."""
-    fixture_files = {path.relative_to(tmp_path).as_posix()
-                     for path in tmp_path.rglob('*') if path.is_file()}
-    from prismaquant import tessera_joint_aura as bridge, gpu_guard
-    qualification, _ = _campaign_runtime(monkeypatch, compiler={
-        'nvcc_version': qualification_nvcc(),
-        # The measured difference between the qualifying and campaign images.
-        'cxx_version': 'c++ (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0\n'})
-    monkeypatch.setattr(gpu_guard, 'require_cuda_hot_path', lambda *_: None)
-    _stub_device_envelope(monkeypatch, bridge)
-    monkeypatch.setattr(bridge, 'load_measured_anchor_input',
-                        lambda *_args, **_kwargs: pytest.fail('the head phase ran before the identity gate'))
-    config = _plan(tmp_path)
-    config['execution']['projection_backend'] = selector()
-    with pytest.raises(RuntimeError, match='unqualified runtime identity: compiler'):
-        bridge.execute('prepare', config, plan_sha256='d' * 64)
-    written = sorted({path.relative_to(tmp_path).as_posix()
-                      for path in tmp_path.rglob('*') if path.is_file()} - fixture_files)
-    assert not (tmp_path / 'renders').exists()
-    assert written == ['prepare/profile.pstats', 'prepare/profile.txt', 'prepare/results.json'], written
-    assert json.loads((tmp_path / 'prepare/results.json').read_text())['passed'] is False
-
-
 def qualification_nvcc():
     return joint_projection_contract.projection_qualification()[0]['runtime']['compiler']['nvcc_version']
 
 
 def test_plan_preflight_refuses_an_unqualified_image_without_a_device(tmp_path, monkeypatch):
     """Step 3a loads the plan in the campaign's own container, before the GB10."""
-    from prismaquant.tessera_joint_aura import load_joint_anchor_plan as _load_plan, _sha
     qualification, _ = joint_projection_contract.projection_qualification()
     environment = {key: value for key, value in qualification['runtime'].items() if key != 'device'}
     config = _plan(tmp_path)
@@ -355,17 +221,16 @@ def test_plan_preflight_refuses_an_unqualified_image_without_a_device(tmp_path, 
     # block is the one axis it cannot compare; every other axis it can.
     monkeypatch.setattr(torch.cuda, 'is_available', lambda: False)
     monkeypatch.setattr(backend, '_environment_identity', lambda: deepcopy(environment))
-    assert _load_plan(path, _sha(path)) == config
+    assert read_joint_stage_plan(path, file_sha256hex(path)) == config
     unqualified = dict(environment, compiler={'nvcc_version': qualification_nvcc(),
                                               'cxx_version': 'c++ (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0\n'})
     monkeypatch.setattr(backend, '_environment_identity', lambda: deepcopy(unqualified))
     with pytest.raises(RuntimeError, match='unqualified runtime identity: compiler'):
-        _load_plan(path, _sha(path))
+        read_joint_stage_plan(path, file_sha256hex(path))
 
 
 def test_the_synthesize_stage_is_not_held_to_the_projection_runtime(tmp_path, monkeypatch):
     """#552's decode runs off the qualified box on purpose; it loads no backend."""
-    from prismaquant.tessera_joint_aura import load_joint_anchor_plan as _load_plan, _sha
     config = _plan(tmp_path)
     config['execution']['projection_backend'] = selector()
     path = tmp_path / 'plan.json'
@@ -373,7 +238,7 @@ def test_the_synthesize_stage_is_not_held_to_the_projection_runtime(tmp_path, mo
     monkeypatch.setattr(torch.cuda, 'is_available', lambda: False)
     monkeypatch.setattr(backend, '_environment_identity',
                         lambda: pytest.fail('synthesize read the projection runtime identity'))
-    assert _load_plan(path, _sha(path), projection_runtime=False) == config
+    assert read_joint_stage_plan(path, file_sha256hex(path), projection_runtime=False) == config
 
 
 def test_refusal_names_the_qualified_and_the_executing_image(monkeypatch):
@@ -517,7 +382,7 @@ def test_joint_plan_load_does_not_accept_path_replacement_after_real_hash(tmp_pa
     monkeypatch.setattr(stage_inputs, "bytes_sha256hex", observe_owned_hash)
 
     try:
-        loaded = load_joint_anchor_plan(path, digest, projection_runtime=False)
+        loaded = read_joint_stage_plan(path, digest, projection_runtime=False)
     except ValueError as refused:
         assert any(word in str(refused).lower()
                    for word in ("checksum", "identity mismatch", "owned bytes", "changed"))
@@ -531,7 +396,7 @@ def test_joint_plan_load_does_not_accept_path_replacement_after_real_hash(tmp_pa
 def test_joint_plan_load_keeps_unchanged_public_intake(tmp_path):
     path, expected, _raw, digest = _write_plan(tmp_path)
 
-    assert load_joint_anchor_plan(path, digest, projection_runtime=False) == expected
+    assert read_joint_stage_plan(path, digest, projection_runtime=False) == expected
 
 
 def test_probe_identity_binds_exact_calibration_bytes_and_explicit_measurement_contract():

@@ -4,7 +4,7 @@ Status: design only; not implemented; not a dsv4flash0731 ship blocker
 
 Date: 2026-08-12
 
-Owners: PrismaQuant allocator, AURA, production rendering, and Gridbook serving lanes
+Owners: PrismaQuant allocator, AURA, production rendering, and serving runtimes
 
 ## 1. Purpose and decision
 
@@ -56,7 +56,7 @@ This design makes four decisions:
 
 The proposal is intentionally opt-in and research-only until the validation
 gates in this document pass. It changes no current format menu, allocation,
-export path, Gridbook pin, runtime default, or dsv4flash0731 release decision.
+export path, runtime pin, runtime default, or dsv4flash0731 release decision.
 
 ## 2. Scope and non-goals
 
@@ -132,7 +132,7 @@ inputs that can change \(Q_A(X)\), including:
 - static input-scale values and their provenance;
 - fused projection, MoE role, and expert/group scale-sharing rules;
 - execution and accumulation dtypes at the declared boundary;
-- runtime and Gridbook compatibility pins; and
+- runtime identity; and
 - oracle implementation and version.
 
 Candidates must never be grouped merely because both say A8 or have the same
@@ -309,7 +309,7 @@ Candidate admission rules:
 6. The allocator rejects a mixture of activation-blind and activation-aware
    cost currencies in one solve.
 
-This prevents a generic FP8 QDQ from standing in for Gridbook dynamic E4M3,
+This prevents a generic FP8 QDQ from standing in for dynamic E4M3,
 an NVFP4 bridge, or MXFP8 merely because the nominal activation width agrees.
 
 ## 6. GPU execution and cache design
@@ -518,7 +518,7 @@ existing serving dispatch and constraint system and is keyed by:
 - exact ResolvedServingLane.route_key;
 - model architecture and representative shape bucket;
 - prefill/decode phase, batch/concurrency, and sequence regime;
-- hardware, driver, CUDA, framework, vLLM, Gridbook, and kernel digests; and
+- hardware, driver, CUDA, framework, vLLM, plugin, and kernel digests; and
 - measurement protocol and confidence.
 
 The preferred formulations are:
@@ -856,7 +856,7 @@ those behaviors, so docs/ARCHITECTURE.md is intentionally unchanged here.
 The design is ready to implement when the owners agree on:
 
 - the exact operator boundary for each current W8A8/W4 activation route;
-- which Gridbook/runtime routines are reference-equivalent and which require
+- which runtime routines are reference-equivalent and which require
   a direct oracle;
 - the stable receipt fields for dynamic and static activation scales;
 - the row-tiling/reduction invariants for each QDQ adapter;

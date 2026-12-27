@@ -3,7 +3,7 @@
 Neutral home for the two facts the cost stage and the currency gate read off a
 pilot panel's rows (decoupling step 6, PQ #1550): the panel status every
 diagnostic row carries, and whether an expert was observed at all. The panel
-itself (``tessera_joint_eval_panel``) selects rows and re-exports both.
+itself (``joint_eval_panel``) selects rows and re-exports both.
 """
 from __future__ import annotations
 

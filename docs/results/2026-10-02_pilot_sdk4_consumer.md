@@ -15,10 +15,10 @@ in `docs/design/joint_dispatch_pilot.md`.
 ## Qualified environment and mode
 
 All tests and compile actions ran through the published PrismaBuild tools,
-on dl380g10, in `/home/rob/venvs/pq-pbdc4803da-tessera-b40c93cb/bin/python`.
+on dl380g10, in the Python environment with build pins `dc4803da` and `b40c93cb`.
 The environment is Python 3.14.4, CPU Torch 2.11.0, Transformers 5.17.0,
 pytest 9.1.1, PB dc4803daaf09b6426083d2d36bd2a2da3d6832fe and unchanged
-Tessera b40c93cb73745097e57a1ba4cf5b9eee166c759a. Each shard's preflight
+producer b40c93cb73745097e57a1ba4cf5b9eee166c759a. Each shard's preflight
 verified both non-editable Git installs, import ownership and RECORD bytes.
 The shared connected-fixture source pin resolves one read-only SDK4 archive
 with the complete file union; this is source qualification. The deployed
@@ -86,7 +86,7 @@ The evidence records also retain earlier variants and failed controls.
 ```bash
 python3 /mnt/shared/prismabuild-fleet/repo/tools/pbtest.py \
   --checkout /home/rob/tmp/astra-resume-20261002/pq_spill/pilot-worktree \
-  --python /home/rob/venvs/pq-pbdc4803da-tessera-b40c93cb/bin/python \
+  --python "$PYTHON" \
   --priority -10 --mem-gb 4 --cpus-per-shard 1 --threads-per-shard 1 \
   --timeout-s 300 --json sdk4-consumer-green-reviewed.json \
   tests/test_joint_dispatch_pilot.py tests/test_pilot_counter_reference_1293.py \

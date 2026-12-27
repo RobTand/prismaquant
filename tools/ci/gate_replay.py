@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import ast
 from datetime import datetime, timezone
 import importlib.util
 import json
@@ -92,7 +91,7 @@ def replay_selection(root: Path, history: dict) -> dict:
                      'missing_duration_files': len(selected['estimate']['missing_files'])})
     population = plan([])['population']
     modules = {}
-    for name in ('allocator', 'tessera_runtime_contract'):
+    for name in ('allocator', 'pqx_runtime'):
         path = f'prismaquant/{name}.py'
         selected = plan([path])
         modules[path] = {'selected_files': len(selected['selected']),

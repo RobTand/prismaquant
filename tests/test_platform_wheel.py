@@ -131,7 +131,7 @@ def test_platform_wheel_passes_the_release_gate_and_the_resolver_finds_each_engi
     assert [path.name for path in (source / "prismaquant").iterdir()] == ["__init__.py"]
     with tarfile.open(next(dist.glob("*.tar.gz"))) as sdist:
         assert not [name for name in sdist.getnames() if "_rust_engines" in name]
-    # An install of the wheel: the resolver finds each of the 14 engines there, with no other source.
+    # An install of the wheel: the resolver finds each of the 12 engines there, with no other source.
     site = tmp_path / "site"
     with ZipFile(wheel) as built:
         built.extractall(site)
@@ -142,10 +142,11 @@ def test_platform_wheel_passes_the_release_gate_and_the_resolver_finds_each_engi
     monkeypatch.setattr(rust_engines, "CRATES_ROOT", source / "rust" / "crates")
     with monkeypatch.context() as sdist:
         sdist.setattr(rust_engines, "BUNDLED_MANIFEST_PATH", source / MANIFEST)
+        sdist.setattr(rust_engines, "BUILD_SCRIPT", source / "tools" / "build_rust_engines.py")
         for crate in rust_engines.KNOWN_CRATES:
             with pytest.raises(rust_engines.RustEnvError, match=f"no {crate} engine.*platform wheel"):
                 rust_engines.locate_engine(crate, {})
-    assert len(rust_engines.KNOWN_CRATES) == 14
+    assert len(rust_engines.KNOWN_CRATES) == 12
     for crate in rust_engines.KNOWN_CRATES:
         path, pin = rust_engines.locate_engine(crate, {})
         assert path == str(site / BUNDLE / crate) and Path(path).read_bytes() == _elf(crate)
@@ -154,13 +155,13 @@ def test_platform_wheel_passes_the_release_gate_and_the_resolver_finds_each_engi
 
 @pytest.mark.skipif(not Path.cwd().parent.name.endswith(".runfiles"), reason="Bazel builds the engines into runfiles")
 def test_built_engines_pass_the_release_gate_and_load_from_the_wheel(release, tmp_path, monkeypatch):
-    """The 14 engines that Bazel built: real ELF files through the wheel tool, the gate and the pq-io-rs bridge."""
+    """The 12 engines that Bazel built: real ELF files through the wheel tool, the gate and the pq-io-rs bridge."""
     source, dist, pure, _ = release
     built = {crate: os.environ[path_env] for crate, (path_env, _, _) in rust_engines.KNOWN_CRATES.items()}
     wheel = build_platform_wheel.add_engines(pure, _engines(tmp_path / "built", built=built), dist, TAG)
     result = _gate(dist, source, ARCH)
     assert result.returncode == 0, result.stderr
-    print(result.stdout)  # the DT_NEEDED names of the 14 engines on this architecture, all in the PEP 600 list
+    print(result.stdout)  # the DT_NEEDED names of the 12 engines on this architecture, all in the PEP 600 list
     needed = set(re.findall(r"'([^']+)'", result.stdout.split("they need only")[1].splitlines()[0]))
     assert needed and needed <= build_platform_wheel.gate.ALLOWED_NEEDED and not any("crypto" in name for name in needed)
     site = tmp_path / "site"

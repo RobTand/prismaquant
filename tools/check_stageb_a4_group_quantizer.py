@@ -27,7 +27,7 @@ activate_policy(cache, binding)
 maxima = joint_activation_maxima(cache)
 identity = bind_joint_served_quantizer({'probe': [FORMAT]})
 spec = format_registry.get_format(FORMAT)
-fp8 = format_registry.get_format('TESSERA_E4M3_K1_R1024')
+fp8 = format_registry.get_format('PQ_FP8_R1024')
 observations = []
 for key, group in policy['executed_grouping']['groups'].items():
     if '.layers.8.' not in group['module']:

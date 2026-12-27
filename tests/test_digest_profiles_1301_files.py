@@ -67,13 +67,13 @@ FILE_SITES = [
     ("prismaquant.joint_projection_backend._sha", True, {}),
     ("prismaquant.joint_quanta_join._sha_file", False, {"where": "w"}),
     ("prismaquant.digests.file_sha256hex", False, {}),
-    ("prismaquant.native_receipt_table.file_sha256", True, {}),
+    ("prismaquant.digests.file_sha256hex", True, {}),
     ("prismaquant.production_cache_stripes._sha256", False, {}),
     ("prismaquant.digests.file_sha256hex", True, {"block_size": 1024 * 1024}),
     ("prismaquant.stage_a_chain_split._file_sha256", True, {}),
-    ("prismaquant.tessera_joint_aura._sha", True, {}),
-    ("prismaquant.tessera_legal_domain._file_digest", True, {}),
-    ("prismaquant.tessera_materialization._sha", True, {}),
+    ("prismaquant.digests.file_sha256hex", True, {}),
+    ("prismaquant.digests.file_sha256hex", True, {}),
+    ("prismaquant.digests.file_sha256hex", True, {}),
     ("prismaquant.union_production_cache._file_sha256", False, {}),
     ("tools.measure_vllm_full_kl._file_sha256", True, {}),
     # #2635's private helper was removed by 60060a69c0; its callers use this binding.
@@ -117,7 +117,7 @@ BYTES_SITES = [
     "prismaquant.emu_forward_kl._sha256",
     "tools.assemble_t4_overlay.sha",
     "tools.build_t4_overlay_catalog.sha",
-    "tools.extract_layer8_native_metadata.sha",
+    "prismaquant.digests.bytes_sha256hex",
 ]
 _BYTES_INPUTS = {
     "empty": b"",
@@ -149,7 +149,7 @@ _TEXT_INPUTS = {
 
 @pytest.mark.parametrize("name", list(_TEXT_INPUTS))
 def test_text_digest_site(name):
-    site = _site("prismaquant.tessera_hessian.text_sha256")
+    site = _site("prismaquant.calibration_data.text_sha256")
     GOLDEN.call(lambda: site(_TEXT_INPUTS[name]))
 
 

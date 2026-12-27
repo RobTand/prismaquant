@@ -96,8 +96,8 @@
     }
   ],
   "mismatch_refusals": [
-    "Tessera campaign's live expert view disagrees byte-for-byte with the producer's source tensor for model.language_model.layers.20.mlp.experts.0.down_proj.weight (live (4096, 2048) torch.bfloat16 vs source model.language_model.layers.20.mlp.experts.0.down_proj.weight (4096, 2048) torch.bfloat16); the exporter would encode bytes this table did not price. Refusing (PrismaQuant #183).",
-    "Tessera campaign's live expert view disagrees byte-for-byte with the producer's source tensor for model.language_model.layers.20.mlp.experts.0.down_proj.weight (live (4096, 2048) torch.bfloat16 vs source model.language_model.layers.20.mlp.experts.0.down_proj.weight (4096, 2048) torch.bfloat16); the exporter would encode bytes this table did not price. Refusing (PrismaQuant #183)."
+    "The campaign's live expert view disagrees byte-for-byte with the producer's source tensor for model.language_model.layers.20.mlp.experts.0.down_proj.weight (live (4096, 2048) torch.bfloat16 vs source model.language_model.layers.20.mlp.experts.0.down_proj.weight (4096, 2048) torch.bfloat16); the exporter would encode bytes this table did not price. Refusing (PrismaQuant #183).",
+    "The campaign's live expert view disagrees byte-for-byte with the producer's source tensor for model.language_model.layers.20.mlp.experts.0.down_proj.weight (live (4096, 2048) torch.bfloat16 vs source model.language_model.layers.20.mlp.experts.0.down_proj.weight (4096, 2048) torch.bfloat16); the exporter would encode bytes this table did not price. Refusing (PrismaQuant #183)."
   ],
   "sync_counts": {
     "derive": {
@@ -278,12 +278,12 @@
         "range_ref": "0:/mnt/shared/models/GLM-5.3-Flash-BF16/model-00032-of-00120.safetensors"
       },
       {
-        "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/workspace/calibration-cache/inputs/model__language_model__layers__20__mlp__shared_experts__gate_proj.pt",
+        "path": "glm-canonical-census-20260908/workspace/calibration-cache/inputs/model__language_model__layers__20__mlp__shared_experts__gate_proj.pt",
         "serving_tier": "stage",
         "lease_id": "e84bd98e43a6423f03d535ae5aee65ea",
         "tier_id": "prismabuild-stage:dl380g10",
         "pin_id": "e84bd98e43a6423f03d535ae5aee65ea",
-        "range_ref": "0:/mnt/shared/tessera-measurements/glm-canonical-census-20260908/workspace/calibration-cache/inputs/model__language_model__layers__20__mlp__shared_experts__gate_proj.pt"
+        "range_ref": "0:glm-canonical-census-20260908/workspace/calibration-cache/inputs/model__language_model__layers__20__mlp__shared_experts__gate_proj.pt"
       },
       {
         "path": "/mnt/shared/models/GLM-5.3-Flash-BF16/config.json",
@@ -303,7 +303,7 @@
       "wall_seconds_mean": 0.05249954770098138,
       "wall_seconds_median": 0.05238372602616437,
       "profile": {
-        "trace": "/mnt/shared/tessera-measurements/pq1934-recovery-20261002/original-l20-3b206fd56/derive-0-before.trace.json",
+        "trace": "pq1934-recovery-20261002/original-l20-3b206fd56/derive-0-before.trace.json",
         "sha256": "2fed6b3292acbc2fe858f941f6e43f9503c85d28b8b95b424cca344ded988f24",
         "runtime_calls": {
           "cudaLaunchKernel": 2719,
@@ -411,7 +411,7 @@
       "wall_seconds_mean": 0.0412897916719352,
       "wall_seconds_median": 0.04122636100510135,
       "profile": {
-        "trace": "/mnt/shared/tessera-measurements/pq1934-recovery-20261002/original-l20-3b206fd56/derive-1-after.trace.json",
+        "trace": "pq1934-recovery-20261002/original-l20-3b206fd56/derive-1-after.trace.json",
         "sha256": "16d5d4cd89e37dec3274ae607bdc71058c235e3074777db07f4798b93d4f9d6d",
         "runtime_calls": {
           "cudaLaunchKernel": 934,
@@ -519,7 +519,7 @@
       "wall_seconds_mean": 0.04184058544240928,
       "wall_seconds_median": 0.041436360974330455,
       "profile": {
-        "trace": "/mnt/shared/tessera-measurements/pq1934-recovery-20261002/original-l20-3b206fd56/derive-2-after.trace.json",
+        "trace": "pq1934-recovery-20261002/original-l20-3b206fd56/derive-2-after.trace.json",
         "sha256": "5f8fa46a0e6d70f77767ef8abe2f994fd0e24e6e1b50af8626cab8ed713a90c4",
         "runtime_calls": {
           "cudaLaunchKernel": 934,
@@ -627,7 +627,7 @@
       "wall_seconds_mean": 0.05559036723031938,
       "wall_seconds_median": 0.055494322994491085,
       "profile": {
-        "trace": "/mnt/shared/tessera-measurements/pq1934-recovery-20261002/original-l20-3b206fd56/derive-3-before.trace.json",
+        "trace": "pq1934-recovery-20261002/original-l20-3b206fd56/derive-3-before.trace.json",
         "sha256": "686eb6fd33a45fecf9f10f9c0179d5f1929cbe9ad3a3793ca4068c5a620e2cbd",
         "runtime_calls": {
           "cudaLaunchKernel": 2719,
@@ -735,7 +735,7 @@
       "wall_seconds_mean": 5.944110257327945,
       "wall_seconds_median": 5.9434957730118185,
       "profile": {
-        "trace": "/mnt/shared/tessera-measurements/pq1934-recovery-20261002/original-l20-3b206fd56/check-0-before.trace.json",
+        "trace": "pq1934-recovery-20261002/original-l20-3b206fd56/check-0-before.trace.json",
         "sha256": "fe09984fcf08d579bb0b323ddd9b05bcf388bd71e34c416ac1f3733ed2acc7bb",
         "runtime_calls": {
           "cudaStreamIsCapturing": 864,
@@ -837,7 +837,7 @@
       "wall_seconds_mean": 2.1119097647373564,
       "wall_seconds_median": 2.1111872250330634,
       "profile": {
-        "trace": "/mnt/shared/tessera-measurements/pq1934-recovery-20261002/original-l20-3b206fd56/check-1-after.trace.json",
+        "trace": "pq1934-recovery-20261002/original-l20-3b206fd56/check-1-after.trace.json",
         "sha256": "2ecd52aa004d2447eda4ce99a7fa13f935462791ab68bcf199efcd17334de0aa",
         "runtime_calls": {
           "cudaEventQuery": 864,
@@ -943,7 +943,7 @@
       "wall_seconds_mean": 2.114691048460857,
       "wall_seconds_median": 2.123053068993613,
       "profile": {
-        "trace": "/mnt/shared/tessera-measurements/pq1934-recovery-20261002/original-l20-3b206fd56/check-2-after.trace.json",
+        "trace": "pq1934-recovery-20261002/original-l20-3b206fd56/check-2-after.trace.json",
         "sha256": "effbf81062dcbbb26f245cba54d497d98b53e2cac20f578906c2e37e5be91254",
         "runtime_calls": {
           "cudaEventQuery": 864,
@@ -1049,7 +1049,7 @@
       "wall_seconds_mean": 5.915709228497387,
       "wall_seconds_median": 5.912656930013327,
       "profile": {
-        "trace": "/mnt/shared/tessera-measurements/pq1934-recovery-20261002/original-l20-3b206fd56/check-3-before.trace.json",
+        "trace": "pq1934-recovery-20261002/original-l20-3b206fd56/check-3-before.trace.json",
         "sha256": "c4a68d845e11fce527ee84d0e1caeacae73969907356f73309c7dc4f0a803924",
         "runtime_calls": {
           "cudaStreamIsCapturing": 864,
@@ -1151,7 +1151,7 @@
       "wall_seconds_mean": 0.37987443231358603,
       "wall_seconds_median": 0.37979719100985676,
       "profile": {
-        "trace": "/mnt/shared/tessera-measurements/pq1934-recovery-20261002/original-l20-3b206fd56/hook-0-before.trace.json",
+        "trace": "pq1934-recovery-20261002/original-l20-3b206fd56/hook-0-before.trace.json",
         "sha256": "2dbdacdeef01c88b90145410567da2318fa025d2df4a782b66c6dc158c3e3b43",
         "runtime_calls": {
           "cudaLaunchKernel": 5379,
@@ -1262,7 +1262,7 @@
       "wall_seconds_mean": 0.3638180008660217,
       "wall_seconds_median": 0.3637596539920196,
       "profile": {
-        "trace": "/mnt/shared/tessera-measurements/pq1934-recovery-20261002/original-l20-3b206fd56/hook-1-after.trace.json",
+        "trace": "pq1934-recovery-20261002/original-l20-3b206fd56/hook-1-after.trace.json",
         "sha256": "140bacdf3041f6404c44136d22e169e7f24f853e6b626429cac72c4ceaff1db3",
         "runtime_calls": {
           "cudaLaunchKernel": 3594,
@@ -1373,7 +1373,7 @@
       "wall_seconds_mean": 0.36390428647121237,
       "wall_seconds_median": 0.36371563898865134,
       "profile": {
-        "trace": "/mnt/shared/tessera-measurements/pq1934-recovery-20261002/original-l20-3b206fd56/hook-2-after.trace.json",
+        "trace": "pq1934-recovery-20261002/original-l20-3b206fd56/hook-2-after.trace.json",
         "sha256": "a5be93013d5b2deac5cded01bd6997fd742b4298ff18149c56e01917d595efd2",
         "runtime_calls": {
           "cudaLaunchKernel": 3594,
@@ -1484,7 +1484,7 @@
       "wall_seconds_mean": 0.3804788202006087,
       "wall_seconds_median": 0.3804458620143123,
       "profile": {
-        "trace": "/mnt/shared/tessera-measurements/pq1934-recovery-20261002/original-l20-3b206fd56/hook-3-before.trace.json",
+        "trace": "pq1934-recovery-20261002/original-l20-3b206fd56/hook-3-before.trace.json",
         "sha256": "779e7c3b3581bc444e1b2562d1c6871d8d30bd30ee39465b2b58a79a74a56262",
         "runtime_calls": {
           "cudaLaunchKernel": 5379,
@@ -1591,224 +1591,229 @@
   ],
   "artifacts": [
     {
-      "path": "/mnt/shared/tessera-measurements/pq1934-recovery-20261002/original-l20-3b206fd56/derive-1-after.json",
+      "path": "pq1934-recovery-20261002/original-l20-3b206fd56/derive-1-after.json",
       "bytes": 36108,
       "sha256": "8ce491329bd840f36939acc004d7ae2a92b74056772e8d0bb1d7c5a50873cdd8"
     },
     {
-      "path": "/mnt/shared/tessera-measurements/pq1934-recovery-20261002/original-l20-3b206fd56/partial.json",
+      "path": "pq1934-recovery-20261002/original-l20-3b206fd56/partial.json",
       "bytes": 1808259,
       "sha256": "bf9b94e3e880571d72496e41b4902333958b24de54f829259a804623439fed3e"
     },
     {
-      "path": "/mnt/shared/tessera-measurements/pq1934-recovery-20261002/original-l20-3b206fd56/check-1-after.json",
+      "path": "pq1934-recovery-20261002/original-l20-3b206fd56/check-1-after.json",
       "bytes": 19593,
       "sha256": "d16baedab35acc6c482584ab7ba837ec253a95359e508e6fdfc9b1424f82279e"
     },
     {
-      "path": "/mnt/shared/tessera-measurements/pq1934-recovery-20261002/original-l20-3b206fd56/derive-1-after.netdata-raw.json",
+      "path": "pq1934-recovery-20261002/original-l20-3b206fd56/derive-1-after.netdata-raw.json",
       "bytes": 88309,
       "sha256": "c4039b9988c04839e31e1ec247245d5bb8d3be582ab63b687d289381c42a69b2"
     },
     {
-      "path": "/mnt/shared/tessera-measurements/pq1934-recovery-20261002/original-l20-3b206fd56/check-0-before.trace.json",
+      "path": "pq1934-recovery-20261002/original-l20-3b206fd56/check-0-before.trace.json",
       "bytes": 6719712,
       "sha256": "fe09984fcf08d579bb0b323ddd9b05bcf388bd71e34c416ac1f3733ed2acc7bb"
     },
     {
-      "path": "/mnt/shared/tessera-measurements/pq1934-recovery-20261002/original-l20-3b206fd56/derive-3-before.trace.json",
+      "path": "pq1934-recovery-20261002/original-l20-3b206fd56/derive-3-before.trace.json",
       "bytes": 10722796,
       "sha256": "686eb6fd33a45fecf9f10f9c0179d5f1929cbe9ad3a3793ca4068c5a620e2cbd"
     },
     {
-      "path": "/mnt/shared/tessera-measurements/pq1934-recovery-20261002/original-l20-3b206fd56/hook-3-before.json",
+      "path": "pq1934-recovery-20261002/original-l20-3b206fd56/hook-3-before.json",
       "bytes": 223074,
       "sha256": "0b5158c68e4538acaa8a1d42d067e056733beef395910f92953ebaf50a7b827b"
     },
     {
-      "path": "/mnt/shared/tessera-measurements/pq1934-recovery-20261002/original-l20-3b206fd56/hook-0-before.trace.json",
+      "path": "pq1934-recovery-20261002/original-l20-3b206fd56/hook-0-before.trace.json",
       "bytes": 19361038,
       "sha256": "2dbdacdeef01c88b90145410567da2318fa025d2df4a782b66c6dc158c3e3b43"
     },
     {
-      "path": "/mnt/shared/tessera-measurements/pq1934-recovery-20261002/original-l20-3b206fd56/hook-1-after.trace.json",
+      "path": "pq1934-recovery-20261002/original-l20-3b206fd56/hook-1-after.trace.json",
       "bytes": 12518770,
       "sha256": "140bacdf3041f6404c44136d22e169e7f24f853e6b626429cac72c4ceaff1db3"
     },
     {
-      "path": "/mnt/shared/tessera-measurements/pq1934-recovery-20261002/original-l20-3b206fd56/hook-2-after.trace.json",
+      "path": "pq1934-recovery-20261002/original-l20-3b206fd56/hook-2-after.trace.json",
       "bytes": 12518835,
       "sha256": "a5be93013d5b2deac5cded01bd6997fd742b4298ff18149c56e01917d595efd2"
     },
     {
-      "path": "/mnt/shared/tessera-measurements/pq1934-recovery-20261002/original-l20-3b206fd56/result.json",
+      "path": "pq1934-recovery-20261002/original-l20-3b206fd56/result.json",
       "bytes": 1814155,
       "sha256": "2593b2e3894a3a9d20e30c5e12ac514ba16f602fc90af7c9fa22cc3e2f023400"
     },
     {
-      "path": "/mnt/shared/tessera-measurements/pq1934-recovery-20261002/original-l20-3b206fd56/derive-3-before.json",
+      "path": "pq1934-recovery-20261002/original-l20-3b206fd56/derive-3-before.json",
       "bytes": 31818,
       "sha256": "8e27f176bcd084a25ba7a13a8d117940c15a9c1cc1d15802846f23af8fdeff03"
     },
     {
-      "path": "/mnt/shared/tessera-measurements/pq1934-recovery-20261002/original-l20-3b206fd56/derive-2-after.netdata-raw.json",
+      "path": "pq1934-recovery-20261002/original-l20-3b206fd56/derive-2-after.netdata-raw.json",
       "bytes": 88137,
       "sha256": "2796860f5a2cbb14921d2bd997f11e92d5f9e27d4476d0a65ff0851f129ed070"
     },
     {
-      "path": "/mnt/shared/tessera-measurements/pq1934-recovery-20261002/original-l20-3b206fd56/hook-2-after.json",
+      "path": "pq1934-recovery-20261002/original-l20-3b206fd56/hook-2-after.json",
       "bytes": 223053,
       "sha256": "a767033a9a1236342758366f7f94aa2ef0168f104b54c434f052cfe25a489f87"
     },
     {
-      "path": "/mnt/shared/tessera-measurements/pq1934-recovery-20261002/original-l20-3b206fd56/check-0-before.json",
+      "path": "pq1934-recovery-20261002/original-l20-3b206fd56/check-0-before.json",
       "bytes": 21072,
       "sha256": "16780a91adf8ff22fd67c06acd84dea5cff2716a774b18599515d916f1e8c249"
     },
     {
-      "path": "/mnt/shared/tessera-measurements/pq1934-recovery-20261002/original-l20-3b206fd56/hook-warmup.json",
+      "path": "pq1934-recovery-20261002/original-l20-3b206fd56/hook-warmup.json",
       "bytes": 101302,
       "sha256": "b1e5f8a740b332cff7876805bf7e658f0c9570ec5da3bfff4c09e9fb5db77415"
     },
     {
-      "path": "/mnt/shared/tessera-measurements/pq1934-recovery-20261002/original-l20-3b206fd56/hook-0-before.netdata-raw.json",
+      "path": "pq1934-recovery-20261002/original-l20-3b206fd56/hook-0-before.netdata-raw.json",
       "bytes": 88321,
       "sha256": "ba72116ac0eea96666388c65d503daa3de2818231e8f1176cba8f3b6809826a1"
     },
     {
-      "path": "/mnt/shared/tessera-measurements/pq1934-recovery-20261002/original-l20-3b206fd56/check-1-after.netdata-raw.json",
+      "path": "pq1934-recovery-20261002/original-l20-3b206fd56/check-1-after.netdata-raw.json",
       "bytes": 89990,
       "sha256": "024bc389be1c33a9e5647869bb60abeb742bd634b4b6d7d1135518c92a4745fe"
     },
     {
-      "path": "/mnt/shared/tessera-measurements/pq1934-recovery-20261002/original-l20-3b206fd56/hook-1-after.netdata-raw.json",
+      "path": "pq1934-recovery-20261002/original-l20-3b206fd56/hook-1-after.netdata-raw.json",
       "bytes": 88261,
       "sha256": "90547d4a784543793ba4e38a757f1e9c91d5c10553bc31f87dedefa853bb0e61"
     },
     {
-      "path": "/mnt/shared/tessera-measurements/pq1934-recovery-20261002/original-l20-3b206fd56/derive-3-before.netdata-raw.json",
+      "path": "pq1934-recovery-20261002/original-l20-3b206fd56/derive-3-before.netdata-raw.json",
       "bytes": 87863,
       "sha256": "d8b7e1698d50b8b7f9cb541eac6f9bb8e3d7faf5e6be5f6ba816223c2d305b93"
     },
     {
-      "path": "/mnt/shared/tessera-measurements/pq1934-recovery-20261002/original-l20-3b206fd56/check-3-before.json",
+      "path": "pq1934-recovery-20261002/original-l20-3b206fd56/check-3-before.json",
       "bytes": 21212,
       "sha256": "01baa8b6658a0d34c8f0e1d9cc57e877e9a2f7919e2e14b927b6fa1818ff0108"
     },
     {
-      "path": "/mnt/shared/tessera-measurements/pq1934-recovery-20261002/original-l20-3b206fd56/check-2-after.json",
+      "path": "pq1934-recovery-20261002/original-l20-3b206fd56/check-2-after.json",
       "bytes": 19664,
       "sha256": "9adada149595d8188e162255935922cbfb16d59934cf14d192da928848ad97ea"
     },
     {
-      "path": "/mnt/shared/tessera-measurements/pq1934-recovery-20261002/original-l20-3b206fd56/derive-0-before.json",
+      "path": "pq1934-recovery-20261002/original-l20-3b206fd56/derive-0-before.json",
       "bytes": 32388,
       "sha256": "e0dbb13f0d2a686160849597e91fa26fbe77f9fb927495a96fdb355fbd5218da"
     },
     {
-      "path": "/mnt/shared/tessera-measurements/pq1934-recovery-20261002/original-l20-3b206fd56/check-0-before.netdata-raw.json",
+      "path": "pq1934-recovery-20261002/original-l20-3b206fd56/check-0-before.netdata-raw.json",
       "bytes": 92706,
       "sha256": "3220f1249c4ae4f70afe9d0e5c280c76a7ea20d4170a14fdcf75e003e0b20abf"
     },
     {
-      "path": "/mnt/shared/tessera-measurements/pq1934-recovery-20261002/original-l20-3b206fd56/derive-2-after.json",
+      "path": "pq1934-recovery-20261002/original-l20-3b206fd56/derive-2-after.json",
       "bytes": 35960,
       "sha256": "17092d4a43b6de2b36d06e62cf7e83fd290cadc7c664361195f97765f1ac6827"
     },
     {
-      "path": "/mnt/shared/tessera-measurements/pq1934-recovery-20261002/original-l20-3b206fd56/startup.json",
+      "path": "pq1934-recovery-20261002/original-l20-3b206fd56/startup.json",
       "bytes": 495813,
       "sha256": "ce918b3b57ace04505eea981d522781cd066f7b84ed3fe797cb01d96c39288d4"
     },
     {
-      "path": "/mnt/shared/tessera-measurements/pq1934-recovery-20261002/original-l20-3b206fd56/derive-1-after.trace.json",
+      "path": "pq1934-recovery-20261002/original-l20-3b206fd56/derive-1-after.trace.json",
       "bytes": 3790226,
       "sha256": "16d5d4cd89e37dec3274ae607bdc71058c235e3074777db07f4798b93d4f9d6d"
     },
     {
-      "path": "/mnt/shared/tessera-measurements/pq1934-recovery-20261002/original-l20-3b206fd56/derive-0-before.trace.json",
+      "path": "pq1934-recovery-20261002/original-l20-3b206fd56/derive-0-before.trace.json",
       "bytes": 10648399,
       "sha256": "2fed6b3292acbc2fe858f941f6e43f9503c85d28b8b95b424cca344ded988f24"
     },
     {
-      "path": "/mnt/shared/tessera-measurements/pq1934-recovery-20261002/original-l20-3b206fd56/hook-1-after.json",
+      "path": "pq1934-recovery-20261002/original-l20-3b206fd56/hook-1-after.json",
       "bytes": 222895,
       "sha256": "d93b61fcc18fb5564ecdd67035c3c7e2ed82962fa9171ac3424a25bc0e0cfb1d"
     },
     {
-      "path": "/mnt/shared/tessera-measurements/pq1934-recovery-20261002/original-l20-3b206fd56/check-3-before.trace.json",
+      "path": "pq1934-recovery-20261002/original-l20-3b206fd56/check-3-before.trace.json",
       "bytes": 6742145,
       "sha256": "c4a68d845e11fce527ee84d0e1caeacae73969907356f73309c7dc4f0a803924"
     },
     {
-      "path": "/mnt/shared/tessera-measurements/pq1934-recovery-20261002/original-l20-3b206fd56/hook-3-before.trace.json",
+      "path": "pq1934-recovery-20261002/original-l20-3b206fd56/hook-3-before.trace.json",
       "bytes": 19360729,
       "sha256": "779e7c3b3581bc444e1b2562d1c6871d8d30bd30ee39465b2b58a79a74a56262"
     },
     {
-      "path": "/mnt/shared/tessera-measurements/pq1934-recovery-20261002/original-l20-3b206fd56/check-3-before.netdata-raw.json",
+      "path": "pq1934-recovery-20261002/original-l20-3b206fd56/check-3-before.netdata-raw.json",
       "bytes": 92971,
       "sha256": "cb88cf520069cd2fea8480352e2821b0d22e34590e037dc0980db5d8715bb21d"
     },
     {
-      "path": "/mnt/shared/tessera-measurements/pq1934-recovery-20261002/original-l20-3b206fd56/hook-2-after.netdata-raw.json",
+      "path": "pq1934-recovery-20261002/original-l20-3b206fd56/hook-2-after.netdata-raw.json",
       "bytes": 89061,
       "sha256": "65d177c6d77588a27573914925fb2a69e9ac59f5317d2f954fbfaa664d9cafff"
     },
     {
-      "path": "/mnt/shared/tessera-measurements/pq1934-recovery-20261002/original-l20-3b206fd56/check-2-after.trace.json",
+      "path": "pq1934-recovery-20261002/original-l20-3b206fd56/check-2-after.trace.json",
       "bytes": 12872619,
       "sha256": "effbf81062dcbbb26f245cba54d497d98b53e2cac20f578906c2e37e5be91254"
     },
     {
-      "path": "/mnt/shared/tessera-measurements/pq1934-recovery-20261002/original-l20-3b206fd56/check-2-after.netdata-raw.json",
+      "path": "pq1934-recovery-20261002/original-l20-3b206fd56/check-2-after.netdata-raw.json",
       "bytes": 88726,
       "sha256": "b5a7b5c2c2866eb4dac17e2af164ae78161617cd3e671ce122292b825f26699c"
     },
     {
-      "path": "/mnt/shared/tessera-measurements/pq1934-recovery-20261002/original-l20-3b206fd56/check-1-after.trace.json",
+      "path": "pq1934-recovery-20261002/original-l20-3b206fd56/check-1-after.trace.json",
       "bytes": 12861381,
       "sha256": "2ecd52aa004d2447eda4ce99a7fa13f935462791ab68bcf199efcd17334de0aa"
     },
     {
-      "path": "/mnt/shared/tessera-measurements/pq1934-recovery-20261002/original-l20-3b206fd56/hook-3-before.netdata-raw.json",
+      "path": "pq1934-recovery-20261002/original-l20-3b206fd56/hook-3-before.netdata-raw.json",
       "bytes": 88426,
       "sha256": "84ae9b612124c3f86f618403ef78b7b630bd2dfcc642d9aaf6cced7c202f5336"
     },
     {
-      "path": "/mnt/shared/tessera-measurements/pq1934-recovery-20261002/original-l20-3b206fd56/hook-0-before.json",
+      "path": "pq1934-recovery-20261002/original-l20-3b206fd56/hook-0-before.json",
       "bytes": 222664,
       "sha256": "5bc6bc202b079976aed47ca0c4b2da9b5d8ee8b75061dd74d8eb8d7bf0ea65fa"
     },
     {
-      "path": "/mnt/shared/tessera-measurements/pq1934-recovery-20261002/original-l20-3b206fd56/derive-0-before.netdata-raw.json",
+      "path": "pq1934-recovery-20261002/original-l20-3b206fd56/derive-0-before.netdata-raw.json",
       "bytes": 88118,
       "sha256": "bfbbfe897c1cc799eeb613318b7e1160ab4fdbd29ee7625bf7546e206a2d11c6"
     },
     {
-      "path": "/mnt/shared/tessera-measurements/pq1934-recovery-20261002/original-l20-3b206fd56/derive-2-after.trace.json",
+      "path": "pq1934-recovery-20261002/original-l20-3b206fd56/derive-2-after.trace.json",
       "bytes": 3795235,
       "sha256": "5f8fa46a0e6d70f77767ef8abe2f994fd0e24e6e1b50af8626cab8ed713a90c4"
     },
     {
-      "path": "/mnt/shared/tessera-measurements/pq1934-recovery-20261002/original-l20-3b206fd56/system-observer/progress.json",
+      "path": "pq1934-recovery-20261002/original-l20-3b206fd56/system-observer/progress.json",
       "bytes": 1037,
       "sha256": "7669ca3cc59a3b261001c7e3e363b6c9c7e9910008f52fe0a9b51eb0e912ae7a"
     },
     {
-      "path": "/mnt/shared/tessera-measurements/pq1934-recovery-20261002/original-l20-3b206fd56/system-observer/python_sampler.jsonl",
+      "path": "pq1934-recovery-20261002/original-l20-3b206fd56/system-observer/python_sampler.jsonl",
       "bytes": 802490,
       "sha256": "93558fb732e36a23102bf753b231fc6ed33392db99f5eaa1a979633b659e2691"
     },
     {
-      "path": "/mnt/shared/tessera-measurements/pq1934-recovery-20261002/original-l20-3b206fd56/system-observer/result.json",
+      "path": "pq1934-recovery-20261002/original-l20-3b206fd56/system-observer/result.json",
       "bytes": 1037,
       "sha256": "7669ca3cc59a3b261001c7e3e363b6c9c7e9910008f52fe0a9b51eb0e912ae7a"
     },
     {
-      "path": "/mnt/shared/tessera-measurements/pq1934-recovery-20261002/original-l20-3b206fd56/system-observer/netdata.jsonl",
+      "path": "pq1934-recovery-20261002/original-l20-3b206fd56/system-observer/netdata.jsonl",
       "bytes": 3142998,
       "sha256": "b8738722af4a05a696b7b6414cce25aead8ecdfb3aa58125b9677c560cc2ccc2"
     }
-  ]
+  ],
+  "extract": {
+    "source_commit": "71aa1559124fafe11ba94c6034b97f45341c0f44",
+    "source_sha256": "c501d25d2b279dfe34da540caae48649c8a1b0c138d4c173e1d48a00a9461a43",
+    "scope": "Historical extract. Execution identities and verdicts refer to the original evidence only."
+  }
 }

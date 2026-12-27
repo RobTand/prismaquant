@@ -205,7 +205,7 @@ def test_model_identity_ignores_quantization_config_but_binds_token_domain(model
     before = inputs.wikitext_model_identity(model)
     path = model / "config.json"
     config = json.loads(path.read_text())
-    config["quantization_config"] = {"quant_method": "tessera"}
+    config["quantization_config"] = {"quant_method": "pqx"}
     config["dtype"] = "bfloat16"
     path.write_text(json.dumps(config))
     assert inputs.wikitext_model_identity(model) == before

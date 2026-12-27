@@ -260,7 +260,7 @@ def test_launcher_reads_the_regime_from_the_environment_only(monkeypatch):
 
 def test_the_container_forwards_the_sealed_regime_verbatim():
     """The regime rides the spec's ``env``, which the container forwards as is."""
-    from tools.tessera_campaign_container import podman_command
+    from prismaquant.pact_campaign_container import podman_command
 
     regime = "capture_batch=2,accumulation=operator_gemm,chunk_rows=4096"
     spec = {"model": "/mnt/shared/model", "cwd": "/original/checkout",

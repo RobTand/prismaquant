@@ -2,7 +2,6 @@ import hashlib
 import json
 import pickle
 from pathlib import Path
-import subprocess
 import sys
 from types import SimpleNamespace
 
@@ -10,12 +9,11 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
-from prismaquant import allocator, footprint, format_registry, lane_shipcard, model_profiles, shipcard
-from prismaquant import tessera_plan_writer, validate_assignments_kl as validator
+from prismaquant import allocator, footprint, format_registry, model_profiles, shipcard
+from prismaquant import validate_assignments_kl as validator
 from prismaquant.export_native_compressed import _bf16_passthrough_for_assignment
 from prismaquant.layer_config import LAYER_CONFIG_META_KEY
 from prismaquant.model_profiles import DefaultProfile
-from prismaquant.tessera_export_lane import read_completion_build
 
 
 FIXTURE = json.loads('''{"assignments":{"fixed_bf16":{"lm_head":"BF16","model.layers.0.mlp.down_proj":"NVFP4"},"selected_nvfp4":{"lm_head":"NVFP4","model.layers.0.mlp.down_proj":"NVFP4"}},"cap":{"assignment":{"model.layers.0.mlp.down_proj":"BF16"},"budget_bytes":12,"directory":"artifact","extra_file":["nested/extra.bin","x",1],"files":{"nested/sidecar.json":["s",5],"weights.bin":["w",7]},"selection_non_tensor_reserve_bytes":4,"selection_tensor_payload_bytes":8,"where":"trial cap"},"mtp_payload":{"params":{"mtp.layers.0.mlp.down_proj":256},"source_dtype":{"mtp.layers.0.mlp.down_proj":"bfloat16"}},"mtp_resident_format":"FP8_E4M3","profile":{"pinned_names":["lm_head"],"source_passthrough_prefixes":["mtp.","model.visual."]},"source_manifest":{"lm_head":1024,"model.embed_tokens":1024,"model.layers.0.mlp.down_proj":512,"mtp.layers.0.mlp.down_proj":512},"source_regime":"bf16","source_total_bytes":3072,"stats":{"lm_head":{"in_features":16,"n_params":512,"out_features":32},"model.layers.0.mlp.down_proj":{"in_features":16,"n_params":256,"out_features":16},"mtp.layers.0.mlp.down_proj":{"in_features":16,"n_params":256,"out_features":16}}}''')
@@ -43,23 +41,6 @@ def _artifact(root):
     return root
 
 
-def _build(tmp_path, budget):
-    allocation = tmp_path / 'artifacts' / 'layer_config.json'
-    allocation.parent.mkdir(exist_ok=True)
-    allocation.write_text(json.dumps({**CAP['assignment'], '__prismaquant__': {
-        'whole_artifact_budget': _stamp(budget),
-    }}))
-    plan_assignment = tmp_path / 'plan_assignment.json'
-    plan_assignment.write_text('{}')
-    build = tmp_path / 'tessera_build.json'
-    build.write_text(json.dumps({
-        'layer_config': str(allocation), 'layer_config_sha': shipcard.file_sha256(allocation),
-        'plan_assignment': str(plan_assignment),
-        'plan_assignment_sha256': shipcard.file_sha256(plan_assignment),
-    }))
-    return build, shipcard.file_sha256(build)
-
-
 def test_budget_stamp_and_final_gate_keep_recorded_bytes(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     artifact = _artifact(Path(CAP['directory']))
@@ -79,95 +60,6 @@ def test_budget_stamp_and_final_gate_keep_recorded_bytes(tmp_path, monkeypatch):
               'actual_bytes': footprint.recursive_regular_file_bytes(artifact)}
     assert _digest(result) == '2a3fb5501a1b14f522dd1ae2c2682e64c0337033f2561552f9f0472ecc5ec466'
 
-
-def _open_card(artifact, build, digest, *flags):
-    try:
-        return lane_shipcard.main(['open', '--lane', 'tessera', '--artifact', str(artifact),
-                                   '--build-json', str(build), '--build-sha256', digest, *flags])
-    except SystemExit as exc:
-        return exc.code
-
-
-def test_tessera_open_counts_the_card_before_publication(tmp_path, capsys):
-    artifact = _artifact(tmp_path / 'artifact')
-    card = artifact / shipcard.SHIPCARD_FILENAME
-    build, digest = _build(tmp_path, CAP['budget_bytes'])
-    assert _open_card(artifact, build, digest) == 2
-    assert 'exceeding the hard whole-artifact budget' in capsys.readouterr().err
-    assert not card.exists()
-    assert footprint.recursive_regular_file_bytes(artifact) == CAP['budget_bytes']
-
-    cap = CAP['budget_bytes'] + shipcard.SHIPCARD_RESERVED_BYTES
-    build, digest = _build(tmp_path, cap)
-    assert _open_card(artifact, build, digest) == 0
-    assert footprint.recursive_regular_file_bytes(artifact) == cap
-    assert shipcard.load_shipcard(card)['build']['layer_config_sha'] == json.loads(
-        build.read_bytes())['layer_config_sha']
-
-    existing = card.read_bytes()
-    (artifact / 'extra.json').write_text('x')
-    assert _open_card(artifact, build, digest, '--keep-existing') == 2
-    assert 'by 1B' in capsys.readouterr().err
-    assert card.read_bytes() == existing
-
-
-def test_tessera_driver_passes_the_producer_build_digest_before_completion():
-    driver = (Path(__file__).parents[1] / 'prismaquant' / 'run-pipeline.sh').read_text()
-    export = driver.split('python3 -m tessera.export_serving', 1)[1].split('\n  exit 0', 1)[0]
-    producer, opening = export.split('python3 -m prismaquant.lane_shipcard open', 1)
-    assert '--priced-inputs-sha256 "$TESSERA_BUILD_SHA256"' in producer
-    assert '--build-sha256 "$TESSERA_BUILD_SHA256"' in opening.split('; then', 1)[0]
-    assert 'echo "[pipeline] done."' not in producer
-    assert 'echo "[pipeline] done."' in opening
-
-
-def test_tessera_driver_refuses_a_budgeted_export_without_the_build_digest(tmp_path):
-    artifact = _artifact(tmp_path / 'exported')
-    build, digest = _build(tmp_path, CAP['budget_bytes'] + shipcard.SHIPCARD_RESERVED_BYTES)
-    assert _open_card(artifact, build, digest) == 0
-    root = Path(__file__).resolve().parents[1]
-    driver = (root / 'prismaquant' / 'run-pipeline.sh').read_text()
-    completion = driver.split('2>&1 | tee "${WORK_DIR}/logs/export.log"', 1)[1]
-    completion = completion.split('  # Print a shell-safe recipe', 1)[0]
-    result = subprocess.run(
-        ['bash', '-c', 'set -eu\npython3() { "$PYTEST_PYTHON" "$@"; }\n' + completion],
-        cwd=root, env={'WORK_DIR': str(tmp_path),
-                       'PYTEST_PYTHON': sys.executable, 'TESSERA_BUILD_JSON': str(build),
-                       'TESSERA_BUILD_SHA256': ''},
-        capture_output=True, text=True, timeout=60,
-    )
-    assert result.returncode == 2, result.stdout + result.stderr
-    assert 'requires the preflight build digest' in result.stderr
-    assert '[pipeline] done.' not in result.stdout
-
-
-def test_tessera_open_rejects_allocation_drift(tmp_path, capsys):
-    artifact = _artifact(tmp_path / 'artifact')
-    build, digest = _build(tmp_path, CAP['budget_bytes'] + shipcard.SHIPCARD_RESERVED_BYTES)
-    allocation = Path(json.loads(build.read_bytes())['layer_config'])
-    allocation.write_text(json.dumps(CAP['assignment']))
-    assert _open_card(artifact, build, digest) == 2
-    assert 'allocation changed' in capsys.readouterr().err
-    assert not (artifact / shipcard.SHIPCARD_FILENAME).exists()
-
-
-def test_tessera_merge_gates_release_record(tmp_path):
-    artifact = _artifact(tmp_path / 'artifact')
-    record_path = artifact / 'pb-result.json'
-    record = {'contract': 'test-merge', 'index': None}
-    record_path.write_text(json.dumps(record))
-    budget = CAP['budget_bytes'] + record_path.stat().st_size
-    build, digest = _build(tmp_path, budget)
-    _, check_completed = read_completion_build(str(build), digest)
-    assert check_completed is not None
-
-    name, value, count = CAP['extra_file']
-    extra = artifact / name
-    extra.write_text(value * count)
-    with pytest.raises(RuntimeError, match='exceeding the hard whole-artifact budget.*by 1B'):
-        check_completed(str(artifact))
-    extra.unlink()
-    check_completed(str(artifact))
 
 
 HEAD = "lm_head"
@@ -343,68 +235,7 @@ def test_selectable_head_population_follows_the_allocation(
     with pytest.raises(ValueError, match="population"):
         disclose(candidate, {**assignment, HEAD: "NVFP4"}, where="trial validation")
 
-    tensor = BODY + ".weight"
-    plan, provenance = tessera_plan_writer.build_serving_plan(
-        {BODY: "BF16", LAYER_CONFIG_META_KEY: meta}, {tensor: (16, 16)},
-        cover="as-allocated", allow_disagreement=False, with_control=False,
-        surface=SimpleNamespace(body_layer=lambda _: 0, units_from_plan=lambda *_: [],
-                                selection_requirement=lambda _: {}),
-    )
-    assert plan == {tensor: "BF16"}
-    assert provenance["totals"]["quantized_params"] == 0
-    assert provenance["prismaquant_meta"]["quantizable_population"] == population
     card = shipcard.build_shipcard(model, build={
         "layer_config": str(config_path), "layer_config_sha": shipcard.file_sha256(config_path),
     })
     assert card["build"]["quantizable_population"] == population
-
-
-def test_named_glm_vision_price_reaches_allocator_plan(tmp_path, monkeypatch):
-    from prismaquant import tessera_export_lane as export
-    from prismaquant.layer_config import load_assignment
-
-    vision, sibling = (f"model.visual.blocks.{block}.attn.proj" for block in range(2))
-    model = tmp_path / "model"
-    model.mkdir()
-    (model / "config.json").write_text(json.dumps({
-        "model_type": "glm5_next", "architectures": ["Glm5NextForConditionalGeneration"],
-        "text_config": {"num_hidden_layers": 1, "num_nextn_predict_layers": 0},
-    }))
-    save_file({name + ".weight": torch.zeros((256, 256), dtype=torch.bfloat16)
-               for name in (vision, sibling, "model.language_model.layers.0.mlp.down_proj")},
-              model / "model.safetensors")
-    assignment = tmp_path / "assignment.json"
-    pick = "TESSERA_E4M3_K1_R1024"
-    probe, costs = tmp_path / "probe.pkl", tmp_path / "cost.pkl"
-    probe.write_bytes(pickle.dumps({"stats": {vision: dict(n_params=256**2,
-        in_features=256, out_features=256, h_trace=2.0, router_path=None, expert_id=None)},
-        "meta": {"model": str(model)}}))
-    calibration = {"schema": "prismaquant.vision_calibration_input.v1", "artifact_sha256": "a" * 64}
-    costs.write_bytes(pickle.dumps({"costs": {vision: {pick: dict(
-        output_mse=0.01, output_mse_measured=True, cost_source="tessera_campaign_measured",
-        currency="output_mse_under_route_activation_contract", activation_contract="fp8_e4m3",
-        activation_quantized=True,
-        hessian_identity={"supplied": False})}}, "formats": [pick],
-        "provenance": {"hessian": {
-            "supplied": False, "calibration_identity": {
-                "model": str(model), "calibration_input": calibration}}}}))
-    monkeypatch.setenv("PRISMAQUANT_TESSERA_MENU", "attested")
-    allocator.main(["--probe", str(probe), "--costs", str(costs), "--allow-pinned", vision,
-        "--layer-config", str(assignment), "--pareto-csv", str(tmp_path / "pareto.csv"),
-        "--target-profile", "tessera_research_sm121", "--tessera-platform", "sm_121",
-        "--tessera-runtime-image", "localhost/prismaquant/spark-vllm-nccl230@sha256:"
-        "5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a",
-        "--tessera-execution-mode", "eager", "--tessera-residency", "resident",
-        "--visual-format", "NVFP4",
-        "--target-bits", "16", "--pareto-targets", "16", "--bit-precision", "0.1"])
-    assert load_assignment(assignment)[vision] == pick
-    assert load_assignment(assignment)[sibling] == "BF16"
-    view = export._write_plan_assignment(
-        assignment, expected_sha256=shipcard.file_sha256(assignment),
-        profile=model_profiles.detect_profile(str(model)), model_path=model)
-    output = tmp_path / "plan.json"
-    assert tessera_plan_writer.main([view["plan_assignment"], str(model), str(output),
-                                     "--no-uniform-control"]) == 0
-    plan = json.loads(output.read_text())
-    assert plan[vision + ".weight"] == {"grid": "E4M3", "q256": 1024}
-    assert sibling + ".weight" not in plan

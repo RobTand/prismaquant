@@ -8,7 +8,6 @@ from prismaquant import select_validated_frontier as frontier
 from prismaquant.digests import JsonProfile
 from prismaquant.footprint import assignment_serialization_sha256
 from prismaquant.layer_config import BODY_ASSIGNMENT_BPP_SCOPE
-from frontier_receipt_fixtures import fixture_kl_receipt
 
 LAYER = b'''{
   "__prismaquant__": {
@@ -227,11 +226,16 @@ def test_frontier_publication_profile_calls(
             "schema": "prismaquant.allocator.pareto_assignment.v1", "assignment": assignment,
         },
     }
-    inputs["validation.json"] = fixture_kl_receipt(
-        inputs["validation.json"], read_source=inputs.__getitem__)
+    from prismaquant.digests import DIRECT_UTF8_STRICT
+    scope = "last_token"
+    evidence = dict(kl_scope=scope, draw_digest="a"*32, cache_sha256="c"*64, render_files=[],
+                    source_binding={"checkpoint": "synthetic"})
+    inputs["validation.json"]["calibration"] = dict(kl_scope=scope, calib_hash=evidence["draw_digest"])
     measured, = inputs["validation.json"]["results"]
-    resolved = measured["resolved_assignment_payload"]
-    evidence = resolved["measurement_inputs"]
+    resolved = dict(inputs["candidate.json"], schema="prismaquant.validated_resolved_assignment.v2",
+                    assignment_sha256=digest, measurement_inputs=evidence)
+    measured.update(kl_scope=scope, resolved_assignment_payload=resolved,
+                    resolved_assignment_payload_sha256=DIRECT_UTF8_STRICT.sha256(resolved))
     layer = json.loads(LAYER)
     layer["__prismaquant__"]["measurement_inputs"] = dict(evidence, assignment_sha256=digest)
 

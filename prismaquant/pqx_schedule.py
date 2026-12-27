@@ -2,7 +2,7 @@
 
 Shared between ``pact_v2_binder`` (which binds schedules into PACT v2 solver problems) and
 ``pact_v2_promotion`` (which verifies served PQX receipts against pinned schedules) so promotion
-stays decoupled from solver and Tessera internals.
+stays decoupled from solver and encoder internals.
 """
 from __future__ import annotations
 

@@ -40,7 +40,7 @@ def test_immutable_panel_and_full_mtp_coverage_are_exposed():
     panel = _section("Immutable inputs and panel")
     _mentions(
         panel, "source", "calibration", "teacher", "tokenizer", "workload",
-        "tessera", "runtime", "tensor parallel", "candidate", "quantized",
+        "pqx", "runtime", "tensor parallel", "candidate", "quantized",
         "bf16", "shared", "routed", "unsupported",
         "brandonmusic/GLM-5.3-Flash-tr3-4bpw",
     )

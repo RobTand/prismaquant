@@ -49,7 +49,7 @@ def sha(value):
 
 def dependency_identity():
     import xxhash
-    root = Path('/mnt/shared/tessera-measurements/pq1962-sol-20261002/deps-xxhash37')
+    root = Path(os.environ['PQ_XXHASH_ROOT']).resolve(strict=True)
     record = json.loads((root / 'qualification.json').read_text())
     assert record['wheel_sha256'] == 'f3e7b689c3bce16699efcf736066f5c6cc4472c3840fe4b22bd8279daf4abdac'
     for name, expected in record['files'].items():

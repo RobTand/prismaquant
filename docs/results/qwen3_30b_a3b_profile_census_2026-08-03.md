@@ -30,52 +30,6 @@ The official Qwen catalogue search found no Qwen3.5 routed MoE smaller than
 smoke exercises the base family contract rather than a coder or dated
 instruction specialization.
 
-## Gridbook and vLLM gates
-
-Gridbook `origin/master` is
-`9011a19228ddb96b8a49e11a20ac75c99c83998e`. Its tracked
-`gridbook/runtime_contract.json` says, verbatim (numbered output from
-`git show origin/master:gridbook/runtime_contract.json | nl -ba`):
-
-```text
-149  "producer_profiles": {
-150    "supported_ids": [
-151      "deepseek_v4",
-152      "hy_v3",
-153      "laguna",
-154      "qwen3",
-155      "qwen3_5",
-156      "qwen3_5_dense"
-157    ],
-158    "top_level_loader_modules": [
-159      "vllm.model_executor.models.hy_v3",
-160      "vllm.model_executor.models.hy_v3_mtp",
-161      "vllm.model_executor.models.laguna",
-162      "vllm.model_executor.models.qwen3_5",
-163      "vllm.model_executor.models.qwen3_5_mtp",
-164      "vllm.model_executor.models.lfm2_moe",
-165      "vllm.models.deepseek_v4.nvidia.model"
-166    ]
-```
-
-The contract schema does not carry a separate architecture-name array. It
-gates producer ID `qwen3`; the absence of a Qwen3 top-level module is expected
-because this vLLM class delegates expert loading to each layer's generic
-`FusedMoE` path. PrismaQuant therefore uses producer profile ID **`qwen3`**, not
-the HF/vLLM module spelling `qwen3_moe`.
-
-The image has vLLM 0.24.0. Its installed registry proves the checkpoint's
-exact architecture class is present:
-
-```text
-200  "Qwen3ForCausalLM": ("qwen3", "Qwen3ForCausalLM"),
-201  "Qwen3MoeForCausalLM": ("qwen3_moe", "Qwen3MoeForCausalLM"),
-```
-
-The model config selects the second line. This is a three-way match: producer
-ID `qwen3` is in Gridbook, `Qwen3MoeForCausalLM` is in the downloaded config,
-and that exact class is in this image's vLLM registry.
-
 ## Download
 
 Downloaded with `huggingface_hub.snapshot_download` to
@@ -181,7 +135,7 @@ paths and one fixed calibration contract for BF16 teacher, FP8-CB rungs, BF16
 fallback, FP8_E4M3, and MXFP8_E4M3.
 
 Promotion requires exact quantizable-parameter bpp, same-calibration KL,
-resident-cache counts/misses, and served Gridbook runtime at least at parity
+resident-cache counts/misses, and served runtime at least at parity
 with the displaced container. The BF16 and quantized artifacts must co-reside
 within the 130 GB serve budget. This census makes no quality or speed claim.
 

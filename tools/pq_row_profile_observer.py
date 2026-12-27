@@ -147,15 +147,18 @@ def matches(pid):
     try:
         # PB's Python docker shim and the docker CLI both carry the row's
         # entire argv. Their comm is docker, not the target Python process.
-        # Reject wrappers before exact module/--out matching; still fail
+        # Reject wrappers before exact module and output matching; still fail
         # closed if multiple actual Python row processes match.
         comm = Path('/proc', str(pid), 'comm').read_text().strip()
         if not comm.startswith('python'):
             return False
         args = Path('/proc', str(pid), 'cmdline').read_bytes().decode().split('\0')
         i = args.index('-m')
-        j = args.index('--out')
-        return args[i + 1] == 'prismaquant.tessera_campaign' and args[j + 1] == a.target_out
+        command = args[i + 1:]
+        if command[-1:] == ['']:
+            command.pop()
+        return (len(command) == 4 and command[0] == 'prismaquant.pact_campaign'
+                and command[-1] == a.target_out)
     except (OSError, ValueError, UnicodeError, IndexError):
         return False
 

@@ -1,6 +1,6 @@
 """Price native teacher projections against the exact wires they export."""
 from collections import defaultdict
-from contextlib import ExitStack, closing, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from functools import cache, partial
 from itertools import batched
 from math import inf, isfinite, nextafter
@@ -946,7 +946,7 @@ def campaign_capture_guard(device):
     target = torch.device(device)
     if target.type != "cuda":
         return CaptureMemoryGuard(target)
-    from .hardware_tiers import capability
+    from .memory_management import capability
     unified, total = capability(target)[1:]
     # A unified pool holds the host floor. A discrete device keeps only a fraction back.
     reserve = max(DEFAULT_HOST_FLOOR_BYTES + CaptureMemoryGuard.MARGIN_BYTES, total // 8) if unified else total // 8
@@ -984,7 +984,7 @@ def native_teacher(plan, spec, base, output, *, device="cuda", source_authentica
     from .pact_campaign_offload import bind_shared_view
     from .pact_campaign_wire import campaign_source
     from .streaming_model import load_resident_source_model
-    from .tessera_calibration_cache import CaptureSourceAuthentication
+    from .calibration_capture_cache import CaptureSourceAuthentication
 
     load = load or partial(load_resident_source_model, prefetch_headroom=prefetch_headroom)
     source = Path(plan["model"])
@@ -1289,9 +1289,7 @@ def _route_groups(stop, replica, groups):
 
 def source_activation_scales(plan, block, scales, device, *, campaign):
     import torch
-    from tessera.fused import shared_input_global_scale
-    from tessera.serving_parts import source_input_scale_key
-    from .pact_campaign_io import runtime_command
+    from .nvfp4_activation_contract import shared_input_global_scale, source_input_scale_key, static_input_global_scale
 
     groups = defaultdict(dict)
     for name in block["members"]:
@@ -1303,14 +1301,11 @@ def source_activation_scales(plan, block, scales, device, *, campaign):
         keys = list(dict.fromkeys(members.values()))
         raw = torch.stack([scales[k].reshape(()) for k in keys]).float()
         require(bool((torch.isfinite(raw) & (raw > 0)).all()), "invalid source activation scale")
-        scales_by_group[group] = raw.tolist()
         if block["module"] not in plan["stacks"]:
             return dict.fromkeys(members, shared_input_global_scale(raw.tolist(), keys))
-    receipt = runtime_command(["-m", "tools.pact_runtime_scales"],
-                              dict(groups=scales_by_group, device=str(device), block=block, plan_sha256=codec.sha256(plan),
-                                   campaign=campaign))
-    require(receipt.keys() == groups.keys(), "incomplete routed scale receipt")
-    return {member: receipt[group] for group, members in groups.items() for member in members}
+        scales_by_group[group] = static_input_global_scale(raw.to(device), device).item()
+    require(scales_by_group.keys() == {"w13", "w2"}, "incomplete routed activation scales")
+    return {member: scales_by_group[group] for group, members in groups.items() for member in members}
 
 
 def _require_tappable_experts(stacks):
@@ -1467,42 +1462,13 @@ def _trace_unrouted(stacks, traces):
     return frozenset(absent)
 
 
-def _unrouted_cells(weights, aliases, root, catalog, identities):
+def _unrouted_cells(weights, aliases, root, catalog):
     """Verify the single producer role of each absent expert without reconstructing its weight."""
     if all(map(trellis_lane, aliases)):
         return pqx_wires(weights, aliases, root, catalog, header_only=True)[1]
     if all(map(pqx_format, aliases)):  # A native PQX leaf has no producer role to verify.
         return {name: {fmt: native_cell(weight) for fmt in aliases} for name, weight in weights.items()}
-    from tessera.tensor_digest import tensor_identity
-    from tessera.unit_artifact import parse_unit_metadata
-    from .io_engine import load_file
-    from .pact_campaign_io import wire_roles
-    from .pact_campaign_wire import _prefetch_chunks
-
-    def read(name):
-        role, = wire_roles(catalog[aliases[0]][name])
-        def geometry(raw, receipt, staged):
-            require(len(raw) == role["blob_bytes"] and receipt["sha256"] == role["blob_sha256"],
-                    f"wire differs from native source or cache for {name}")
-            return parse_unit_metadata(raw).manifest.geometry, None
-        shape, _ = load_file(root / role["file"], role["blob_bytes"], binding=role["blob_sha256"], decode=geometry)
-        return name, role, shape
-
-    cells = {}
-    with closing(_prefetch_chunks(weights, read, "cpu")) as records:
-        for name, role, geometry in records:
-            weight = weights[name]
-            if name not in identities:
-                identities[name] = tensor_identity(weight)
-            require(role["identity"]["source"] == identities[name], f"wire differs from native source or cache for {name}")
-            require((geometry.rows, geometry.columns) == tuple(weight.shape), "wire geometry differs from native weight")
-            path = str(root / role["file"])
-            cells[name] = {}
-            for fmt in aliases:
-                copy, = wire_roles(catalog[fmt][name])
-                copy.update(file=path, rel_path=path)
-                cells[name][fmt] = dict(shape=list(weight.shape), wire_sha256=role["blob_sha256"])
-    return cells
+    raise ValueError(f"unsupported unrouted expert formats: {aliases}")
 
 
 def _causally_unscored(stacks, traces, logit_mask, layers):
@@ -1589,7 +1555,8 @@ def _stage1_hessians(plan, spec, base, token_scope, names):
     import io
     import torch
     from .pact_campaign_io import pinned_bytes
-    from .pact_campaign_wire import _hout_unit, output_head_tensor
+    from .pact_campaign_plan import output_head_tensor
+    from .pact_campaign_wire import _hout_unit
 
     root, entries, bound = _check_hout_token_scope(spec, base, token_scope)
     refs = {}
@@ -1685,7 +1652,8 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None, folds=No
     from time import monotonic
     import torch
     from .campaign_tier_store import hca_binder
-    from .hardware_tiers import capability, planes, scratch_tiers
+    from .hardware_tiers import planes, scratch_tiers
+    from .memory_management import capability
     from .pact_campaign_io import campaign_json
     from .pact_campaign_io import GATE_ESTIMATOR, stage1_sequence_batch
     from importlib.util import find_spec
@@ -1877,10 +1845,9 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None, folds=No
     def layer_bytes(layer):
         return _stage1_layer_bytes(config, layer, fit.shape[1], width, *taps_at.get(layer, ({}, [])), traces,
                                    spec["k_probes"], boundary, batch, streams, home.swiglu.get(layer))
-    sigma = 0
-    if any(not pqx_format(f) for *_, menu in rosters for f in menu) or (emb and emb_catalog):
-        from tessera.alphabet import BF16_GRID
-        sigma = 16 * len(set(BF16_GRID.values)) + 8
+    require(all(pqx_format(f) for *_, menu in rosters for f in menu)
+            and (not emb or all(pqx_format(f) or is_raw_embedding_format(f) for f in emb_catalog)),
+            "Stage 1 requires PQX formats")
     spaces, fixed_work = {}, {}
     gpu_unpack = fit.device.type == "cuda" and find_spec("triton") is not None
     def space(i, aliases, names):
@@ -1889,7 +1856,7 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None, folds=No
         rows = B2Rows(len(fit), spec["k_probes"]) if folders else None
         # A shard keeps one gradient vector per visit. The first device holds its own beside the merged rows.
         held = B2Rows(max(map(len, shards)), spec["k_probes"], shard=True) if folders and peers else None
-        charge = stage1_space(weights, wires[i][1].get(aliases[0], {}), cuda=fit.device.type != "cpu", sigma_bytes=sigma,
+        charge = stage1_space(weights, wires[i][1].get(aliases[0], {}), cuda=fit.device.type != "cpu", sigma_bytes=0,
                               gpu_unpack=gpu_unpack, graph_bytes=0 if fixed_block else layer_bytes(layer_of[i]),
                               sequence_rows=rows, fold=any(map(is_fold, aliases)), entry_bytes=entry_bytes)
         # Each fold alias holds a second FP32 render; every alias keeps its own sequence rows.
@@ -1948,7 +1915,7 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None, folds=No
         emb_weights = {emb_name: lookup.weight}
         for r in replicas:
             r.lookup = r.model.get_input_embeddings()
-        emb_spaces = {fmt: stage1_space(emb_weights, records, cuda=fit.device.type != "cpu", sigma_bytes=sigma,
+        emb_spaces = {fmt: stage1_space(emb_weights, records, cuda=fit.device.type != "cpu", sigma_bytes=0,
                                      graph_bytes=layer_bytes(-1), gpu_unpack=gpu_unpack, lookup=True)
                       for fmt, records in emb_catalog.items()}
     recompute = {layer: layer_bytes(layer) for layer in range(first, config.num_hidden_layers + 1)}
@@ -1970,7 +1937,7 @@ def _stage1(spec, base, output, device, lifetime, *, exl3_backend=None, folds=No
         if not absent.isdisjoint(selected):
             skipped = {n: selected.pop(n) for n in names if n in absent}
             kept = [a for a in aliases if not is_fold(a)]  # An absent expert has no render to fold.
-            for member, candidates in _unrouted_cells(skipped, kept, root, catalog, identities[i]).items():
+            for member, candidates in _unrouted_cells(skipped, kept, root, catalog).items():
                 cells_by_shard[i][member].update(candidates)
             if not selected:
                 return {}

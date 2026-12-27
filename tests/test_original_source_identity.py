@@ -13,7 +13,7 @@ from test_capture_original_material import material, _owner, _forget_state  # no
 
 from prismaquant import cost_streaming as cs, layer_streaming as ls
 from prismaquant import streamed_model_identity as cs_identity
-from prismaquant.tessera_calibration_cache import original_checkpoint_description
+from prismaquant.calibration_capture_cache import original_checkpoint_description
 from prismaquant import joint_cost_stage_a as stage_a
 
 pytestmark = pytest.mark.own_process
@@ -110,10 +110,10 @@ def test_original_source_checkpoint_identity_uses_existing_schema(original_runne
 
 
 def test_stage_a_original_identity_bypasses_legacy_proof_inputs(original_runner, monkeypatch):
-    from prismaquant import tessera_joint_aura
+    from prismaquant import joint_statistics_replay
     s = original_runner
     _no_pool_proof(monkeypatch)
-    monkeypatch.setattr(tessera_joint_aura, 'source_identity_proof_kwargs',
+    monkeypatch.setattr(joint_statistics_replay, 'source_identity_proof_kwargs',
                         lambda *a: pytest.fail('legacy stat proof entered'))
     config = {'model': s['model']}
     identity = stage_a._stage_a_source_identity(s['runner'], config, None)
@@ -152,7 +152,7 @@ def test_public_original_checkpoint_metadata_keeps_exact_class_guard(tmp_path, o
 
 
 def test_public_original_checkpoint_metadata_refuses_real_recording_owner(material):
-    from prismaquant.tessera_calibration_cache import CaptureSourceAuthentication
+    from prismaquant.calibration_capture_cache import CaptureSourceAuthentication
 
     root = Path(material["paths"]["config.json"]).parent
     with CaptureSourceAuthentication.recording(root, {}) as owner:

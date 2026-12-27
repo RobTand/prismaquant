@@ -71,7 +71,7 @@ Evidence: [result](result.json), [exact invocation](invocation.json),
 [independent PB audit](independent-pb-audit.json) and
 [independent artifact audit](independent-artifact-audit.json).
 Raw traces and Netdata remain under
-`/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-allocator-turnover-01/native-01/`.
+`glm-canonical-census-20260908/joint-allocator-turnover-01/native-01/`.
 The separate [three-layer ABBA](../glm-joint-operator-windows-20260908/final-runtime.md)
 is numerical/owner evidence at tiny scale, not a substitute for native operator
 matrices at the planned 32 GiB statistics scale.

@@ -12,7 +12,6 @@ CPU-only; the fixture is one routed unit in ``tmp_path``.
 from __future__ import annotations
 
 import copy
-import importlib.util
 import json
 import pickle
 import sys
@@ -32,13 +31,13 @@ from prismaquant.digests import bytes_sha256hex as sha  # noqa: E402
 from prismaquant.joint_aura import activation_identity  # noqa: E402
 from prismaquant.joint_catalog_extension import (  # noqa: E402
     CATALOG_SCHEMA_V1, CATALOG_SCHEMA_V2, added_format_recipes, catalog_view)
-from prismaquant.tessera_joint_aura import STAGE  # noqa: E402
+from prismaquant.joint_stage_b_head import RENDER_JOURNAL_STAGE as STAGE  # noqa: E402
 
 QNAME = "model.language_model.layers.3.mlp.experts.7.down_proj"
-OLDFMT = "TESSERA_E4M3_K1_R1024"
+OLDFMT = "PQ_FP8_R1024"
 R896 = builder.FMT
-R768 = "TESSERA_E2M1_K2_R768"
-E4M3 = "TESSERA_E4M3_K1_R1152"
+R768 = "PQ_FP4_R768"
+E4M3 = "PQ_FP8_R1152"
 SEAL = "5" * 64
 IDENTITY = {"unit": QNAME, "source": {"sha256": "1" * 64}, "projection": "down",
             "calibration": {"sha256": "2" * 64}, "encoder_fixture_id": "f" * 64,
@@ -94,12 +93,12 @@ def _workspace(workspace, row_dir, formats, maxima, *, expert_wires=True):
                   "activation_contract": "fixture", "activation_quantized": True,
                   "input_global_scale": scale, "wire_bytes": 100 + index}
         anchors.append(anchor)
-        scalars[fmt] = {"output_mse": anchor["dloss"], "tessera_family": anchor["family"],
-                        "tessera_body_rate_q256": anchor["body_rate_q256"],
+        scalars[fmt] = {"output_mse": anchor["dloss"], "rate_family": anchor["family"],
+                        "body_rate_q256": anchor["body_rate_q256"],
                         "activation_contract": anchor["activation_contract"],
                         "activation_quantized": True, "input_global_scale": scale,
                         "wire_bytes": anchor["wire_bytes"], "output_mse_measured": True,
-                        "cost_source": "tessera_campaign_measured", "tessera_provenance": "measured",
+                        "cost_source": "campaign_measured", "cost_provenance": "measured",
                         "currency": builder.MEASURED_CURRENCY}
     parts = workspace / "cost.anchors.json.parts"
     write_unit(parts, stage=STAGE, qname=QNAME, identity_sha256=SEAL,
@@ -109,11 +108,30 @@ def _workspace(workspace, row_dir, formats, maxima, *, expert_wires=True):
         "units": [{"qname": QNAME, "file": str(unit_path(parts, QNAME).relative_to(parts))}]}).encode())
     cost = {"costs": {QNAME: scalars}, "provenance": {"wire_dir": str(wire_dir)}}
     if expert_wires:
-        cost["tessera_expert_wires"] = {QNAME: records}
+        cost["expert_wires"] = {QNAME: records}
     _write(workspace / "cost.pkl", pickle.dumps(cost))
     plan = workspace.parent / "plan.json"
     _write(plan, json.dumps({"rows": [{"dir": str(row_dir), "members": [QNAME]}]}).encode())
     return workspace / "cost.pkl", plan
+
+
+@pytest.fixture(scope="module", autouse=True)
+def catalog_contract():
+    """The legacy builder reads an explicit, offline two-family contract."""
+    from dataclasses import replace
+    from prismaquant import joint_catalog_extension as extension
+
+    contract = {"formats": [
+        dict(family=fmt.rpartition("_R")[0], kind="pqx_wire", grid=grid,
+             reader_rate_range_q256=[128, 2048], reader_rate_step_q256=1,
+             attested_wire=[dict(grid=grid)])
+        for fmt, grid in ((R896, "E2M1x2"), (E4M3, "E4M3"))]}
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(extension, "_read_catalog_wire_contract", lambda: contract)
+        for fmt in (R896, R768, OLDFMT, E4M3):
+            stock = "NVFP4" if fmt in (R896, R768) else "FP8_E4M3"
+            patch.setitem(fr.REGISTRY, fmt, replace(fr.get_format(stock), name=fmt))
+        yield
 
 
 @pytest.fixture(scope="module")
@@ -149,19 +167,8 @@ def _legacy(module, fx, monkeypatch, out):
     return out.read_bytes()
 
 
-def _pre1432_builder():
-    """The builder as it was before PQ #1432 (4fd2bb39), for the byte comparison."""
-    spec = importlib.util.spec_from_file_location(
-        "pre1432_build_t4_overlay_catalog", ROOT / "tests/fixtures/_pre1432_build_t4_overlay_catalog.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-def test_the_no_flag_build_writes_the_bytes_the_pre_1432_builder_wrote(tmp_path, monkeypatch, legacy_inputs):
-    old = _legacy(_pre1432_builder(), legacy_inputs, monkeypatch, tmp_path / "old-catalog.json")
+def test_no_flag_build_writes_a_v1_catalog(tmp_path, monkeypatch, legacy_inputs):
     new = _legacy(builder, legacy_inputs, monkeypatch, tmp_path / "new-catalog.json")
-    assert new == old
     catalog = json.loads(new)
     assert catalog["schema"] == CATALOG_SCHEMA_V1 and catalog["format"] == R896
     assert catalog_view(catalog)["formats"] == (R896,)

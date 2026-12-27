@@ -341,7 +341,7 @@ def test_the_tool_never_writes_under_the_run_output_root(tmp_path):
     root = tmp_path / "run"
     request = tmp_path / "request.json"
     request.write_text(json.dumps({"action_key": "f" * 64, "params": {"command": [
-        "python3", "-m", "tools.tessera_campaign_container", "--spec", "{}", "--",
+        "python3", "-m", "prismaquant.pact_campaign_container", "--spec", "{}", "--",
         "python3", "-m", "prismaquant.joint_adjoint_capture",
         "--plan", str(tmp_path / "plan.json"), "--plan-sha256", "b" * 64,
         "--prepared", str(tmp_path / "prepared.json"), "--prepared-sha256", "c" * 64,

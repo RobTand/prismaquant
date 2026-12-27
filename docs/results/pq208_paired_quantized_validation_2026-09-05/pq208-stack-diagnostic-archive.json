@@ -1,6 +1,6 @@
 {
-  "source": "/home/rob/tessera-runs/measurement-208-183-2026-09-05/stack208-01",
-  "archive": "/mnt/shared/tessera-runs/measurement-208-183-2026-09-05/stack208-01",
+  "source": "measurement-208-183-2026-09-05/stack208-01",
+  "archive": "measurement-208-183-2026-09-05/stack208-01",
   "exclusions": [
     "tmp",
     "triton",
@@ -108,5 +108,6 @@
       "bytes": 740,
       "sha256": "f4dbcffc3cceb899644ddb2dd942f3390c3376f7a77aa8a8dbb83007a9f756aa"
     }
-  ]
+  ],
+  "extract": {"source_commit": "71aa1559124fafe11ba94c6034b97f45341c0f44", "source_sha256": "5b324aa7637c2edbe7dfad534eec3daca45886d5705f0c19fcadc2cc96e00135", "scope": "Historical extract. Execution identities and verdicts refer to the original evidence only."}
 }

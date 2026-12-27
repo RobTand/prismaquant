@@ -257,11 +257,6 @@ def check_shipcard(
     return card, problems
 
 
-# The strict RTX4090 FP8-CB publication gates (policy/serving-profile
-# detection, the validation-only refusal, and the whole-artifact size ceiling)
-# lived here. They gated one lane; Gridbook lane retired 2026-09-02, see
-# archive/gridbook_lane_2026-09-02/. Nothing else reached
-# them, so a publication is now judged only by its shipcard.
 def _shipcard_structure_problems(
     card: Mapping[str, Any],
     artifact_dir: Path,
@@ -432,13 +427,6 @@ def _file_state(info: os.stat_result) -> tuple[int, int, int, int, int, int]:
         int(info.st_mtime_ns),
         int(info.st_ctime_ns),
     )
-
-
-# The per-file content stat and its payload spelling served only the
-# safetensors content receipt, which had exactly one consumer: the strict
-# RTX4090 FP8-CB publication replay.  That lane retired 2026-09-02 (see
-# archive/gridbook_lane_2026-09-02/), leaving the receipt with no verifier, so
-# capture and receipt both go rather than accumulate unread provenance.
 
 
 def _pread_exact(fd: int, size: int, offset: int) -> bytes:
@@ -637,10 +625,7 @@ def _scan_file(fd: int, size: int) -> _ScannedFile:
     """Hash one file once, whole and in fixed blocks.
 
     The only retained data are inline files small enough to live in the
-    snapshot tree.  A per-tensor safetensors span hash used to be computed from
-    the same bytes; it fed the content receipt whose only consumer was the
-    strict RTX4090 FP8-CB publication replay, retired with the Gridbook lane on
-    2026-09-02 (see archive/gridbook_lane_2026-09-02/).
+    snapshot tree.
     """
 
     whole = IncrementalSha256()
@@ -1387,7 +1372,7 @@ def _verify_frozen_model(snapshot: _FrozenSnapshot, repo_id: str, forced_overrid
             file=sys.stderr,
         )
         return 2
-    scoped_census = "tessera_serving_scope_sha256" in (frozen_card.get("build") or {})
+    scoped_census = "serving_scope_sha256" in (frozen_card.get("build") or {})
     if (scoped_census or card_route_census_evidence(frozen_card)) and any(
         problem.startswith("route.census:") for problem in frozen_problems
     ):

@@ -76,7 +76,7 @@ is independent; the architecture serialized it.
 
 ### 2.1 What the run actually does
 
-`prismaquant.tessera_joint_aura run` (the live action's payload path,
+the joint run action (the live action's payload path,
 `compute_aura_cost_streamed` in `prismaquant/aura_cost.py`) executes three
 movements over one calibration contract (512 samples × 512 tokens, 4 probes,
 seed base 7000 — all sealed in the plan):
@@ -473,7 +473,7 @@ deliberately NOT manifest entries, §3.3) followed by the chunk names; plus
 `quantum_id`, `parent_manifest_sha256`, `plan_sha256`, `prepared_sha256`,
 `campaign_scope`, `windows` (copied), `argv` (the exact sealed CLI argv).
 The gzip member is sealed deterministically (`gzip.compress(mtime=0)`) as
-`dispatch_tessera_campaign` already does, and its digest is the record's
+the dispatcher already does, and its digest is the record's
 `read_set.manifest_sha256`. The slice is what `pbrun --data-manifest` seals
 into the quantum's action key — so a different slice is a different action,
 and no receipt can answer for bytes another action read.
@@ -1013,7 +1013,7 @@ Each component lands with its gates (dev-mode stamps do not waive these):
   coverage gap → `status: gapped` with exit 0 and the gap named, complete →
   deterministic bytes under receipt permutation, allocation-side refusal on
   a gapped payload.
-- Dispatcher: dry-run prints the exact argv (the seam `dispatch_tessera_campaign`
+- Dispatcher: dry-run prints the exact argv (the seam the dispatcher
   already has), idempotence (second run publishes nothing new), stage-A
   precondition refusal when the receipt is absent or stale.
 
@@ -1080,7 +1080,7 @@ and the override retires with the campaign that needed it.
 RobTand/prismaquant#825, paired with RobTand/prismabuild#714. A GB10-class
 action (`dd23c05a3a4b…`) was claimed by sparklina, which did not hold its
 pinned image (`sha256:c0e532d28a78…`, installed on sparky), and died inside
-`tools.tessera_campaign_container.inspect_or_load` after the attempt was
+`prismaquant.pact_campaign_container.inspect_or_load` after the attempt was
 spent: the image lived only inside the `--spec` JSON, so PB had no placement
 declaration to enforce before claiming. The paired PB change adds
 `pbrun --container-image REF` (repeatable, immutable refs only) and the
@@ -1097,7 +1097,7 @@ The PrismaQuant caller half, in this addendum:
   separator. The reference comes from the same parsed spec that is
   serialized into `--spec`, so the sealed spec and the admission declaration
   cannot disagree (a second read could race a spec rewrite).
-- `tools/dispatch_tessera_campaign.py` declares `container_images: [ref]` on
+- the original dispatcher declares `container_images: [ref]` on
   every generated manifest row, from the row's *resolved* container class —
   a class override declares its own image, and `_pbrun_argv` (submit-joint /
   submit-aqua / submit-allocation / submit-export) adds the same

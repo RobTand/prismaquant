@@ -296,7 +296,7 @@ def test_module_local_decode_once_persists_across_phases_and_rank_owners(shapes)
     weights = tuple(Fraction(1) if m == 1 else Fraction(2, 3) for m in shapes)
     ticks = tuple(3 if m == 1 else 6 for m in shapes)
     classes = tuple(("fp8", "native" if m == 1 else "decoded") for m in shapes)
-    fmt = "TESSERA_E4M3_K1"
+    fmt = "PQ_FP8"
 
     def module(name, ids):
         return option(name, fmt, wire=67, resident=(decoded, decoded), needs=ids, ticks=ticks,
@@ -353,93 +353,6 @@ def test_ranked_v1_and_v2_admit_the_same_workspace_and_activation_boundaries():
         if fits:
             assert v1[0].rank_workspace_bytes == (11, 20)
             assert v2.points[0].totals.placement_by_rank == placement
-
-
-def test_signed_solver_selects_between_emitted_wire_and_resident_prices(tmp_path, monkeypatch):
-    import struct
-
-    import torch
-    from safetensors.torch import save_file
-    from tessera import export_serving
-    from tessera.container import parse
-    from tessera.fused_frame import parse_fused
-    from tessera.shared_alphabet import SIDECAR_NAME, read_shared_tables
-
-    root = Path(__file__).resolve().parents[1]
-    pin = json.loads((root / "prismaquant/tessera_runtime/tessera_serving_runtime_pin.json").read_bytes())["commit"]
-    monkeypatch.setenv("TESSERA_GIT", pin)
-    src, out = tmp_path / "source", tmp_path / "output"
-    src.mkdir()
-    mlp = "model.layers.0.mlp"
-    gate, up = (f"{mlp}.{role}_proj" for role in ("gate", "up"))
-    fused = mlp + ".gate_up_proj"
-    full, compact = (f"model.layers.{i}.self_attn.o_proj" for i in range(2))
-    gen = torch.Generator().manual_seed(5514)
-    weights = {n + ".weight": torch.randn(32, 256, generator=gen).bfloat16() for n in (gate, up)}
-    # Both attention sites have identical weights. The shard contains one copy of each real rate.
-    weights[full + ".weight"] = torch.randn(256, 16, generator=gen).bfloat16()
-    weights[compact + ".weight"] = weights[full + ".weight"].clone()
-    save_file(weights, str(src / "model.safetensors"))
-    (src / "config.json").write_text(json.dumps({"architectures": ["Qwen3ForCausalLM"], "hidden_size": 256,
-                                                 "intermediate_size": 32, "head_dim": 16, "num_attention_heads": 1}))
-    menu = tmp_path / "menu.json"
-    menu.write_text(json.dumps({n + ".weight": {"grid": "E2M1x2", "q256": 896} if n in (gate, up) else
-                                {"grid": "E4M3", "q256": 768 if n == compact else 1024}
-                                for n in (gate, up, full, compact)}))
-    scales = tmp_path / "scales.safetensors"
-    save_file({n + ".input_global_scale": torch.ones(1) for n in (gate, up)}, str(scales))
-    monkeypatch.setattr("sys.argv", ["export_tessera_serving", str(src), str(out), "--device", "cpu", "--no-verify",
-                                     "--plan-json", str(menu), "--input-scales", str(scales)])
-    export_serving.main()
-    assert {p.name for p in out.glob("*.safetensors")} == {"model.safetensors", SIDECAR_NAME}
-    raw = (out / "model.safetensors").read_bytes()
-    length, = struct.unpack_from("<Q", raw)
-    header = json.loads(raw[8:8 + length])
-    data = raw[8 + length:]
-    spans = {k: data[a:b] for k, row in header.items() if k != "__metadata__" for a, b in [row["data_offsets"]]}
-    scale = fused + ".trellis_input_global_scale"
-    assert set(spans) == {scale, *(n + ".wire_bytes" for n in (fused, full, compact))}
-    assert (header[scale]["dtype"], len(spans[scale])) == ("F32", 4)
-    tables = read_shared_tables(out / SIDECAR_NAME)
-    sidecar = (out / SIDECAR_NAME).stat().st_size
-    def digests(name):
-        return [parse(m.blob).manifest.shared_alphabet_sha256.hex() for m in parse_fused(spans[name + ".wire_bytes"])]
-
-    gate_table, up_table = digests(fused)
-    full_table, = digests(full)
-    compact_table, = digests(compact)
-    assert gate_table == up_table and full_table == compact_table
-    assert {key: len(value) for key, value in tables.items()} == {gate_table: 16384, full_table: 16384}
-    assert gate_table != full_table
-    manifest = json.loads((out / export_serving.WIRE_MANIFEST_NAME).read_bytes())
-    assert manifest["totals"]["on_disk_bytes"] == len(data) - len(spans[scale]) + sidecar
-    modules = manifest["modules"]
-    def row(site, source, fmt, loss=0):
-        m = modules[source]
-        return option(site, fmt, wire=m["container_bytes"] + (4 if source == fused else 0),
-                      resident=(m["resident_bytes_resident_mode"],), loss=loss,
-                      needs=[("family", None, m["family"])])
-
-    pair = row((gate, up), fused, ("E2M1", "E2M1"))
-    blocks = [[row(n, full, "R1024"), row(n, compact, "R768", loss)] for n, loss in ((full, 3), (compact, 1))]
-    families = pair.needs | blocks[0][0].needs
-    assert len(families) == 2
-    bound = plan([pair], *blocks, prices={f: (0, (0,)) for f in families}, checkpoint={families: (0,)}, wire=sidecar)
-    saved_wire = len(spans[full + ".wire_bytes"]) - len(spans[compact + ".wire_bytes"])
-    saved_resident = modules[full]["resident_bytes_resident_mode"] - modules[compact]["resident_bytes_resident_mode"]
-    wire = len(data) + sidecar + saved_wire
-    resident = sum(m["resident_bytes_resident_mode"] for m in modules.values()) + saved_resident
-    assert saved_wire > 0 and saved_resident > 0
-    for byte_cap, rank_cap, compact_count in ((wire, resident, 0), (wire - 1, resident, 1),
-                                             (wire, resident - 1, 1), (wire - saved_wire - 1, resident, 2)):
-        winner, = solve(bound, Caps(byte_cap, (rank_cap,), None, 0)).points
-        expected = {full: "R768" if compact_count == 2 else "R1024",
-                    compact: "R768" if compact_count else "R1024", gate: "E2M1", up: "E2M1"}
-        assert dict(winner.assignment) == expected
-        assert winner.totals.wire == wire - compact_count * saved_wire
-        assert winner.totals.resident_by_rank == (resident - compact_count * saved_resident,)
-    too_small = resident - 2 * saved_resident - len(tables[full_table])
-    assert solve(bound, Caps(wire, (too_small,), None, 0)).status == "infeasible"
 
 
 def test_fixed_only_plan_reprices_actual_empty_set_and_stock_edges():
@@ -722,7 +635,7 @@ def test_constant_only_runs_decode_faithfully_with_zero_bits():
 
 
 def test_qwen4_256_expert_scale_projection_and_exact_solve():
-    formats = ("TESSERA_E2M1_K1_R896", "TESSERA_E4M3_K1_R832", "TESSERA_BF16_K1_R1024")
+    formats = ("PQ_FP4_K1_R896", "PQ_FP8_R832", "PQ_BF16_R1024")
     blocks = []
     for layer in range(40):
         dense = tuple(f"model.layers.{layer:02d}.self_attn.{p}" for p in ("k_proj", "o_proj", "q_proj"))

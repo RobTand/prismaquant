@@ -6,9 +6,14 @@
     "snapshot": "da3d75fbe1cfd1cd92626f59522227387a7786cc",
     "source_diff_from_commit": [
       ".pbrun-closure.aedd2f45214d3df2.json",
-      "docs/experiments/glm_packed_research_profile_20260908.md"
+      "[historical profile note]"
     ],
-    "stdout_tail": "bringing up nodes...\nbringing up nodes...\n\n........................................................................ [ 61%]\n..............................................                           [100%]\n=============================== warnings summary ===============================\n../../../../venvs/pq-cpu312/lib/python3.12/site-packages/torch/jit/_script.py:362: 56 warnings\n  /home/rob/venvs/pq-cpu312/lib/python3.12/site-packages/torch/jit/_script.py:362: DeprecationWarning: `torch.jit.script_method` is deprecated. Please switch to `torch.compile` or `torch.export`.\n    warnings.warn(\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n118 passed, 56 warnings in 8.97s\n"
+    "stdout_tail": "bringing up nodes...\nbringing up nodes...\n\n........................................................................ [ 61%]\n..............................................                           [100%]\n=============================== warnings summary ===============================\n../../../../venvs/pq-cpu312/lib/python3.12/site-packages/torch/jit/_script.py:362: 56 warnings\n  /home/rob/venvs/pq-cpu312/lib/python3.12/site-packages/torch/jit/_script.py:362: DeprecationWarning: `torch.jit.script_method` is deprecated. Please switch to `torch.compile` or `torch.export`.\n    warnings.warn(\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n118 passed, 56 warnings in 8.97s\n",
+    "extract": {
+      "source_commit": "71aa1559124fafe11ba94c6034b97f45341c0f44",
+      "source_sha256": "ccab226d6cba0844cc446f655cec5482d57e23c0058b5810295a5d5b1c8b4331",
+      "scope": "Historical extract. Execution identities and verdicts refer to the original evidence only."
+    }
   },
   {
     "action": "5ebbead650a8e7a5165e8e0bf73c95d2bcc47322f81e09dbfe3c75f9ec6e43b5",
@@ -17,9 +22,14 @@
     "snapshot": "e62ea8655f1df701c118ad28a9cf088c44a89bf0",
     "source_diff_from_commit": [
       ".pbrun-closure.56533555f2bf5faf.json",
-      "docs/experiments/glm_packed_research_profile_20260908.md"
+      "[historical profile note]"
     ],
-    "stdout_tail": "bringing up nodes...\nbringing up nodes...\n\n...................                                                      [100%]\n=============================== warnings summary ===============================\ntests/test_architecture_doc.py: 28 warnings\n  /home/rob/venvs/pq-cpu312/lib/python3.12/site-packages/torch/jit/_script.py:362: DeprecationWarning: `torch.jit.script_method` is deprecated. Please switch to `torch.compile` or `torch.export`.\n    warnings.warn(\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n19 passed, 28 warnings in 6.74s\n"
+    "stdout_tail": "bringing up nodes...\nbringing up nodes...\n\n...................                                                      [100%]\n=============================== warnings summary ===============================\ntests/test_architecture_doc.py: 28 warnings\n  /home/rob/venvs/pq-cpu312/lib/python3.12/site-packages/torch/jit/_script.py:362: DeprecationWarning: `torch.jit.script_method` is deprecated. Please switch to `torch.compile` or `torch.export`.\n    warnings.warn(\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n19 passed, 28 warnings in 6.74s\n",
+    "extract": {
+      "source_commit": "71aa1559124fafe11ba94c6034b97f45341c0f44",
+      "source_sha256": "ccab226d6cba0844cc446f655cec5482d57e23c0058b5810295a5d5b1c8b4331",
+      "scope": "Historical extract. Execution identities and verdicts refer to the original evidence only."
+    }
   },
   {
     "action": "d7221b2976a1da33ddb736604617425d4e505c51b4a49f8aaad94ac261cbe978",
@@ -28,8 +38,13 @@
     "snapshot": "7a21038efe0d4c4d6b70662b8c6810ddddc42f95",
     "source_diff_from_commit": [
       ".pbrun-closure.f1fa7a3a3fd61d94.json",
-      "docs/experiments/glm_packed_research_profile_20260908.md"
+      "[historical profile note]"
     ],
-    "stdout_tail": ""
+    "stdout_tail": "",
+    "extract": {
+      "source_commit": "71aa1559124fafe11ba94c6034b97f45341c0f44",
+      "source_sha256": "ccab226d6cba0844cc446f655cec5482d57e23c0058b5810295a5d5b1c8b4331",
+      "scope": "Historical extract. Execution identities and verdicts refer to the original evidence only."
+    }
   }
 ]

@@ -18,7 +18,7 @@ PHASES = ("prefill", "decode")
 
 
 def alt(role, q, loss, wire, *, delta=(0, 0), resident=(3, 4), key=(), state=True):
-    return RoleAlternative(role, f"TESSERA_BF16_K1_R{q}", q, loss, wire, resident, delta, key, state)
+    return RoleAlternative(role, f"PQ_BF16_R{q}", q, loss, wire, resident, delta, key, state)
 
 
 def factor(members, **kwargs):
@@ -68,7 +68,7 @@ def test_role_pruning_recovers_the_mixed_winner_at_511_rungs_per_role():
     assert result.attempted_extensions == 14
     # Nine bytes buy q and v. Buying k and v leaves loss 8. Buying q and k costs 10 bytes.
     winner = min((c for c in result.tuples if c.wire_bytes <= 9), key=lambda c: c.loss)
-    assert dict(winner.assignment) == {r: f"TESSERA_BF16_K1_R{q}" for r, q in zip(ROLES, (600, 513, 900))}
+    assert dict(winner.assignment) == {r: f"PQ_BF16_R{q}" for r, q in zip(ROLES, (600, 513, 900))}
     assert (winner.loss, winner.wire_bytes, winner.phase_ticks, winner.resident_bytes) == (5, 9, (40, 20), (9, 12))
     assert winner.provenance == "lane_additive_fused_v1"
 

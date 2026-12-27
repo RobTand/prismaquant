@@ -8,19 +8,19 @@ The coordinator approved replay of the existing 867 measured unit states as CPU/
 
 ## Inputs and execution
 
-- Read-only source: `/mnt/shared/tessera-measurements/ws-ra-1291/prof-1/layer-quanta/layer-007/checkpoints`.
+- Read-only source: `ws-ra-1291/prof-1/layer-quanta/layer-007/checkpoints`.
 - Source manifest SHA-256: `ef1802d5dee959f38f59d5ca0bdf72ca19f767c339edd2317fe5f52f024c698c`.
 - Existing identity: `2ee6eb4f5919d46f863f05c0ea1e69d719a880f3b10318f6d3e31e0910e6e977`.
-- Fresh outputs: `/mnt/shared/tessera-measurements/pq-stageb-1367-host-replay-20261001-03/{synchronous,shared-engine}`.
-- Portable x86 PrismaBuild action, priority -10, CPU4/memory12 GiB, native threads1, deadline1200s. Actual worker `dl380g10`, Python3.14.4, torch2.11.0+cpu; Tessera immutable commit/RECORD preflight matches `b40c93cb73745097e57a1ba4cf5b9eee166c759a`.
+- Fresh outputs: `pq-stageb-1367-host-replay-20261001-03/{synchronous,shared-engine}`.
+- Portable x86 PrismaBuild action, priority -10, CPU4/memory12 GiB, native threads1, deadline1200s. Actual worker `dl380g10`, Python3.14.4, torch2.11.0+cpu; producer immutable commit/RECORD preflight matches `b40c93cb73745097e57a1ba4cf5b9eee166c759a`.
 - Source `27ac3f6c53fdcaab2e8c2dc9413809bb8cb012b2`; final test-only corrections preserve all five production/utility Git blobs exactly.
 
 After compile checks and the targeted 153-case suite, the admitted action ran:
 
 ```sh
 python experiments/stageb_checkpoint_host_replay.py \
-  --source /mnt/shared/tessera-measurements/ws-ra-1291/prof-1/layer-quanta/layer-007/checkpoints \
-  --destination /mnt/shared/tessera-measurements/pq-stageb-1367-host-replay-20261001-03 \
+  --source ws-ra-1291/prof-1/layer-quanta/layer-007/checkpoints \
+  --destination pq-stageb-1367-host-replay-20261001-03 \
   --expected-units 867 --host-windows 14 \
   --budget-bytes 4294967296 --max-jobs 4
 ```

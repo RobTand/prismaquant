@@ -16,7 +16,6 @@ worth measuring.
 from __future__ import annotations
 
 import copy
-import math
 
 import pytest
 
@@ -71,7 +70,7 @@ def glm_routing(**overrides):
 def glm_members(shape):
     """The whole CONTAINER each member role frames, in the producer's own names.
 
-    A Tessera checkpoint holds one whole unit per role whatever world serves
+    A checkpoint holds one whole unit per role whatever world serves
     it, so the member record's geometry is the module's. ``glm_rank_local`` is
     this rank's cut of the same members.
     """
@@ -444,10 +443,10 @@ def test_a_non_integer_coordinate_is_refused_before_any_width_arithmetic(key, va
 def test_the_owner_format_is_a_parameter_and_is_validated():
     """A4/A8/A16 reach the owner; the old constant capped it at one rung."""
     shape = panel.validate_geometry(glm_shape())
-    for name in ("TESSERA_E4M3_K1_R1024", "TESSERA_BF16_K1_R1024",
-                 "TESSERA_BF16_K1_R832", "TESSERA_E2M1_K2_R896"):
+    for name in ("PQ_FP8_R1024", "PQ_BF16_R1024",
+                 "PQ_BF16_R832", "PQ_FP4_R896"):
         assert panel.owner_format(shape, name) == name
-    for bad in ("FP8_E4M3", "", " NVFP4", None, "TESSERA_E4M3_K1_R0"):
+    for bad in ("FP8_E4M3", "", " NVFP4", None, "PQ_FP8_R0"):
         with pytest.raises(ValueError):
             panel.owner_format(shape, bad)
 
@@ -461,7 +460,7 @@ def test_the_owner_format_selects_the_member_format_in_the_roster():
     constant in the path. The fixture's members are built from that same view,
     so this test cannot disagree with the module about where the format lives.
     """
-    for name in ("TESSERA_BF16_K1_R832", "TESSERA_E2M1_K2_R896"):
+    for name in ("PQ_BF16_R832", "PQ_FP4_R896"):
         validated = panel.validate_geometry(glm_shape())
         shape = {**validated, "format": name}
         members = [{**m, "format": name} for m in glm_members(panel._shape_for_roster(shape))]

@@ -3,9 +3,9 @@ import json
 
 import pytest
 
-from prismaquant import tessera_campaign_rows as campaign_rows
+from prismaquant import campaign_rows
 
-from test_tessera_campaign_container import spec
+from pact_container_fixtures import spec
 
 
 @pytest.mark.parametrize('container', [False, True])

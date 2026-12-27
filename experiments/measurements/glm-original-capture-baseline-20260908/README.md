@@ -30,8 +30,7 @@ CUDA time to `aten::add_` (1,150 calls) and 487.548 ms to `aten::mm`
 different views and must not be added together. Nested CPU event totals in the
 JSON summaries overlap and do not represent CPU self time.
 
-The existing Hessian accumulator at
-`prismaquant/tessera_campaign.py` computes `gram = f32.t() @ f32`, then adds
+The Hessian accumulator computed `gram = f32.t() @ f32` and added
 that matrix to the existing Hessian. This is a candidate site for future
 profiling and an explicit arithmetic experiment. These traces do not establish
 that replacing it with fused accumulation is bit-exact or faster, and no such
@@ -69,7 +68,7 @@ submits each of the six independent immutable trace files through PrismaBuild:
 
 ```
 python3 /mnt/shared/prismabuild-fleet/repo/tools/pbcampaign.py \
-  /mnt/shared/tessera-measurements/glm-canonical-census-20260908/full-capture-trace-analysis-01/campaign.json \
+  glm-canonical-census-20260908/full-capture-trace-analysis-01/campaign.json \
   --wait-s 1200
 ```
 
@@ -85,4 +84,4 @@ boundaries. `netdata-observation.json` names the immutable both-host slice and
 its digest. The continuously growing source telemetry was not hashed as if it
 were an immutable complete run. Raw traces remain in `full-capture-profile-03`.
 All paths above are under
-`/mnt/shared/tessera-measurements/glm-canonical-census-20260908/`.
+`glm-canonical-census-20260908/`.

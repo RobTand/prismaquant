@@ -131,7 +131,7 @@ def test_real_hf_packed_dispatch_quantizes_both_inputs(tmp_path, monkeypatch, fa
 # --- Moved from tests/test_packed_static_rows_r9_audit.py (#6031). ---
 # Static CPU QDQ row grouping must preserve ties and underflow boundaries.
 
-@pytest.mark.parametrize("name", ["TESSERA_E2M1_K1_R768", "TESSERA_E2M1_K2_R896"])
+@pytest.mark.parametrize("name", ["PQ_FP4_K1_R768", "PQ_FP4_R896"])
 @pytest.mark.parametrize("width", [32, 64, 96])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_static_model_qdq_rows_preserve_numeric_boundaries(monkeypatch, name, width, dtype):

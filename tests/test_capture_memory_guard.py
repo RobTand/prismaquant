@@ -265,7 +265,7 @@ def test_reserve_allocation_keeps_an_unsplit_callback_conservative(tmp_path, hos
 @pytest.fixture(scope="module")
 def published_capture(tmp_path_factory):
     """A real one-unit capture, exactly as ``publish_capture`` writes it."""
-    from prismaquant import tessera_calibration_cache as cc
+    from prismaquant import calibration_capture_cache as cc
 
     tmp_path = tmp_path_factory.mktemp("capture-memory-guard")
     source = tmp_path / "source"
@@ -347,7 +347,7 @@ def test_the_capture_seam_charges_the_device_half_to_the_envelope(
     this fails on the caller that handed the guard its sum, which is exactly
     what the row did at its first unit.
     """
-    from prismaquant import tessera_calibration_cache as cc
+    from prismaquant import calibration_capture_cache as cc
 
     record, census, capture_id = json.loads(published_capture)
     tree = _cgroup(tmp_path / "cgroup21", cap_bytes=21 * GiB, current_bytes=6 * GiB)
@@ -379,7 +379,7 @@ def test_the_capture_seam_charges_the_device_half_to_the_envelope(
 def test_the_capture_seam_still_refuses_on_the_cpu_cap_alone(
         tmp_path, host, monkeypatch, published_capture):
     """The split does not soften the CPU side: a payload over the cap refuses."""
-    from prismaquant import tessera_calibration_cache as cc
+    from prismaquant import calibration_capture_cache as cc
 
     record, census, capture_id = json.loads(published_capture)
     tree = _cgroup(tmp_path / "cgroup8", cap_bytes=8 * GiB, current_bytes=6 * GiB)
@@ -398,7 +398,7 @@ def test_the_capture_seam_still_refuses_on_the_cpu_cap_alone(
 
 def test_the_parallel_capture_window_sums_both_budgets(tmp_path, host):
     """N readers in flight present the SUM of each budget to the guard."""
-    from prismaquant import tessera_calibration_cache as cc
+    from prismaquant import calibration_capture_cache as cc
 
     tree = _cgroup(tmp_path / "cgroup", cap_bytes=21 * GiB, current_bytes=6 * GiB)
     guard = mm.CaptureMemoryGuard("cuda", device_bytes=80 * GiB, **tree)
@@ -426,62 +426,6 @@ def test_the_parallel_capture_window_sums_both_budgets(tmp_path, host):
         thread.join(5)
 
 
-@pytest.mark.usefixtures("empty_native_staged_inputs")
-def test_both_gpu_commands_are_capped_before_any_device_work(tmp_path, monkeypatch):
-    """``run`` was uncapped: the envelope reached ``prepare`` and that was it.
-
-    ``max_gpu_bytes`` is applied on the execution path -- after the refusals
-    that need no device, before the process builds a CUDA context, a streamed
-    runner or a tensor -- for BOTH GPU commands. ``synthesize`` is the CPU
-    command and does not go through here at all. The budget that bounds nothing
-    refuses on both; a bounding one is SET on both, and the sentinel that stops
-    each command is the projection prewarm, which is the first thing after the
-    cap that needs the device (the import happens inside the function, so the
-    module attribute is what the call sees).
-    """
-    from prismaquant import gpu_guard, joint_projection_backend, tessera_joint_aura
-
-    monkeypatch.setattr(gpu_guard, "require_cuda_hot_path",
-                        lambda *a, **k: torch.device("cuda"))
-    # The same real-api stub the envelope tests use: this path resolves the
-    # allocator's index, so a stub that accepts the unspecified device would
-    # hide the very failure the fleet hit.
-    seen = _real_allocator_api(monkeypatch)
-    seen["calls"] = 0
-    real_set = torch.cuda.set_per_process_memory_fraction
-
-    def counting_set(fraction, device=None):
-        seen["calls"] += 1
-        return real_set(fraction, device)
-
-    monkeypatch.setattr(torch.cuda, "set_per_process_memory_fraction", counting_set)
-
-    class PrewarmReached(Exception):
-        pass
-
-    def prewarm(*_args, **_kwargs):
-        raise PrewarmReached
-
-    monkeypatch.setattr(joint_projection_backend, "prewarm_projection_backend", prewarm)
-    base = {"output_root": str(tmp_path), "execution": {"production_act_scales": "0"}}
-
-    for command in ("prepare", "run"):
-        with pytest.raises(RuntimeError, match="device envelope"):
-            tessera_joint_aura.execute(command, {**base, "max_gpu_bytes": 200 * GiB},
-                                       plan_sha256="0" * 64)
-    assert seen["calls"] == 0, "a budget that bounds nothing must not be set"
-
-    for command in ("prepare", "run"):
-        with pytest.raises(PrewarmReached):
-            tessera_joint_aura.execute(command, {**base, "max_gpu_bytes": 80 * GiB},
-                                       plan_sha256="0" * 64)
-    assert seen["calls"] == 2
-    assert seen["fraction"] == pytest.approx(80 / 121)
-
-
-from cpu_staged_fixtures import (  # noqa: E402,F401
-    empty_native_staged_inputs, native_staged_state,
-)
 
 
 # --- moved from test_gpu_guard.py --------------------------------------------------

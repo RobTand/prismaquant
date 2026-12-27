@@ -12,12 +12,7 @@ from typing import Any, Callable, Iterable, Mapping
 from .source_read_plan import read_safetensors_header
 
 
-#: Tensor-name prefix the codebook subtables were written under. It came from
-#: ``cb_export_config`` until 2026-09-02, when the Gridbook codebook lane was
-#: retired (``archive/gridbook_lane_2026-09-02/``) and its exporter went with
-#: it. The exported-artifact reader still has to name those tensors to read a
-#: shipped codebook artifact, so the literal moved here rather than the import
-#: staying.
+#: Retain the on-disk prefix to inspect historical codebook artifacts.
 CODEBOOK_TENSOR_PREFIX = "cb_codebook."
 
 SCHEMA = "prismaquant.read_traffic.v1"

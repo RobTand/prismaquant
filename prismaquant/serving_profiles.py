@@ -49,89 +49,8 @@ _PINNED_LANE_TABLES: Any = None
 
 
 def _load_pinned_lane_tables() -> tuple[Any, Any, str]:
-    """``(table, formats, refusal)`` from the PINNED Tessera serving runtime.
-
-    Principle 14's consumption half, for the lane resolver. Until #537 this
-    function did not exist and ``route_status_for`` called
-    ``load_eligibility_table()`` with no ``contract_path``. That loader has had
-    no default table since the Gridbook lane retired (2026-09-02), so the
-    answer in production was ``unattested`` with source
-    ``serving_runtime_contract::absent`` for every lane on every platform,
-    sm_121 included -- a structured ``route_status`` whose value meant "nobody
-    handed me a table", which is not a fact about any runtime.
-
-    What is read, in order, and what each miss is called:
-
-    * ``tessera_runtime/tessera_serving_runtime_pin.json``. Its absence is the
-      one ``absent`` (:data:`ROUTE_STATUS_SOURCE_NO_PIN`): with no pin there is
-      no runtime whose claims could be read. Its ``version`` labels the table,
-      so the source names the pinned RELEASE rather than whatever a contract
-      says about itself.
-    * The ``runtime_contract.json`` the importable ``tessera.serving`` packages
-      (``tessera_contract_resource.contract_resource_path``, re-exposed by
-      ``tessera_runtime_contract.contract_path`` -- the one resolver every
-      producer reader on this side shares). No importable runtime is
-      ``:runtime_not_importable``, not ``absent``: "the pin names a runtime
-      that is not installed here" and "no runtime is pinned" are different
-      facts and must not share a token.
-    * The exact pin check (#6108): the pin must be resolved, equal the
-      reviewed constants, and bind the loaded contract's digest. A pending or
-      unreviewed pin, or a different table, is not the pinned table, and
-      reading route status off it would make the field attest a runtime
-      nobody pinned (``:installed_contract_not_pinned``).
-
-    Both loaders come off the SAME file. Handing over only the eligibility
-    table would leave ``resolve_payload_rung`` with no published formats, so
-    every Tessera name would resolve to a family the table does not carry and
-    the lane would report ``no_cell`` -- the right answer to the wrong
-    question.
-
-    This is deliberately NOT ``tessera_lane_admission``: that predicate adds
-    the cell-evidence, lane and installed-release conjuncts and answers "may
-    this rung ship". This answers the narrower question the field is for --
-    what the pinned runtime's own table says about this lane's route.
-    """
-    from .lane_eligibility import (
-        load_eligibility_table, load_published_formats,
-    )
-    from .lane_spec import single_lane_plugin
-
-    # The lane that pins a serving runtime names its pin and contract loaders
-    # on its plugin (decoupling step 6); this module never imports the lane.
-    lane = single_lane_plugin("serving_runtime_pin_path")
-    if lane is None:
-        return None, None, ROUTE_STATUS_SOURCE_NO_PIN
-    pin_path = lane.serving_runtime_pin_path()
-    if not pin_path.exists():
-        return None, None, ROUTE_STATUS_SOURCE_NO_PIN
-    try:
-        pin = lane.load_serving_runtime_pin()
-    except lane.ServingRuntimePinError:
-        # A malformed pin is a defect to fix, not an absence to report; it
-        # must not read as "no runtime is pinned".
-        return None, None, "serving_runtime_contract::pin_unreadable"
-    version = pin.version
-
-    from importlib.resources import as_file
-
-    try:
-        with as_file(lane.serving_runtime_contract_path()) as path:
-            table = load_eligibility_table(version, contract_path=path)
-            formats = load_published_formats(version, contract_path=path)
-    except Exception:  # ModuleNotFoundError, OSError, FileNotFoundError...
-        return None, None, (
-            f"serving_runtime_contract:{version}:runtime_not_importable")
-
-    if not table.present:
-        return None, None, (
-            f"serving_runtime_contract:{version}:contract_publishes_no_table")
-    try:
-        lane.require_exact_serving_runtime_pin(
-            pin, installed_contract_sha256=table.contract_sha256)
-    except lane.ServingRuntimePinError:
-        return None, None, (
-            f"serving_runtime_contract:{version}:installed_contract_not_pinned")
-    return table, formats, ""
+    """A missing runtime attestation cannot establish a route."""
+    return None, None, "no_runtime_contract"
 
 
 def _cached_pinned_lane_tables():
@@ -174,10 +93,10 @@ class ServingFormatRule:
     # declare capabilities that differ between dense Linears and packed
     # expert stacks (e.g. nvfp4_cb carries no stock-CT packed-MoE emission).
     scope: str = "all"
-    # Continuous Tessera rungs are grammar parameters, not registry entries.
+    # Continuous rate rungs are grammar parameters, not registry entries.
     # This allow-list unions with exact scalar formats; it never skips the
     # allocator's later shape, source-precision or serving-context gates.
-    allow_tessera_families: tuple[str, ...] = ()
+    allow_rate_families: tuple[str, ...] = ()
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, Any]) -> "ServingFormatRule":
@@ -202,8 +121,8 @@ class ServingFormatRule:
             reason=str(payload.get("reason", "profile_mismatch")),
             detail=str(payload.get("detail", "")),
             scope=scope,
-            allow_tessera_families=_declared_tessera_families(
-                payload.get("allow_tessera_families", ()),
+            allow_rate_families=_declared_rate_families(
+                payload.get("allow_rate_families", ()),
                 owner=f"format rule {payload['id']!r}",
             ),
         )
@@ -216,9 +135,9 @@ class ServingFormatRule:
             return None
         if not self.when.matches(qname):
             return None
-        if (self.allow_formats or self.allow_tessera_families) and not (
+        if (self.allow_formats or self.allow_rate_families) and not (
             _format_in(fmt, self.allow_formats)
-            or _tessera_family_in(fmt, self.allow_tessera_families)
+            or _rate_family_in(fmt, self.allow_rate_families)
         ):
             return ServingFormatDecision(
                 False,
@@ -1104,7 +1023,7 @@ def require_lane_supported(
 
     Lane eligibility is a model-profile property (`supported_export_lanes()`),
     not an operator preference. The GGUF lane needs a llama.cpp-side arch and
-    the Tessera lane needs its plugin's reader; where that wiring is missing,
+    a plugin lane needs its own reader; where that wiring is missing,
     nothing fails. The run completes, the
     exporter writes bytes, and the server loads uninitialised expert memory —
     the observed failure mode is *coherent-looking garbage generation*, not a
@@ -1264,20 +1183,7 @@ def serving_lane_route(
     )
     if lane is not None:
         return lane
-    # A Tessera rung is a point on a continuous rate axis: ~3000 names per
-    # shape, so no profile spec can enumerate them as declared lanes and every
-    # one of them lands here. Returning None would report "this profile
-    # declares no lane" -- absence of a declaration -- when the truth is that
-    # the Tessera admission seam DOES resolve a route and its verdict is
-    # ``unattested``. Those are different facts, and principle 9 wants the
-    # second on the card. Resolution goes through the same one seam that gates
-    # the menu (``tessera_menu.route_admission``), so a unit's stamped lane and
-    # the gate that admitted it cannot disagree.
-    #
-    # Deliberately AFTER the profile lookup, not before: a profile that one
-    # day declares a real Tessera lane overrides this, exactly as it would for
-    # any other format. The owning lane's plugin resolves it (decoupling step
-    # 6); a family is matched on the name as written, as it always was here.
+    # Let an installed lane resolve formats outside the declared profile.
     family = fr.format_family_of(fmt) if isinstance(fmt, str) else None
     if family is not None and fmt.startswith(family.name_prefix):
         from .lane_spec import family_hook
@@ -1372,11 +1278,11 @@ def _format_in(fmt: str, names: Collection[str]) -> bool:
     return bool(candidates.intersection(names))
 
 
-def _declared_tessera_families(values, *, owner: str) -> tuple[str, ...]:
-    """Canonical lane subfamily names (``allow_tessera_families``), validated
+def _declared_rate_families(values, *, owner: str) -> tuple[str, ...]:
+    """Canonical lane subfamily names (``allow_rate_families``), validated
     by the lane plugin that owns each one's format family."""
     if not isinstance(values, (list, tuple)):
-        raise ValueError(f"{owner}: allow_tessera_families must be a list of canonical families")
+        raise ValueError(f"{owner}: allow_rate_families must be a list of canonical families")
     if not values:
         return ()  # Existing profiles do not acquire a lane dependency.
     from .lane_spec import family_hook
@@ -1390,7 +1296,7 @@ def _declared_tessera_families(values, *, owner: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys(names))
 
 
-def _tessera_family_in(fmt: str, names: Collection[str]) -> bool:
+def _rate_family_in(fmt: str, names: Collection[str]) -> bool:
     if not names:
         return False
     family = fr.format_family_of(fmt)

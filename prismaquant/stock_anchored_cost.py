@@ -3,17 +3,14 @@
 ``anchored_cost`` is deliberately format-blind: "The core knows no
 quantization format names.  A platform mapping plugin owns the candidate
 ladder, the shape-transfer equivalence partition, the exact production
-renderer hook, the anchor-rung policy, and extra provenance."  Every existing
-plugin is CB-family (``cb_anchored_cost``).  This one maps the **stock
-compressed-tensors lane** — the formats vanilla vLLM serves natively — so a
+renderer hook, the anchor-rung policy, and extra provenance." This plugin
+maps the compressed-tensors formats that stock vLLM serves. Thus a
 model whose menu is ``{NVFP4, FP8_SOURCE}`` can be priced through the anchored
 core instead of the streamed ``aura_cost`` path.
 
 WHY A SEPARATE PLUGIN, AND WHY IT IS SHAPED THIS WAY
 ---------------------------------------------------
-The CB lane has a *ladder*: many codebook rungs per unit, one rendered anchor,
-and the rest priced by a fitted within-segment shape ratio.  The stock lane
-has no ladder at all.  On a native-FP8 checkpoint the whole menu is
+On a native-FP8 checkpoint the whole menu is
 
   * ``NVFP4`` — the one rung that costs something, and
   * a **source terminal** (``FP8_SOURCE`` / ``BF16``) that is lossless by
@@ -30,31 +27,17 @@ only way to reach ``price_anchored_candidates`` here would be to hand-build a
 that no panel ever produced — the exact forgery the three-stamp predicates in
 ``allocator_candidates`` exist to refuse.  So we do not.
 
-THE COST_SOURCE THIS MODULE EMITS, AND WHY IT DIFFERS FROM THE CB LANE
----------------------------------------------------------------------
+THE COST_SOURCE THIS MODULE EMITS
+---------------------------------
 ``priced_cell.cost_entry_is_anchored_aura_supersurrogate`` admits an
 anchored row on three stamps, all required:
 ``cost_currency == ANCHORED_AURA_COST_CURRENCY``,
 ``cost_source == ANCHORED_AURA_COST_SOURCE`` (``"production_arm_render"``) and
 an integral ``fisher_application_count == 1``.
 
-``anchored_cost.PricedCell.allocation_entry`` hardcodes
-``cost_source="anchored_aura_extrapolation"`` instead, so **no producer in the
-live tree emits the blessed stamp** — the CB lane writes
-``anchored_aura_extrapolation`` and ``dsv4_aura_cb_reprice`` writes ``"aura"``.
-Both fall through to the generic weight-only branch, which happens to read
-``predicted_dloss`` directly and so prices identically *today*; what they lose
-is the named branch and the scoped
-``cost_entry_prices_unmeasured_activation_at_zero`` bypass.  (Archaeology:
-``anchored_aura_extrapolation`` landed in 55a464e; the admission constant
-landed later in 1db9f41 and the producers were never moved onto it.)
-
-This module emits the blessed stamp, for a reason that is stronger here than
-it would be in the CB lane: with one costed rung the priced number **is** the
-production-arm render.  ``shape_ratio`` is identically 1.0 — not a fitted
-ratio rounded to one, but the absence of a transfer.  Calling that row an
-"extrapolation" would be false.  ``production_arm_render`` is the literally
-true label, and it is the one the allocator's admission branch reads.
+The only costed rung uses the measured production render directly. The
+plugin sets ``shape_ratio`` to 1.0 and labels the row ``production_arm_render``
+so the allocator can identify its source.
 
 THE SOURCE TERMINAL IS *NOT* SPELLED ``source_passthrough``
 ----------------------------------------------------------
@@ -79,17 +62,9 @@ that spelling and self-checks that it lands in ``cost_entry_is_bit_exact``.
 ACTIVATION-QUANTIZATION BLINDNESS (the named limitation carried forward)
 -----------------------------------------------------------------------
 ``NVFP4`` has ``act_quant_changes_input=True`` while AURA's ``dW`` is
-weights-only, so the costed rung's price is activation-quantization-blind —
-the same standing limitation ``cost_entry_is_anchored_aura_supersurrogate``
-documents for the CB menus, and the same arbiter applies: a served A/B, not a
-producer-side assertion.  Unlike the CB case the exposure here is narrower in
-one way and wider in another, and both belong on the artifact card:
-
-  * narrower — the menu has one activation-quantizing rung, so the blindness
-    cannot reorder rungs *within* a family at all;
-  * wider — the only competing rung is an identity-activation terminal, so
-    the blindness sits directly on the NVFP4-vs-source margin, which is the
-    single margin this lane's whole allocation turns on.
+weights-only. The menu has one rung that quantizes activations. The source
+terminal keeps the original activations. A served A/B must measure the
+effect on the choice between NVFP4 and the source.
 
 No A-side coster exists in this tree. This module leaves ``act_dloss``
 absent rather than writing a zero, because "unmeasured" and "zero" are
@@ -169,13 +144,8 @@ SOURCE_TERMINAL_BASIS = "source_terminal"
 #: per-unit ``len(rows) < 2`` refusal fires first; this is the second lock.
 SINGLE_RUNG_SHAPE_FEATURES: tuple[float, ...] = (0.0,)
 
-#: The production render levers, identical to every anchored CB lane
-#: (``dsv4_aura_cb_reprice``, ``dense_anchored_cb``, ``rtx4090_fp8_burn``) and
-#: to ``build_production_cache``'s ``--enable`` default
-#: ``gptq,static_act_order,joint_scale_opt``.  ``weighted_vq`` is inert on
-#: non-codebook families (``render_production_weight`` only consults it for
-#: ``WEIGHTED_RENDER_FAMILIES``), and is carried so one dict describes the
-#: production arm on every lane.
+#: These levers match the production cache settings. The renderer uses
+#: ``weighted_vq`` only for formats in ``WEIGHTED_RENDER_FAMILIES``.
 RENDER_LEVERS: Mapping[str, object] = {
     "gptq": True,
     "static_act_order": True,
@@ -202,10 +172,8 @@ ACTIVATION_BLINDNESS_LIMITATION = (
 class StockUnitDeclaration:
     """One serving unit's already source-gated stock-lane ladder.
 
-    The caller owns source legality and byte accounting exactly as in
-    ``cb_anchored_cost.CBUnitDeclaration``; this module never re-derives
-    either.  ``source_kind`` is carried so the legality gate can be re-run as
-    a *check* (``check_declaration_legality``) rather than trusted.
+    The caller owns source legality and byte accounting. The plugin uses
+    ``source_kind`` to verify legality in ``check_declaration_legality``.
     """
 
     qname: str
@@ -403,8 +371,7 @@ class StockAnchoredFormatPlugin:
     ) -> CandidateSpec:
         """Return the unit's own declared candidate, unchanged.
 
-        ``candidates_by_segment`` requires ``resolved == declared``; returning
-        the identical object is how the CB plugin satisfies that too.  The
+        ``candidates_by_segment`` requires ``resolved == declared``. The
         checks below are re-derivations, so a ladder built by some other code
         path cannot smuggle in a candidate whose family / class disagree with
         this plugin's partition.
@@ -645,10 +612,7 @@ def anchors_from_measured_scalars(
 ) -> dict[tuple[str, SegmentKey], AnchorScalar]:
     """Wrap already-measured production scalars as core ``AnchorScalar``s.
 
-    The stock analogue of ``cb_anchored_cost.anchors_from_streamed_payload``,
-    and the interface this lane actually mirrors: the CB plugin computes no
-    tensors either -- it consumes finished rows from the AURA runner and
-    re-wraps them.  This exists because AURA's ``gW`` is a *live autograd*
+    The AURA runner supplies finished rows. Its ``gW`` is a *live autograd*
     quantity, harvested from ``weight.grad`` inside a post-accumulate hook and
     nulled immediately; there is no on-disk adjoint a per-unit ``render()``
     could re-derive, and re-running the KL-adjoint backward once per unit
@@ -656,8 +620,7 @@ def anchors_from_measured_scalars(
 
     So the batched harvest stays batched, and this function is the seam
     between it and the anchored core's identity machinery.  Receipts are built
-    from once-hashed global identities, exactly as the streamed CB adapters
-    do, so per-cell work stays O(1) in the identity size.
+    from once-hashed global identities, so per-cell work stays O(1) in the identity size.
     """
     arm_sha = canonical_json_sha256(
         arm_identity, where="stock measured anchor production arm identity",
@@ -1143,7 +1106,6 @@ def build_stock_allocator_cost_payload(
 ) -> dict[str, object]:
     """The allocator-facing payload, with its provenance attached.
 
-    Five top-level keys, mirroring ``build_cb_allocator_cost_payload``.
     There is deliberately **no** ``"stats"`` key: the allocator reads stats
     from ``--probe`` and ignores any it finds here, so shipping a second copy
     would create a silent authority conflict between two files.

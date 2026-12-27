@@ -36,7 +36,7 @@ it does not load, mmap, hash or decode tensor payloads. No GPU is needed.
 - `--expect-shards N` optionally checks the expected count.
 - `--index-size-basis data` compares `metadata.total_size` to tensor payload
   bytes (the HF convention). `file` compares to physical shard bytes including
-  headers (the current Tessera export convention). Choose the producer's known
+  headers. Choose the producer's known
   convention. **Omitting the option skips this comparison**, reported as
   `"index_size_basis": null`; the tool never guesses or rewrites the index.
 

@@ -79,6 +79,7 @@ def sha(path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--calibration-root", type=Path, required=True)
     parser.add_argument("--inputs", required=True)
     parser.add_argument("--inputs-sha256", required=True)
     parser.add_argument("--output", required=True)
@@ -89,7 +90,7 @@ def main():
     from tools.full_kl_teacher_payload import tokenizer_identity
     if torch.cuda.is_initialized() or os.environ.get("CUDA_VISIBLE_DEVICES") != "":
         raise RuntimeError("overlap audit requires PB CPU-only execution")
-    root = Path('/mnt/shared/tessera-measurements/glm-canonical-census-20260908')
+    root = args.calibration_root
     model = Path('/mnt/shared/models/GLM-5.3-Flash-BF16')
     original = root/'exact-calibration-input-01/calibration_tokens.safetensors'
     original_sha = '9cd1fa129f249abd80d22efaeb8bc7e8b2d3b4252f173a8c6f2b2e496a4f8329'

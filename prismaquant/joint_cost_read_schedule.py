@@ -269,7 +269,7 @@ def load_joint_cost_read_schedule(*, manifest_path: str | Path, manifest_sha256:
     _require(progress_callback is None or callable(progress_callback), "progress callback invalid")
     m, phases = _validate_pb_v2(_read_sealed(manifest_path, manifest_sha256, manifest_bytes))
     a = _object(m["annotations"], _ANNOTATION_KEYS, "COST annotations")
-    _require(a["entry_point"] == "prismaquant.tessera_joint_aura:run"
+    _require(a["entry_point"] == "prismaquant.joint_cost_quantum:run"
              and a["mode"] == "retained_cost_v2", "COST V2 annotation mode differs")
     _require(a["plan"] == os.path.abspath(plan_path) and a["plan_sha256"] == plan_sha256,
              "joint plan binding differs")

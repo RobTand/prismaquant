@@ -5,7 +5,7 @@ import json
 import pytest
 import torch
 
-from prismaquant import tessera_calibration_cache as cc
+from prismaquant import calibration_capture_cache as cc
 
 
 def selected_identity(path, census, names):

@@ -16,14 +16,20 @@ the 257-name E4M3 menu it contains.
 """
 from __future__ import annotations
 
+from dataclasses import replace
 from types import SimpleNamespace
+
+import pytest
+from tests.pact_shared_fixtures import synthetic_rate_lane
+
+pytestmark = pytest.mark.usefixtures("synthetic_rate_lane")
 
 from prismaquant import allocator_candidates as ac
 from prismaquant import format_registry as fr
 from prismaquant.allocator_solver import Candidate
 
 _LOW, _MID, _HIGH = (
-    "TESSERA_E4M3_K1_R832", "TESSERA_BF16_K1_R1024", "TESSERA_E4M3_K1_R1088")
+    "PQ_FP8_R832", "PQ_BF16_R1024", "PQ_FP8_R1088")
 _BYTES = {_LOW: 832, _MID: 1024, _HIGH: 1088}
 _N_PARAMS = 800
 _MEMBERS = ("layer.mlp.experts.0.down_proj", "layer.mlp.experts.1.down_proj")
@@ -60,7 +66,7 @@ def _inputs(losses=_LOSS):
                for fmt, loss in row.items()]
         for name, row in losses.items()
     }
-    specs = [fr.get_format(fmt) for fmt in (_LOW, _MID, _HIGH)]
+    specs = [replace(fr.get_format("BF16"), name=fmt) for fmt in (_LOW, _MID, _HIGH)]
     return stats, costs, candidates, specs
 
 
@@ -133,13 +139,8 @@ def _fused_menu(candidates):
     return {c.fmt for c in candidates[unit]}
 
 
-def _unpinned(monkeypatch):
-    import prismaquant.tessera_menu as tm
-    monkeypatch.setattr(tm, "fused_module_licence", lambda: None)
-
 
 def test_per_member_pruning_empties_the_fused_group_intersection(monkeypatch):
-    _unpinned(monkeypatch)
     stats, costs, candidates, specs = _inputs(_FUSED_LOSS)
     reduced = ac.reduce_continuous_menu(candidates, stats)
     _, _, grouped = ac.aggregate_fused_siblings(
@@ -148,7 +149,6 @@ def test_per_member_pruning_empties_the_fused_group_intersection(monkeypatch):
 
 
 def test_deferred_fused_siblings_keep_the_group_frontier(monkeypatch):
-    _unpinned(monkeypatch)
     stats, costs, candidates, specs = _inputs(_FUSED_LOSS)
     deferred = ac.fused_sibling_group_members(candidates, _fused_profile())
     assert deferred == frozenset(_SIBLINGS)
@@ -181,8 +181,6 @@ def test_build_candidates_forwards_the_deferral(monkeypatch):
         return out
 
     monkeypatch.setattr(ac, "reduce_continuous_menu", fake_reduce)
-    # Stock formats: Tessera rows without an attested serving context are
-    # refused before the reduction runs, and only the forwarding is under test.
     stats = {name: {"n_params": 1600, "h_trace": 1.0, "in_features": 40,
                     "out_features": 40}
              for name in _LOSS}

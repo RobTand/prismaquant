@@ -3,7 +3,7 @@ name = "pq-rate-surface-rs"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "Deterministic CPU core of prismaquant/tessera_rate_surface.py"
+description = "ChordRateSurface and SecondMomentRateSurface in prismaquant/rate_surface.py"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

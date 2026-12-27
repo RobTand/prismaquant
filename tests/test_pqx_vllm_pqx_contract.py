@@ -637,7 +637,7 @@ def test_pqx_promotion_uses_exact_runtime_bias_dtype_bytes_on_64x32_k4_fp32_fixt
             served_validation_receipt=receipt_path, served_validation_receipt_sha256=bytes_sha256hex(receipt_raw),
             frontier=frontier_path, frontier_sha256=frontier_sha,
             schedule=sched_path, schedule_sha256=sched_sha,
-            expected_teacher_sha256="5" * 64, expected_runtime_contract_sha256=pin["contract_sha256"],
+            expected_teacher_sha256="5" * 64,
             expected_exported_wire_sha256="3" * 64, output=case_dir / "validated.json",
         )
         out = promotion.admit_served_pact_v2_proposal(**common)

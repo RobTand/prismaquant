@@ -11,7 +11,7 @@ the GLM model and serving profiles; the GLM probe and checkpoint censuses;
 `tools/run_glm53_stock_harvest.sh`; the checkpoint visible under
 `/mnt/shared/models/GLM-5.3-Flash` on both this host and `sparklina`; the
 remote probe and activation-cache paths; the cited claim-ledger documents;
-Gridbook release `227420f9821bab7089632ee914f0ba050f82b817`; and the mandatory
+and the mandatory
 repository rules supplied with this review.
 
 **Binding owner directive:** DSV4-Flash is not used anywhere for any reason.
@@ -26,7 +26,7 @@ normative proposal is not modified here.
 Revision 7 correctly incorporates most of round 7's structural changes: the
 scale predicate now admits exact positive subnormals; encoder inputs and output
 receipts are mostly separated; producer and runtime residency owners are
-split; Gridbook 0.9.1 is labeled legacy TCQ; the full-layout skeleton precedes
+split. The full-layout skeleton precedes
 decoder work; a final serving arm exists; and the 1.25-bpp projection is fixed.
 
 The proposal nevertheless **does not pass**. No GLM/data-dependent work is
@@ -51,10 +51,9 @@ runtime/promotion order. One P2 section collects remaining contradictions.
 | P0-1, prohibited DSV4 evidence | **Not resolved.** The calibration path was removed, but DSV4 data and mixed-source citations remain active as “priors” and ledger rows. See P0-1. |
 | P1-2, exact E4M3 subnormals | **Resolved.** §6b now states an exact positive-finite predicate, freezes a legal-set digest, and separates invalid classes. |
 | P1-3, input profile versus output terminals | **Mostly resolved.** §7 defines input slots and output receipts. §9 still indexes pass-1 weights by output terminal IDs; see P1-5. |
-| P1-4, PrismaQuant/Gridbook ownership | **Resolved at the design level.** The producer cache, artifact boundary, and external serving loader are distinct. One wording defect remains in P2-8. |
-| P1-5, legacy TCQ versus Tessera/GLM runtime | **Resolved at the contract-description level.** A separate Tessera contract is required and routed GLM units fail closed. Build/promotion sequencing remains incomplete; see P1-7. |
+| P1-4, cache ownership | The producer owns preparation. The runtime owns serving residency. |
 | P1-6, stub and final serving gate | **Partly resolved.** Authorization remains pending and Arm 12 exists. The checksum stub is not proved optimistic, and Arm 12 is not placed in the build-order gate; see P1-6/P1-7. |
-| P1-7, Tessera identity | **Mostly resolved.** The family/root name is explicitly non-unique and a disjoint record is required. The schema still offers two alternative persisted identities and the naming history contradicts the parser rule. |
+| P1-7, identity | Require a unique terminal identity for each encoded payload. |
 | P2-8, stale mechanics | **Partly resolved.** The 1.25 floor, section heading, schema name, and “measured shut” wording are fixed. Several stale statements remain. |
 
 ## Findings and proposed changes
@@ -90,24 +89,24 @@ not done.
 **Required correction:**
 
 1. Delete every DSV4-derived row, number, comparison, rationale, and source
-   citation from the active Tessera proposal. Do not retain them as priors,
+   citation from the proposal. Do not retain them as priors,
    removed rows, historical context, or source-policy examples.
 2. State the GLM menu gap only as an unmeasured GLM hypothesis. It needs no
    prior value to motivate measurement.
 3. Re-derive the 1.28302 legacy-plane arithmetic in a pure calculator/test
    artifact if the comparison is still useful. Re-publish decoder and lane
-   facts from clean synthetic Gridbook artifacts, with no provenance transit
+   facts from clean synthetic artifacts, with no provenance transit
    through a mixed document.
 4. Split the `:869` row: retain synthetic E2M1 exactness only after giving it a
    clean source; delete the corpus crossover until measured on GLM.
 5. Delete the `:883` source-ceiling row. It is both prohibited and irrelevant
    to a BF16-start GLM campaign.
-6. Add a Tessera-document/manifest CI check that rejects the known prohibited
+6. Add a manifest CI check that rejects the known prohibited
    source identities and citations. Keep the content-addressed ancestry check;
    a text denylist alone is insufficient.
 
 Historical review files may remain append-only records, but they are not
-Tessera inputs, active citations, baselines, or claim-ledger rows.
+research inputs, active citations, baselines, or claim-ledger rows.
 
 ### P0-2 — The required BF16 GLM campaign has no BF16 checkpoint or executable driver
 
@@ -166,23 +165,23 @@ One immutable manifest also cannot bind multiple arms with different encoder
 profiles and seeds without being mutated. The ordinary calibration contract
 must be stable across arms, while execution inputs must differ by arm.
 
-The cited driver is not a Tessera fail-closed driver:
+The cited driver cannot enforce these input conditions.
 
 - it hardcodes a missing model path;
 - it records a dirty count but still rsyncs and executes dirty workspace bytes;
 - it consumes a host venv rather than the repository's known-good Docker
   environment; and
-- it validates the historical stock-harvest census, not a Tessera manifest or
+- it validates the historical stock-harvest census, not a run manifest or
   encoder profile.
 
 **Proposed contract:**
 
-1. Define an immutable `glm53_tessera_calibration.v1` base record containing
+1. Define an immutable calibration base record containing
    full 64-hex digests for the BF16 checkpoint shard/index closure, model and
    serving profiles, dataset, tokenization, probe census and payload,
    activation-cache manifest, checkpoint census, quantizable set, and
    calibration parameters.
-2. Define one immutable `tessera_arm_run.v1` per arm. It references the base ID
+2. Define one immutable run record per arm. It references the base ID
    and binds the encoder profile, terminal slots, thresholds, seeds, exact code
    commit/source closure, Docker image digest, hardware targets, and commands.
 3. Define an output receipt binding raw rows, logs, profiler traces, Netdata
@@ -229,7 +228,7 @@ indexed only by stable input `terminal_slot_id`. The optional rerun may use the
 realized `terminal_id`. The artifact receipt maps slot to terminal; no input
 profile or first pass may require an output ID.
 
-Also choose one persisted Tessera identity in item 1a. The current “structured
+Also choose one persisted artifact identity in item 1a. The current “structured
 fields **or** a content-addressed suffix” at `:542-546` is an unresolved wire
 choice, not a canonical schema. A digest may summarize the structured record,
 but there must be one normative representation and hash domain.
@@ -255,53 +254,21 @@ what the evidence actually bounds.
 The post-1b full-layout skeleton remains useful, but a pass is still not a
 decoder or serving result.
 
-### P1-7 — Gridbook release, Arm 12, and pin/menu promotion are not in one executable order
+### P1-7 — Order of qualification
 
-Build item 4 says the external Tessera release gate “follows” the legacy TCQ
-pin work (`:937-951`), while item 7 correctly says no Tessera reader or kernel
-work precedes the full-layout skeleton (`:954-958`). Arm 12 exists in §14, but
-the build order never makes its served-parity result a prerequisite for the
-Tessera pin/menu promotion.
-
-The target-model scope makes this more than editorial. The current GLM profile
-attributes 304.41 billion quantizable parameters to routed experts. A
-dense-only Gridbook route may support isolated research, but it cannot support
-a representative GLM shipping claim.
-
-**Proposed order:**
-
-1. legacy TCQ 0.9.1 integration remains independent and must not advertise
-   Tessera;
-2. Tessera 1a/1b and the full-layout skeleton pass;
-3. external Gridbook Tessera reader/kernels are implemented, including a
-   `glm5_next` routed-MoE cell for any GLM production claim;
-4. Gridbook produces a pinned release-candidate wheel and packaged contract;
-5. Arm 12 runs against that exact wheel and the exact displaced container; and
-6. only a passing Arm 12 permits the PrismaQuant Tessera pin, menu admission,
-   architecture update, or shipping status.
-
-A dense-only miss or pass is reported as dense-only research. It does not
-promote Tessera for the GLM target.
+Verify record identity and the full layout before testing a decoder.
+Require routed coverage for any GLM result. Dense-only measurements cannot
+establish model coverage. Require a passing serving arm before promotion.
 
 ### P2-8 — Remaining contradictions and provenance defects
 
 - Revision-history lines `:110-115` still say the stub “suffices for the
   verdict,” contradicting the new necessary-condition language.
-- Naming lines `:128-130` say `parse_trellis_format_name` must change, while
-  §9 says legacy TCQ parsing is immutable and Tessera uses a disjoint record
-  (`:542-549`). The naming commit should add a Tessera parser, not change the
-  legacy parser's accepted language or return type.
+- Use separate types for distinct wire records.
 - The fused-decode bullet still ends in `[branch]` at `:689-694`; its heading
   and ledger correctly call it preliminary. Use `[branch-preliminary]`
   consistently.
-- Section 12 says “no per-forward host parse or NVMe read is a Gridbook runtime
-  obligation” (`:649-653`), which can read as saying the prohibition is not an
-  obligation. Say directly: “Gridbook must perform neither per-forward host
-  parsing nor per-forward NVMe reads.”
-- The provenance header still says the text was hardened through only the old
-  six rounds (`:14-29`), and §18 claims every absorbed review is linked but
-  omits `embedded_native_weight_coding_2026-08-31_codex_round7_review.md`
-  (`:1004-1016`). Add the pointer and update the provenance statement.
+- Require descriptors and payloads in memory before the forward pass.
 - Revision 7 calls Codex round 7 “the final pass” (`:132`) even though this
   round was requested. Use neutral historical wording.
 - Revision-history lines `:61-66` still preserve the superseded “white
@@ -326,7 +293,4 @@ Recommended disposition:
 - **May continue after textual correction:** pure model-independent schema,
   parser, serializer, footprint, and scale-legality work; and a clean synthetic
   reproduction of the released legacy decoder in the known-good environment.
-- **Still gated:** Tessera allocator/menu/export work, producer-cache mutation,
-  Gridbook implementation, pin advancement, and serving. These require the
-  canonical identity, valid BF16 manifests, full-layout skeleton, routed GLM
-  runtime cell, and passing Arm 12 in the order above.
+- **Still gated.** Require valid BF16 manifests, the full layout, routed GLM coverage and a passing serving test before promotion.

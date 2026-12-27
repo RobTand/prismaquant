@@ -1,6 +1,6 @@
 """Fixed-MTP CLI authenticates the bytes it actually consumes, not an old path read.
 
-The bound M3/M4 inputs are existing synthetic metadata fixtures. Selection,
+The bound cost inputs use synthetic metadata. Selection,
 scope/budget admission, receipt joins and publication remain real; no model,
 runtime, cached-wire decoding or serving qualification is established here.
 """
@@ -12,7 +12,6 @@ import os
 import pickle
 import re
 import sys
-from functools import partial
 from pathlib import Path
 
 import pytest
@@ -22,7 +21,7 @@ from prismaquant.allocator_candidates import selection_serving_lane_provenance
 from prismaquant.footprint import whole_artifact_budget_stamp
 from prismaquant.glm_mtp_selection import merge_mtp_costs
 from prismaquant.model_profiles import detect_profile
-from prismaquant.tessera_serving_scope import (
+from prismaquant.serving_scope import (
     ServingTarget, scope_provenance, unit_structure_from_profile,
 )
 from tools import reselect_mtp_fixed as cli
@@ -30,19 +29,9 @@ from tools import reselect_mtp_fixed as cli
 
 def _case(tmp_path, monkeypatch, *, body_tp=1, mtp_tp=1):
     import test_glm_mtp_priced_wires_1413 as prices
-    import test_tessera_expert_projection as projection
     from test_glm_mtp_selection import CONSTANTS
 
-    # Adapt only synthetic factory names to the declared MTP layer/profile.
-    # The existing factory otherwise names layer 2 under an MTP-layer-45 probe.
-    stack = "model.layers.45.feed_forward.experts"
-    with monkeypatch.context() as names:
-        names.setattr(projection, "STACK", stack)
-        names.setattr(prices, "STACK", stack)
-        names.setattr(prices, "DENSE", "model.layers.45.feed_forward.shared_experts.w1")
-        names.setattr(prices, "_projection", partial(projection._projection, stacks=(stack,)))
-        names.setattr(prices, "_declared", partial(projection._declared, stacks=(stack,)))
-        parts, _units, _carried = prices._bound_parts_for_rates(tmp_path, (1024, 896))
+    parts, _units = prices._bound_parts_for_rates(tmp_path, (1024, 896))
     payload = merge_mtp_costs([part for part, _ in parts],
                             sources=[source for _, source in parts])
     cost = tmp_path / "merged.pkl"
@@ -64,7 +53,7 @@ def _case(tmp_path, monkeypatch, *, body_tp=1, mtp_tp=1):
             for name, fmt in assignment.items()}
     body["__prismaquant__"] = {
         "target_profile": "vllm_packed_moe",
-        "tessera_serving_scope": scope_provenance(target, contexts, tp_degree=body_tp),
+        "serving_scope": scope_provenance(target, contexts, tp_degree=body_tp),
         "serving_lane_provenance": selection_serving_lane_provenance(
             assignment, target_profile="vllm_packed_moe", context_by_unit=contexts),
         "assignment_payload_bits_total": 8 * 1_000_000,
@@ -91,10 +80,10 @@ def _case(tmp_path, monkeypatch, *, body_tp=1, mtp_tp=1):
             "--observed-body-export", str(export), "--new-metadata-allowance-bytes", "64",
             "--mtp-serve-constants", str(constants), "--fixed-formats", str(fixed),
             "--model", str(model), "--target-profile", "vllm_packed_moe",
-            "--output", str(output), "--tessera-platform", target.platform,
-            "--tessera-runtime-image", target.runtime_image,
-            "--tessera-execution-mode", target.execution_mode,
-            "--tessera-residency", target.residency, "--mtp-tensor-parallel", str(mtp_tp)]
+            "--output", str(output), "--serving-platform", target.platform,
+            "--serving-runtime-image", target.runtime_image,
+            "--serving-execution-mode", target.execution_mode,
+            "--serving-residency", target.residency, "--mtp-tensor-parallel", str(mtp_tp)]
     monkeypatch.setattr(sys, "argv", argv)
     return cost, original, alternate, output
 
@@ -110,7 +99,7 @@ def test_reselect_binds_mtp_to_body_tp(tmp_path, monkeypatch, capsys, mtp_tp):
         assert not output.exists()
     else:
         assert cli.main() == 0
-        scope = json.loads(output.read_bytes())["__prismaquant__"]["tessera_serving_scope"]
+        scope = json.loads(output.read_bytes())["__prismaquant__"]["serving_scope"]
         assert scope["tp_degree"] == 2
         assert "model.layers.0.feed_forward.w1" in scope["by_unit"]
         assert any(name.startswith("model.layers.45.") for name in scope["by_unit"])
@@ -169,7 +158,8 @@ def test_reselect_preserves_matching_cost_receipt(tmp_path, monkeypatch, capsys,
     expected = hashlib.sha256(original).hexdigest()
     assert report["mtp_cost_sha256"] == expected
     assert selected["mtp_joint_cost_sha256"] == expected
-    assert selected["mtp_expert_wires"] == {}
+    assert "mtp_expert_wires" not in selected
+    assert selected["resident_bytes"] == 4 * 8192 * 2
     assert set(selected["rung_by_group"].values()) == {"BF16"}
 
 

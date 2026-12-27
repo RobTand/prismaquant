@@ -1,6 +1,6 @@
 """Read a record another project publishes, tolerating what it adds.
 
-PrismaQuant reads several records it does not write: Tessera's packaged
+PrismaQuant reads several records it does not write: the runtime's packaged
 ``runtime_contract.json``, its full-engine resource report, and the native
 runtime record a panel carries. Each reader used to refuse any field it did not
 know. That refused additive changes too, so every producer release that added a

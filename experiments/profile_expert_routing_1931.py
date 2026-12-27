@@ -7,7 +7,7 @@ rows. This is one resident layer control, not whole-campaign qualification.
 """
 from __future__ import annotations
 
-from prismaquant import tessera_calibration_forward as calibration_forward
+from prismaquant import calibration_forward
 
 import argparse
 from contextlib import ExitStack, contextmanager
@@ -28,7 +28,7 @@ import urllib.parse
 import urllib.request
 
 import torch
-from prismaquant import routed_experts, tessera_campaign as campaign
+from prismaquant import routed_experts, expert_projection
 from prismaquant.joint_run_progress import log_progress
 
 
@@ -171,7 +171,7 @@ def _prepare(binding, stack, guard):
     from prismaquant.production_weight_cache import load_mapped_weights
     payload = load_mapped_weights(capture_buffer)
     x = payload['inputs']
-    if (payload['name'] != binding['capture']['name'] or payload['source'] != 'tessera_campaign_prefix_f32_v1'
+    if (payload['name'] != binding['capture']['name'] or payload['source'] != 'campaign_prefix_f32_v1'
             or x.shape != (512, 4096) or x.dtype != torch.float32
             or payload['count'] != binding['capture']['count']
             or payload['max_abs'] != binding['capture']['max_abs']
@@ -457,10 +457,10 @@ def main():
                              after=lambda: routed_experts.derive_per_expert_activations(moe.experts, inputs, moe))
                 checks = {name:(lambda fn=fn: fn(bound, weights=live, model_path=binding['model'],
                     source=source, source_authentication=decoder)) for name,fn in dict(
-                        before=checking._reference_checked_units, after=campaign._checked_projected_units).items()}
+                        before=checking._reference_checked_units, after=expert_projection.checked_projected_units).items()}
                 for fn in checks.values():
                     assert len(fn()) == 864
-                first = next(iter(campaign._measured_projected_units(bound)))
+                first = next(iter(expert_projection._measured_projected_units(bound)))
                 live[first].view(torch.int16)[0,0] ^= 1
                 messages = []
                 try:

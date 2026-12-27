@@ -107,7 +107,7 @@ The [summary](initial-summary.json), [native audit](initial-native-audit.json),
 [invocation](initial-invocation.json), [CPU audit](helper-cpu-audit.json) and
 [trace analysis audit](initial-trace-analysis-audit.json) bind these claims.
 Raw artifacts are at
-`/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-operator-windows-01/`;
+`glm-canonical-census-20260908/joint-operator-windows-01/`;
 the successful result and four traces are under `native-04/`. Earlier attempts
 remain under `native-01/` through `native-03/`.
 

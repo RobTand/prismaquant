@@ -12,7 +12,7 @@ from prismaquant.pact_release_sharing import ReleaseBlock, ReleaseOption
 
 
 def historical():
-    source = json.loads(gzip.decompress(Path("tests/fixtures/pact_v86_blackwell_block_prices.json.gz").read_bytes()))
+    source = json.loads(gzip.decompress(Path("tests/fixtures/pact_blackwell_block_prices.json.gz").read_bytes()))
     blocks, payload = {}, {}
     for name, entries in source["blocks"].items():
         menu = []
@@ -223,7 +223,7 @@ def _one_block_schedule(sizes, losses, rates, *, aliases=False):
     rows, catalog = [], {}
     for size, price, (rate, fee) in zip(sizes, losses, rates, strict=True):
         for m, loss in enumerate(price):
-            fmt = f"TESSERA_E4M3_K1_R{rate}" + ("@e4m3_per_row_unfloored_t2" if aliases and m else "")
+            fmt = f"PQ_FP8_R{rate}" + ("@e4m3_per_row_unfloored_t2" if aliases and m else "")
             wire = bytes_sha256hex(bytes([rate % 251]) * fee)
             catalog[fmt] = {"w": dict(blob_sha256=wire, source_wire_sha256=wire, blob_bytes=fee)}
             rows.append(dict(operators=[dict(module="b")], assignment={"w": fmt}, resident_bytes=[size],
@@ -303,7 +303,7 @@ def test_independent_exact_b2_below_binary64_resolution():
 def test_release_class_limit_uses_stack_roster():
     from prismaquant.pact_release_schedule import share_releases
     units = [f"experts.{e}.w{p}" for e in range(2) for p in (1, 3, 2)]
-    lo, hi = ("TESSERA_BF16_K1_R" + q for q in ("512", "640"))
+    lo, hi = ("PQ_BF16_R" + q for q in ("512", "640"))
     rows = [dict(operators=[dict(module="b")], assignment=dict(zip(units, [lo]*3 + [f]*3)),
                  resident_bytes=[1], wire_bytes=6, loss=loss) for f, loss in ((lo, 10), (hi, 1))]
     catalog = {f: dict.fromkeys(units, dict(blob_sha256=d*64, source_wire_sha256=d*64, blob_bytes=1))

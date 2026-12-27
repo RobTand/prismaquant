@@ -23,8 +23,7 @@
     "prismaquant/glm_source_derivative.py": "69a250c3a8ccc83417ffd7e4df4c60a82a99ac911f688c42f3dd8b0d16797229",
     "prismaquant/glm_capture_compatibility.py": "676d3c7f7dc111ef68ad08c0bd1375f1f90e803aa045291079364515ce6044e0",
     "experiments/glm_derivative_cpu_gate.py": "9e67cf0da807952b698f4dc5660c0ce2c0e52e4141909d4220f130a70fd07120",
-    "experiments/glm_kda_backward_source_repro.py": "082a8c8b7363dcbb9e44ebd661cd108195143db68db04ce92ff744c301493e9b",
-    "tools/tessera_campaign_container.py": "aee37a6b26638c0e15d266c37b864184d5aa9c9ffdf2c28251b670e22cdfab44"
+    "experiments/glm_kda_backward_source_repro.py": "082a8c8b7363dcbb9e44ebd661cd108195143db68db04ce92ff744c301493e9b"
   },
   "cleanup": {
     "checked_unix": 1788884958.2894826,
@@ -240,7 +239,7 @@
     "bytes": 520
   },
   "artifact": {
-    "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-original-graph-implementation-01/derivative-meta-cpu-05/result.json",
+    "path": "glm-canonical-census-20260908/joint-original-graph-implementation-01/derivative-meta-cpu-05/result.json",
     "sha256": "5c17c306dac3459a6e1b4773e7592f833024f0d02429463451a4febee285d431",
     "repository_copy": "experiments/measurements/glm-derivative-contract-20260908/actual-image-meta-result.json"
   }

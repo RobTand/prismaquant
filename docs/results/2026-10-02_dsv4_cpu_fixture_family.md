@@ -69,11 +69,11 @@ Four outer regression groups fail: six actual inner DSv4 nodes raise genuine
 `VendoredOverrideError`; each group's wrapper and native-guard controls pass.
 Command is published `pbrun.py --cwd CHECKOUT --anywhere --cpus 2
 --demand mem_gb=4 --priority -10 --timeout-s 600 --wait-s 600`, with action-owned
-campaign `TMPDIR` and OMP/MKL/OpenBLAS threads=1. The admitted interpreter is
-`/home/rob/venvs/pq-pb95a59051-tessera-b40c93cb/bin/python`; it verifies installed
+campaign `TMPDIR` and OMP/MKL/OpenBLAS threads=1. The Python environment uses build
+pins `95a59051` and `b40c93cb`. The preflight verifies installed
 Git commits and RECORD bytes via `pbtest_pins.verify_install`, then calls real
 pytest on `tests/test_dsv4_fixture_isolation.py`. PB commit
-`95a59051d48cda82eea7927f31870c6c862d7174` (44 verified files), Tessera commit
+`95a59051d48cda82eea7927f31870c6c862d7174` (44 verified files), producer commit
 `b40c93cb73745097e57a1ba4cf5b9eee166c759a` (102 verified files).
 The earlier action `6ab6eea97eebbb7f9dc4d75a8da6a78db7b347464b2f67c76b9ce0727e8b54d3`
 failed before pytest because the caller omitted checkout `tools` from

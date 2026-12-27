@@ -24,7 +24,7 @@ SNAP = dict(model_sha="2" * 64, weight_content_sha256="3" * 64)
 def test_stdlib_import():
     subprocess.run([sys.executable, "-S", "-c", """
 import sys
-sys.modules['torch'] = sys.modules['exllamav3'] = sys.modules['tessera'] = None
+sys.modules['torch'] = sys.modules['exllamav3'] = None
 before = set(sys.modules)
 import prismaquant.exl3_eval
 for name in sys.modules.keys() - before:

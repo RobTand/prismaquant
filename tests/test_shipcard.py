@@ -28,6 +28,7 @@ from prismaquant.shipcard import (
     artifact_bytes,
     build_shipcard,
     compute_model_sha,
+    ensure_optional_slot,
     fill_slot,
     lane_gate_slots,
     load_shipcard,
@@ -55,6 +56,7 @@ from prismaquant.validate_quantized_model import (
 from graph_lane_fixtures import synthetic_graph_lane
 
 
+
 def _artifact(
     tmp_path, *, name="exported", weight_bytes=b"weights", model_type="qwen3",
 ):
@@ -77,13 +79,7 @@ def _open_card(tmp_path, model_dir):
 _FAKE_FINGERPRINT = "f" * 64
 _FAKE_COMMIT = "a" * 40
 
-#: What a real gold record carries. These helpers used to fill the gold slots
-#: with an EMPTY metrics dict and the card verified anyway, because
-#: `_verify_gold_record` only ran on the Gridbook CB lane — so the tests were
-#: encoding the hole rather than catching it. Every generic gold requirement
-#: (finite metric, serve fingerprint, producer commit, position count,
-#: score_positions=all) now applies on every lane, and the fixtures have to
-#: look like real measurements.
+#: Each gold record must bind finite metrics, the serve fingerprint, commit, and all prompt positions.
 _GOLD_METRICS = {
     "gold.kl": {
         "kl_mean": 0.0151,
@@ -103,7 +99,7 @@ _GOLD_METRICS = {
 
 def _slot_records(model_dir, model_sha):
     digests = _digests(model_dir)
-    for slot in REQUIRED_SLOTS:
+    for slot in (*REQUIRED_SLOTS, "native_export.graph"):
         if slot == "ship_gate":
             record = _ship_gate_record(model_sha, source=str(model_dir))
         elif slot == "native_export.graph":
@@ -268,7 +264,7 @@ def test_native_card_remains_verifiable_after_legitimate_copy(tmp_path):
     assert all("artifact changed" not in problem for problem in problems)
 
 
-def test_cb_identity_binds_canonical_config_and_codebook_not_inventory(
+def test_export_identity_binds_canonical_config_and_codebook_not_inventory(
     tmp_path,
 ):
     model_dir = _artifact(tmp_path)
@@ -317,13 +313,13 @@ def test_cb_identity_binds_canonical_config_and_codebook_not_inventory(
     )
 
 
-def test_cb_identity_binds_same_size_weight_content_via_export_manifest(tmp_path):
+def test_export_identity_binds_same_size_weight_content_via_export_manifest(tmp_path):
     from prismaquant.shipcard import build_weight_content_manifest
 
     model_dir = _artifact(tmp_path, weight_bytes=b"weights-A")
     quant_config = {
-        "quant_method": "gridbook",
-        "format": "nvfp4_cb",
+        "quant_method": "compressed-tensors",
+        "format": "nvfp4-pack-quantized",
         "provenance": {
             "weight_content_manifest": build_weight_content_manifest(model_dir),
         },
@@ -342,15 +338,15 @@ def test_cb_identity_binds_same_size_weight_content_via_export_manifest(tmp_path
     assert compute_model_sha(model_dir) == baseline
 
 
-def test_cb_identity_binds_auxiliary_serving_files(tmp_path):
+def test_export_identity_binds_auxiliary_serving_files(tmp_path):
     from prismaquant.shipcard import build_weight_content_manifest
 
     model_dir = _artifact(tmp_path)
     tokenizer = model_dir / "tokenizer.json"
     tokenizer.write_bytes(b"tokenizer-A")
     quant_config = {
-        "quant_method": "gridbook",
-        "format": "nvfp4_cb",
+        "quant_method": "compressed-tensors",
+        "format": "nvfp4-pack-quantized",
         "provenance": {
             "weight_content_manifest": build_weight_content_manifest(model_dir),
         },
@@ -368,8 +364,8 @@ def test_reattest_accepts_copy_but_refuses_changed_weight_content(tmp_path):
 
     source = _artifact(tmp_path, name="source", weight_bytes=b"weights-A")
     quant_config = {
-        "quant_method": "gridbook",
-        "format": "nvfp4_cb",
+        "quant_method": "compressed-tensors",
+        "format": "nvfp4-pack-quantized",
         "provenance": {
             "weight_content_manifest": build_weight_content_manifest(source),
         },
@@ -415,6 +411,7 @@ def _gold_problems(model_dir, path, slot):
 def test_full_card_verifies(tmp_path):
     model_dir = _artifact(tmp_path)
     path = _open_card(tmp_path, model_dir)
+    ensure_optional_slot(path, "native_export.graph")
     for slot, record in _slot_records(model_dir, compute_model_sha(model_dir)):
         fill_slot(path, slot, record)
     assert verify(load_shipcard(path), model_dir=model_dir) == []
@@ -426,7 +423,8 @@ def test_shipcard_fixed_reservation_survives_every_slot_fill(tmp_path):
     assert path.stat().st_size == SHIPCARD_RESERVED_BYTES
 
     model_sha = compute_model_sha(model_dir)
-    for slot in REQUIRED_SLOTS:
+    ensure_optional_slot(path, "native_export.graph")
+    for slot in (*REQUIRED_SLOTS, "native_export.graph"):
         is_gold = slot in GOLD_SLOTS
         if slot == "ship_gate":
             # The ledger's key set is contractual: padding rides in `detail`,
@@ -682,7 +680,7 @@ def test_export_writes_a_card_with_build_facts_and_empty_slots(tmp_path, monkeyp
     assert card["lane"] == "compressed-tensors"
     assert unfilled_slots(card) == list(REQUIRED_SLOTS) + ["route.sweep"]
     assert lane_gate_slots("compressed-tensors") == (
-        "native_export.eager", "native_export.graph", "route.sweep",
+        "native_export.eager", "route.sweep",
         "ship_gate", "gold.kl", "gold.ppl")
     build = card["build"]
     assert build["achieved_bpp"]["value"] == pytest.approx(4.7513)
@@ -821,12 +819,7 @@ def test_cli_fill_from_a_gold_result_json(tmp_path, capsys):
         "n_samples": 8,
         "n_positions": 4088,
         "seqlen": 512,
-        # The gold KL contract is every prompt position. The fixture carried
-        # no `score_positions` until 2026-09-02, when the fill-time replay
-        # stopped being scoped to the retired Gridbook lane's cards and
-        # started tracking `verify()` on every lane, as its own comment always
-        # demanded. Without the field the CLI now (correctly) fills
-        # passed=false, because publication would refuse the same record.
+        # The gold KL gate checks every prompt position.
         "score_positions": "all",
         "spec_decode_detected": False,
         "serve_fingerprint": "f" * 64,
@@ -925,12 +918,7 @@ def test_gold_kl_refuses_the_last_token_hook_screen(
 
 
 def test_native_lane_gold_slots_are_verified_at_all(tmp_path):
-    """The generic gold checks used to run only when the card was Gridbook CB.
-
-    A NATIVE card — the default lane, and the one shipping artifacts — had its
-    gold slots checked for nothing but spec-decode, so an empty metrics dict
-    with no fingerprint and no producer commit verified clean.
-    """
+    """The native lane must reject a gold record without metrics or provenance."""
     model_dir = _artifact(tmp_path)
     path = _open_card(tmp_path, model_dir)
     _fill_all(path, compute_model_sha(model_dir))
@@ -1414,9 +1402,7 @@ def test_native_export_refuses_a_pass_with_no_generation(tmp_path):
 def test_native_export_refuses_an_arm_running_under_the_wrong_residency(tmp_path):
     """`enforce_eager` must agree with the arm the slot names.
 
-    On the Tessera lane the two residencies are different numeric objects
-    exercised by separate gates; an eager-engine receipt sitting in the graph
-    slot (or vice versa) is a mislabeled receipt, not a result.
+    Eager and graph receipts must each match their own execution mode.
     """
     model_dir = _artifact(tmp_path)
     path = _open_card(tmp_path, model_dir)

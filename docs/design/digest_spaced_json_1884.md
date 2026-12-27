@@ -155,7 +155,5 @@ deadline wrapper did not qualify either GPU route for retention. This is
 boundary/fixture evidence, not a producer, campaign, wire or serving rerun.
 No model roll, capture, CUDA benchmark or image rebuild was performed.
 Mixed compact, indented and strict recipes remain outside this migration.
-The separately staged `tools/tessera_fleet/model_worker.py` keeps its original
-standard-library serialization; its actual publication bytes are tested.
 The existing duplication ratchet retains syntactic policy. The three package
 `json.dump` file writers remain a different bundle; #1301 stays open.

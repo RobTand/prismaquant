@@ -34,7 +34,7 @@ component action or historical full-stream timeout is repeated or called a pass.
 
 The one integrated gate covers full namespace/adapter modules plus the existing
 IO/duplication/no-new-seals/architecture/staleness ratchets and touched-module
-compile, through published PB from dl380 with pinned PB95a/Tesserab40 packages,
+compile, through published PB from dl380 with pinned PB95a packages,
 explicit aggregate CPU/memory, bounded native threads and retained PB affinity.
 Its exact command, source snapshot, observed population, terminal and CAS
 records are banked outside source at

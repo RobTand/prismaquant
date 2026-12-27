@@ -16,7 +16,7 @@ from prismaquant.streamed_model_identity import STREAMED_MODEL_IDENTITY_SCHEMA
 
 _PREFIX = "model.language_model.layers.45.mlp."
 _MTP_UNIT = _PREFIX + "experts.0.down_proj"
-_MTP_FORMAT = "TESSERA_BF16_K1_R1024"
+_MTP_FORMAT = "PQ_BF16_R1024"
 _CONSTANTS = {"t_ms": 40.0, "d0_ms": 6.0, "c_ms_per_bit": 0.2, "source": "fixture"}
 
 
@@ -42,7 +42,7 @@ def cost_content():
     }, mtp_objective_identity(mtp_layer=45, sequence_length=512, n_sequences=512))
     probe_digest = identity_sha256(probe)
     params = 64 * 128
-    r1024, r832 = "TESSERA_E4M3_K1_R1024", "TESSERA_E4M3_K1_R832"
+    r1024, r832 = "PQ_FP8_R1024", "PQ_FP8_R832"
     samples = {"routed": {r1024: (.010, .012, .011, .009), r832: (.030, .028, .031, .029)},
                "shared": {r1024: (.020, .021, .019, .020)}}
     wire_sizes = {r1024: 4 * params // 8 + 16, r832: 13 * params // 32 + 16}

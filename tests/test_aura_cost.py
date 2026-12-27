@@ -18,7 +18,7 @@ def test_aura_delta_refuses_a_retired_codebook_rung():
     # refuses; it is never priced from an RTN fallback.
     from prismaquant import format_registry as fr
 
-    with pytest.raises(fr.RetiredFormatError, match="gridbook_lane"):
+    with pytest.raises(fr.RetiredFormatError, match="retired_codebook_lane_2026-09-02"):
         _delta_w(
             "layer.q_proj",
             "NVFP4_CB_K16",

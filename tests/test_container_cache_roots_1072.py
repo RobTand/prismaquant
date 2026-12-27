@@ -28,7 +28,7 @@ CACHES = ("HF_HOME", "TRITON_CACHE_DIR", "TORCHINDUCTOR_CACHE_DIR",
 
 
 def _runner():
-    return importlib.import_module("tools.tessera_campaign_container")
+    return importlib.import_module("prismaquant.pact_campaign_container")
 
 
 def _spec(env=None, roots=()):

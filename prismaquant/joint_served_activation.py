@@ -17,7 +17,7 @@ from pathlib import Path
 from .schemas import Contract
 from .digests import DIRECT_ASCII_SPACED_LAX, bytes_sha256hex
 
-FORMAT = "TESSERA_E2M1_K2_R896"
+FORMAT = "PQ_FP4_R896"
 SCHEMA = "prismaquant.joint_served_activation_policy.v1"
 SCHEMA_V2 = "prismaquant.joint_served_activation_policy.v2"
 ROW_TERM_BINDINGS_KEY = "__prismaquant_row_term_bindings_v1__"
@@ -66,6 +66,10 @@ def static_activation_contract_for(fmt, *, structure: str | None = None):
         return synthesize_pqx_native_format("FP8_E4M3_BLOCK").static_activation_contract
     base, sep, operator = resolved.partition("@")
     upper_base = base.upper()
+    if upper_base.startswith("PQ_"):
+        from .format_registry import get_format
+
+        return get_format(f"{upper_base}{sep}{operator}", structure=structure).static_activation_contract
     family = format_family_for_name(upper_base)
     canonical = f"{upper_base}{sep}{operator}" if family is not None else resolved
     if family is not None:
@@ -77,15 +81,7 @@ def static_activation_contract_for(fmt, *, structure: str | None = None):
             from .urtq_names import parse_urtq_format_name
             parse_urtq_format_name(canonical)
             return None
-        if family.id != "tessera":
-            raise KeyError(
-                f"Unsupported format family {family.id!r} for served activation contract: {fmt!r}"
-            )
-        from .tessera_render import synthesize_tessera_spec
-
-        spec = synthesize_tessera_spec(canonical, structure=structure)
-        if spec is not None:
-            return spec.static_activation_contract
+        raise KeyError(f"unsupported served activation family for {fmt!r}")
     _refuse_unknown_format(fmt, canonical)
 
 
@@ -174,7 +170,7 @@ def pricing_formats(roster, selections=None):
     _require(isinstance(selections, dict) and selections, "activation_candidates must be a nonempty object")
     available = {fmt for formats in roster.values() for fmt in formats}
     for fmt, choices in selections.items():
-        _require(fmt in available and fmt.startswith("TESSERA_") and "@" not in fmt,
+        _require(fmt in available and fmt.startswith("PQ_") and "@" not in fmt,
                  f"activation_candidates names an unqualified weight format {fmt!r}")
         _require(isinstance(choices, list) and choices and all(isinstance(choice, str) for choice in choices)
                  and len(set(choices)) == len(choices), f"{fmt}: expected distinct activation_contract choices")
@@ -229,36 +225,13 @@ def _attach_policy(cache, bound, policy):
 
 
 def row_term_bindings(formats_by_qname, scopes):
-    """Replay the declared serving scopes against the exact pinned probe bytes."""
-    from .activation_operators import candidate_activation
+    """Refuse row-term operators without a supported runtime attestation."""
+    from .activation_operators import FP8_T2, NVFP4_T2, candidate_activation
 
-    operators = {operator for formats in formats_by_qname.values() for fmt in formats
-                 if (operator := candidate_activation(fmt)) is not None}
-    if not operators:
-        return {}
-    from .tessera_runtime_contract import (
-        packaged_activation_quantizers, require_activation_quantizer_attested,
-    )
-
-    _require(isinstance(scopes, dict) and operators <= scopes.keys(),
-             "T2 pricing requires row_term_scopes for the selected activation operators")
-    digest, table = packaged_activation_quantizers()
-    result = {}
-    for operator in sorted(operators):
-        scope = scopes[operator]
-        _require(isinstance(scope, dict) and set(scope) == {"platform", "executing_image", "kernel_build"}
-                 and isinstance(scope["platform"], str)
-                 and (scope["executing_image"] is None or isinstance(scope["executing_image"], str))
-                 and isinstance(scope["kernel_build"], str),
-                 f"{operator}: row term scope requires platform, executing_image and kernel_build")
-        stamp = require_activation_quantizer_attested(
-            operator, table=table, contract_sha256=digest, **scope)
-        _require(stamp["attests"] == ["row_terms_v1"], f"{operator}: requires row_terms_v1 proof")
-        result[operator] = {field: stamp[field] for field in
-                            ("activation_contract", "platform", "backend", "op", "kernel_build", "contract_sha256")}
-        result[operator].update(image=stamp["generated"]["image"],
-                                scope="bare_metal" if stamp["generated"]["image"] is None else "container")
-    return result
+    if any(candidate_activation(fmt) in (FP8_T2, NVFP4_T2)
+           for formats in formats_by_qname.values() for fmt in formats):
+        raise ValueError("T2 pricing requires verified runtime row terms")
+    return {}
 
 
 def require_row_term_binding(fmt, binding):
@@ -325,16 +298,16 @@ def require_priced_activation(bound, policy, name, fmt, qualification_activation
     return group[1]["input_global_scale"]
 
 
-PRICED_STATIC_SCALES_SCHEMA = "prismaquant.tessera_activation_static_scales.v1"
+PRICED_STATIC_SCALES_SCHEMA = "prismaquant.pact_activation_static_scales.v1"
 
 
 def priced_static_scales(assignment: "Mapping[str, str]",
                          costs: "Mapping", *, policy, served_activation_policy=None) -> dict:
-    """The static A-side scale VALUE each selected Tessera unit was priced under.
+    """The static A-side scale VALUE each selected unit was priced under.
 
     ``{"schema": PRICED_STATIC_SCALES_SCHEMA, "units": {unit: scale},
     "input_global_scale_policy": policy}`` for every unit the assignment gives
-    a Tessera format whose cost row carries ``input_global_scale`` (the
+    a rate format whose cost row carries ``input_global_scale`` (the
     campaign stamps it on every row whose route executes the static NVFP4
     contract, measured and interpolated alike).
     Empty ``units`` when no selected row carries one -- still a claim, and a
@@ -350,32 +323,22 @@ def priced_static_scales(assignment: "Mapping[str, str]",
     rows -- and a table that carries none is refused rather than defaulted
     (RobTand/prismaquant#624).
 
-    The allocator stamps this beside ``tessera_hessian`` in the layer_config
-    metadata; the export gate (``tessera_export_lane.
-    require_priced_export_inputs``) reads the file the exporter is handed
-    and refuses a W4A4 unit whose served scalar is not the value here
-    (RobTand/prismaquant#204).  Until then the gate checked only that the
-    unit's key existed in the file, so a file carrying 1.0 and one carrying
-    10000.0 at the same key were both "the priced scales".
-
     A selected W4A4 unit whose row carries no scale is deliberately left
     out rather than given a default: the gate refuses it by name as unbound,
     which is the honest answer for a row that never said what priced it.
     """
-    from .tessera_formats import parse_tessera_format_name
+    from .activation_operators import format_operator, requires_input_global_scale
     from .nvfp4_activation_contract import (
         resolve_input_global_scale_policy, routed_static_scale_grouping,
     )
 
-    from .activation_operators import candidate_activation, requires_input_global_scale
-
     units: dict[str, float] = {}
     for name, fmt in sorted((assignment or {}).items()):
         fmt = str(fmt)
-        if parse_tessera_format_name(fmt) is None:
+        if not fmt.startswith("PQ_"):
             continue
-        operator = candidate_activation(fmt)
-        if operator is not None and not requires_input_global_scale(operator):
+        _, operator = format_operator(fmt)
+        if operator is None or not requires_input_global_scale(operator):
             continue
         rows = (costs or {}).get(name)
         row = rows.get(fmt) if isinstance(rows, Mapping) else None
@@ -435,9 +398,7 @@ def bind_joint_served_quantizer(formats_by_qname, *, context="joint Stage B acti
     A missing operator refuses; the Torch arithmetic model is never a price.
     A16/dynamic-only rosters do not load the serving extension.
 
-    This is the one owner of the rule. Stage B calls it, and so does the
-    Stage A campaign seam (``tessera_cell_measurement._bind_served_quantizer``,
-    RobTand/prismaquant#1481), naming its own ``context``.
+    Both stages use this check.
     """
     from .nvfp4_activation_contract import _served_nvfp4_act_qdq_enabled, bind_served_quantizer_identity
 

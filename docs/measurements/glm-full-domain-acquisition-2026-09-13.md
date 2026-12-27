@@ -40,7 +40,7 @@ result/CAS receipt and command are retained at:
 `/home/rob/dq-runs/glm-campaign-takeover-20260913/allocation/pb-full-domain-requests-04.log`
 
 Output:
-`/mnt/shared/tessera-measurements/glm-campaign-takeover-20260913/allocation/full-domain-requests-04.json`
+`glm-campaign-takeover-20260913/allocation/full-domain-requests-04.json`
 
 Output SHA256:
 `43486d7e1239a524eee03f55eddf8b6333293a7aab57c61e9796dd8f504e9dd6`.
@@ -94,7 +94,7 @@ recipe/source rebinding refusal, and architecture staleness. Receipt logs are
 under the same allocation directory.
 
 The integration exposed an existing `TrellisAdaptiveRateProposal.as_dict()`
-crash: it called a nonexistent `TesseraRateSurface.as_dict()`. A separate
+crash: it called a nonexistent `ChordRateSurface.as_dict()`. A separate
 commit serializes the surface through its existing canonical identity. The
 pre-fix PB receipt `6574670092b2` reaches and records that AttributeError; the
 regression test then passes. No allocator objective or serving gate changed.
@@ -209,20 +209,9 @@ alone cannot establish its producer menu. Ordinary non-acquisition merge behavio
 is unchanged, and the shared menu/request derivation introduces no new prices or
 independent domain controller.
 
-The torch-free `tessera_acquisition_inputs` owner provides
-`joint_campaign_acquisition_control_inputs(binding)`, reusing the same strict
-bound JSON owner and declaring the actual whole request and raw cost, in that
-order, with SHA256 and byte lengths. Standalone metadata builders stream-hash
-the cost through the existing digest/stat-identity owners, without importing
-PrismaQuant or Torch. Runtime intake supplies its existing fenced staged reader.
-These are control inputs read before captures or weights, not a scientific-
-admission shortcut: planning still performs complete intake validation. Drift
-after cached reads refuses under the existing bound-byte/stat-fence owner. The
-existing staged readset remains the
-owner of mount, entry and consumption accounting. Candidate journals and decoded
-wire caches still need the separate four-probe joint pricing and production
-qualification transitions above.
-
+Bind each request and cost input to its SHA-256 and byte length.
+Check source identity before reading captures. Preserve the staged read set
+and verify that all required inputs were consumed.
 The September 13 executed example and its quantizable population, immutable-byte
 count and reserve are historical inputs, not authority for the current original
 GLM5.3-Flash allocation or its EXL3 size comparison. The current campaign needs

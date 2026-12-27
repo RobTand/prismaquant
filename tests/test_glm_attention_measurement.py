@@ -11,13 +11,17 @@ pytest.importorskip("transformers")
 from safetensors.torch import save_file
 
 from prismaquant import glm_mtp_capture
-from prismaquant import tessera_calibration_cache as cc
-from prismaquant import tessera_campaign as tc
+from prismaquant import calibration_capture_cache as cc
+from prismaquant.calibration_census import calibration_census
+from prismaquant.calibration_census import (
+    GLM_ATTENTION_ALLOW_PINNED, capture_roster, pinned_roster_block,
+    require_census_draw,
+)
 from prismaquant.calibration_data import load_calibration_input
 from prismaquant.model_profiles.glm5_next import Glm5NextProfile
 from prismaquant.perturbed_x_cache import activation_cache_filename
-from prismaquant.tessera_calibration_forward import capture_activation_statistics
-from prismaquant.tessera_hessian import calibration_identity, token_ids_sha256
+from prismaquant.calibration_forward import capture_activation_statistics
+from prismaquant.calibration_data import calibration_identity, token_ids_sha256
 
 
 KDA_LEAVES = ("q_proj", "k_proj", "v_proj", "b_proj", "forget_gate.f_a_proj",
@@ -159,7 +163,7 @@ def test_full_draw_attention_measurement_and_publication(tmp_path):
     runtime = dict(torch=torch.__version__, cuda=torch.version.cuda,
                    transformers=transformers_version)
     first = next(iter(targets))
-    body = tc.calibration_census(
+    body = calibration_census(
         {"body": ids.numel()}, {"body": expected_max[first]},
         args=argparse.Namespace(model=str(source), nsamples=512, seqlen=512, seed=0, layer_stride=1),
         groups={"u:body": ["body"]}, dense_targets=["body"], expert_targets=[],
@@ -181,16 +185,16 @@ def test_full_draw_attention_measurement_and_publication(tmp_path):
         tmp_path / "body-capture", census_path=body_path, identity=body_identity,
         acts={"body": rows[first]}, hessians={"body": hessians[first]},
         counts={"body": counts[first]}, maxima={"body": maxima[first]})
-    roster = tc.campaign_roster(
-        sorted(units), Glm5NextProfile(), allow_pinned=tc.GLM_ATTENTION_ALLOW_PINNED,
+    roster = capture_roster(
+        sorted(units), Glm5NextProfile(), allow_pinned=GLM_ATTENTION_ALLOW_PINNED,
         pinned_roster_only=True)
-    lift = argparse.Namespace(allow_pinned=tc.GLM_ATTENTION_ALLOW_PINNED, pinned_roster_only=True)
+    lift = argparse.Namespace(allow_pinned=GLM_ATTENTION_ALLOW_PINNED, pinned_roster_only=True)
     census = glm_mtp_capture.attention_census(
         base_census=body, base_census_ref=ref, units=units, counts=counts, max_abs=maxima,
         groups={f"u:{name}": [name] for name in units}, model_load_contract=contract,
         attention_implementation="eager", capture_runtime=runtime,
-        pinned_roster=tc.pinned_roster_block(lift, roster))
-    tc.require_census_draw(census, calibration, where="full immutable attention draw")
+        pinned_roster=pinned_roster_block(lift, roster))
+    require_census_draw(census, calibration, where="full immutable attention draw")
     assert census["calibration_input"] == calibration["calibration_input"]
     root, census_path = tmp_path / "attention-capture", tmp_path / "attention-census.json"
     with cc.CaptureSourceAuthentication(

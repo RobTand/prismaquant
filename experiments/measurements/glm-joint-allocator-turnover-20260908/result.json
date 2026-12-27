@@ -231,7 +231,7 @@
   },
   "after_profile": {
     "bytes": 1258470,
-    "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-allocator-turnover-01/native-01/after_allocator_retirement.trace.json",
+    "path": "glm-canonical-census-20260908/joint-allocator-turnover-01/native-01/after_allocator_retirement.trace.json",
     "profile_memory": false,
     "record_shapes": false,
     "sha256": "504bca6020612d702a8a0bd312b9fad8a73de3863ba5fda2fe7b101035aefa86"
@@ -559,7 +559,7 @@
   },
   "before_profile": {
     "bytes": 2637616,
-    "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-allocator-turnover-01/native-01/before_allocator_retirement.trace.json",
+    "path": "glm-canonical-census-20260908/joint-allocator-turnover-01/native-01/before_allocator_retirement.trace.json",
     "profile_memory": false,
     "record_shapes": false,
     "sha256": "76ff2f76c7d164d87305f2b05efd9aae77be8ad4293f09f43584ccac49594c3d"
@@ -685,7 +685,7 @@
   "finished_unix": 1788873370.670375,
   "gpu_name": "NVIDIA GB10",
   "ledger": {
-    "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/reuse-plan-01/resource-ledger.v2.json",
+    "path": "glm-canonical-census-20260908/reuse-plan-01/resource-ledger.v2.json",
     "sha256": "dfc21a3a9988ec89db74db0f0e3502279477abfcfe97ea9a26fb45ae5a989e0c",
     "status": "BLOCKED_NOT_RUNNABLE"
   },

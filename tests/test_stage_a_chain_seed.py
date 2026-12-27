@@ -554,7 +554,7 @@ def test_the_cli_takes_the_plan_of_the_source_run(tmp_path, monkeypatch, source)
     monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "1")
     monkeypatch.setattr("prismaquant.gpu_guard.require_cuda_hot_path", lambda *a: None)
     monkeypatch.setattr(torch, "set_num_threads", lambda n: None)
-    from prismaquant.tessera_joint_aura import ACTIVATION_SCALE_ENV
+    from prismaquant.joint_statistics_replay import ACTIVATION_SCALE_ENV
     monkeypatch.setenv(ACTIVATION_SCALE_ENV, "0")
     spec = _spec(source)
     common = dict(plan_sha256="b" * 64, prepared={"path": "/q", "sha256": "c" * 64},

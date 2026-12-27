@@ -146,7 +146,7 @@ def load_mtp_layer(checkpoint_dir, text_config, *, profile, dtype=torch.bfloat16
     caller can bind the body's recorded selector.
 
     ``source_authentication`` is a capture source owner
-    (``tessera_calibration_cache.CaptureSourceAuthentication``). Given one,
+    (``calibration_capture_cache.CaptureSourceAuthentication``). Given one,
     the index and every shard are read through it, so each shard's bytes are
     authenticated against the sealed source roster before a tensor is used.
 

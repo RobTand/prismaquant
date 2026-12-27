@@ -1,14 +1,10 @@
 import json
-import re
-from types import SimpleNamespace
 
-import pytest
 import torch
 from safetensors.torch import save_file
 
 from prismaquant import day0_model_intake, digests, gpu_guard, production_recache
 from prismaquant import export_native_compressed as exporter
-from prismaquant import tessera_plan_writer as writer
 from prismaquant.production_weight_cache import ProductionWeightCache
 
 
@@ -70,39 +66,6 @@ def _recache_writes(root, monkeypatch):
     return (root / "activation_max_abs.json", root / "activation_max_abs_delta.json")
 
 
-def _plan_writes(root, monkeypatch):
-    module = "model.layers.0.self_attn"
-    qkv = tuple(f"{module}.{role}_proj.weight" for role in "qkv")
-    shapes = dict.fromkeys(qkv, (32, 32))
-    surface = SimpleNamespace(
-        MOE_ROUTER=re.compile(r"^.*\.mlp\.(?:gate|router)\.weight$"),
-        quantizable=lambda model: ([], shapes, {}, {}),
-        expert_stacks=lambda routed: {},
-        packed_expert_stacks=lambda packed: {},
-        body_layer=lambda tensor: 0,
-        fused_module=lambda tensor: (module, qkv) if tensor in qkv else None,
-        source_padding_rows=lambda module, members, config: {},
-        grid_for_name=lambda name: name,
-        module_scheme_key=lambda grid, q256: grid,
-        validate_serving_plan=lambda plan: None,
-        units_from_plan=lambda plan, shapes: list(plan.values()),
-        selection_requirement=lambda units: {"requires_validation": False},
-    )
-    monkeypatch.setattr(writer, "tessera_surface", lambda: surface)
-    assignment = root / "assignment.json"
-    plan = root / "plan.json"
-    config = {name.removesuffix(".weight"): {"tessera_format": "TESSERA_E4M3_K1_R1024"}
-              for name in qkv}
-    assignment.write_text(json.dumps(config))
-    assert writer.main([str(assignment), str(root), str(plan), "--no-uniform-control"]) == 0
-    config[qkv[1].removesuffix(".weight")] = {"tessera_format": "TESSERA_E2M1_K2_R896"}
-    with pytest.raises(writer.PlanError, match=r"^1 fused module\(s\) do not share one scheme") as exc:
-        writer.build_serving_plan(config, shapes, cover="as-allocated", allow_disagreement=False,
-                                  surface=surface, with_control=False)
-    fragment = str(exc.value).split(": ", 1)[1].split("vLLM builds ONE", 1)[0]
-    return plan.with_suffix(".json.provenance.json"), fragment.encode("utf-8")
-
-
 def test_listed_calls_use_insertion_ascii_indent2_lax(tmp_path, monkeypatch, capsys):
     real_text = digests.JsonProfile.text
     expected = []
@@ -124,11 +87,9 @@ def test_listed_calls_use_insertion_ascii_indent2_lax(tmp_path, monkeypatch, cap
         capsys.readouterr()
         stdout = _intake_stdout(root, capsys)
         files = (*_export_writes(root, monkeypatch), *_recache_writes(root, monkeypatch))
-        sidecar, refusal = _plan_writes(root, monkeypatch)
         actual = {"intake stdout": stdout,
-                  **{path.name: path.read_bytes() for path in (*files, sidecar)},
-                  "plan refusal": refusal}
-        assert len(expected) == len(actual), "The profile must supply all eight outputs."
+                  **{path.name: path.read_bytes() for path in files}}
+        assert len(expected) == len(actual) == 6
         for (name, output), encoded in zip(actual.items(), expected, strict=True):
-            lf = b"\n" if name in {"intake stdout", "plan refusal"} else b""
+            lf = b"\n" if name == "intake stdout" else b""
             assert output == encoded + lf, name

@@ -92,7 +92,7 @@ establishes no full-capture success.
 
 ## Evidence
 
-Root: `/mnt/shared/tessera-measurements/glm-canonical-census-20260908/`.
+Root: `glm-canonical-census-20260908/`.
 
 - `full-capture-failure-root-audit-01.json`: failed terminal, complete source,
   all 876 journal/file checksums, original profiler artifacts and memory refusal.

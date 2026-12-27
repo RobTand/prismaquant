@@ -78,24 +78,9 @@ GENERIC_INPUTS = (
     None,
 )
 
-_ROUTE = {"symbol": "torch._scaled_mm", "activation": "FP8", "operands": ["a", "b"]}
 
 #: Inputs shaped like each site's real argument, added to the generic ones.
 SITE_INPUTS = {
-    ("prismaquant.native_operator_panel", "operator_route_identity"): (
-        _ROUTE,
-        {**_ROUTE, "note": "café"},
-        {**_ROUTE, "scale": float("nan")},
-        {"symbol": "   "},
-        {"symbol": 3},
-        {"activation": "FP8"},
-    ),
-    ("prismaquant.tessera_sampled_stack_proposal", "selected_assignment_sha256"): (
-        {"model.layers.0.self_attn.q_proj": "NVFP4", "model.layers.0.mlp.up_proj": "FP8"},
-        {"café": "NVFP4"},
-        {"q": 1},
-        {1: "NVFP4"},
-    ),
     ("prismaquant.production_recache", "assignment_digest"): (
         {"b": "NVFP4", "a": "FP8_DYNAMIC"},
         {2: 1, 10: 3},
@@ -105,10 +90,6 @@ SITE_INPUTS = {
     ("prismaquant.runtime_provenance", "_source_tree_identity"): (
         {"src/a.py": b"x", "pyproject.toml": b"", "src/café.py": b"\xff"},
         {"a": "text"},
-    ),
-    ("prismaquant.tessera_footprint", "_recipe_identity"): (
-        {"a": 1, "pre_render_recipe_identity_sha256": "x", "p": PurePosixPath("/x")},
-        {"n": float("nan"), "s": {3}},
     ),
 
     ("prismaquant.artifact_registry", "canonical_layer_config_json"): (
@@ -136,16 +117,12 @@ SITES = (
     ("prismaquant.measured_runtime_prices", "identity_sha256", {}),
     ("prismaquant.glm_mtp_capture", "_json_sha256", {}),
     ("prismaquant.streaming_model", "_initialization_digest", {}),
-    ("prismaquant.tessera_allocator", "_canonical_sha256", {}),
     ("prismaquant.perturbed_x_cache", "_exact_activation_json", {}),
-    ("prismaquant.native_operator_panel", "operator_route_identity", {}),
     ("prismaquant.artifact_registry", "canonical_layer_config_json", {}),
     ("prismaquant.artifact_registry", "layer_config_sha256", {}),
     ('prismaquant.streamed_model_identity', "canonical_fingerprint_key", {}),
     ("prismaquant.production_recache", "assignment_digest", {}),
-    ("prismaquant.tessera_sampled_stack_proposal", "selected_assignment_sha256", {}),
     ("prismaquant.runtime_provenance", "_source_tree_identity", {}),
-    ("prismaquant.tessera_footprint", "_recipe_identity", {}),
     ("prismaquant.model_walk", "_canonical", {}),
 )
 
@@ -205,7 +182,6 @@ PROFILE_BINDINGS = (
     ("prismaquant.measured_runtime_prices", "identity_sha256", DIRECT_ASCII_STRICT, "sha256"),
     ("prismaquant.glm_mtp_capture", "_json_sha256", DIRECT_ASCII_STRICT, "sha256"),
     ("prismaquant.streaming_model", "_initialization_digest", DIRECT_ASCII_STRICT, "sha256"),
-    ("prismaquant.tessera_allocator", "_canonical_sha256", DIRECT_ASCII_STRICT, "sha256"),
     ("prismaquant.perturbed_x_cache", "_exact_activation_json", DIRECT_ASCII_STRICT, "text"),
     ("prismaquant.artifact_registry", "canonical_layer_config_json", DIRECT_ASCII_LAX, "text"),
     ("prismaquant.artifact_registry", "layer_config_sha256", DIRECT_ASCII_LAX, "sha256"),

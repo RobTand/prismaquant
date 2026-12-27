@@ -2,7 +2,7 @@
 
 The relation has its own identity. Original run manifests are retained and
 checked independently; no run is assigned another run's digest. This module
-reads producer evidence and never imports the Tessera serving runtime.
+reads producer evidence and never imports the serving runtime.
 """
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ SCHEMA = "prismaquant.runtime_provenance_relation.v1"
 
 
 def _source_digest(files):
-    """Tessera's legacy source-byte digest, without importing its runtime."""
+    """Compute the legacy source digest without importing the runtime."""
     digest = LegacyNulSourceSha256()
     for name in sorted(files, key=Path):
         raw = files[name]
@@ -70,7 +70,7 @@ def _source_tree_identity(tree):
     build metadata plus every file under ``src/``, and records the map's size
     as ``plugin_source_members``. That installer emits no archive digest, so
     an archive-only binding refuses every source-tree install outright. This
-    is Tessera's function recomputed here, the way :func:`_source_digest`
+    is the producer's function recomputed here, the way :func:`_source_digest`
     already recomputes its source-byte seal: the producer's declared identity
     is checked against bytes this side holds, never accepted as stated.
     """
@@ -196,7 +196,7 @@ def _instrumentation(run, raw, base, libraries, reader):
     _equal(roles, set(observed), "instrumentation role coverage")
     source = base["source"]
     expected_sources = {key: value for key, value in source.items()
-                        if key not in ("tessera_package_sha256", "tessera_package_source_profiles",
+                        if key not in ("runtime_package_sha256", "runtime_package_source_profiles",
                                        "runtime_contract_sha256")}
     if run["scope"] == "native_operator":
         expected_sources["resource_analysis_source_sha256"] = raw["resource_collector"]["analysis_source_sha256"]
@@ -301,13 +301,13 @@ def _observe_run(run, *, reader, configuration, configuration_sha256, image_mani
     if run["runtime_field"] is not None:
         _equal(original["runtime_sha256"], identity_sha256(raw), "original embedded runtime digest")
     if run["scope"] == "full_engine":
-        _equal(raw["schema"], "tessera.full_engine_runtime.v1", "full-engine runtime schema")
+        _equal(raw["schema"], "pqx.full_engine_runtime.v1", "full-engine runtime schema")
         base, execution = raw["base"], raw["actual_execution"]
         _equal(raw["configuration_sha256"], configuration_sha256, "actual full-engine configuration")
         for key in ("engine_args", "environment"):
             _equal(raw["execution"][key], configuration[key], "full-engine selected " + key)
     else:
-        if raw["schema"] not in ("tessera.native_dense_runtime.v1", "tessera.native_moe_runtime.v1"):
+        if raw["schema"] not in ("pqx.native_dense_runtime.v1", "pqx.native_moe_runtime.v1"):
             raise RuntimePriceError("unsupported native runtime schema")
         base, execution = raw, raw["execution"]
     image = context.serving_context.runtime_image
@@ -327,10 +327,10 @@ def _observe_run(run, *, reader, configuration, configuration_sha256, image_mani
     if declared["refused"] is not False or declared["present"] is not True or declared["gated"] is not True:
         raise RuntimePriceError("runtime image declaration refused or incomplete")
     # ``required`` is the reference the resolver's gate demanded, and it is the
-    # field to read: Tessera's ``serving/runtime_image.resolve`` sets it to the
+    # field to read: the runtime image resolver sets it to the
     # contract pin only when the requested repository IS the pinned repository
     # (``reason`` "pinned"), and to the explicitly requested digest otherwise
-    # (``reason`` "explicit_digest"), leaving ``pinned`` naming Tessera's own
+    # (``reason`` "explicit_digest"), leaving ``pinned`` naming the runtime's own
     # packaged default. Reading ``pinned`` demanded that every artifact serve
     # out of that default repository, which no pinned lane image does.
     for key in ("required", "resolved_reference", "requested"):
@@ -369,15 +369,15 @@ def _observe_run(run, *, reader, configuration, configuration_sha256, image_mani
             _equal(audit["core_audit_" + phase]["manifest_sha256"], core_sha, "full-engine core manifest")
             _equal(audit["core_audit_" + phase]["unchanged_files"], core_count, "full-engine core files")
     _, package = reader.json(run["post_package"], "actual loaded package")
-    _equal(package["schema"], "tessera.loaded_package_identity.v1", "loaded package schema")
+    _equal(package["schema"], "pqx.loaded_package_identity.v1", "loaded package schema")
     if package["package_files_unchanged_from_installer"] is not True:
         raise RuntimePriceError("loaded package files changed after installation")
     _equal(package["package_files"], installation["plugin_files"], "complete installed package file roster")
     _installed_from_declared_source(installation, package_source)
     _equal(package["package_files"], package_source["installed_files"], "installed package bytes from source archive")
     package_profiles = _source_claim(package, "encoder_source_sha256", "source_profiles", "loaded package")
-    runtime_profiles = _source_claim(base["source"], "tessera_package_sha256",
-                                     "tessera_package_source_profiles", "runtime package")
+    runtime_profiles = _source_claim(base["source"], "runtime_package_sha256",
+                                     "runtime_package_source_profiles", "runtime package")
     source_checks = (
         _compare_sources(package_source["installed_source_profiles"], package_profiles, "recomputed installed seal"),
         _compare_sources(package_source["installed_source_profiles"], runtime_profiles, "recomputed runtime seal"),
@@ -393,12 +393,12 @@ def _observe_run(run, *, reader, configuration, configuration_sha256, image_mani
     package_path = Path(_string(package["package_path"], "loaded package path"))
     if not package_path.is_absolute() or ".." in package_path.parts:
         raise RuntimePriceError("loaded package path must be absolute and normalized")
-    modules = _mapping(package["loaded_tessera_modules"], "loaded Tessera modules")
-    if not {"tessera", "tessera.cached_unit"} <= set(modules):
-        raise RuntimePriceError("required loaded Tessera modules are missing")
+    modules = _mapping(package["loaded_runtime_modules"], "loaded runtime modules")
+    if not {"pqx", "pqx.cached_unit"} <= set(modules):
+        raise RuntimePriceError("required loaded runtime modules are missing")
     for name, module in modules.items():
-        if name != "tessera" and not name.startswith("tessera."):
-            raise RuntimePriceError("foreign loaded Tessera module name")
+        if name != "pqx" and not name.startswith("pqx."):
+            raise RuntimePriceError("foreign loaded runtime module name")
         _object(module, ("file", "origin", "sha256"), "loaded module")
         filename = Path(_string(module["file"], "module file"))
         origin = _string(module["origin"], "module origin")
@@ -414,7 +414,7 @@ def _observe_run(run, *, reader, configuration, configuration_sha256, image_mani
     excluded = _instrumentation(run, raw, base, libraries, reader)
     common = {"image": image, "image_identity": image_manifest, "gpu": base["gpu"],
         "versions": base["versions"], "arithmetic": base["arithmetic"],
-        "package_sha256": base["source"]["tessera_package_sha256"],
+        "package_sha256": base["source"]["runtime_package_sha256"],
         "contract_sha256": base["source"]["runtime_contract_sha256"],
         "core_manifest_sha256": core_sha, "core_files": core_count,
         "plugin_source_commit": installation["plugin_source_commit"],
@@ -534,7 +534,7 @@ def _load_runtime_relation(reference, *, context, root):
 
 #: How the fixed-resource receipt names its evidence: one artifact reference,
 #: in the existing ``{path, sha256}`` form :class:`ArtifactReader` rehashes, to
-#: a ``tessera.full_engine_resource_report.v1`` document. This spelling is the
+#: a ``pqx.full_engine_resource_report.v1`` document. This spelling is the
 #: PrismaQuant side of the receipt and not a frozen producer field; the
 #: producer emits neither this nor any other today. Anything else in that slot
 #: -- an inline resource claim, a status flag, an opaque proof digest -- is
@@ -764,7 +764,7 @@ def admit_fixed_resources(table, relation):
     is priced beside them rather than inside them. Both sides are recomputed,
     and a report that expresses only one of them admits nothing.
 
-    Tessera observes and derives; PrismaQuant recomputes and admits only on
+    The runtime records observations. PrismaQuant recomputes and admits only on
     agreement. Nothing here reads the report's ``derived`` block: the
     recomputation in :mod:`prismaquant.full_engine_resource_report` runs over
     ``observations`` and ``partition``, and a producer total that differs from
@@ -1253,7 +1253,7 @@ def _served_artifact_families(relation):
     manifest_path = Path(path)
     if not manifest_path.is_absolute():
         manifest_path = reader.root / manifest_path
-    manifest_path = manifest_path / "tessera_serving_manifest.json"
+    manifest_path = manifest_path / "serving_manifest.json"
     try:
         raw = manifest_path.read_bytes()
     except OSError as exc:
@@ -1276,7 +1276,7 @@ def _require_served_route_family(row, served):
     """A row may only price a route family the served artifact exercised.
 
     The family is read off the row binding's own declared route policy
-    (`TESSERA_NVFP4:resident`, `TESSERA_FP8:resident`, ...) -- the contract's
+    (`PQ_FP4:resident`, `PQ_FP8:resident`, ...) -- the contract's
     route vocabulary, shared with the manifest's per-module `family` field --
     never derived through a second mapping in this repo. A binding that names
     no family, or one the manifest does not carry, is a price for a serve

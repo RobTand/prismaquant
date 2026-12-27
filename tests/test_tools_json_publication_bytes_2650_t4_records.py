@@ -53,20 +53,20 @@ CHECK_FILE = (
     b'    "\\u00e9": "\\ud83d\\ude00"\n  },\n  "inputs": {\n    "path": "inputs.json",\n'
     b'    "sha256": "' + CHECK_SHA.encode() + b'"\n  },\n  "loader_added_cells": 2,\n'
     b'  "loader_added_cells_by_format": {\n    "F": 1,\n    "G": 1\n  },\n  "loader_cells": 3,\n'
-    b'  "loader_units": 1,\n  "scope": "verify_catalog_pair + load_measured_anchor_input(verify_payloads=False) + '
+    b'  "loader_units": 1,\n  "scope": "verify_catalog_pair + read_stage_renders + '
     b'model-free prepared-completion checks; opens under the source model refused",\n'
     b'  "seconds": 0.0,\n  "status": "passed"\n}\n')
 CHECK_STDOUT = (
     b'{"step": "verify_catalog_pair", "s": 0.0}\n'
-    b'{"step": "load_measured_anchor_input", "cells": 3, "added": 2, "s": 0.0}\n'
+    b'{"step": "read_stage_renders", "cells": 3, "added": 2, "s": 0.0}\n'
     b'{"status": "passed", "inputs": {"path": "inputs.json", "sha256": "' + CHECK_SHA.encode() + b'"}, '
     b'"evidence": {"\\u00e9": "\\ud83d\\ude00", "nan": NaN, "inf": Infinity, "ninf": -Infinity, "empty": {}, '
     b'"B": true, "nest": [[1, [2, {}]], {"b": [], "a": {"c": null}}], "10": 1, "2": 2}, "loader_cells": 3, '
     b'"loader_units": 1, "loader_added_cells": 2, "added_formats": ["F", "G"], '
     b'"loader_added_cells_by_format": {"F": 1, "G": 1}, "scope": "verify_catalog_pair + '
-    b'load_measured_anchor_input(verify_payloads=False) + model-free prepared-completion checks; '
+    b'read_stage_renders + model-free prepared-completion checks; '
     b'opens under the source model refused", "seconds": 0.0, "result": {"path": "sub/out.json", '
-    b'"sha256": "d4070aa0fba42968d192eb5d96bbf5e32c897f5320934c08b1b6377e7f8df253"}}\n')
+    b'"sha256": "a5f64039d63eaada0a0044c739db63f2e7ea15c2e886d6d7eb992a86442c2cf6"}}\n')
 REBIND_REFUSALS = [("exists", AssertionError, "sub/rebinding.json", b"keep"),
                    ("sha", AssertionError, "('catalog.json', 'SHA256 mismatch')", None),
                    ("race", FileExistsError, "[Errno 17] File exists: 'sub/rebinding.json'", b"keep")]
@@ -119,7 +119,7 @@ def _check_setup(root, mp):
     mp.setattr(check, "time", SimpleNamespace(monotonic=lambda: 0.0))
     mp.setattr("prismaquant.joint_catalog_extension.verify_catalog_pair", lambda inputs: EVIDENCE)
     mp.setattr("prismaquant.joint_catalog_extension.catalog_view", lambda catalog: {"formats": ["F", "G"]})
-    mp.setattr("prismaquant.tessera_joint_aura.load_measured_anchor_input",
+    mp.setattr("prismaquant.joint_stage_b_head.read_stage_renders",
                lambda *args, **kwargs: SimpleNamespace(cells=cells, formats_by_qname={"q": ["F"]}))
     mp.setattr("prismaquant.production_weight_cache.ProductionWeightCache", dict)
 
@@ -237,4 +237,3 @@ def test_t4_records_profile_calls(tmp_path, monkeypatch):
     assert [(name, _canon(value)) for name, value in calls if isinstance(value, dict) and value.get("status") == "passed"] == [
         ("direct-ascii-indent2-lax", _canon(json.loads(CHECK_FILE))),
         ("insertion-ascii-spaced-lax", _canon(json.loads(CHECK_STDOUT.splitlines()[-1])))]
-

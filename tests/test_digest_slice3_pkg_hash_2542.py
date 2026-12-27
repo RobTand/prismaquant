@@ -1,7 +1,4 @@
-"""Slice 3 of PQ #1301 / #2542: five package modules route onto digest owners.
-
-test_tessera_sampled_stack_proposal checks the fifth module, which this file
-does not import because its import graph exceeds the reach budget.
+"""Compare live package digest routes to the original recipes.
 
 Each oracle below is the pre-migration expression, written with ``hashlib``,
 ``struct`` and ``json`` directly, so the tests compare the migrated code with
@@ -11,7 +8,6 @@ from __future__ import annotations
 
 import ast
 import hashlib
-import importlib.util
 import inspect
 import json
 import math
@@ -21,50 +17,11 @@ import struct
 import pytest
 import torch
 
-from prismaquant import digests, glm_routing_replay, joint_replay_frontier, moe_imatrix
+from prismaquant import digests, glm_routing_replay, moe_imatrix
 from prismaquant import nvfp4_activation_contract as contract
 from tools import duplication_inventory as inventory
 
 LONE = "x\ud800y"
-
-
-def _old_roster(roster):
-    digest = hashlib.sha256(b"prismaquant.joint_prepare.replay_roster.v1\n")
-    for name in roster:
-        row = json.dumps(name, ensure_ascii=False, separators=(",", ":")).encode()
-        digest.update(len(row).to_bytes(8, "big"))
-        digest.update(row)
-    return digest.hexdigest()
-
-
-def _isolated_frontier():
-    spec = importlib.util.spec_from_file_location(
-        "frontier_isolated_2542", inspect.getsourcefile(joint_replay_frontier))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-ROSTERS = ([], ["a"], ["layers.0.mlp", "é→ü", 'q"uote\nline\\', "\x00", "🙂"], ["a", "a"])
-
-
-@pytest.mark.parametrize("load", [lambda: joint_replay_frontier, _isolated_frontier])
-@pytest.mark.parametrize("roster", ROSTERS)
-def test_roster_digest_keeps_the_old_framed_bytes(load, roster):
-    module = load()
-    assert module.roster_sha256(roster) == _old_roster(roster)
-    assert module.roster_sha256(iter(roster)) == _old_roster(roster)
-
-
-def test_isolated_frontier_uses_its_standalone_owner_and_refuses_a_lone_surrogate():
-    module = _isolated_frontier()
-    assert module.__package__ == ""
-    assert module._length_framed_bytes_sha256 is not digests.length_framed_bytes_sha256
-    for roster_sha256 in (module.roster_sha256, joint_replay_frontier.roster_sha256):
-        with pytest.raises(UnicodeEncodeError):
-            roster_sha256(["ok", LONE])
-    with pytest.raises(UnicodeEncodeError):
-        _old_roster(["ok", LONE])
 
 
 def _framed_u32(digest, *fields):
@@ -169,7 +126,7 @@ def test_glm_source_digests_keep_the_old_hex():
         assert digests.bytes_sha256hex(raw) == hashlib.sha256(raw).hexdigest()
 
 
-@pytest.mark.parametrize("module", [glm_routing_replay, joint_replay_frontier, moe_imatrix, contract],
+@pytest.mark.parametrize("module", [glm_routing_replay, moe_imatrix, contract],
                          ids=lambda module: module.__name__)
 def test_migrated_module_has_no_primitive_digest_site(module):
     path = Path(inspect.getsourcefile(module))

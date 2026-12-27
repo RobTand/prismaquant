@@ -90,7 +90,7 @@ The committed harness is `experiments/joint_operator_statistics_profile.py`.
 The complete PB command, image/environment declaration and source identity are
 in `native-invocation-01.json` under:
 
-`/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-operator-statistics-01/`
+`glm-canonical-census-20260908/joint-operator-statistics-01/`
 
 That directory contains `cpu-root-audit-01.json`, `native-root-audit-01.json`,
 `native-submission-01.log` and `native-01/{result.json,summary.json,box-windows.json,

@@ -36,7 +36,9 @@ def source_case(source_checkpoint):
         "qname": QNAME, "kind": "routed", "role": "gate_proj", "expert": 0,
         "source_sha256": digest, "a8_rendered_shape": [2, 4],
         "a8_rendered_sha256": "a" * 64,
-        "a8_wire": {"shard": "candidate", "offset": 3, "length": 4},
+        "a8_format": "EXL3",
+        "a8_wire": {"root": "exl3", "ranges": [["candidate", 3, 4]],
+                    "member_bytes": 4, "wire_sha256": evaluator.sha_bytes(b"A8!!")},
     }
 
 
@@ -55,18 +57,21 @@ def test_overwritten_source_is_neither_read_nor_hashed_before_candidate_forwards
         a8_rendered_sha256=library.tensor_sha256(replacements[b"A8!!"]),
         t8r_rendered_shape=[2, 4],
         t8r_rendered_sha256=library.tensor_sha256(replacements[b"T8R!"]),
-        t8r_wire={"shard": "candidate", "offset": 7, "length": 4},
+        t8r_format="EXL3", t8r_wire={"root": "exl3", "ranges": [["candidate", 7, 4]],
+                                     "member_bytes": 4, "wire_sha256": evaluator.sha_bytes(b"T8R!")},
     )
     rows = {0: [row]}
     reads = readset.SourceReads(root, arms, rows)
     assert reads.omitted == {SOURCE_NAME}
     plan, _ = evaluator.plan_arms(arms, rows)
 
-    def decode(blob, *, device):
+    def decode(blob, cols, rows, *, device):
+        assert (cols, rows) == (4, 2)
         return replacements[blob].to(device)
 
+    monkeypatch.setattr(evaluator.g3_exl3, "decode_wire", decode)
     installer = evaluator.MultiInstaller(
-        None, arms, rows, plan, {"a8": str(root), "t8r": str(root)}, decode, 1,
+        None, arms, rows, plan, {"exl3": str(root)}, 1,
     )
 
     def forbidden_access(*args, **kwargs):
@@ -146,7 +151,7 @@ def test_consumed_original_retains_payload_read_and_own_digest_check(
     if corrupt:
         source = source.add(1)
     plan, _ = evaluator.plan_arms(arms, rows)
-    installer = evaluator.MultiInstaller(None, arms, rows, plan, {"a8": "/"}, None, 1)
+    installer = evaluator.MultiInstaller(None, arms, rows, plan, {"exl3": "/"}, 1)
     try:
         if corrupt:
             with pytest.raises(library.HashGateError):

@@ -75,7 +75,7 @@ def test_size_cache_does_not_change_current_preparation_derivation(tmp_path, cas
         max_windows_per_layer=8,
     )
     plan = _write(tmp_path / "plan.json", {
-        "schema": "prismaquant.tessera_joint_aura.plan.v1", "max_gpu_bytes": 32*MIB,
+        "schema": "prismaquant.joint_aura.plan.v1", "max_gpu_bytes": 32*MIB,
         "execution": {
             "retained_operator_windows": {
                 "schema": EXECUTION_SCHEMA, "budget": budget.as_dict(),

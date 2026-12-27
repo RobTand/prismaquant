@@ -16,8 +16,8 @@
     }
   },
   "models": {
-    "control": "/mnt/shared/tessera-runs/ts113-fresh-sparklina-aa6-r1/inputs/bf16",
-    "candidate": "/mnt/shared/tessera-runs/bf16/refs/qwen3-0.6b-nvfp4"
+    "control": "inputs/bf16",
+    "candidate": "refs/qwen3-0.6b-nvfp4"
   },
   "contracts": {
     "screen": {

@@ -40,7 +40,7 @@ completed on dl380g10, CPU2/4 GiB, CUDA disabled, exit 0, unambiguous terminal,
 CAS receipt `f7b989b756ef615c0386bbcac2de0992d7717d704c49d6bfabeefa91f9a90709`.
 No timing isolation was requested and no throughput comparison is claimed.
 The source-bound report and artifacts are retained at
-`/mnt/shared/tessera-measurements/pq-spill-1086-20261002-memory01/`:
+`pq-spill-1086-20261002-memory01/`:
 
 - `list.pstats`: `177e2884a7d1923cdcc9220ca76b8ad2be2f20cc034b972f03fff0458791b41e`
 - `packed.pstats`: `f66612417e64169253755888844ad59f44f843cea0cb4a8e38dc6b9a5565e926`
@@ -57,12 +57,12 @@ python3 /mnt/shared/prismabuild-fleet/repo/tools/pbrun.py \
   --cwd CHECKOUT --cpus 2 --demand mem_gb=4 --tag x86 --priority -10 \
   --timeout-s 540 --wait-s 900 \
   --env OMP_NUM_THREADS=1 --env MKL_NUM_THREADS=1 --env OPENBLAS_NUM_THREADS=1 -- \
-  /home/rob/venvs/pq-pb95a59051-tessera-b40c93cb/bin/python \
+  "$PYTHON" \
   -m experiments.stageb_spill_record_memory --out FRESH_SHARED_OUTPUT
 ```
 
 Validation used Python 3.14.4, torch 2.11 CPU, Transformers 5.16.1, with
-PB95a59051 and Tessera b40c93cb install provenance guarded by pbtest.
+PB95a59051 and producer b40c93cb install provenance guarded by pbtest.
 Baseline `8811ad5f` plus the new tests failed four packed-replay cases at the
 unsupported constructor policy, PB action
 `ea1326de74fe12231890525740abc7ba8d0a622e3a1eaa112578b47130668326`.
@@ -94,3 +94,5 @@ exit 0, CAS receipt `a80b3e6164ee3cc1517e8677fdb63c8db3af57bbea479863cdedbe1182e
 Every action's terminal and CAS metadata was read independently with the
 published pbmcp `pb_action`, complete and without ambiguity. Published input,
 compiled module and produced artifact identities remain in the lane ledger.
+
+`$PYTHON` is the interpreter from the run with build pins `95a59051` and `b40c93cb`.

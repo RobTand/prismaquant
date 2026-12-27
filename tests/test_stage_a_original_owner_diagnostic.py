@@ -10,7 +10,7 @@ from prismaquant.stage_a_selected_row_diagnostic import diagnostic_marker_path, 
 from test_capture_original_material import material, _owner, _forget_state  # noqa: F401
 from test_layer_major_boundary_capture import draw
 from test_stage_a_chain_resume import _dense_runner, ONE
-from test_stage_a_head_skip import _campaign, _config, _entry
+from test_stage_a_head_skip import _campaign, _config, _entry, fixture_encoder  # noqa: F401
 from test_stage_a_selected_row_diagnostic import _spec, _diagnostic_dev_mode  # noqa: F401
 
 pytestmark = pytest.mark.own_process
@@ -50,7 +50,7 @@ def test_actual_original_owner_still_refuses_cuda_before_reads(material, monkeyp
 
 def test_enclosing_api_threads_same_owner_and_owned_profile(material, monkeypatch):
     """Only wiring is tested: CUDA admission/backend/model calls are CPU stubs."""
-    from prismaquant import cost_streaming, layer_streaming, model_profiles, tessera_joint_aura
+    from prismaquant import cost_streaming, layer_streaming, model_profiles, joint_statistics_replay
     with _owner(material) as owner:
         campaign = _campaign(material["tmp"] / "campaign", implementation=ONE)
         root = material["tmp"] / "diagnostic"
@@ -68,9 +68,9 @@ def test_enclosing_api_threads_same_owner_and_owned_profile(material, monkeypatc
         monkeypatch.setattr(layer_streaming, "_source_profile", owned_profile)
         monkeypatch.setattr(model_profiles, "detect_profile",
                             lambda *a, **kw: pytest.fail("mutable path profile discovery used"))
-        monkeypatch.setattr(tessera_joint_aura, "seed_source_identity_cache",
+        monkeypatch.setattr(joint_statistics_replay, "seed_source_identity_cache",
                             lambda *a: pytest.fail("legacy identity cache seeded"))
-        monkeypatch.setattr(tessera_joint_aura, "source_identity_proof_kwargs",
+        monkeypatch.setattr(joint_statistics_replay, "source_identity_proof_kwargs",
                             lambda *a: pytest.fail("legacy stat proof entered"))
         def build(model, **kw):
             assert kw["source_authentication"] is owner

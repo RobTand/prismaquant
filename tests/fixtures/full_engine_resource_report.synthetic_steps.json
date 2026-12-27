@@ -49,7 +49,7 @@
       "device_uuid": "synthetic-device",
       "model_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "runtime_manifest_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "schema": "tessera.full_engine_resource_identity.v1",
+      "schema": "pqx.full_engine_resource_identity.v1",
       "workload_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     }
   },
@@ -290,7 +290,7 @@
       "device_uuid": "synthetic-device",
       "model_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "runtime_manifest_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "schema": "tessera.full_engine_resource_identity.v1",
+      "schema": "pqx.full_engine_resource_identity.v1",
       "workload_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     },
     "membership": [
@@ -316,7 +316,7 @@
     "non_step_allocations": [],
     "non_step_transient_peak_bytes": null,
     "non_step_transient_peak_scope": "off-step transient bytes observed in this capture; a floor rather than the startup peak, because worker_startup is open and the prefix before the recorder attached is unobserved",
-    "schema": "tessera.full_engine_resource_partition.v1",
+    "schema": "pqx.full_engine_resource_partition.v1",
     "scope": {
       "allocation_scope": "gpu_allocations_only",
       "expressible": false,
@@ -364,7 +364,7 @@
     "runtime_binding": null,
     "selected_rows": []
   },
-  "schema": "tessera.full_engine_resource_report.v1",
+  "schema": "pqx.full_engine_resource_report.v1",
   "workload": {
     "calibration": null,
     "prompt_ids": [],

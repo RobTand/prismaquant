@@ -24,9 +24,26 @@ def _probe(logits, score=lambda x: (x, {})):
 
 
 def _runtime(scope):
+    from prismaquant.pqx_runtime import PIN
+
     return dict(tp=scope.tensor_parallel, contract_sha256=scope.contract_sha256, image_digest=scope.runtime_image_digest,
-                tessera_commit=scope.tessera_commit, execution_mode=scope.execution_mode, flags=dict(scope.runtime_flags),
-                decode_once=scope.tessera_e4m3_decode_once)
+                pqx_commit=PIN["commit"], execution_mode=scope.execution_mode, flags=dict(scope.runtime_flags),
+                serve_mode=scope.serve_mode, serving_source_sha256=scope.serving_source_sha256)
+
+
+def _teacher_receipt(root, inputs, gate, plan_pin):
+    receipt = receipt_fixture(root)
+    protocol = write(root, "protocol", b"{}")
+    receipt["evidence"].update(protocol=protocol, gate_ids=gate)
+    receipt["scope"].update(profile_sha256=plan_pin["sha256"], protocol_sha256=protocol["sha256"],
+        checkpoint_sha256=codec.sha256(read_pin(root, inputs["source_files"])),
+        runtime_flags={"engine_options": codec.text(dict(dtype="bfloat16"))},
+        operators={"proj": op_row(BF, "proj", ["proj"], [1024])})
+    scope = receipt["scope"]
+    census = dict(scope_sha256=ComminglingScope.parse(scope).digest(), modules={"proj": ["proj"]}, backings=[])
+    receipt["inventory_basis"] = "resident_tensors"
+    receipt["evidence"]["resident_tensors"] = write(root, "census", codec.encoded(census))
+    return receipt
 
 
 def _teacher_checkpoint(root, monkeypatch):
@@ -89,13 +106,7 @@ def test_native_stream_matches_full_causal_lm_and_binds_the_receipt(tmp_path, mo
     files = {f"reference-{i}.py": write(source, f"reference-{i}.py", str(i).encode())["sha256"] for i in range(5)}
     plan["reference_impl_files"] = files
     plan_pin = write(root, "plan", codec.encoded(plan))
-    receipt = receipt_fixture(root)
-    protocol = write(root, "protocol", b"{}")
-    receipt["evidence"].update(protocol=protocol, gate_ids=gate)
-    receipt["scope"].update(profile_sha256=plan_pin["sha256"], protocol_sha256=protocol["sha256"],
-        checkpoint_sha256=codec.sha256(read_pin(root, inputs["source_files"])),
-        runtime_flags={"engine_options": codec.text(dict(dtype="bfloat16"))},
-        operators={"proj": op_row(BF, "proj", ["proj"], [1024])})
+    receipt = _teacher_receipt(root, inputs, gate, plan_pin)
     spec = dict(inputs, gate_ids=gate, kind="teacher", arm="teacher", plan_inputs=plan_pin,
                 scope=write(root, "scope", codec.encoded(receipt["scope"])),
                 receipt=write(root, "receipt", codec.encoded(receipt)))
@@ -355,13 +366,7 @@ def test_resident_and_streamed_teachers_score_the_same_completion_targets(tmp_pa
     mask[0, 9:], mask[2, 1:] = True, True
     gate = write(root, "ids", save(dict(input_ids=ids, completion_mask=mask)))
     plan_pin = write(root, "plan", codec.encoded(plan))
-    receipt = receipt_fixture(root)
-    protocol = write(root, "protocol", b"{}")
-    receipt["evidence"].update(protocol=protocol, gate_ids=gate)
-    receipt["scope"].update(profile_sha256=plan_pin["sha256"], protocol_sha256=protocol["sha256"],
-        checkpoint_sha256=codec.sha256(read_pin(root, inputs["source_files"])),
-        runtime_flags={"engine_options": codec.text(dict(dtype="bfloat16"))},
-        operators={"proj": op_row(BF, "proj", ["proj"], [1024])})
+    receipt = _teacher_receipt(root, inputs, gate, plan_pin)
     spec = dict(inputs, gate_ids=gate, kind="teacher", arm="teacher", plan_inputs=plan_pin,
                 scope=write(root, "scope", codec.encoded(receipt["scope"])),
                 receipt=write(root, "receipt", codec.encoded(receipt)))
@@ -571,7 +576,7 @@ def test_world_rank_ownership_and_dispatch(tmp_path, tp, ep):
             gold.serving_ranks(replace(scope, operators={names[0]: scope.operators[names[0]]}), plan)
     module = dict(format=fmt, contract="bf16_unquantized", roles=[dict(q256=1024)], member_order=["proj"])
     export = gold.campaign_export_metadata(scope, plan=plan, image=QWEN4_IMAGE, platform="sm_121", modules={"proj": module},
-                                           assignment={"proj": fmt}, manifest={})["tessera_serving_scope"]
+                                           assignment={"proj": fmt}, manifest={})["serving_scope"]
     assert export.get("tp_degree", 1) == tp
     if ep == 1:
         assert "ep_degree" not in export and "world_size" not in export

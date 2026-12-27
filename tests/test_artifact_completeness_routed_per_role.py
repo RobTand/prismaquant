@@ -20,9 +20,7 @@ layer. (Recorded as task #14 in commit `1ccdf58`, which added the bridge and saw
 
 The fix falls back, for routed units only, to the profile's declarative
 packed-expert decomposition — the same `packed_experts.projection_splits` the
-exporter used to emit the halves, and the same table Gridbook keeps as
-`_FUSED_FALLBACK` because DeepseekV4 gives it no `packed_modules_mapping`
-either.
+exporter used to emit the halves.
 
 These tests exercise the seam with stub profiles: the property under test is
 about which mapping is consulted for which kind of unit, not about any one
@@ -140,11 +138,7 @@ def test_both_halves_claim_the_routed_packed_stack(tmp_path, routed_profile):
 
 
 def test_one_half_is_not_enough(tmp_path, routed_profile):
-    """A half-claimed stack is a mixed-format fused group, i.e. unservable.
-
-    This is the property that keeps the fix from being a gate that waves an
-    unservable artifact through; Gridbook refuses the same partial declaration.
-    """
+    """A packed stack needs a declaration for both halves."""
 
     routed_profile()
     _write_artifact(tmp_path, targets=[_GATE], tensors=_packed_stack())

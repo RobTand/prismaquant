@@ -1,8 +1,8 @@
 """AURA stats rows carry the per-unit topology a scoped allocation reads (PQ #1278).
 
-``tessera_serving_scope.unit_structure_from_stats`` classifies each unit from
+``serving_scope.unit_structure_from_stats`` classifies each unit from
 facts its producer recorded. The incremental probe writes them; the AURA cost
-payload did not, so a scoped Tessera allocation over any AURA table stopped at
+payload did not, so a scoped allocation over any AURA table stopped at
 ``context_by_unit_from_stats`` with "missing per-unit router_path/expert_id
 topology". These tests hold both halves of the fix: the producer writes the
 probe's facts, and a table built before that can be re-stamped from the model
@@ -31,14 +31,14 @@ AURA_ROW_KEYS = {"h_trace", "n_params", "in_features", "out_features", "n_probes
 
 
 def _scope():
-    from prismaquant import tessera_serving_scope
-    return tessera_serving_scope
+    from prismaquant import serving_scope
+    return serving_scope
 
 
 def _target():
     return _scope().serving_target_from_args(argparse.Namespace(
-        tessera_platform="sm_121", tessera_runtime_image=IMAGE,
-        tessera_execution_mode="eager", tessera_residency="resident"))
+        serving_platform="sm_121", serving_runtime_image=IMAGE,
+        serving_execution_mode="eager", serving_residency="resident"))
 
 
 def _profile():

@@ -35,7 +35,7 @@ The root independently checked terminal exits, cleanup, canonical CAS receipts,
 result bytes and executed Git snapshots. Every integrated snapshot differs from
 the reviewed commit only by its PB source-closure file. Small audit records are
 retained beside this report. Full commands, logs and test populations are under
-`/mnt/shared/tessera-measurements/glm-canonical-census-20260908/capture-followups-integration-01/`.
+`glm-canonical-census-20260908/capture-followups-integration-01/`.
 
 The original regression receipts were checked independently as well:
 

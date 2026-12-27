@@ -1,4 +1,4 @@
-"""Native kernels for ``tessera_campaign_table`` (PQ #5661).
+"""Native kernels for campaign price tables (PQ #5661).
 
 ``PQ_JOINT_QUANTA_RS`` names an absolute, normalized path to
 ``libpq_joint_quanta_rs.so`` (built from ``rust/crates/pq-joint-quanta-rs``) and

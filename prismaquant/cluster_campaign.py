@@ -1,4 +1,4 @@
-"""No-clobber byte publication for Tessera artifacts."""
+"""No-clobber byte publication for campaign artifacts."""
 from __future__ import annotations
 
 import os

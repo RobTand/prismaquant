@@ -34,7 +34,7 @@ from dispatch_joint_quanta import (  # noqa: E402
 )
 from types import SimpleNamespace
 from tools import dispatch_joint_quanta as dispatch
-from prismaquant import flux_jobs, tessera_campaign_rows
+from prismaquant import flux_jobs, campaign_rows
 from prismaquant.flux_jobs import FluxResources
 
 
@@ -251,7 +251,7 @@ def test_quantum_argv_matches_the_pinned_submission_shape(tmp_path, campaign):
     # projection backend's runtime identity (and the workload's own
     # torch/CUDA) qualify one image, and a bare python3 -m refuses as
     # unidentified (the 31bab41cc812 failure).
-    assert tail[:3] == ["python3", "-m", "tools.tessera_campaign_container"]
+    assert tail[:3] == ["python3", "-m", "prismaquant.pact_campaign_container"]
     spec = json.loads(tail[tail.index("--spec") + 1])
     assert spec["container"]["image"].startswith("sha256:")
     inner = tail[tail.index("--", tail.index("--spec")) + 1:]
@@ -423,7 +423,7 @@ def test_stale_stage_a_receipt_refuses(tmp_path, campaign, records_dir):
 def test_real_gateway_refuses_receipt_without_native_producer(tmp_path, campaign, records_dir, capsys):
     from unittest.mock import patch
     from dispatch_joint_quanta import Gateway
-    from prismaquant import tessera_campaign_rows
+    from prismaquant import campaign_rows
     receipt_path = tmp_path / 'adjoint-capture.json'
     _stamp_receipt(records_dir, receipt_path, proof=_receipt(campaign))
     with patch.object(flux_jobs, 'submit_job') as submit:
@@ -1088,7 +1088,7 @@ def test_a_host_held_plane_that_fits_beside_the_render_cap_dispatches(
 def test_cotangent_scratch_is_validated_and_sealed_in_outer_request(
         tmp_path, campaign, readonly):
     import dispatch_joint_quanta as dispatch
-    from tools.tessera_campaign_container import cotangent_scratch_environment
+    from prismaquant.pact_campaign_container import cotangent_scratch_environment
     root = '/home/rob/pb-scratch/glm-stageb'
     env = {'PRISMAQUANT_STAGE_B_COTANGENT_ROOT': root,
            'PRISMAQUANT_STAGE_B_COTANGENT_MAX_BYTES': str(36 << 30)}
@@ -1115,7 +1115,7 @@ def test_stage_b_spill_is_validated_and_sealed_in_outer_request(
         tmp_path, campaign, readonly):
     """The #994 replay spill is declared and sealed like the cotangent scratch."""
     import dispatch_joint_quanta as dispatch
-    from tools.tessera_campaign_container import stage_b_spill_environment
+    from prismaquant.pact_campaign_container import stage_b_spill_environment
     root = '/home/rob/pb-scratch/glm-stageb-spill'
     env = {'PRISMAQUANT_STAGE_B_SPILL_ROOT': root,
            'PRISMAQUANT_STAGE_B_SPILL_MAX_BYTES': str(200 << 30)}
@@ -1425,13 +1425,13 @@ def test_native_gateway_requires_complete_success(monkeypatch, status, exit_code
     def collect(path, *, wait):
         observed.append((path, wait))
         return [{"status": status, "payload_exit": exit_code, "query_error": error}]
-    monkeypatch.setattr(tessera_campaign_rows, "collect_rows", collect)
+    monkeypatch.setattr(campaign_rows, "collect_rows", collect)
     assert dispatch.Gateway().is_terminal_executed(SAVED) is admitted
     assert observed == [(Path("/records"), False)]
 
 def test_another_id_cannot_authorize_reuse(monkeypatch):
     monkeypatch.setattr(flux_jobs, "load_submission", lambda path: flux_jobs.FluxSubmission("other", Path(path), "a" * 64))
-    monkeypatch.setattr(tessera_campaign_rows, "collect_rows", lambda *a, **k: pytest.fail("must refuse before collection"))
+    monkeypatch.setattr(campaign_rows, "collect_rows", lambda *a, **k: pytest.fail("must refuse before collection"))
     result = dispatch.Gateway().status(SAVED)
     assert result["status"] == "unknown" and "identity differs" in result["query_error"]
 

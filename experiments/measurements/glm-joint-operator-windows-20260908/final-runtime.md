@@ -105,7 +105,7 @@ Evidence: [summary](final-summary.json), [native audit](final-native-audit.json)
 [negative attempt](three-layer-profiler-budget-negative.json) and
 [retry input identity](retry-input-identity.json). Raw traces, profiles, power
 CSV, Netdata, generations and signed rows remain under
-`/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-operator-windows-01/native-06/`.
+`glm-canonical-census-20260908/joint-operator-windows-01/native-06/`.
 The [initial two-layer result](README.md) remains bounded prior evidence.
 
 
@@ -133,7 +133,7 @@ for PB's closure declaration. The allocator and exact-lookahead regressions
 both failed before their fixes and passed afterward.
 
 Root records remain under
-`/mnt/shared/tessera-measurements/glm-canonical-census-20260908/`:
+`glm-canonical-census-20260908/`:
 `joint-operator-combined-full-cpu-root-audit-01.json`,
 `joint-operator-combined-full-cpu-oom-evidence-01.json`,
 `joint-operator-allocator-root-audit-01.json`, and

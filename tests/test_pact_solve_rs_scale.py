@@ -71,7 +71,7 @@ def _legacy(bound):
 
 def test_compact_wire_matches_legacy_bytes_and_independent_proof(monkeypatch):
     names = tuple(f"model.layers.12.mlp.experts.{i:03}.down_proj.weight" for i in range(256))
-    formats = [f"TESSERA_E2M1_K1_R{i:04}" for i in reversed(range(32))]
+    formats = [f"PQ_FP4_K1_R{i:04}" for i in reversed(range(32))]
     menu = [option(names, fmt, loss=-(1 << 170) + i // 2, wire=32 - i // 2)
             for i, fmt in enumerate(formats)]
     bound = problem(menu, [option("model.layers.12.mlp.experts.100.up_proj.weight", "BF16")])

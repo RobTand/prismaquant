@@ -11,10 +11,10 @@ transfer and sibling clone. Normal campaigns retain the legacy default.
 The existing GLM target-layer-4 prefix attempt completed 512 original forwards
 but refused final H materialization under the physical guard. This is a capacity
 failure, not a successful collection baseline. Its source result is
-`/mnt/shared/tessera-measurements/glm-streaming-source-20260907/workspace-prefix-04/result.json`,
+`glm-streaming-source-20260907/workspace-prefix-04/result.json`,
 SHA256 `7a6405943fd2e9ef5a69d24aad1b6e17aab565ce166d2dbd5a8381fe127f4048`.
 The detailed cold/copy/steady-window analysis and proposal remain at
-`/mnt/shared/tessera-measurements/glm-prefix-profile-review-20260907/proposal-01.md`.
+`glm-prefix-profile-review-20260907/proposal-01.md`.
 The 18 GiB duplicate-H reduction for all 288 GLM gate/up pairs is an arithmetic
 storage bound, not a measured saving; final independent CPU output size is
 unchanged. There is no GPU speed, energy, full-fit or served-quality claim here.
@@ -49,7 +49,7 @@ whole 26 MB checkout bundle and current source bytes were verified:
 - Source snapshot: `45bb0cbbf48b396d17a739b75c9c954790003f16`.
 - CAS payload: `3b273d9762fb1791a9a0855a3e7df91fee6c57097284cf4ccb3833a16ca0b36e`.
 - Canonical receipt: `3a4ac7ff23ca8b429c979cec835872f6dbf442f6c0a65222e0f3a1a54309230f`.
-- Exact packet: `/mnt/shared/tessera-measurements/glm-shared-input-capture-20260907/cpu-final-01.json`.
+- Exact packet: `glm-shared-input-capture-20260907/cpu-final-01.json`.
 
 The separate ARM test-wrapper environment-forwarding correction is inherited
 from driver commit `be82b2f3` (local equivalent `d2b2e7f8`); it is kept in its own
@@ -77,7 +77,7 @@ are too sparse or stale. Any reported estimate is gross device energy including
 profiler/observer and external load.
 
 The exact reviewed command is retained in
-`/mnt/shared/tessera-measurements/glm-shared-input-capture-20260907/bounded-replay-command-01.json`.
+`glm-shared-input-capture-20260907/bounded-replay-command-01.json`.
 It binds the existing original token/source inputs and immutable producer
 container, preserves the 104 GiB physical reservation, 102 GiB conservative
 trip threshold, 8 GiB host-available floor and 92 GiB GPU subset. Root approved
@@ -96,7 +96,7 @@ collector stamp without a conflict.
 
 PB action `0dc6b54c9f0dae5d1a7ca6b68cb0592ed64071a3796a1bf8f4aad0b35ba34f53`
 ran on DL380 with eight physical CPU cores, 12 GiB reserved memory, one native
-thread per worker and explicit pinned `TESSERA_REPO`. Candidate, guard, row
+thread per worker and explicit pinned producer checkout. Candidate, guard, row
 counts, bounded telemetry, GLM streaming, source-transition and documentation
 checks passed: **147 tests, two subtests, zero skips**, in 86.92 seconds.
 Explicit compilation of the collector, workspace/replay and both new tests
@@ -108,7 +108,7 @@ Snapshot: `7904c94727da6fc4f5f7fc34a04b4590b93a7078`.
 Result SHA256: `3766c057e5422d2a74ea7d8e029b3e2eebcab5079c82644d46e85b3dbf71e7cd`.
 Receipt SHA256: `d430561502eab657892a86ed68563a64759a5c0c742d2293116529fc7de7129b`.
 The complete command, environment, source hashes and admission/cleanup evidence
-are in `/mnt/shared/tessera-measurements/glm-streaming-source-20260907/review-02/shared-input-integration-cpu.json`.
+are in `glm-streaming-source-20260907/review-02/shared-input-integration-cpu.json`.
 An initial implicit-host-pinned submission was withdrawn from ready before
 execution and superseded by this portable action. The active bounded GPU
 replay checkout was untouched; no full-prefix candidate run was submitted.
@@ -201,7 +201,7 @@ utilization percentage is used.
 ## Sealed evidence and remaining gate
 
 All artifacts live under
-`/mnt/shared/tessera-measurements/glm-shared-input-capture-20260907/`:
+`glm-shared-input-capture-20260907/`:
 
 - `cpu-final-01.json`: 109 CPU tests, zero skips, two subtests, explicit compile,
   exact tested source/bundle/CAS verification.
@@ -271,7 +271,7 @@ unchanged, telemetry had no errors, scope cleanup/release completed, and the
 owned container is gone; PB recorded no OOM. All nine output artifacts,
 250,047,996 bytes including both forward traces and bounded both-host Netdata,
 are sealed by `review-02/shared-input-full-prefix-refusal.json` under
-`/mnt/shared/tessera-measurements/glm-streaming-source-20260907/`. The packet
+`glm-streaming-source-20260907/`. The packet
 includes the actual terminal, source-bundle comparison, admission, samples and
 artifact hashes. A failed action has no success CAS receipt. No repeat,
 guard increase, energy ranking or full-fit performance claim followed.
@@ -306,7 +306,7 @@ capture cleanup, and group-boundary failures retain exact progress.
 
 The terminal, manifest, receipt and payload hashes, red/green source bundles,
 commands and whole-tree source comparison are sealed in
-`/mnt/shared/tessera-measurements/glm-streaming-source-20260907/review-02/current-source-release-cpu.json`.
+`glm-streaming-source-20260907/review-02/current-source-release-cpu.json`.
 The final payload is
 `26711e4e447e937348bc265a7ceddab94c02c1b4ca372acad23129d1e7deb8d0`;
 receipt `5634b47ab57ea308340cd78e03829093241afbd24a6f3c570ab2573822f83e0c`.

@@ -40,7 +40,7 @@ def staged_binding(tmp_path_factory):
 
 @pytest.fixture
 def stop_at_staged_head(monkeypatch, native_staged_state, staged_binding):
-    from prismaquant import joint_stage_b_head, residency_map, tessera_joint_aura
+    from prismaquant import joint_stage_b_head, residency_map
 
     bind(monkeypatch, staged_binding)
     binder = residency_map.bind_residency_manifest
@@ -51,7 +51,6 @@ def stop_at_staged_head(monkeypatch, native_staged_state, staged_binding):
     def read_slice(*_args, **_kwargs):
         raise _Stop()
 
-    monkeypatch.setattr(tessera_joint_aura, "bind_residency_manifest", bind_manifest)
     monkeypatch.setattr(residency_map, "bind_residency_manifest", bind_manifest)
     monkeypatch.setattr(joint_stage_b_head, "read_quantum_head_slice", read_slice)
 
@@ -140,4 +139,3 @@ def test_a_malformed_stamp_refuses_in_either_mode(monkeypatch, identity):
 def test_a_slice_without_a_run_identity_refuses(adjoint_slice):
     with pytest.raises(QuantumIdentityRefused, match="carries no run identity"):
         require_slice_bf16_reduction(adjoint_slice, True, where="q")
-

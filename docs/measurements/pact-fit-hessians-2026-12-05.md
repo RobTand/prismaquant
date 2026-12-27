@@ -88,7 +88,7 @@ Flux run `f6bkH33Hc47` used the corrected benchmark script and code at
 decoder layers and the output head in 483.25 seconds through the reference
 check. It wrote 31,033 entries, including 51 zero counts across 17 experts.
 The output head had all 32,768 fit rows. Every route ID and weight matched
-the pinned trace. Tessera refused the zero counts at the reference check,
+the pinned trace. producer refused the zero counts at the reference check,
 and the command exited with status 2.
 
 | Quantity | Full NVMe run |
@@ -113,12 +113,12 @@ this benchmark passes the same shared I/O pool from the capture stage.
 
 ## Zero-route reference
 
-Tessera commit `47c9d81b1d1fcc8b0e43cec2ae369a739f15e4ea` requires the
+producer commit `47c9d81b1d1fcc8b0e43cec2ae369a739f15e4ea` requires the
 reference counts to match the complete census and all its unit names.
 A Hessian reference can commit a subset of the matrices. The complete
 count check still rejects a zero count with `GrammarError`.
 
-The proposed Tessera v83 reader from commit
+The proposed producer v83 reader from commit
 `c1114b25f7af4f3d0d1bbaf6fc990dbe1c0bee34` checks the reference and census
 count maps independently. Each count must be an integer of at least zero.
 The disk payload must carry the same integer count. At zero count, the census

@@ -39,7 +39,7 @@ def require_final_hidden_source(manifest, canonical_capture, *, where):
     units or generations. Compare their bound source rosters, leaving the
     caller's calibration equality and each artifact's own integrity strict.
     """
-    from . import tessera_calibration_cache as cc
+    from . import calibration_capture_cache as cc
     from .dev_mode import seal_check
 
     if manifest.get("schema") != FINAL_HIDDEN_SCHEMA:

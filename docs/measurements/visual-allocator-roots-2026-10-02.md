@@ -5,7 +5,7 @@ in the DP, but its allocator classifier and source-header census recognized
 only `model.visual.*` and `visual.*`. Gemma4's declared namespaces are
 `model.vision_tower` and `model.embed_vision`. Its rows therefore missed the
 visual completeness checks and were later mistaken for source-only fixed BF16
-entries. With measured Tessera rows, the final candidate-membership gate then
+entries. With measured cost rows, the final candidate-membership gate then
 refused that unintended restamping.
 
 The source census first delegates classification to the existing allocator
@@ -48,10 +48,10 @@ receipt `a7d0d75ac91231c2b7e6058377906db8eb3201e01d7016426e1c6187cdbcc16e`.
 
 All checks ran CPU-only on dl380g10 through published PB, priority -10,
 one CPU/4 GiB per action, native threads one and a 180-second hard bound.
-The executing interpreter was
-`/home/rob/venvs/pq-pb95a59051-tessera-b40c93cb/bin/python`: Python 3.14.4,
+The run used
+the Python environment with build pins `95a59051` and `b40c93cb`: Python 3.14.4,
 Torch 2.11.0+cpu, Transformers 5.16.1, pytest 9.1.1. Published preflight
-verified PB `95a59051d48cda82eea7927f31870c6c862d7174` and Tessera
+verified PB `95a59051d48cda82eea7927f31870c6c862d7174` and producer
 `b40c93cb73745097e57a1ba4cf5b9eee166c759a`, their RECORD bytes and imports.
 PB preserved assigned CPU affinity. No GPU work was submitted for this slice.
 
@@ -67,7 +67,7 @@ The attribution/compile CAS source bundle is
 Independent bundle readback reproduced the allocator, regression and
 architecture digests. Receipt keys, reconciled populations, raw canonical logs,
 JUnit and compiled modules are retained under
-`/mnt/shared/tessera-measurements/pq-serving-instrumentation-20261002/`;
+`pq-serving-instrumentation-20261002/`;
 the fanout report is `vision-regressions.json`.
 
 ## Remaining qualification

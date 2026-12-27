@@ -3,7 +3,7 @@
 ``json.loads(path.read_text())`` holds the decoded text and the object graph at
 the same time. On the 7,198,621,019-byte merged joint checkpoint that is a
 20.73 GiB peak and 14.03 GiB retained, of which 12.39 GiB is
-``identity.units``: 205,243,544 Tessera format-name occurrences that are 5,635
+``identity.units``: 205,243,544 format-name occurrences that are 5,635
 distinct strings, because every unit's menu is a fresh list of fresh ``str``
 objects (``joint-aura-resume/ckpt-subtree-probe-0{1,2}.txt``).
 

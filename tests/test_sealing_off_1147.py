@@ -333,19 +333,15 @@ def test_a_stage_a_header_of_another_plan_or_a_null_scope_is_admitted(unset, mon
                                    prepared_sha256="b" * 64, scope=None)
 
 
-# -- the catalog extension ------------------------------------------------------
-
-def test_a_catalog_extension_over_a_null_scope_run_keeps_the_null(unset, monkeypatch):
-    from prismaquant import joint_catalog_extension as extension
+def test_catalog_keeps_a_null_scope_only_in_dev_mode(unset, monkeypatch):
+    from prismaquant.joint_catalog_extension import _sealed_catalog_identity
 
     header = {"run_identity": {"plan_sha256": "a" * 64, "campaign_scope": None}}
-    document = {"schema": "prismaquant.joint_catalog_extension.v2"}
-    identity = extension._effective_run_identity(document, header, {}, {})
-    assert identity == header["run_identity"]
-    assert "[DEV-MODE] seal the original run sealed no campaign scope" in unset()
+    assert _sealed_catalog_identity({}, header) == header["run_identity"]
+    assert "the original run sealed no campaign scope" in unset()
     monkeypatch.setenv(ENV, "0")
-    with pytest.raises(ValueError, match="derives none"):
-        extension._effective_run_identity(document, header, {}, {})
+    with pytest.raises(ValueError, match="the original run sealed no campaign scope"):
+        _sealed_catalog_identity({}, header)
 
 
 # -- the joint projection qualification ------------------------------------------
@@ -366,16 +362,17 @@ def test_a_runtime_that_differs_from_the_qualification_runs(unset, monkeypatch):
 
 
 def test_a_prepared_completion_of_another_plan_is_recorded(unset, monkeypatch):
-    from prismaquant.tessera_joint_aura import require_prepared_digests
+    from prismaquant.joint_stage_b_head import PREPARED_SCHEMA, verify_stage_preparation
 
-    completion = {"plan_sha256": "a" * 64, "implementation_sha256": ONE}
-    require_prepared_digests(completion, plan_sha256="e" * 64, implementation_sha256=TWO)
+    completion = {"schema": PREPARED_SCHEMA, "status": "complete",
+                  "plan_sha256": "a" * 64, "implementation_sha256": ONE}
+    verify_stage_preparation(completion, reader_identity=None, projection_backend=None, plan_sha256="e" * 64, implementation_sha256=TWO)
     out = unset()
     assert "[DEV-MODE] seal prepared plan_sha256 differs" in out
     assert "[DEV-MODE] seal prepared implementation_sha256 differs" in out
     monkeypatch.setenv(ENV, "0")
-    with pytest.raises(ValueError, match="prepared plan_sha256: identity mismatch"):
-        require_prepared_digests(completion, plan_sha256="e" * 64,
+    with pytest.raises(ValueError, match="prepared plan_sha256:"):
+        verify_stage_preparation(completion, reader_identity=None, projection_backend=None, plan_sha256="e" * 64,
                                  implementation_sha256=ONE)
 
 

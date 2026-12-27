@@ -509,7 +509,7 @@ def _attempt_state(round_dir, name, saved) -> Path:
 
 def native_result(round_dir, name, *, wait=False) -> dict:
     """Collect the saved ID, validating the exact application and launch intent."""
-    from prismaquant.tessera_campaign_rows import collect_rows
+    from prismaquant.campaign_rows import collect_rows
     path = submission_path(round_dir, name)
     try:
         saved = json.loads(path.read_text())

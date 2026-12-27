@@ -40,13 +40,9 @@ The existing direct route is:
    The common quantization probe is not the held-out quality population.
 4. Measure actual end-to-end prefill on each exported variant under the same
    explicit request count/length, batch/concurrency, cache state, graph mode,
-   TP topology and host-load policy. Tessera's existing
-   `experiments/window_gemv_load.py` shows the supported endpoint/engine-histogram
-   mechanism: difference the server's TTFT counts/sums over the driven request
-   window and keep profiler windows separate. Its current generated-prompt,
-   concurrency-one workload is its own scope; it is not already a GLM
-   calibration-workload adapter. Reuse that mechanism or the pinned engine's
-   benchmark after binding the requested workload and actual server manifest.
+   TP topology and host-load policy. Measure the change in the server's TTFT
+   counts and sums over the request window. Keep profiler windows separate.
+   Bind the workload and actual server manifest to each result.
    Record raw requests/results, failures, receipt hashes, both-host Netdata and
    in-process profiles. A histogram mean is not p95 or pure kernel prefill time.
 5. Apply the user-selected rule to the six actual KL/prefill measurements,
@@ -72,25 +68,23 @@ A producer/consumer JSON schema alone cannot close this gate. The current
 producer deliberately leaves quantities unknown, and several unknowns affect
 what the schema must represent. Implementing a positive path over today's
 ledgers would treat unresolved ownership as evidence. The bounded next step
-is to qualify the missing observations in the existing Tessera engine harness,
+is to qualify the missing observations in the target engine harness,
 then implement a pure PrismaQuant artifact consumer over those versioned raw
 observations. No serving-runtime import, second collector or dispatcher is
 needed.
 
 The inspected PrismaQuant base is `47aec941d382ba419666a653fa2436a9ae8d6d33`.
-The inspected Tessera producer files are from
-`98aa317a06e55731c36c53f509adc04260668cc1`. These sources establish:
+The following table records the limitations observed at that revision.
 
 | Source | Current contract and consequence |
 | --- | --- |
 | PQ `runtime_provenance.py:376` | `admit_fixed_resources` reads the receipt and refuses every current claim. Hashing a ledger or setting `complete` cannot satisfy it. |
 | PQ `measured_runtime_prices.py:187` and `:446` | Resources have scalar resident, activation, scratch and KV fields. The v2 loader runs relation/native/fixed admission before setting `producer_admitted`. |
 | PQ `serve_constraints.py:803` and `:845` | Candidate members must cover the expanded nonfixed assignment once. Resident bytes and times add; candidate activation and scratch use separate maxima above fixed terms. |
-| Tessera `experiments/full_engine_worker.py:242` and `:322` | Model, cache, native boundary and runtime-root owners are observed. Runtime roots and native boundary tensors are still `shared`, with assignment/workload dependence unresolved. |
-| Tessera `experiments/full_engine_resources.py:619` | Raw replay retains generation identities, aliases, escaping allocations and unknown domains, but emits null resources/timings and `admission: not_implemented`. |
-| Tessera `experiments/native_operator_resources.py:1` and `:185` | Native scratch includes returned output. It excludes allocator reservation slack, context/library startup and model-global resources. Subtracting it from an engine peak does not identify a fixed charge. |
-| Tessera `experiments/full_engine_timings.py:27` and `:166` | Same-event fixed gaps and native intervals exist, with launch/stream checks. Collection health and observer overhead are not qualified; the implementation accepts only cold 512-token prefill then one-token decode. |
-| Tessera `experiments/capture_full_engine_resources.py:205` and `:244` | Both resource and timing runners require exactly one worker. Timing arms retain generated tokens and control/partition observations; admission remains disabled. |
+| Worker memory | The observations did not distinguish assignment costs from shared runtime storage. |
+| Allocation replay | Replay tracked allocation generations and aliases. Unknown domains prevented admission. |
+| Native scratch | Scratch included returned output. It excluded slack, startup and global storage. |
+| Timing | Single-worker cold prefill and one decode token did not establish observer overhead or multi-rank timing. |
 
 The scalar device budget is not a physical-memory model for two TP ranks or
 GB10 host/UMA backings. GPU-addressable bytes, CPU RSS and pinned pages can
@@ -171,7 +165,7 @@ closes on `worker_startup_records`: one record naming the rank that measured it,
 the `torch.cuda.memory_allocated()` sample taken after
 `process_weights_after_loading` and after `lock_workspace()`, the receipt's own
 `resources.resident_bytes`, and the `resident_bytes` of the producer's own
-`tessera.native_moe_workspace.v1` record in the same observation, with
+native MoE workspace record in the same observation, with
 `workspace_locked: true`. `cache_capacity` closes on `kv_observations` in the
 shape the runtime's read-only observer already returns
 (`experiments/full_engine_kv.py:inspect_worker_kv`): the block manager's
@@ -204,10 +198,9 @@ as the operator's) for the startup record, and `experiments/full_engine_kv.py`'s
 `resolved_limits` are already the coordinates this consumer reads -- for
 `kv_observations`; the per-phase activation charge comes from the CUPTI
 collector's per-phase bound (`resources.phases[phase].bound`), which classifies
-the ledger rows this consumer recomputes `fixed_activation` from. Tessera's
-`experiments/full_engine_resource_partition.py` still lists `worker_startup` and
-`cache_capacity` among its unimplemented domains, and that assembler is where
-the two records must be published. `owner_views`, `timing_captures`,
+the ledger rows this consumer recomputes `fixed_activation` from. Require
+the producer to publish both startup and capacity records.
+`owner_views`, `timing_captures`,
 `observer_qualification` and `runtime_provenance_relation` remain owed
 observations with no defined shape.
 
@@ -339,7 +332,7 @@ taken against it would read as the other side having been checked. An off-step
 price needs the same join a scratch term needs -- `history_join` and
 `external_closure` closed, and no unclassified or uncharged row -- so the price
 goes null while the count stays readable in `scope.non_step_allocation_count`.
-Since Tessera #478 an unclassified row is never itself off-step: with complete
+An unclassified row is never itself off-step: with complete
 coverage its lifetime is decided, and an undecided lifetime leaves the off-step
 population empty. The price is published only from a partition that classifies
 every row it charges.
@@ -406,12 +399,12 @@ TTFT/ITL and held-out quality gates remain independent.
 | Prerequisite | Existing owner to extend | Checkable acceptance |
 | --- | --- | --- |
 | Freeze target scope | Root's selected GLM artifact/configuration/workload | Export identity, canonical census, calibration IDs, actual worker topology and capacity policy all supplied; no new measurement runs before that freeze. |
-| Complete physical and logical ownership | Tessera `full_engine_resources`, existing worker owners and CUDA-domain observers; Tessera #399 | Every supported lifetime and alias reconciles; no `unknown`, unresolved `shared`, escaped candidate allocation or unattributed API remains; allocator rounding/slack and context domains are explicit. |
+| Complete physical and logical ownership | Runtime resource collector, existing worker owners and CUDA-domain observers | Every supported lifetime and alias reconciles; no `unknown`, unresolved `shared`, escaped candidate allocation or unattributed API remains; allocator rounding/slack and context domains are explicit. |
 | Set native/full-engine charge boundary | Existing native resource producer and PQ native consumers | Reference native input/output/scratch extents reconcile with full-engine lifetimes without overlap; counterexample controls exercise output retention and aliases. |
 | Qualify cache/backing scope | Existing `full_engine_kv` and worker records | Capacity is recomputed from actual backing identities and selected limits; host/UMA aliasing is explicitly resolved or the memory scope is rejected. |
 | Qualify timing observation | Existing timing recorder, profiler analysis and control arms | Complete stream/launch coverage, repeated same-workload event partitions and approved observer-impact policy. No invented times. |
 | Relate all observation runs | Existing PQ runtime relation | Original manifests retained, exact production dependencies/config/device bindings checked, separately versioned support for any extra engine/control runs. |
-| Freeze and implement producer schema | Tessera report assembly plus PQ pure artifact consumer | Closed fields and enums; independent raw recomputation; deterministic receipt generation; no arbitrary success flag accepted. |
+| Freeze and implement producer schema | Runtime report assembly plus PQ pure artifact consumer | Closed fields and enums; independent raw recomputation; deterministic receipt generation; no arbitrary success flag accepted. |
 | Integrate allocator admission | `admit_fixed_resources`, v2 loader and existing feasibility evaluation | Only recomputed resources set `producer_admitted`; full assignment and member coverage remain exact; unsupported topology/domain refuses; the admitted extent is the recomputed `max(scalar_budget_bytes, non_step_transient_peak_bytes)`, and a report expressing only one side refuses by name. |
 
 CPU regressions for the eventual implementation must first fail on missing or
@@ -435,9 +428,5 @@ A positive real table additionally needs the qualified original measurements.
 
 ## Delivery boundary
 
-This design resolves the implementation prerequisites for #420; it does not
-resolve the missing producer observation or implement admission. #420 and
-Tessera #399 remain open. The current refusal is preserved and will be checked
-with the existing CPU refusal and architecture suites through PrismaBuild.
-No new test merely restates this prose. Actual commands, source hashes and PB
-terminal/CAS evidence accompany this change in the measurement record.
+This design defines prerequisites for #420. It supplies no new observations.
+Refuse admission when the producer cannot demonstrate the complete partition.

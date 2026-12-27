@@ -72,19 +72,6 @@ jobs:
         else
           cp hosted-private/full-plan.json hosted-private/plan.json
         fi
-    - name: Resolve Tessera development pin
-      id: tessera-pin
-      run: |
-        unset BUILDBUDDY_API_KEY
-        tessera_commit="$(python tools/resolve_tessera_dev_pin.py)"
-        printf 'commit=%s\n' "$tessera_commit" >> "$GITHUB_OUTPUT"
-    - name: Check out pinned Tessera
-      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      with:
-        repository: RobTand/tessera
-        ref: ${{ steps.tessera-pin.outputs.commit }}
-        persist-credentials: false
-        path: .ci/tessera
     - name: Install CPU test environment
       shell: bash
       run: |
@@ -92,7 +79,6 @@ jobs:
         set -Eeuo pipefail
         trap 'echo "NO_VERDICT: dependency setup failed"; exit 75' ERR
         python -m pip install -q uv==0.10.10
-        uv pip install --system --no-deps .ci/tessera
         uv pip install --system torch --index-url https://download.pytorch.org/whl/cpu
         uv pip install --system -c .github/ci-constraints.txt -e '.[test]'
         python --version
@@ -107,10 +93,6 @@ jobs:
         python -m prismaquant.rust_env rust/target/engines.json \
           | python -c 'import json, sys; print("".join(f"{k}={v}\n" for k, v in json.load(sys.stdin).items()), end="")' \
           >> "$GITHUB_ENV"
-        # tessera.native_wire refuses to run without its wire engine; the checkout's install bundles none.
-        cargo build --release --locked --manifest-path .ci/tessera/rust/crates/tessera-wire-rs/Cargo.toml
-        wire="$PWD/.ci/tessera/rust/crates/tessera-wire-rs/target/release/libtessera_wire_rs.so"
-        printf 'TESSERA_WIRE_RS_BUILT=%s\nTESSERA_WIRE_RS_BUILT_SHA256=%s\n' "$wire" "$(sha256sum "$wire" | cut -d' ' -f1)" >> "$GITHUB_ENV"
     - name: Run assigned hosted tests
       id: tests
       run: |

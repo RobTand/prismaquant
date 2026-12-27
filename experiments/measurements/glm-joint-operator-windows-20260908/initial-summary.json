@@ -4,7 +4,7 @@
   "runtime_commit": "1f7b135ee97e6e0bb48e66c5d3cd5764c1a14e9e",
   "source_commit": "6a786a7120c40298188cf07a77958bfcd180f343",
   "result": {
-    "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-operator-windows-01/native-04/result.json",
+    "path": "glm-canonical-census-20260908/joint-operator-windows-01/native-04/result.json",
     "sha256": "bd320fcbadc0bc277ecc298ce7239e46f2cc8e1cf71ea0d2b142b7835f3b2db5"
   },
   "input_inventory_sha256": "79504f065f7e2fbd74ce5fdf20f44d1c11520a9e49a9478392bdeecad40787ba",
@@ -23,7 +23,7 @@
     8
   ],
   "telemetry": {
-    "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-operator-windows-01/native-04/netdata.jsonl",
+    "path": "glm-canonical-census-20260908/joint-operator-windows-01/native-04/netdata.jsonl",
     "sha256": "8c68c55e47315fa8f7998194bda7d61cd33c9fe8629dd843599e8b4dea09ed49",
     "samples_by_host": {
       "sparky": 76,
@@ -65,7 +65,7 @@
       "max_component_absolute_error": 0.0,
       "max_component_relative_above_atol": 0.0,
       "trace_summary": {
-        "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-operator-windows-01/native-04/arm-0-legacy.trace.json",
+        "path": "glm-canonical-census-20260908/joint-operator-windows-01/native-04/arm-0-legacy.trace.json",
         "sha256": "f32bd4de95051b778b05a23be4c5338dda3b172ca9f0c62e9c29feda976e6cfd",
         "bytes": 126152768,
         "event_count": 365230,
@@ -276,7 +276,7 @@
       "max_component_absolute_error": 9.313225746154785e-10,
       "max_component_relative_above_atol": 2.7188278830904012e-05,
       "trace_summary": {
-        "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-operator-windows-01/native-04/arm-1-window.trace.json",
+        "path": "glm-canonical-census-20260908/joint-operator-windows-01/native-04/arm-1-window.trace.json",
         "sha256": "11b974ee4b635e77b52fa4454a03e0e909cf079794a10681d20894c2af633410",
         "bytes": 524414439,
         "event_count": 1518195,
@@ -487,7 +487,7 @@
       "max_component_absolute_error": 9.313225746154785e-10,
       "max_component_relative_above_atol": 2.7188278830904012e-05,
       "trace_summary": {
-        "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-operator-windows-01/native-04/arm-2-window.trace.json",
+        "path": "glm-canonical-census-20260908/joint-operator-windows-01/native-04/arm-2-window.trace.json",
         "sha256": "b0339e33fc19ea355400714e7cff257eb8c6e06e50412d27cca43f058563c544",
         "bytes": 525931733,
         "event_count": 1518193,
@@ -697,7 +697,7 @@
       "max_component_absolute_error": 0.0,
       "max_component_relative_above_atol": 0.0,
       "trace_summary": {
-        "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-operator-windows-01/native-04/arm-3-legacy.trace.json",
+        "path": "glm-canonical-census-20260908/joint-operator-windows-01/native-04/arm-3-legacy.trace.json",
         "sha256": "9d29f21dce3056cd6801b1eeaf8c2876f09a531a6eace8e63188d7866bf58032",
         "bytes": 126981939,
         "event_count": 364942,

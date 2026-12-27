@@ -1,6 +1,6 @@
 {
   "schema": "prismaquant.verified_capture_native_analysis.v1",
-  "source_root": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/verified-capture-load-native-02",
+  "source_root": "glm-canonical-census-20260908/verified-capture-load-native-02",
   "source_sha256": {
     "arm-0-legacy-seal.trace.json": "595a51764de20203bcfdf7dcf789c624bf2d90f601c786beee4b5e0c24f2ed5d",
     "arm-2-verified-replay.cprofile": "1320f9cf42e487e26925187e1f2db90148049a2a75ddb809aef640beff4fc15c",

@@ -18,7 +18,7 @@ failures and 14 controls). CLI values and numeric rates did not change.
 ## Immutable workload
 
 - GPU source: `11f884da9b693ee889a11b5ba6ac1be45cc323e8`.
-- Producer: Tessera `b40c93cb73745097e57a1ba4cf5b9eee166c759a`, unchanged
+- Producer: producer `b40c93cb73745097e57a1ba4cf5b9eee166c759a`, unchanged
   contract SHA `0869f326543374dbd26b75e1d736befed378280d9a5724c4f170bf398aefdbaa`.
 - Model: `/mnt/shared/models/GLM-5.3-Flash-BF16`.
 - Group: `s:model.language_model.layers.10.mlp.experts`, 288 experts and
@@ -27,7 +27,7 @@ failures and 14 controls). CLI values and numeric rates did not change.
 - Capture SHA: `f4bcbf408d3aa81b04c1fabd1d2d7457176a95dcccdd5ed368800de5c37e277c`.
 - Source proof SHA: `543afb5077e531adef1c72d6eeaf0b0d66dbd3d4f828a1b9bea0a0657d6a1f08`.
 - Owned non-release input/output root:
-  `/mnt/shared/tessera-measurements/pq-rows-qualification-20260930`.
+  `pq-rows-qualification-20260930`.
 
 The whole-group row was compared with all 36 `--experts-per-row 8` chunks,
 24 projections each. PB controlled portable GB10 placement. No live release

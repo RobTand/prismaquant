@@ -30,8 +30,7 @@
         "prismaquant/glm_source_derivative.py": "69a250c3a8ccc83417ffd7e4df4c60a82a99ac911f688c42f3dd8b0d16797229",
         "prismaquant/glm_capture_compatibility.py": "61e4cecfb9d94f5ff5b0e9c17d10d78c141cd4dedcbe9033df83afd835b171db",
         "prismaquant/streaming_model.py": "6b40d062136b87921f4fce22b49671f1cd883389c48f899367ba266b4b2b25a7",
-        "tests/test_glm_capture_compatibility_cli.py": "5216ba91aed90c3eeb1c6bddb549d195f93f8f2992b81479f8f754c86f7f3c67",
-        "tools/tessera_campaign_container.py": "79f7c4a6a7c2fb31f3486cce49a0bf675bdbe290c61388ab6e85b29a5b3f54f6"
+        "tests/test_glm_capture_compatibility_cli.py": "5216ba91aed90c3eeb1c6bddb549d195f93f8f2992b81479f8f754c86f7f3c67"
       },
       "cleanup": {
         "checked_unix": 1788891485.9605892,
@@ -252,8 +251,7 @@
         "prismaquant/glm_source_derivative.py": "69a250c3a8ccc83417ffd7e4df4c60a82a99ac911f688c42f3dd8b0d16797229",
         "prismaquant/glm_capture_compatibility.py": "61e4cecfb9d94f5ff5b0e9c17d10d78c141cd4dedcbe9033df83afd835b171db",
         "prismaquant/streaming_model.py": "6b40d062136b87921f4fce22b49671f1cd883389c48f899367ba266b4b2b25a7",
-        "tests/test_glm_capture_compatibility_cli.py": "5216ba91aed90c3eeb1c6bddb549d195f93f8f2992b81479f8f754c86f7f3c67",
-        "tools/tessera_campaign_container.py": "79f7c4a6a7c2fb31f3486cce49a0bf675bdbe290c61388ab6e85b29a5b3f54f6"
+        "tests/test_glm_capture_compatibility_cli.py": "5216ba91aed90c3eeb1c6bddb549d195f93f8f2992b81479f8f754c86f7f3c67"
       },
       "cleanup": {
         "checked_unix": 1788891489.120163,
@@ -474,8 +472,7 @@
         "prismaquant/glm_source_derivative.py": "69a250c3a8ccc83417ffd7e4df4c60a82a99ac911f688c42f3dd8b0d16797229",
         "prismaquant/glm_capture_compatibility.py": "61e4cecfb9d94f5ff5b0e9c17d10d78c141cd4dedcbe9033df83afd835b171db",
         "prismaquant/streaming_model.py": "6b40d062136b87921f4fce22b49671f1cd883389c48f899367ba266b4b2b25a7",
-        "tests/test_glm_capture_compatibility_cli.py": "5216ba91aed90c3eeb1c6bddb549d195f93f8f2992b81479f8f754c86f7f3c67",
-        "tools/tessera_campaign_container.py": "79f7c4a6a7c2fb31f3486cce49a0bf675bdbe290c61388ab6e85b29a5b3f54f6"
+        "tests/test_glm_capture_compatibility_cli.py": "5216ba91aed90c3eeb1c6bddb549d195f93f8f2992b81479f8f754c86f7f3c67"
       },
       "cleanup": {
         "checked_unix": 1788891491.209522,
@@ -696,8 +693,7 @@
         "prismaquant/glm_source_derivative.py": "69a250c3a8ccc83417ffd7e4df4c60a82a99ac911f688c42f3dd8b0d16797229",
         "prismaquant/glm_capture_compatibility.py": "61e4cecfb9d94f5ff5b0e9c17d10d78c141cd4dedcbe9033df83afd835b171db",
         "prismaquant/streaming_model.py": "6b40d062136b87921f4fce22b49671f1cd883389c48f899367ba266b4b2b25a7",
-        "tests/test_glm_capture_compatibility_cli.py": "5216ba91aed90c3eeb1c6bddb549d195f93f8f2992b81479f8f754c86f7f3c67",
-        "tools/tessera_campaign_container.py": "79f7c4a6a7c2fb31f3486cce49a0bf675bdbe290c61388ab6e85b29a5b3f54f6"
+        "tests/test_glm_capture_compatibility_cli.py": "5216ba91aed90c3eeb1c6bddb549d195f93f8f2992b81479f8f754c86f7f3c67"
       },
       "cleanup": {
         "checked_unix": 1788891491.1275332,
@@ -918,8 +914,7 @@
         "prismaquant/glm_source_derivative.py": "69a250c3a8ccc83417ffd7e4df4c60a82a99ac911f688c42f3dd8b0d16797229",
         "prismaquant/glm_capture_compatibility.py": "61e4cecfb9d94f5ff5b0e9c17d10d78c141cd4dedcbe9033df83afd835b171db",
         "prismaquant/streaming_model.py": "6b40d062136b87921f4fce22b49671f1cd883389c48f899367ba266b4b2b25a7",
-        "tests/test_glm_capture_compatibility_cli.py": "5216ba91aed90c3eeb1c6bddb549d195f93f8f2992b81479f8f754c86f7f3c67",
-        "tools/tessera_campaign_container.py": "79f7c4a6a7c2fb31f3486cce49a0bf675bdbe290c61388ab6e85b29a5b3f54f6"
+        "tests/test_glm_capture_compatibility_cli.py": "5216ba91aed90c3eeb1c6bddb549d195f93f8f2992b81479f8f754c86f7f3c67"
       },
       "cleanup": {
         "checked_unix": 1788891485.9699574,
@@ -1140,8 +1135,7 @@
         "prismaquant/glm_source_derivative.py": "69a250c3a8ccc83417ffd7e4df4c60a82a99ac911f688c42f3dd8b0d16797229",
         "prismaquant/glm_capture_compatibility.py": "61e4cecfb9d94f5ff5b0e9c17d10d78c141cd4dedcbe9033df83afd835b171db",
         "prismaquant/streaming_model.py": "6b40d062136b87921f4fce22b49671f1cd883389c48f899367ba266b4b2b25a7",
-        "tests/test_glm_capture_compatibility_cli.py": "5216ba91aed90c3eeb1c6bddb549d195f93f8f2992b81479f8f754c86f7f3c67",
-        "tools/tessera_campaign_container.py": "79f7c4a6a7c2fb31f3486cce49a0bf675bdbe290c61388ab6e85b29a5b3f54f6"
+        "tests/test_glm_capture_compatibility_cli.py": "5216ba91aed90c3eeb1c6bddb549d195f93f8f2992b81479f8f754c86f7f3c67"
       },
       "cleanup": {
         "checked_unix": 1788891489.556471,
@@ -1362,8 +1356,7 @@
         "prismaquant/glm_source_derivative.py": "69a250c3a8ccc83417ffd7e4df4c60a82a99ac911f688c42f3dd8b0d16797229",
         "prismaquant/glm_capture_compatibility.py": "61e4cecfb9d94f5ff5b0e9c17d10d78c141cd4dedcbe9033df83afd835b171db",
         "prismaquant/streaming_model.py": "6b40d062136b87921f4fce22b49671f1cd883389c48f899367ba266b4b2b25a7",
-        "tests/test_glm_capture_compatibility_cli.py": "5216ba91aed90c3eeb1c6bddb549d195f93f8f2992b81479f8f754c86f7f3c67",
-        "tools/tessera_campaign_container.py": "79f7c4a6a7c2fb31f3486cce49a0bf675bdbe290c61388ab6e85b29a5b3f54f6"
+        "tests/test_glm_capture_compatibility_cli.py": "5216ba91aed90c3eeb1c6bddb549d195f93f8f2992b81479f8f754c86f7f3c67"
       },
       "cleanup": {
         "checked_unix": 1788891487.8938642,
@@ -1584,8 +1577,7 @@
         "prismaquant/glm_source_derivative.py": "69a250c3a8ccc83417ffd7e4df4c60a82a99ac911f688c42f3dd8b0d16797229",
         "prismaquant/glm_capture_compatibility.py": "61e4cecfb9d94f5ff5b0e9c17d10d78c141cd4dedcbe9033df83afd835b171db",
         "prismaquant/streaming_model.py": "6b40d062136b87921f4fce22b49671f1cd883389c48f899367ba266b4b2b25a7",
-        "tests/test_glm_capture_compatibility_cli.py": "5216ba91aed90c3eeb1c6bddb549d195f93f8f2992b81479f8f754c86f7f3c67",
-        "tools/tessera_campaign_container.py": "79f7c4a6a7c2fb31f3486cce49a0bf675bdbe290c61388ab6e85b29a5b3f54f6"
+        "tests/test_glm_capture_compatibility_cli.py": "5216ba91aed90c3eeb1c6bddb549d195f93f8f2992b81479f8f754c86f7f3c67"
       },
       "cleanup": {
         "checked_unix": 1788891487.4472957,
@@ -1806,8 +1798,7 @@
         "prismaquant/glm_source_derivative.py": "69a250c3a8ccc83417ffd7e4df4c60a82a99ac911f688c42f3dd8b0d16797229",
         "prismaquant/glm_capture_compatibility.py": "61e4cecfb9d94f5ff5b0e9c17d10d78c141cd4dedcbe9033df83afd835b171db",
         "prismaquant/streaming_model.py": "6b40d062136b87921f4fce22b49671f1cd883389c48f899367ba266b4b2b25a7",
-        "tests/test_glm_capture_compatibility_cli.py": "5216ba91aed90c3eeb1c6bddb549d195f93f8f2992b81479f8f754c86f7f3c67",
-        "tools/tessera_campaign_container.py": "79f7c4a6a7c2fb31f3486cce49a0bf675bdbe290c61388ab6e85b29a5b3f54f6"
+        "tests/test_glm_capture_compatibility_cli.py": "5216ba91aed90c3eeb1c6bddb549d195f93f8f2992b81479f8f754c86f7f3c67"
       },
       "cleanup": {
         "checked_unix": 1788891492.2126477,
@@ -2028,8 +2019,7 @@
         "prismaquant/glm_source_derivative.py": "69a250c3a8ccc83417ffd7e4df4c60a82a99ac911f688c42f3dd8b0d16797229",
         "prismaquant/glm_capture_compatibility.py": "61e4cecfb9d94f5ff5b0e9c17d10d78c141cd4dedcbe9033df83afd835b171db",
         "prismaquant/streaming_model.py": "6b40d062136b87921f4fce22b49671f1cd883389c48f899367ba266b4b2b25a7",
-        "tests/test_glm_capture_compatibility_cli.py": "5216ba91aed90c3eeb1c6bddb549d195f93f8f2992b81479f8f754c86f7f3c67",
-        "tools/tessera_campaign_container.py": "79f7c4a6a7c2fb31f3486cce49a0bf675bdbe290c61388ab6e85b29a5b3f54f6"
+        "tests/test_glm_capture_compatibility_cli.py": "5216ba91aed90c3eeb1c6bddb549d195f93f8f2992b81479f8f754c86f7f3c67"
       },
       "cleanup": {
         "checked_unix": 1788891487.8812447,
@@ -2250,8 +2240,7 @@
         "prismaquant/glm_source_derivative.py": "69a250c3a8ccc83417ffd7e4df4c60a82a99ac911f688c42f3dd8b0d16797229",
         "prismaquant/glm_capture_compatibility.py": "61e4cecfb9d94f5ff5b0e9c17d10d78c141cd4dedcbe9033df83afd835b171db",
         "prismaquant/streaming_model.py": "6b40d062136b87921f4fce22b49671f1cd883389c48f899367ba266b4b2b25a7",
-        "tests/test_glm_capture_compatibility_cli.py": "5216ba91aed90c3eeb1c6bddb549d195f93f8f2992b81479f8f754c86f7f3c67",
-        "tools/tessera_campaign_container.py": "79f7c4a6a7c2fb31f3486cce49a0bf675bdbe290c61388ab6e85b29a5b3f54f6"
+        "tests/test_glm_capture_compatibility_cli.py": "5216ba91aed90c3eeb1c6bddb549d195f93f8f2992b81479f8f754c86f7f3c67"
       },
       "cleanup": {
         "checked_unix": 1788891486.7985601,
@@ -2472,8 +2461,7 @@
         "prismaquant/glm_source_derivative.py": "69a250c3a8ccc83417ffd7e4df4c60a82a99ac911f688c42f3dd8b0d16797229",
         "prismaquant/glm_capture_compatibility.py": "61e4cecfb9d94f5ff5b0e9c17d10d78c141cd4dedcbe9033df83afd835b171db",
         "prismaquant/streaming_model.py": "6b40d062136b87921f4fce22b49671f1cd883389c48f899367ba266b4b2b25a7",
-        "tests/test_glm_capture_compatibility_cli.py": "5216ba91aed90c3eeb1c6bddb549d195f93f8f2992b81479f8f754c86f7f3c67",
-        "tools/tessera_campaign_container.py": "79f7c4a6a7c2fb31f3486cce49a0bf675bdbe290c61388ab6e85b29a5b3f54f6"
+        "tests/test_glm_capture_compatibility_cli.py": "5216ba91aed90c3eeb1c6bddb549d195f93f8f2992b81479f8f754c86f7f3c67"
       },
       "cleanup": {
         "checked_unix": 1788891434.8023298,
@@ -2703,7 +2691,7 @@
           "producer.terminal"
         ],
         "plan": {
-          "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-original-graph-implementation-01/compatibility-issuance-pending-plan.json",
+          "path": "glm-canonical-census-20260908/joint-original-graph-implementation-01/compatibility-issuance-pending-plan.json",
           "sha256": "6f59204d81a178baa8e6ea1852b836aced9c59bbded1d9399336235d1b333c0a"
         },
         "proof": {
@@ -2742,8 +2730,7 @@
         "prismaquant/glm_source_derivative.py": "69a250c3a8ccc83417ffd7e4df4c60a82a99ac911f688c42f3dd8b0d16797229",
         "prismaquant/glm_capture_compatibility.py": "61e4cecfb9d94f5ff5b0e9c17d10d78c141cd4dedcbe9033df83afd835b171db",
         "prismaquant/streaming_model.py": "6b40d062136b87921f4fce22b49671f1cd883389c48f899367ba266b4b2b25a7",
-        "tests/test_glm_capture_compatibility_cli.py": "5216ba91aed90c3eeb1c6bddb549d195f93f8f2992b81479f8f754c86f7f3c67",
-        "tools/tessera_campaign_container.py": "79f7c4a6a7c2fb31f3486cce49a0bf675bdbe290c61388ab6e85b29a5b3f54f6"
+        "tests/test_glm_capture_compatibility_cli.py": "5216ba91aed90c3eeb1c6bddb549d195f93f8f2992b81479f8f754c86f7f3c67"
       },
       "cleanup": {
         "checked_unix": 1788891423.745673,

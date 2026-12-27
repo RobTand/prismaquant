@@ -258,7 +258,7 @@ def test_dsv4_unpacked_expert_cost_refuses_a_retired_codebook_rung():
     model = _Dsv4PerExpertCausal().eval()
     calib = torch.randint(0, 32, (1, 8))
 
-    with pytest.raises(fr.RetiredFormatError, match="gridbook_lane"):
+    with pytest.raises(fr.RetiredFormatError, match="retired_codebook_lane_2026-09-02"):
         measure_expert_unit_costs(
             model,
             DeepseekV4Profile(),

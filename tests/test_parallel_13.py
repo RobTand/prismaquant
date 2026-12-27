@@ -25,7 +25,7 @@ from prismaquant import native_render_codec as codec
 from prismaquant import pact_campaign_offload as offload
 from prismaquant import pact_campaign_package as package
 from prismaquant import source_prefetch, staged_tier_policy
-from prismaquant import tessera_export_lane as lane
+from prismaquant import footprint as lane
 from prismaquant.bound_checkpoint import BoundCheckpoint, open_bound_checkpoint
 from prismaquant.export_partition import dispatch_partitions, whole_layer_partitions
 from prismaquant.model_profiles import DefaultProfile
@@ -517,34 +517,20 @@ def test_a_table_with_a_broken_link_keeps_its_own_refusal(tmp_path, engine, name
                             dict(model_type="llama"), [], {"base.w": identity, table: identity})
 
 
-def test_revisions_generate_the_loader_once_for_each_selection(tmp_path, engine):
-    root, output = tmp_path / "catalog", tmp_path
-    root.mkdir()
-    for name in (package.INDEX, package.SENSITIVITY, package.SERVING, "a.safetensors", "b.safetensors"):
-        (root / name).parent.mkdir(exist_ok=True)
-        (root / name).write_text(name)
-    record = lambda name: dict(bytes=len(name), sha256=hashlib.sha256(name.encode()).hexdigest())
-    generated = Counter()
+def test_revision_reuse_counts_each_shard_once_per_selection():
+    from prismaquant.pact_checkpoint_reuse import revision_reuse
 
-    def write_checkpoint(choice, recipe, target):
-        generated[choice.shards] += 1
-        (target / "config.json").write_text(json.dumps(choice.shards))
-        return ["config.json"]
-
-    catalog = SimpleNamespace(
-        shards={name: record(name) for name in ("a.safetensors", "b.safetensors")}, table=dict(assets={}), index={},
-        write_checkpoint=write_checkpoint, revision_metadata=lambda name, choice: {"README.md": name.encode()},
-        selected_files=lambda choice: {name: record(name) for name in choice.shards})
-    one, two = (SimpleNamespace(shards=(name,), vision=False, mtp=False) for name in catalog.shards)
-    choices = {"main": one, "r1": one, "r2": two, "r3": SimpleNamespace(**vars(one))}
-    package._publish_revisions(output, root, catalog, dict(shards={name: dict(modules={}) for name in catalog.shards}),
-                               choices, (), tmp_path, {}, None)
-    assert generated == {("a.safetensors",): 1, ("b.safetensors",): 1}
-    assert (output / "main" / "config.json").samefile(output / "r1" / "config.json")
-    assert (output / "main" / "config.json").samefile(output / "r3" / "config.json")
-    assert (output / "r2" / "config.json").read_text() == '["b.safetensors"]'
-    revisions = json.loads((output / package.UPLOAD_PLAN).read_text())["revisions"]
-    assert revisions["r1"]["config.json"] == revisions["r3"]["config.json"] != revisions["r2"]["config.json"]
+    one = {"a.safetensors": dict(bytes=17, sha256="a" * 64)}
+    two = {"b.safetensors": dict(bytes=23, sha256="b" * 64)}
+    revisions = dict(main=one, r1=one, r2=two, r3=dict(one))
+    reuse = revision_reuse(revisions, {}, {"serving": list(revisions)})
+    assert reuse["catalog_unique_packaged_bytes"] == 40
+    assert reuse["native"]["unique_packaged_files"] == 2
+    assert reuse["native"]["shared_file_percent"] == 50
+    assert reuse["release_ladders"]["serving"]["adjacent_new_file_bytes"] == [0, 23, 17]
+    revisions["r3"] = {"other.safetensors": dict(bytes=23, sha256="a" * 64)}
+    with pytest.raises(ValueError, match="different lengths"):
+        revision_reuse(revisions, {}, {})
 
 
 # --- the native shard writer ------------------------------------------------------------------------------------
@@ -1020,7 +1006,7 @@ def test_read_ahead_obeys_the_tier_policy_of_the_cache_load(layer_renders, engin
             export._PRODUCTION_WEIGHT_CACHE.prefetch()
 
 
-# --- Tessera source headers and partitions ----------------------------------------------------------------------
+# --- Checkpoint source headers and partitions ----------------------------------------------------------------------
 
 def _sharded_source(root, count, extra=()):
     root.mkdir()
@@ -1037,7 +1023,7 @@ def _sharded_source(root, count, extra=()):
 
 def _shapes(source):
     shards, dtypes = {}, {}
-    return json.dumps([lane._source_unit_shapes(source, DefaultProfile(), shards, source_dtypes=dtypes), shards, dtypes])
+    return json.dumps([lane.source_unit_shapes(source, DefaultProfile(), shards, source_dtypes=dtypes), shards, dtypes])
 
 
 def test_source_headers_fold_in_shard_order(tmp_path, engine, monkeypatch):
@@ -1063,7 +1049,7 @@ def test_source_header_reads_are_bounded_and_refuse_in_shard_order(tmp_path, eng
             return read(path)
 
     monkeypatch.setattr(footprint, "_read_safetensors_header", damaged)
-    with pytest.raises(lane.TesseraExportLaneError, match="'twice.weight' occurs in multiple shards"):
+    with pytest.raises(ValueError, match="'twice.weight' occurs in multiple shards"):
         _shapes(source)
     assert load.most_calls <= 4 and load.calls == 0
 

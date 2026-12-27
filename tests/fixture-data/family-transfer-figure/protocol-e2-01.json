@@ -19,9 +19,9 @@
         "audit_regions": {},
         "calibration_identity": {
           "attention_implementation": "eager",
-          "capture_manifest": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/workspace/calibration-cache/capture_manifest.json",
+          "capture_manifest": "/mnt/shared/pq-measurements/glm-canonical-census-20260908/workspace/calibration-cache/capture_manifest.json",
           "capture_manifest_sha256": "f4bcbf408d3aa81b04c1fabd1d2d7457176a95dcccdd5ed368800de5c37e277c",
-          "census": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/activation-runtime-allocation-20260911/extension-r1024-02/workspace/census.json",
+          "census": "/mnt/shared/pq-measurements/glm-canonical-census-20260908/activation-runtime-allocation-20260911/extension-r1024-02/workspace/census.json",
           "census_sha256": "b63f7bf6c4320714b4ceb38fbd6996e032e0f0c9b82ac2a30a8337d846e358fd",
           "hessian": "require",
           "max_act_rows": 512,
@@ -33,15 +33,15 @@
         },
         "currency": "output_mse_under_route_activation_contract",
         "curve_id": "l20_shared_down_bf16_full",
-        "family": "TESSERA_BF16_K1",
+        "family": "PQ_BF16",
         "family_restriction": {
           "dense": [
-            "TESSERA_BF16_K1"
+            "PQ_BF16"
           ],
           "routed_moe": [
-            "TESSERA_E4M3_K1"
+            "PQ_FP8"
           ],
-          "schema": "prismaquant.tessera_campaign_family_restriction.v1"
+          "schema": "prismaquant.pact_campaign_family_restriction.v1"
         },
         "legal_rates": [
           832,
@@ -324,7 +324,7 @@
           "model": "/mnt/shared/models/GLM-5.3-Flash-BF16",
           "producer": {
             "commit": "d403cc5a3199a348cc7ee6262f4adbdab8138745",
-            "pin": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/identity-reseal-20260911/rollout-inputs/pins-059ee574f8-d403cc5a31.json",
+            "pin": "/mnt/shared/pq-measurements/glm-canonical-census-20260908/identity-reseal-20260911/rollout-inputs/pins-059ee574f8-d403cc5a31.json",
             "pin_sha256": "4513ee7cf77a258868dce29ae3149b5ee94630852820f86417498cb7c34ed753",
             "source_sha256": "0833671bbddbc3fb7186bdbed0a905ef248c23ffdf1aeee0c083322680d20f6b"
           },
@@ -336,7 +336,7 @@
         },
         "status": "frozen_before_measurement"
       },
-      "sha256": "1bccd8aab9bf446840acef87563e4fdde6f10df5374655995d7006536ec5fc6f"
+      "sha256": "d3f79eb2ff7144c5f363c348fc7ddb3fa44ae3d2eca5748da1f547109af8de26"
     },
     "e2_interior": {
       "payload": {
@@ -344,9 +344,9 @@
         "audit_regions": {},
         "calibration_identity": {
           "attention_implementation": "eager",
-          "capture_manifest": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/workspace/calibration-cache/capture_manifest.json",
+          "capture_manifest": "/mnt/shared/pq-measurements/glm-canonical-census-20260908/workspace/calibration-cache/capture_manifest.json",
           "capture_manifest_sha256": "f4bcbf408d3aa81b04c1fabd1d2d7457176a95dcccdd5ed368800de5c37e277c",
-          "census": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/activation-runtime-allocation-20260911/extension-r1024-02/workspace/census.json",
+          "census": "/mnt/shared/pq-measurements/glm-canonical-census-20260908/activation-runtime-allocation-20260911/extension-r1024-02/workspace/census.json",
           "census_sha256": "b63f7bf6c4320714b4ceb38fbd6996e032e0f0c9b82ac2a30a8337d846e358fd",
           "hessian": "require",
           "max_act_rows": 512,
@@ -358,15 +358,15 @@
         },
         "currency": "output_mse_under_route_activation_contract",
         "curve_id": "l20_shared_down_e2m1_window_hidden_interior",
-        "family": "TESSERA_E2M1_K2",
+        "family": "PQ_FP4",
         "family_restriction": {
           "dense": [
-            "TESSERA_E2M1_K2"
+            "PQ_FP4"
           ],
           "routed_moe": [
-            "TESSERA_E4M3_K1"
+            "PQ_FP8"
           ],
-          "schema": "prismaquant.tessera_campaign_family_restriction.v1"
+          "schema": "prismaquant.pact_campaign_family_restriction.v1"
         },
         "legal_rates": [
           833,
@@ -455,7 +455,7 @@
           "model": "/mnt/shared/models/GLM-5.3-Flash-BF16",
           "producer": {
             "commit": "d403cc5a3199a348cc7ee6262f4adbdab8138745",
-            "pin": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/identity-reseal-20260911/rollout-inputs/pins-059ee574f8-d403cc5a31.json",
+            "pin": "/mnt/shared/pq-measurements/glm-canonical-census-20260908/identity-reseal-20260911/rollout-inputs/pins-059ee574f8-d403cc5a31.json",
             "pin_sha256": "4513ee7cf77a258868dce29ae3149b5ee94630852820f86417498cb7c34ed753",
             "source_sha256": "0833671bbddbc3fb7186bdbed0a905ef248c23ffdf1aeee0c083322680d20f6b"
           },
@@ -467,7 +467,7 @@
         },
         "status": "frozen_before_measurement"
       },
-      "sha256": "767ed16d708b480f521afdd6cf6e6d76ef7dc10583e1933c17a45d844d76ac2b"
+      "sha256": "8576edf2898d66104ccf819a17c22095a1395f3ade5277f59f088e42a9a4aea0"
     },
     "e2_left": {
       "payload": {
@@ -475,9 +475,9 @@
         "audit_regions": {},
         "calibration_identity": {
           "attention_implementation": "eager",
-          "capture_manifest": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/workspace/calibration-cache/capture_manifest.json",
+          "capture_manifest": "/mnt/shared/pq-measurements/glm-canonical-census-20260908/workspace/calibration-cache/capture_manifest.json",
           "capture_manifest_sha256": "f4bcbf408d3aa81b04c1fabd1d2d7457176a95dcccdd5ed368800de5c37e277c",
-          "census": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/activation-runtime-allocation-20260911/extension-r1024-02/workspace/census.json",
+          "census": "/mnt/shared/pq-measurements/glm-canonical-census-20260908/activation-runtime-allocation-20260911/extension-r1024-02/workspace/census.json",
           "census_sha256": "b63f7bf6c4320714b4ceb38fbd6996e032e0f0c9b82ac2a30a8337d846e358fd",
           "hessian": "require",
           "max_act_rows": 512,
@@ -489,15 +489,15 @@
         },
         "currency": "output_mse_under_route_activation_contract",
         "curve_id": "l20_shared_down_e2m1_window_endpoint_r832",
-        "family": "TESSERA_E2M1_K2",
+        "family": "PQ_FP4",
         "family_restriction": {
           "dense": [
-            "TESSERA_E2M1_K2"
+            "PQ_FP4"
           ],
           "routed_moe": [
-            "TESSERA_E4M3_K1"
+            "PQ_FP8"
           ],
-          "schema": "prismaquant.tessera_campaign_family_restriction.v1"
+          "schema": "prismaquant.pact_campaign_family_restriction.v1"
         },
         "legal_rates": [
           832
@@ -525,7 +525,7 @@
           "model": "/mnt/shared/models/GLM-5.3-Flash-BF16",
           "producer": {
             "commit": "d403cc5a3199a348cc7ee6262f4adbdab8138745",
-            "pin": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/identity-reseal-20260911/rollout-inputs/pins-059ee574f8-d403cc5a31.json",
+            "pin": "/mnt/shared/pq-measurements/glm-canonical-census-20260908/identity-reseal-20260911/rollout-inputs/pins-059ee574f8-d403cc5a31.json",
             "pin_sha256": "4513ee7cf77a258868dce29ae3149b5ee94630852820f86417498cb7c34ed753",
             "source_sha256": "0833671bbddbc3fb7186bdbed0a905ef248c23ffdf1aeee0c083322680d20f6b"
           },
@@ -537,7 +537,7 @@
         },
         "status": "frozen_before_measurement"
       },
-      "sha256": "c0b324ad8cb9393efc522ffd35724c32f22d13648b932ffc35e8a5360e3f40fc"
+      "sha256": "d9d1f111005b5da22de1eb25406970e655ef83fa7a229547f7c1a80fe40c78ec"
     },
     "e2_right": {
       "payload": {
@@ -545,9 +545,9 @@
         "audit_regions": {},
         "calibration_identity": {
           "attention_implementation": "eager",
-          "capture_manifest": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/workspace/calibration-cache/capture_manifest.json",
+          "capture_manifest": "/mnt/shared/pq-measurements/glm-canonical-census-20260908/workspace/calibration-cache/capture_manifest.json",
           "capture_manifest_sha256": "f4bcbf408d3aa81b04c1fabd1d2d7457176a95dcccdd5ed368800de5c37e277c",
-          "census": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/activation-runtime-allocation-20260911/extension-r1024-02/workspace/census.json",
+          "census": "/mnt/shared/pq-measurements/glm-canonical-census-20260908/activation-runtime-allocation-20260911/extension-r1024-02/workspace/census.json",
           "census_sha256": "b63f7bf6c4320714b4ceb38fbd6996e032e0f0c9b82ac2a30a8337d846e358fd",
           "hessian": "require",
           "max_act_rows": 512,
@@ -559,15 +559,15 @@
         },
         "currency": "output_mse_under_route_activation_contract",
         "curve_id": "l20_shared_down_e2m1_window_endpoint_r895",
-        "family": "TESSERA_E2M1_K2",
+        "family": "PQ_FP4",
         "family_restriction": {
           "dense": [
-            "TESSERA_E2M1_K2"
+            "PQ_FP4"
           ],
           "routed_moe": [
-            "TESSERA_E4M3_K1"
+            "PQ_FP8"
           ],
-          "schema": "prismaquant.tessera_campaign_family_restriction.v1"
+          "schema": "prismaquant.pact_campaign_family_restriction.v1"
         },
         "legal_rates": [
           895
@@ -595,7 +595,7 @@
           "model": "/mnt/shared/models/GLM-5.3-Flash-BF16",
           "producer": {
             "commit": "d403cc5a3199a348cc7ee6262f4adbdab8138745",
-            "pin": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/identity-reseal-20260911/rollout-inputs/pins-059ee574f8-d403cc5a31.json",
+            "pin": "/mnt/shared/pq-measurements/glm-canonical-census-20260908/identity-reseal-20260911/rollout-inputs/pins-059ee574f8-d403cc5a31.json",
             "pin_sha256": "4513ee7cf77a258868dce29ae3149b5ee94630852820f86417498cb7c34ed753",
             "source_sha256": "0833671bbddbc3fb7186bdbed0a905ef248c23ffdf1aeee0c083322680d20f6b"
           },
@@ -607,7 +607,7 @@
         },
         "status": "frozen_before_measurement"
       },
-      "sha256": "414f623e5a2f606f694428a624f3bcc30f4ccd1f2ca0e435f332308308351841"
+      "sha256": "1339c3a30dec52da53e0485d2426c9c8f2e1d8493569d67a4e136befe08e8253"
     },
     "e2_terminal": {
       "payload": {
@@ -619,9 +619,9 @@
         },
         "calibration_identity": {
           "attention_implementation": "eager",
-          "capture_manifest": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/workspace/calibration-cache/capture_manifest.json",
+          "capture_manifest": "/mnt/shared/pq-measurements/glm-canonical-census-20260908/workspace/calibration-cache/capture_manifest.json",
           "capture_manifest_sha256": "f4bcbf408d3aa81b04c1fabd1d2d7457176a95dcccdd5ed368800de5c37e277c",
-          "census": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/activation-runtime-allocation-20260911/extension-r1024-02/workspace/census.json",
+          "census": "/mnt/shared/pq-measurements/glm-canonical-census-20260908/activation-runtime-allocation-20260911/extension-r1024-02/workspace/census.json",
           "census_sha256": "b63f7bf6c4320714b4ceb38fbd6996e032e0f0c9b82ac2a30a8337d846e358fd",
           "hessian": "require",
           "max_act_rows": 512,
@@ -633,15 +633,15 @@
         },
         "currency": "output_mse_under_route_activation_contract",
         "curve_id": "l20_shared_down_e2m1_terminal_r896",
-        "family": "TESSERA_E2M1_K2",
+        "family": "PQ_FP4",
         "family_restriction": {
           "dense": [
-            "TESSERA_E2M1_K2"
+            "PQ_FP4"
           ],
           "routed_moe": [
-            "TESSERA_E4M3_K1"
+            "PQ_FP8"
           ],
-          "schema": "prismaquant.tessera_campaign_family_restriction.v1"
+          "schema": "prismaquant.pact_campaign_family_restriction.v1"
         },
         "legal_rates": [
           896
@@ -669,7 +669,7 @@
           "model": "/mnt/shared/models/GLM-5.3-Flash-BF16",
           "producer": {
             "commit": "d403cc5a3199a348cc7ee6262f4adbdab8138745",
-            "pin": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/identity-reseal-20260911/rollout-inputs/pins-059ee574f8-d403cc5a31.json",
+            "pin": "/mnt/shared/pq-measurements/glm-canonical-census-20260908/identity-reseal-20260911/rollout-inputs/pins-059ee574f8-d403cc5a31.json",
             "pin_sha256": "4513ee7cf77a258868dce29ae3149b5ee94630852820f86417498cb7c34ed753",
             "source_sha256": "0833671bbddbc3fb7186bdbed0a905ef248c23ffdf1aeee0c083322680d20f6b"
           },
@@ -681,7 +681,7 @@
         },
         "status": "frozen_before_measurement"
       },
-      "sha256": "9b0fed0fd1666d125a19ca3f7002370c4f847db42402c75432371890203b3cbe"
+      "sha256": "45c29589c13e78144ab29b617b880a4a4834695204bedf09f6ffa256773ef48d"
     },
     "e4_interior": {
       "payload": {
@@ -709,9 +709,9 @@
         },
         "calibration_identity": {
           "attention_implementation": "eager",
-          "capture_manifest": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/workspace/calibration-cache/capture_manifest.json",
+          "capture_manifest": "/mnt/shared/pq-measurements/glm-canonical-census-20260908/workspace/calibration-cache/capture_manifest.json",
           "capture_manifest_sha256": "f4bcbf408d3aa81b04c1fabd1d2d7457176a95dcccdd5ed368800de5c37e277c",
-          "census": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/activation-runtime-allocation-20260911/extension-r1024-02/workspace/census.json",
+          "census": "/mnt/shared/pq-measurements/glm-canonical-census-20260908/activation-runtime-allocation-20260911/extension-r1024-02/workspace/census.json",
           "census_sha256": "b63f7bf6c4320714b4ceb38fbd6996e032e0f0c9b82ac2a30a8337d846e358fd",
           "hessian": "require",
           "max_act_rows": 512,
@@ -723,15 +723,15 @@
         },
         "currency": "output_mse_under_route_activation_contract",
         "curve_id": "l20_shared_down_e4m3_hidden_interior",
-        "family": "TESSERA_E4M3_K1",
+        "family": "PQ_FP8",
         "family_restriction": {
           "dense": [
-            "TESSERA_E4M3_K1"
+            "PQ_FP8"
           ],
           "routed_moe": [
-            "TESSERA_E4M3_K1"
+            "PQ_FP8"
           ],
-          "schema": "prismaquant.tessera_campaign_family_restriction.v1"
+          "schema": "prismaquant.pact_campaign_family_restriction.v1"
         },
         "legal_rates": [
           833,
@@ -1012,7 +1012,7 @@
           "model": "/mnt/shared/models/GLM-5.3-Flash-BF16",
           "producer": {
             "commit": "d403cc5a3199a348cc7ee6262f4adbdab8138745",
-            "pin": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/identity-reseal-20260911/rollout-inputs/pins-059ee574f8-d403cc5a31.json",
+            "pin": "/mnt/shared/pq-measurements/glm-canonical-census-20260908/identity-reseal-20260911/rollout-inputs/pins-059ee574f8-d403cc5a31.json",
             "pin_sha256": "4513ee7cf77a258868dce29ae3149b5ee94630852820f86417498cb7c34ed753",
             "source_sha256": "0833671bbddbc3fb7186bdbed0a905ef248c23ffdf1aeee0c083322680d20f6b"
           },
@@ -1024,7 +1024,7 @@
         },
         "status": "frozen_before_measurement"
       },
-      "sha256": "cb387628e31b2c50ab449feb08f92029b57079a85ac16b905c2391bb34d42b52"
+      "sha256": "488c44ed3f1c156bdf3f24ea762998762f71f8df78f12e245a53dd4103dbed0c"
     },
     "e4_left": {
       "payload": {
@@ -1052,9 +1052,9 @@
         },
         "calibration_identity": {
           "attention_implementation": "eager",
-          "capture_manifest": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/workspace/calibration-cache/capture_manifest.json",
+          "capture_manifest": "/mnt/shared/pq-measurements/glm-canonical-census-20260908/workspace/calibration-cache/capture_manifest.json",
           "capture_manifest_sha256": "f4bcbf408d3aa81b04c1fabd1d2d7457176a95dcccdd5ed368800de5c37e277c",
-          "census": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/activation-runtime-allocation-20260911/extension-r1024-02/workspace/census.json",
+          "census": "/mnt/shared/pq-measurements/glm-canonical-census-20260908/activation-runtime-allocation-20260911/extension-r1024-02/workspace/census.json",
           "census_sha256": "b63f7bf6c4320714b4ceb38fbd6996e032e0f0c9b82ac2a30a8337d846e358fd",
           "hessian": "require",
           "max_act_rows": 512,
@@ -1066,15 +1066,15 @@
         },
         "currency": "output_mse_under_route_activation_contract",
         "curve_id": "l20_shared_down_e4m3_endpoint_r832",
-        "family": "TESSERA_E4M3_K1",
+        "family": "PQ_FP8",
         "family_restriction": {
           "dense": [
-            "TESSERA_E4M3_K1"
+            "PQ_FP8"
           ],
           "routed_moe": [
-            "TESSERA_E4M3_K1"
+            "PQ_FP8"
           ],
-          "schema": "prismaquant.tessera_campaign_family_restriction.v1"
+          "schema": "prismaquant.pact_campaign_family_restriction.v1"
         },
         "legal_rates": [
           832
@@ -1101,7 +1101,7 @@
           "model": "/mnt/shared/models/GLM-5.3-Flash-BF16",
           "producer": {
             "commit": "d403cc5a3199a348cc7ee6262f4adbdab8138745",
-            "pin": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/identity-reseal-20260911/rollout-inputs/pins-059ee574f8-d403cc5a31.json",
+            "pin": "/mnt/shared/pq-measurements/glm-canonical-census-20260908/identity-reseal-20260911/rollout-inputs/pins-059ee574f8-d403cc5a31.json",
             "pin_sha256": "4513ee7cf77a258868dce29ae3149b5ee94630852820f86417498cb7c34ed753",
             "source_sha256": "0833671bbddbc3fb7186bdbed0a905ef248c23ffdf1aeee0c083322680d20f6b"
           },
@@ -1113,7 +1113,7 @@
         },
         "status": "frozen_before_measurement"
       },
-      "sha256": "dc135ffe3d65515572808fd97d020414d1cb19524ecc5000ea8d461bcd8fa1e3"
+      "sha256": "8104bc756ff99236d3e6572d7d6ab993759717c5cf092bba5be9a632c307e723"
     },
     "e4_right": {
       "payload": {
@@ -1141,9 +1141,9 @@
         },
         "calibration_identity": {
           "attention_implementation": "eager",
-          "capture_manifest": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/workspace/calibration-cache/capture_manifest.json",
+          "capture_manifest": "/mnt/shared/pq-measurements/glm-canonical-census-20260908/workspace/calibration-cache/capture_manifest.json",
           "capture_manifest_sha256": "f4bcbf408d3aa81b04c1fabd1d2d7457176a95dcccdd5ed368800de5c37e277c",
-          "census": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/activation-runtime-allocation-20260911/extension-r1024-02/workspace/census.json",
+          "census": "/mnt/shared/pq-measurements/glm-canonical-census-20260908/activation-runtime-allocation-20260911/extension-r1024-02/workspace/census.json",
           "census_sha256": "b63f7bf6c4320714b4ceb38fbd6996e032e0f0c9b82ac2a30a8337d846e358fd",
           "hessian": "require",
           "max_act_rows": 512,
@@ -1155,15 +1155,15 @@
         },
         "currency": "output_mse_under_route_activation_contract",
         "curve_id": "l20_shared_down_e4m3_endpoint_r1088",
-        "family": "TESSERA_E4M3_K1",
+        "family": "PQ_FP8",
         "family_restriction": {
           "dense": [
-            "TESSERA_E4M3_K1"
+            "PQ_FP8"
           ],
           "routed_moe": [
-            "TESSERA_E4M3_K1"
+            "PQ_FP8"
           ],
-          "schema": "prismaquant.tessera_campaign_family_restriction.v1"
+          "schema": "prismaquant.pact_campaign_family_restriction.v1"
         },
         "legal_rates": [
           1088
@@ -1190,7 +1190,7 @@
           "model": "/mnt/shared/models/GLM-5.3-Flash-BF16",
           "producer": {
             "commit": "d403cc5a3199a348cc7ee6262f4adbdab8138745",
-            "pin": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/identity-reseal-20260911/rollout-inputs/pins-059ee574f8-d403cc5a31.json",
+            "pin": "/mnt/shared/pq-measurements/glm-canonical-census-20260908/identity-reseal-20260911/rollout-inputs/pins-059ee574f8-d403cc5a31.json",
             "pin_sha256": "4513ee7cf77a258868dce29ae3149b5ee94630852820f86417498cb7c34ed753",
             "source_sha256": "0833671bbddbc3fb7186bdbed0a905ef248c23ffdf1aeee0c083322680d20f6b"
           },
@@ -1202,7 +1202,7 @@
         },
         "status": "frozen_before_measurement"
       },
-      "sha256": "262edbcdf641629123f42a6c9a44d3b9134b1c1fb5a42349586eba58fd186b99"
+      "sha256": "f33fc1acf683a1b876a3c00ea43b483a18e12c8275798fdc4b3268ac2d545dc8"
     }
   },
   "prediction_families": {
@@ -1605,36 +1605,36 @@
       ],
       "measurement_plans": {
         "bf_source": {
-          "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/sparse-rate-20260911/prospective-shared-down-l20-01/l20_shared_down_bf16_full.measurement-plan.json",
-          "sha256": "1bccd8aab9bf446840acef87563e4fdde6f10df5374655995d7006536ec5fc6f"
+          "path": "/mnt/shared/pq-measurements/glm-canonical-census-20260908/sparse-rate-20260911/prospective-shared-down-l20-01/l20_shared_down_bf16_full.measurement-plan.json",
+          "sha256": "d3f79eb2ff7144c5f363c348fc7ddb3fa44ae3d2eca5748da1f547109af8de26"
         },
         "e2_interior": {
-          "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/sparse-rate-20260911/prospective-shared-down-l20-01/l20_shared_down_e2m1_window_hidden_interior.measurement-plan.json",
-          "sha256": "767ed16d708b480f521afdd6cf6e6d76ef7dc10583e1933c17a45d844d76ac2b"
+          "path": "/mnt/shared/pq-measurements/glm-canonical-census-20260908/sparse-rate-20260911/prospective-shared-down-l20-01/l20_shared_down_e2m1_window_hidden_interior.measurement-plan.json",
+          "sha256": "8576edf2898d66104ccf819a17c22095a1395f3ade5277f59f088e42a9a4aea0"
         },
         "e2_left": {
-          "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/sparse-rate-20260911/prospective-shared-down-l20-01/l20_shared_down_e2m1_window_endpoint_r832.measurement-plan.json",
-          "sha256": "c0b324ad8cb9393efc522ffd35724c32f22d13648b932ffc35e8a5360e3f40fc"
+          "path": "/mnt/shared/pq-measurements/glm-canonical-census-20260908/sparse-rate-20260911/prospective-shared-down-l20-01/l20_shared_down_e2m1_window_endpoint_r832.measurement-plan.json",
+          "sha256": "d9d1f111005b5da22de1eb25406970e655ef83fa7a229547f7c1a80fe40c78ec"
         },
         "e2_right": {
-          "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/sparse-rate-20260911/prospective-shared-down-l20-01/l20_shared_down_e2m1_window_endpoint_r895.measurement-plan.json",
-          "sha256": "414f623e5a2f606f694428a624f3bcc30f4ccd1f2ca0e435f332308308351841"
+          "path": "/mnt/shared/pq-measurements/glm-canonical-census-20260908/sparse-rate-20260911/prospective-shared-down-l20-01/l20_shared_down_e2m1_window_endpoint_r895.measurement-plan.json",
+          "sha256": "1339c3a30dec52da53e0485d2426c9c8f2e1d8493569d67a4e136befe08e8253"
         },
         "e2_terminal": {
-          "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/sparse-rate-20260911/prospective-shared-down-l20-01/l20_shared_down_e2m1_terminal_r896.measurement-plan.json",
-          "sha256": "9b0fed0fd1666d125a19ca3f7002370c4f847db42402c75432371890203b3cbe"
+          "path": "/mnt/shared/pq-measurements/glm-canonical-census-20260908/sparse-rate-20260911/prospective-shared-down-l20-01/l20_shared_down_e2m1_terminal_r896.measurement-plan.json",
+          "sha256": "45c29589c13e78144ab29b617b880a4a4834695204bedf09f6ffa256773ef48d"
         },
         "e4_interior": {
-          "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/sparse-rate-20260911/prospective-shared-down-l20-01/l20_shared_down_e4m3_hidden_interior.measurement-plan.json",
-          "sha256": "cb387628e31b2c50ab449feb08f92029b57079a85ac16b905c2391bb34d42b52"
+          "path": "/mnt/shared/pq-measurements/glm-canonical-census-20260908/sparse-rate-20260911/prospective-shared-down-l20-01/l20_shared_down_e4m3_hidden_interior.measurement-plan.json",
+          "sha256": "488c44ed3f1c156bdf3f24ea762998762f71f8df78f12e245a53dd4103dbed0c"
         },
         "e4_left": {
-          "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/sparse-rate-20260911/prospective-shared-down-l20-01/l20_shared_down_e4m3_endpoint_r832.measurement-plan.json",
-          "sha256": "dc135ffe3d65515572808fd97d020414d1cb19524ecc5000ea8d461bcd8fa1e3"
+          "path": "/mnt/shared/pq-measurements/glm-canonical-census-20260908/sparse-rate-20260911/prospective-shared-down-l20-01/l20_shared_down_e4m3_endpoint_r832.measurement-plan.json",
+          "sha256": "8104bc756ff99236d3e6572d7d6ab993759717c5cf092bba5be9a632c307e723"
         },
         "e4_right": {
-          "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/sparse-rate-20260911/prospective-shared-down-l20-01/l20_shared_down_e4m3_endpoint_r1088.measurement-plan.json",
-          "sha256": "262edbcdf641629123f42a6c9a44d3b9134b1c1fb5a42349586eba58fd186b99"
+          "path": "/mnt/shared/pq-measurements/glm-canonical-census-20260908/sparse-rate-20260911/prospective-shared-down-l20-01/l20_shared_down_e4m3_endpoint_r1088.measurement-plan.json",
+          "sha256": "f33fc1acf683a1b876a3c00ea43b483a18e12c8275798fdc4b3268ac2d545dc8"
         }
       },
       "qname": "model.language_model.layers.20.mlp.shared_experts.down_proj",
@@ -1644,7 +1644,7 @@
       ],
       "reference_implementation": {
         "e2_rule": "two endpoint piecewise linear in value; frozen prior study 48b84df099",
-        "e4_path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/sparse-rate-20260911/paired-family-transfer-01/evaluate.py",
+        "e4_path": "/mnt/shared/pq-measurements/glm-canonical-census-20260908/sparse-rate-20260911/paired-family-transfer-01/evaluate.py",
         "e4_sha256": "edbbc9fbc49112565071894dec21692e7e5e3a9dfdfc9dca78bec88b2111403e"
       },
       "research_only": true,
@@ -1678,9 +1678,9 @@
       },
       "status": "frozen_before_new_dense_measurements"
     },
-    "sha256": "2504bd45047e14d534304c9d269896efa18942f3b27dbd6643ce40b2bcd41c1c"
+    "sha256": "7b16a38a3bc566a4a66b65e376fcee0f194e0a7d61b96eb3ab6873f6022b66dc"
   },
-  "protocol_sha256": "0251dc7d513573ca156cd69c13eb403a4410f419b5b59bede4376953b9dbba1c",
+  "protocol_sha256": "564eb59ff753a28a4737e7ec966f9adda07bbd58860145a13c24d57396636fee",
   "qname": "model.language_model.layers.20.mlp.shared_experts.down_proj",
   "qualification": "research audit only; no broad qualification or time-savings claim",
   "research_only": true,

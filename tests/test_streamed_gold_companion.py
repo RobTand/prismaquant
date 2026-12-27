@@ -485,7 +485,7 @@ def test_v2_candidate_identity_mismatch_refuses_before_engine(
     candidate = tmp_path / "candidate"
     candidate.mkdir()
     config = dict(v2_payload["source_model_identity"]["config"],
-                  quantization_config={"quant_method": "tessera"})
+                  quantization_config={"quant_method": "pqx"})
     if mismatch == "family":
         config["model_type"] = "different_family"
     if mismatch == "vocabulary":
@@ -504,7 +504,7 @@ def test_v2_candidate_identity_mismatch_refuses_before_engine(
 
 def test_v2_candidate_allows_quantization_config_but_binds_tokenizer(v2_payload, tmp_path, monkeypatch):
     config = dict(v2_payload["source_model_identity"]["config"],
-                  quantization_config={"quant_method": "tessera"}, architectures=["QuantizedModel"])
+                  quantization_config={"quant_method": "pqx"}, architectures=["QuantizedModel"])
     (tmp_path / "config.json").write_text(json.dumps(config))
     monkeypatch.setattr(gold, "tokenizer_identity", lambda *a: {
         "content_sha256": v2_payload["calibration_contract"]["tokenizer"]["identity_sha256"]})
@@ -532,7 +532,7 @@ def test_v2_full_glm_candidate_pairs_to_original_domain_despite_staged_text_conf
     full = {"model_type": "glm5_next", "text_config": {
         "model_type": "glm5_next_text", "vocab_size": v2_payload["vocab_size"]},
         "vision_config": {"model_type": "glm5_next_vision"},
-        "quantization_config": {"quant_method": "tessera"}}
+        "quantization_config": {"quant_method": "pqx"}}
     staged = dict(full["text_config"])
     v2_payload["source_model_identity"] = dict(v2_payload["source_model_identity"], config=staged)
     v2_payload["model_identity"] = normalize_wikitext_model_identity(full)

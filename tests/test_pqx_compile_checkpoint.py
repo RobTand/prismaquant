@@ -376,7 +376,7 @@ def test_existing_output_refuses(tmp_path, kind):
 
 
 def isolated_compile(tmp):
-    """Run in a child with tessera and exllamav3 blocked: the fake backend compiles, the default one cannot."""
+    """Run in a child with pqx and exllamav3 blocked: the fake backend compiles, the default one cannot."""
     (tmp / "a").mkdir()
     compile_to(tmp / "a", {Q: 2, HEAD: 4})
     assert (tmp / "a" / "out" / xc.SUMS).is_file()
@@ -387,15 +387,15 @@ def isolated_compile(tmp):
     assert not (tmp / "b" / "out").exists()
 
 
-def test_import_and_compile_without_tessera_or_exllamav3(tmp_path):
+def test_import_and_compile_without_pqx_or_exllamav3(tmp_path):
     subprocess.run([sys.executable, "-c", """
 import sys, runpy
-sys.modules['tessera'] = sys.modules['exllamav3'] = None
+sys.modules['pqx'] = sys.modules['exllamav3'] = None
 ns = runpy.run_path(sys.argv[1])
 from pathlib import Path
 tmp = Path(sys.argv[2])
 ns['isolated_compile'](tmp)
-assert not any(m.startswith(('tessera', 'exllamav3', 'prismaquant.tessera', 'prismaquant.pact_campaign_package'))
+assert not any(m.startswith(('pqx', 'exllamav3', 'prismaquant.pqx_runtime', 'prismaquant.pact_campaign_package'))
                for m, module in sys.modules.items() if module is not None)
 """, __file__, str(tmp_path)], check=True, timeout=120)
 
@@ -433,11 +433,11 @@ def test_exl3_version_pickup(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("env_lane, plan, spec_extra, match", [
-    (None, {"lane": "pqx"}, {}, "differs from plan lane"),
-    ("pqx", {}, {}, "differs from plan lane"),
-    (None, {"lane": "bogus"}, {}, "invalid plan lane"),
-    ("pqx", {"lane": "pqx"}, {"lane": "tessera"}, "differs from spec lane"),
-    (None, {"lane": "tessera"}, {"lane": "pqx"}, "differs from spec lane"),
+    ("retired", {"lane": "pqx"}, {}, "invalid container pact_lane 'retired'"),
+    ("pqx", {"lane": None}, {}, "invalid plan lane None"),
+    (None, {"lane": "bogus"}, {}, "invalid plan lane 'bogus'"),
+    ("pqx", {"lane": "pqx"}, {"lane": "retired"}, "invalid spec lane 'retired'"),
+    (None, {"lane": "retired"}, {"lane": "pqx"}, "invalid plan lane 'retired'"),
     ("pqx", {"lane": "pqx"}, {"lane": ["pqx"]}, "invalid spec lane"),
 ])
 def test_container_lane_must_match_plan(tmp_path, monkeypatch, capsys, env_lane, plan, spec_extra, match):

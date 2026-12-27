@@ -181,7 +181,7 @@ def main():
     from prismaquant.streamed_boundary_artifacts import StreamedForwardBoundaries
     from prismaquant.model_profiles import detect_profile
     from prismaquant.routed_experts import profile_declared_packed_expert_projections
-    from prismaquant.tessera_calibration_forward import capture_activation_statistics
+    from prismaquant.calibration_forward import capture_activation_statistics
     from prismaquant.autoscale import streamed_calibration_resources
 
     profile = detect_profile(str(args.model))

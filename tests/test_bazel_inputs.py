@@ -50,7 +50,7 @@ def locked_packages():
 
 def locked_export(export, locked_packages):
     return '\n'.join(requirements.hashed_requirement(f'{name}=={version}', locked_packages[name, version])
-                     for name, version in requirements.pins(export).items() if name != 'tessera-quant')
+                     for name, version in requirements.pins(export).items())
 
 
 def test_requirements_follow_what_the_hosted_gate_installs(locked_packages):
@@ -59,12 +59,12 @@ def test_requirements_follow_what_the_hosted_gate_installs(locked_packages):
         frozen = locked_export(export, locked_packages)
         assert requirements.problems(ROOT, platform, export, frozen) == []
         blocks = {row[0].split('==')[0]: row for row in requirements.export_blocks(export)}
-        for old in (*blocks['accelerate'][:2], requirements.TESSERA_ARCHIVE[1]):
+        for old in blocks['accelerate'][:2]:
             changed = export.replace(old, old[:-1] + ('1' if old[-1] == '0' else '0'), 1)
             assert any('frozen export' in error for error in requirements.problems(ROOT, platform, changed, frozen))
 
 
-def test_a_changed_constraint_or_tessera_pin_is_drift(tmp_path, locked_packages):
+def test_a_changed_constraint_is_drift(tmp_path, locked_packages):
     for name in requirements.SOURCES:
         (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / name).write_bytes((ROOT / name).read_bytes())
@@ -81,7 +81,6 @@ def test_a_changed_constraint_or_tessera_pin_is_drift(tmp_path, locked_packages)
 def test_every_imported_distribution_has_a_name_in_the_hub():
     modules = requirements.json.loads((ROOT / requirements.MODULES).read_text())
     assert modules['torch'] == ['torch'] and modules['yaml'] == ['pyyaml'] and modules['PIL'] == ['pillow']
-    assert modules['tessera'] == ['tessera-quant']
 
 
 def test_outcomes_read_hosted_style_junit(tmp_path):
@@ -182,8 +181,8 @@ def test_no_credential_reaches_a_test_on_any_lane(tmp_path):
     assert environment['PATH'] == '/usr/bin'
 
 
-@pytest.mark.parametrize('source', ['uv.lock', requirements.SOURCES[-1]])
-def test_the_export_tracks_lock_bytes_and_only_the_tessera_pin(tmp_path, source):
+@pytest.mark.parametrize('source', requirements.SOURCES)
+def test_the_export_tracks_each_source_file(tmp_path, source):
     for name in requirements.SOURCES:
         path = tmp_path / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -191,8 +190,6 @@ def test_the_export_tracks_lock_bytes_and_only_the_tessera_pin(tmp_path, source)
     before = requirements.source_digest(tmp_path)
     path = tmp_path / source
     path.write_text(path.read_text() + '\n')
-    assert (requirements.source_digest(tmp_path) != before) == (source == 'uv.lock')
-    (tmp_path / requirements.SOURCES[-1]).write_text('TESSERA_DEV_PIN_COMMIT = "' + 'a' * 40 + '"\n')
     assert requirements.source_digest(tmp_path) != before
     assert not hasattr(requirements, 'SDK_PROVENANCE')
 

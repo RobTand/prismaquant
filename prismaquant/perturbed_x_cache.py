@@ -129,13 +129,13 @@ def _activation_qdq(
 
     Which quantizer a spec serves is the SPEC's answer
     (``FormatSpec.static_activation_contract``), never a compare of its name
-    against ``"NVFP4"`` -- a Tessera rung routed through the same kernel has
+    against ``"NVFP4"`` -- a rate rung routed through the same kernel has
     the same contract and a different name (#205).
 
     * No static contract (FP8/MX dynamic W8A8, or an A16 row that reached
       the hook): act-clip to the calibrated max_abs, then the row's own
       dynamic quantizer.
-    * Static contract, ``measured_as_served`` (Tessera W4A4): the served
+    * Static contract, ``measured_as_served`` (static W4A4): the served
       oracle at the unit's G -- NO clamp (serving does not clamp; the static
       scale itself clips blocks above the calibration amax) -- and a refusal
       by name when the unit has no calibrated maximum.
@@ -2510,7 +2510,7 @@ class PerturbedActivationCache:
 
         A member whose spec is measured under the served static-scale
         contract (``FormatSpec.static_activation_contract.measured_as_served``,
-        a Tessera W4A4 rung) needs its calibrated maximum in this cache's
+        a static W4A4 rung) needs its calibrated maximum in this cache's
         scale identity (``activation_max_abs`` from the production cache);
         ``_activation_qdq`` refuses it by name otherwise.  Consumers that
         measure (``kl_measurement.measure_assignment_kl``) ask this before the

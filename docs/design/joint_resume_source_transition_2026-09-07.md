@@ -1,5 +1,8 @@
 # Explicit joint AURA source transition — 2026-09-07
 
+This record applies only to the original joint runner and its sealed inputs.
+The source transition described here has been retired.
+
 The first-model run completed 1,260 of 2,142 units before its 7,200-second
 execution ceiling. Attempt `4bd590c68638629d6051e83ea690ea2016bd4d0dda9a0fa6584cb361eb8fd51f`
 ran 7,200.128 seconds, ended with launcher exit 143, had no OOM, and completed
@@ -29,7 +32,7 @@ new producer source is the old source.
 inspection receipt and 1,260-unit roster are code-owned content bindings. There
 is no caller-selected expected source hash or output pathname exemption.
 `source_proof` reverses exact reviewed snippets in `aura_cost.py` and
-`tessera_joint_aura.py`, omits only the newly introduced transition module, and
+the joint runner, omits only the newly introduced transition module, and
 hashes every remaining durable package byte with the existing complete-package
 algorithm. Any additional source change fails. The independent transition
 receipt also binds the complete current package, including the verifier module,
@@ -63,13 +66,9 @@ its predecessor execution provenance. Earlier receipts and their unit bytes
 remain unchanged. Cycles, missing predecessor bindings, changed inherited unit
 hashes and mismatched execution source fail closed. Do not set `PRISMAQUANT_IDENTITY_GIT_COMMIT`.
 
-Create the receipt with `python -m prismaquant.joint_aura_source_transition`,
-supplying independently SHA256-bound `--plan`, `--prepared`, `--inspection`,
-`--checkpoint-dir` and a new `--output`. Resume through the existing
-`python -m prismaquant.tessera_joint_aura run --resume` command, adding
-`--source-transition` and `--source-transition-sha256`. Both actions must run
-through PrismaBuild. Receipt creation and CPU qualification do not authorize
-GPU success claims; inspect the actual resumed action's result and output.
+The historical resume gate required independent plan, preparation, inspection
+and checkpoint digests. It paired each transition with its own receipt digest.
+A CPU result could not establish GPU completion.
 
 ## Validation
 
@@ -81,16 +80,6 @@ changed non-source identity, exact producer resume costs, two interrupted
 resumes with different PB-style Git HEADs, immutable prior unit bytes,
 predecessor-chain tampering, backend/packed/microbatch/checkpoint regressions,
 and architecture/staleness gates.
-
-```text
-bash archive/pq_experiments_2026-11-09/experiments/pq322_cpu_checks.sh \
-  tests/test_joint_aura_source_transition.py tests/test_tessera_joint_aura.py \
-  tests/test_joint_aura_streamed.py tests/test_joint_aura_microbatch.py \
-  tests/test_joint_aura_packed.py tests/test_joint_aura_projection.py \
-  tests/test_joint_projection_backend.py tests/test_streamed_cost_checkpoints.py \
-  tests/test_architecture_doc.py tests/test_docs_staleness.py \
-  -q -n 4 --dist worksteal -p no:cacheprovider
-```
 
 It was a portable priority -10 action with four CPUs/eight GiB, executed on
 dl380g10 with native threads bounded to one. Runtime: Python 3.14.4,
@@ -117,7 +106,7 @@ changes remain fail-closed without breaking normal CI.
 Both terminal exit codes were zero. Cleanup completed with released scopes and
 no OOM. Actual stdout/stderr, CAS payload bytes and canonical receipt hashes
 were independently checked. Evidence root:
-`/mnt/shared/tessera-measurements/joint-source-transition-20260907/`;
+`joint-source-transition-20260907/`;
 `cpu-verified-01.json`, `artifact-verified-01.json`, and
 `artifact-gate-01/result.json` retain the checks. The artifact gate wrote only a
 new receipt/result under its evidence directory; frozen sources and checkpoint

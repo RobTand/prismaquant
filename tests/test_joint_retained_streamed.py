@@ -14,9 +14,9 @@ from prismaquant.streamed_boundary_artifacts import StreamedBoundaryArtifacts
 from prismaquant.joint_retained_window_plan import RetainedWindowBudget, EXECUTION_SCHEMA
 from prismaquant.streaming_model import StreamingContext
 from prismaquant.production_weight_cache import _cb_cache_tensor_identity
-from test_joint_operator_windows import policy as operator_policy
+from joint_operator_windows_fixtures import policy as operator_policy
 from test_layer_major_boundary_capture import fixture, policy as boundary_policy, draw
-from test_streamed_cost_checkpoints import _model_identity
+from streamed_cost_checkpoints_fixtures import _model_identity
 
 
 def _case(tmp_path, monkeypatch, retained, *, checkpoint=None, resume=False, proof_change=None,
@@ -273,7 +273,6 @@ def test_a_missing_pwc_candidate_is_refused_before_any_capture_without_a_retaine
     assert not list((tmp_path / 'boundaries').rglob('*.pt'))
 
 
-
 def test_diagnostic_roster_can_use_a_subset_of_the_prepared_render_seal(tmp_path, monkeypatch):
     full, all_reads, _ = _case(tmp_path / 'full', monkeypatch, True, checkpoint=tmp_path / 'full-checkpoint')
     subset, reads, _ = _case(tmp_path / 'subset', monkeypatch, True,
@@ -283,45 +282,3 @@ def test_diagnostic_roster_can_use_a_subset_of_the_prepared_render_seal(tmp_path
         assert set(rows) == {'FP8_E4M3', 'BF16'}
         assert rows['FP8_E4M3']['signed_components_per_probe'] == (
             full['costs'][name]['FP8_E4M3']['signed_components_per_probe'])
-
-
-
-@pytest.mark.parametrize("kernel_only", [False, True], ids=["contract-and-kernel", "kernel-only"])
-def test_t2_checkpoint_refuses_resume_under_another_attested_kernel(tmp_path, monkeypatch, kernel_only):
-    import json
-
-    from prismaquant import tessera_runtime_contract as runtime
-    from prismaquant.activation_operators import FP8_T2, candidate_format
-    from tessera_runtime_contract_v72_fixtures import BUILDS, FIXTURE, IMAGE, PLATFORM
-
-    t2 = candidate_format("TESSERA_E4M3_K1_R1024", FP8_T2)
-    original = FIXTURE.read_bytes()
-    current = [original]
-
-    def attestations():
-        raw = current[0]
-        digest = hashlib.sha256(original if kernel_only else raw).hexdigest()
-        return digest, runtime._parse_activation_quantizers(json.loads(raw), str(FIXTURE))
-
-    monkeypatch.setattr(runtime, "packaged_activation_quantizers", attestations)
-    scope = dict(platform=PLATFORM, executing_image=IMAGE, kernel_build=BUILDS[FP8_T2])
-    args = dict(checkpoint=tmp_path / "checkpoint", select_format=t2, row_term_scopes={FP8_T2: scope})
-    first, _, _ = _case(tmp_path, monkeypatch, True, **args)
-    resumed, reads, _ = _case(tmp_path, monkeypatch, True, resume=True, **args)
-    assert first["costs"] == resumed["costs"]
-    assert not reads
-
-    # Both scopes have verified probe bytes. Only the original binary owns the journal.
-    replacement = "sha256:" + "a" * 64
-    payload = json.loads(original)
-    for entry in payload["activation_quantizers"]["platforms"][PLATFORM]:
-        if FP8_T2 in entry["contracts"]:
-            for vector in entry["contracts"][FP8_T2]["vectors"]:
-                vector["kernel_build"] = replacement
-    current[0] = json.dumps(payload).encode()
-    scope["kernel_build"] = replacement
-    # Hold the digest fixed in the synthetic kernel-only case so that only
-    # the kernel's coordinate can explain the journal refusal.
-    field = "kernel_build" if kernel_only else "contract_sha256"
-    with pytest.raises(RuntimeError, match=rf"checkpoint identity mismatch.*row_terms_v1\.{field}"):
-        _case(tmp_path, monkeypatch, True, resume=True, **args)

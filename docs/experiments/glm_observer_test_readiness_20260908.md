@@ -39,7 +39,7 @@ reserved and OMP/MKL/OpenBLAS/NumExpr threads bounded to one:
   `f9e96dcfcc0418ef37a5355a9f1e7e863d361056c92efbd5d6c8347add19af80`.
 
 Commands and evidence are under
-`/mnt/shared/tessera-measurements/glm-canonical-census-20260908/observer-test-readiness-01/`:
+`glm-canonical-census-20260908/observer-test-readiness-01/`:
 `negative-cpu-campaign.json`, `negative-observer-result.json`,
 `positive-cpu-campaign.json`, action-prefix stdout/terminal/CAS JSON and
 `verified-actions.json`. Terminal exit, stdout SHA, CAS payload checks and exact

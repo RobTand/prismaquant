@@ -27,7 +27,7 @@ PRICE_FUNCTIONS = frozenset({
 RENAMES = {'_resolve_cost_entry': 'resolve_cost_row'}
 PRICE_CONSTANTS = frozenset({'SOURCE_PASSTHROUGH_COST_SOURCE', 'ANCHORED_AURA_COST_CURRENCY',
                            'ANCHORED_AURA_COST_SOURCE', 'ANCHORED_AURA_BRANCH',
-                           'TESSERA_INTERPOLATED_COST_SOURCE', 'ACT_DLOSS_KEY'})
+                           'ACT_DLOSS_KEY'})
 
 
 def name(node):

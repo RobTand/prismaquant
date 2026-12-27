@@ -8,7 +8,6 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from functools import partial
-from importlib.util import find_spec
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -77,17 +76,14 @@ class PactV2Sweep:
 
     @classmethod
     def from_args(cls, args):
-        pqx = getattr(args, "pact_lane", "tessera") == "pqx"
-        if not pqx and find_spec("tessera") is None:
-            from .tessera_serving_pin_core import tessera_install_command
-
-            raise ValueError(f"PACT solve and replay require Tessera. Run {tessera_install_command()}")
+        if getattr(args, "pact_lane", "pqx") != "pqx":
+            raise ValueError("PACT requires lane=pqx")
         from .pact_v2_binder import BalancedSelectionPolicy, PinnedFile, WorkloadCaps
 
         pins = {}
         for key, flag in _FILE_FLAGS.items():
             path, digest = getattr(args, key), getattr(args, key + "_sha256")
-            if pqx and key in ("receipt", "expected_scope"):
+            if key in ("receipt", "expected_scope"):
                 if path is not None or digest is not None:
                     raise ValueError(f"PQX refuses --pact-{flag} and its pin")
                 pins[key] = None
@@ -191,7 +187,7 @@ def build_parser(*, replay: bool = False) -> argparse.ArgumentParser:
         required = dest not in ("receipt", "expected_scope")
         parser.add_argument(f"--pact-{name}", dest=dest, type=Path, required=required, metavar="PATH")
         parser.add_argument(f"--pact-{name}-sha256", dest=dest + "_sha256", type=sha256_pin, required=required, metavar="SHA256")
-    parser.add_argument("--pact-lane", choices=("tessera", "pqx"), default="tessera")
+    parser.add_argument("--pact-lane", choices=("pqx",), default="pqx")
     parser.add_argument("--pact-objective", choices=("decode_ms", "prefill_ms", "workload_ms"), required=True)
     parser.add_argument("--pact-backend", choices=("rust",), default=None if replay else "rust",
                         help="Use the pinned pact-solve-rs engine for solve and replay.")

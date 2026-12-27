@@ -16,7 +16,7 @@ from threading import Lock
 import sys
 
 from .io_engine import ENGINE
-from .tessera_publication import BoundedPublisher, PublicationError, PublicationJob
+from .bounded_publication import BoundedPublisher, PublicationError, PublicationJob
 
 SETTING = "checkpoint_publication_budget_bytes"
 JOBS_SETTING = "checkpoint_publication_max_jobs"

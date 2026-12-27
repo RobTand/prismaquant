@@ -454,10 +454,7 @@ fn whole_off_step_peak(obs: &J, ck: &Checked) -> R<Option<i128>> {
         return Ok(None);
     }
     let owner = req(obs, "owner_views")?;
-    if !owner.is_obj()
-        || owner.get("schema").and_then(J::str)
-            != Some("tessera.full_engine_ownership_observation.v1")
-    {
+    if !owner.is_obj() || owner.get("schema").and_then(J::str) != Some(check::OWNERSHIP_SCHEMA) {
         return Ok(None);
     }
     let none = J::Null;

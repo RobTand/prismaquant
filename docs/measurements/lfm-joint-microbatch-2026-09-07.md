@@ -74,7 +74,7 @@ arithmetic. CPU partition invariance alone would have missed this distinction.
 
 Before adding the final arithmetic compatibility seal, original rendered wires
 were priced for the existing 96 w1/w3/w2 source Linears of layer 2, with
-`TESSERA_E4M3_K1_R1024` and BF16. These are bounded diagnostic artifacts, not
+`PQ_FP8_R1024` and BF16. These are bounded diagnostic artifacts, not
 full-calibration or native-panel costs. Their shared RNG identity permitted the
 cross-size comparison that exposed the source arithmetic difference; final
 consumers now refuse that mixed execution.
@@ -132,7 +132,7 @@ these failures is reported as a pass.
 [The manifest](lfm-joint-microbatch-2026-09-07.json) hashes the retained outputs,
 exact PB requests, sanitized terminal summaries, logs, independently rehashed
 CAS payloads/receipts and harnesses under
-`/mnt/shared/tessera-measurements/pq318-joint-microbatch-20260907`.
+`pq318-joint-microbatch-20260907`.
 Each PB checkout snapshot seals the historical code used by that action;
 retained latest harnesses are convenient entry points, not replacements for
 those snapshot identities. Full 512-row validation and final qualified-QDQ

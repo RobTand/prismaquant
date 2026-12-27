@@ -1,5 +1,6 @@
-//! `tessera_campaign_table.draw_stack_sample`'s sampling core: take-all stratum fixed
-//! point, SHA-256 counter-mode keystream, Fisher-Yates order, systematic pass.
+//! PPS sampling for `draw_stack_sample` in `prismaquant/calibration_census.py`.
+//! Find the take-all stratum. Shuffle the rest
+//! with Fisher-Yates and a SHA-256 counter stream, then sample systematically.
 //! Answers only when every post-condition of the reference holds; anything the
 //! reference would raise on is declined (`None`) so the reference raises it.
 

@@ -45,7 +45,7 @@ FIFO test's POSIX fork. The earlier prototype's obsolete orchestration test,
 the two expected red regressions, and both memory-limit failures are retained.
 
 The audit index is
-`/mnt/shared/tessera-measurements/glm-canonical-census-20260908/selected-source-authentication-01/pb-audit.json`.
+`glm-canonical-census-20260908/selected-source-authentication-01/pb-audit.json`.
 It checks all 17 terminal records, cleanup, source CAS hashes and successful
 result CAS/receipt hashes: 12 successful actions and five retained failed
 attempts. `source-audit.json`, `cpu-suite.json`, `cpu-suite-memory-retry.json`

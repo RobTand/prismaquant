@@ -2,11 +2,11 @@
 
 #1374 (PR #1391) made ``build_streamed_model_identity`` refuse, before it
 hashes a byte, when neither the identity cache nor the CPU-only identity
-quantum's digest proof covers a shard -- but only the ``tessera_joint_aura``
+quantum's digest proof covers a shard -- but only the ``joint_aura``
 reference pass passed the arguments. Stage A, Stage B and the sample-parallel
 worker source cache still hashed the whole source under a GPU reservation.
 Each now builds its identity through one shared helper
-(``tessera_joint_aura.source_identity_proof_kwargs``). Per entry point:
+(``joint_statistics_replay.source_identity_proof_kwargs``). Per entry point:
 
 * an uncovered source refuses with no payload byte hashed, and
 * a covered source reproduces the identity a full hash produces.
@@ -27,7 +27,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from prismaquant import streamed_model_identity as cs_identity
 
-REFUSAL = r"would hash 196608 bytes across 2 shard.*CPU-only quantum upstream"
+REFUSAL = (r"would hash 196608 bytes across 2 shard\(s\).*"
+           r"Run build_source_digest_cache on a CPU and bind the proof as source_digest_cache\.")
 
 
 @pytest.fixture(scope="module")
@@ -69,12 +70,13 @@ def refuse_payload_hashes(monkeypatch):
 
 @pytest.fixture(scope="module")
 def source_proof(checkpoint, tmp_path_factory):
-    from prismaquant import tessera_joint_aura as bridge
+    from prismaquant.joint_statistics_replay import build_source_digest_cache
     root, _ = checkpoint
     out = tmp_path_factory.mktemp("identity-proof") / "digests.json"
     with pytest.MonkeyPatch.context() as patch:
         patch.setenv("PRISMAQUANT_DEV_MODE", "0")
-        assert bridge.main(["identity", "--model", str(root), "--out", str(out)]) == 0
+        receipt = build_source_digest_cache(str(root), out)
+    assert receipt["sha256"] == cs_identity._file_sha256(out)
     json.loads(out.read_bytes())
     return out
 

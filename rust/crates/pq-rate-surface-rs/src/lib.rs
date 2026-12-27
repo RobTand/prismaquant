@@ -1,10 +1,8 @@
-//! CPU core of `prismaquant/tessera_rate_surface.py`: log2 chord evaluation, greedy byte
-//! allocation, and the stack-transfer regret gate (law fit, resampled prediction, regret).
+//! Implement `ChordRateSurface` and `SecondMomentRateSurface` from `prismaquant/rate_surface.py`.
+//! Evaluate log2 chords, allocate bytes and check stack transfer regret.
 //!
-//! Every float expression repeats the Python reference operation for operation, so results
-//! are bit-identical: `fsum` is CPython's exact algorithm, `log2` and `pow` are the same libm
-//! calls, and no fused multiply-add is used. Anything the reference would raise on or would
-//! compute from non-finite values is a refusal (`Err`); the Python caller then runs itself.
+//! Match Python's operation order, CPython's `fsum` and the same libm `log2` and `pow`.
+//! Avoid fused multiply-add. Return `Err` for invalid or non-finite inputs.
 #![deny(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -163,11 +161,7 @@ pub fn greedy(units: &[Unit], budget: i64) -> R<Vec<usize>> {
     }
 }
 
-// ---------------------------------------------------------------------------------------
-// Surfaces between measured anchors (`TesseraRateSurface.predict`, `SecondMomentRateSurface.predict`)
-// ---------------------------------------------------------------------------------------
-
-/// What `predict` reads from one surface.
+/// Interpolate between measured anchors with a log2 chord or second moments.
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Surface {
@@ -950,7 +944,7 @@ mod tests {
             activation: 2e16,
             probes: 2.,
         };
-        assert!((m.predict(576).unwrap() - 0.125).abs() < 1e-8);
+        assert!(m.predict(576).is_ok_and(|loss| (loss - 0.125).abs() < 1e-8));
     }
 
     #[test]

@@ -13,7 +13,7 @@
       "experiments/measurements/glm-full-stack-admission-20260908/pb-audit.json",
       "experiments/measurements/glm-full-stack-admission-20260908/resource-summary.json"
     ],
-    "stdout_tail": "[dispatch] widest row demands 99 GB; --rows-per-box 1 needs 99 GB per box (spec declares 104 GB)\n[dispatch] 132 of 132 rows are admissible, 0 declined\n{\"output\": \"/mnt/shared/tessera-measurements/glm-canonical-census-20260908/full-stack-admission-inspection-01/resource-inspection.json\", \"sha256\": \"d66555b4895bd63da5c87eca104d38da34c48903fc10de5bb5018edd6e22b307\", \"groups\": 132, \"units\": 36423, \"admissible\": 132, \"declined\": 0, \"maximum_bytes\": 105271281496}\n"
+    "stdout_tail": "[dispatch] widest row demands 99 GB; --rows-per-box 1 needs 99 GB per box (spec declares 104 GB)\n[dispatch] 132 of 132 rows are admissible, 0 declined\n{\"output\": \"glm-canonical-census-20260908/full-stack-admission-inspection-01/resource-inspection.json\", \"sha256\": \"d66555b4895bd63da5c87eca104d38da34c48903fc10de5bb5018edd6e22b307\", \"groups\": 132, \"units\": 36423, \"admissible\": 132, \"declined\": 0, \"maximum_bytes\": 105271281496}\n"
   },
   {
     "action": "7f7ca771153ac269681e8447ecab2ccdf4e446517bc0a54f4543e02be20c79c3",

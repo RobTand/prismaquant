@@ -13,12 +13,12 @@ from safetensors.torch import save_file
 
 from experiments import selected_source_authentication_ab as ab
 from experiments.selected_source_authentication_ab_plan import resource_plan, GIB
-from tests.test_selected_source_authentication import complete_source
+from tests.selected_source_auth_fixtures import complete_source
 
 
 @pytest.fixture
 def pair_source(complete_source, tmp_path):
-    from prismaquant import tessera_calibration_cache as cc
+    from prismaquant import calibration_capture_cache as cc
     fixture = complete_source
     name = 'model.layers.0.a'
     census = fixture.census
@@ -99,7 +99,7 @@ def test_pair_real_owner_readers_full_identity_and_payload_parity(pair_source,tm
 
 
 def test_pair_teardown_when_full_identity_refuses(pair_source,tmp_path,monkeypatch):
-    from prismaquant import tessera_calibration_cache as cc
+    from prismaquant import calibration_capture_cache as cc
     f=pair_source
     closed=[]
     def build(*args,**kwargs):
@@ -169,7 +169,7 @@ def test_resource_envelope_keeps_full_unconditional_failure():
 
 
 def frozen_fixture(f,tmp_path,monkeypatch):
-    from prismaquant import tessera_calibration_cache as cc
+    from prismaquant import calibration_capture_cache as cc
     names=['model.layers.0.'+name for name in ('a','b','c','d')]
     census=dict(f.census,nsamples=512,seqlen=512,
         unit_shapes={n:[2,2] for n in names},counts={n:2 for n in names},
@@ -222,7 +222,7 @@ def test_preflight_exact_tokens_complete_capture_no_payload_or_cuda(pair_source,
         'payload = json.loads(Path(sys.argv[1]).read_text())\n'
         'os.environ.update(payload["environ"])\n'
         'from experiments import selected_source_authentication_ab as ab\n'
-        'from prismaquant import tessera_calibration_cache as cc\n'
+        'from prismaquant import calibration_capture_cache as cc\n'
         'ab.SELECTED_UNITS = tuple(payload["selected_units"])\n'
         'old = cc.sha256\n'
         'def guard(path, **kwargs):\n'

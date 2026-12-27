@@ -10,7 +10,6 @@ below are those header bytes; the allocator tests use a synthetic checkpoint.
 from __future__ import annotations
 
 import json
-import sys
 
 import pytest
 
@@ -27,14 +26,14 @@ GLM_MTP_UNIT_SOURCE_BYTES = 14_545_846_272
 #: The whole of layer 45 in the source checkpoint, and in exported-r2.
 GLM_MTP_LAYER_SOURCE_BYTES = 14_865_185_408
 GLM_MTP_LAYER_EXPORT_BYTES = 4_027_265_600
-#: The release's MTP selection: routed TESSERA_BF16_K1_R1024, shared BF16.
+#: The release's MTP selection: routed PQ_BF16_R1024, shared BF16.
 GLM_MTP_SELECTED_BYTES = 3_707_898_528
 #: The a8 body allocation priced by the pre-fix card, and the export's
 #: tensor-data bytes.
 A8_CARD_PAYLOAD_BYTES = 184_568_814_456
 EXPORT_TENSOR_BYTES = 173_759_669_344
 #: What the export carries that no card prices yet (PQ #1609): the
-#: TSRFUSE1 framing and the Tessera manifest. Routed, shared and dense-MLP
+#: container framing and the serving manifest. Routed, shared and dense-MLP
 #: body buckets, then the MTP experts' framing alone (10 + 14 + len(role)
 #: per expert projection, since the MTP wires already carry the manifest).
 UNPRICED_SIDE_BYTES = {"routed": 28_667_520, "shared": 99_136, "dense_mlp": 8_040,
@@ -211,35 +210,12 @@ def test_the_budget_stamp_binds_the_assignment_the_file_emits(mtp_case, monkeypa
             == assignment_serialization_sha256(emitted))
 
 
-def test_declared_profile_supplies_mtp_structures_and_routing(mtp_case, monkeypatch):
-    from prismaquant import allocator
+def test_declared_profile_supplies_mtp_structures(mtp_case):
     from prismaquant.model_profiles import detect_profile
-    from prismaquant.tessera_serving_scope import ServingTarget
+    from prismaquant.serving_scope import ServingTarget, unit_structure_from_profile
 
-    monkeypatch.delenv("PRISMAQUANT_TESSERA_DEV_PIN", raising=False)
-    monkeypatch.setenv("PRISMAQUANT_TESSERA_MENU", "attested")
-    image = ("localhost/prismaquant/spark-vllm-nccl230@sha256:"
-             "5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a")
     profile = detect_profile(str(mtp_case[0] / "model"))
-    assert profile.name == "qwen3"
-    target = ServingTarget("sm_121", image, "eager", "resident")
-    stats, contexts = allocator._mtp_scope_inputs(
-        mtp_case[3], target, profile, routing="fixture-routing")
-    assert {stats[name]["unit_structure"] for name in ROUTED} == {"routed_moe"}
-    assert {stats[name]["unit_structure"] for name in SHARED} == {"dense"}
-    assert all(stats[name]["routing"] == "fixture-routing" for name in ROUTED)
-    assert all("routing" not in stats[name] for name in SHARED)
-    assert {name: context.structure for name, context in contexts.items()} == {
-        name: row["unit_structure"] for name, row in stats.items()}
-    rung = "TESSERA_E4M3_K1_R1024"
-    assert allocator._mtp_rung_attestation(target, profile)(ROUTED[0], rung)
-    streamed = ServingTarget("sm_121", image, "eager", "streamed")
-    assert not allocator._mtp_rung_attestation(streamed, profile)(ROUTED[0], rung)
-
-
-def test_mtp_card_still_refuses_a_missing_declared_profile(mtp_case, monkeypatch):
-    (mtp_case[0] / "model" / "config.json").unlink()
-    cost, constants = mtp_case[-2:]
-    with pytest.raises(SystemExit, match="explicit Tessera scope needs a declared model profile"):
-        _run_mtp(monkeypatch, mtp_case, "--mtp-joint-cost", str(cost),
-                 "--mtp-byte-budget", str(10**9), "--mtp-serve-constants", str(constants))
+    target = ServingTarget("sm_121", "fixture@sha256:" + "1"*64, "eager", "resident")
+    contexts = {name: target.context(unit_structure_from_profile(name, profile)) for name in mtp_case[3]["costs"]}
+    assert {name for name, ctx in contexts.items() if ctx.structure == "routed_moe"} == set(ROUTED)
+    assert {name for name, ctx in contexts.items() if ctx.structure == "dense"} == set(SHARED)

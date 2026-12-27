@@ -19,7 +19,7 @@ is data, not a container's job. The contract under test:
   without one the refusal stands (the #688 half: scope without a joinable
   identity is still not the campaign's input).
 
-The fixture is the campaign intake fixture of ``test_tessera_joint_aura``:
+The fixture is the campaign intake fixture of ``campaign_sample_fixtures``:
 two units, one measured rung each, both renders already on disk.
 """
 from __future__ import annotations
@@ -37,7 +37,7 @@ from prismaquant.joint_head_walk_quanta import (
     roster_digest,
     verify_quanta_coverage,
 )
-from tests.test_tessera_joint_aura import fixture
+from tests.campaign_sample_fixtures import fixture
 
 
 NAMES = [f"unit-{index:02d}" for index in range(7)]
@@ -131,112 +131,7 @@ def test_coverage_refuses_gap_overlap_and_mixed_rosters():
 # -- banking gate: scope banks only with its descriptor ------------------------
 
 
-def _quantum_intake(bridge, config, names, quantum, journal):
-    low, high = quantum["lo"], quantum["hi"]
-    assert sorted(names)[low:high] == quantum["units"]
-    return bridge.load_measured_anchor_input(
-        config, verify_payloads=False, unit_scope=(low, high),
-        head_checkpoint=journal, head_walk_quantum=quantum)
-
-
-def test_scoped_read_without_a_descriptor_still_cannot_bank(tmp_path):
-    """The #688 pin: scope without a joinable identity is not an input."""
-    from prismaquant import tessera_joint_aura as bridge
-
-    config, _names, _fmt, _payload, _states = fixture(tmp_path)
-    with pytest.raises(ValueError, match="a scoped read cannot bank a head-walk journal"):
-        bridge.load_measured_anchor_input(config, verify_payloads=False,
-                                          unit_scope=(0, 1),
-                                          head_checkpoint=tmp_path / "scoped-walk")
-
-
-def test_quantum_mismatch_refuses_before_anything_banks(tmp_path):
-    from prismaquant import tessera_joint_aura as bridge
-
-    config, names, _fmt, _payload, _states = fixture(tmp_path)
-    quanta = head_walk_quanta(names, max_units_per_quantum=1)
-    # The descriptor names slice [0, 1) but the read asks for the whole roster.
-    with pytest.raises(ValueError, match="does not name this scoped read"):
-        bridge.load_measured_anchor_input(
-            config, verify_payloads=False, head_checkpoint=tmp_path / "walk-a",
-            head_walk_quantum=quanta[0])
-    # A quantum that banks nothing is a refused quantum.
-    with pytest.raises(ValueError, match="banks its slice journal or refuses"):
-        bridge.load_measured_anchor_input(
-            config, verify_payloads=False, unit_scope=(0, 1),
-            head_walk_quantum=quanta[0])
-    # A descriptor from another roster never reaches the walk.
-    foreign = head_walk_quanta([*names, "model.layers.9.self_attn.q_proj"],
-                               max_units_per_quantum=1)[0]
-    with pytest.raises(ValueError, match="another roster"):
-        bridge.load_measured_anchor_input(
-            config, verify_payloads=False, unit_scope=(0, 1),
-            head_checkpoint=tmp_path / "walk-b", head_walk_quantum=foreign)
-    assert not (tmp_path / "walk-a").exists()
-    assert not (tmp_path / "walk-b").exists()
-
-
 # -- collector: shards join into the walk's own journal ------------------------
-
-
-def test_quantum_slices_bank_join_and_resume_as_one_walk(tmp_path):
-    """Two quantum shards join into the journal a fresh walk would have banked."""
-    from prismaquant import tessera_joint_aura as bridge
-
-    config, names, _fmt, _payload, _states = fixture(tmp_path)
-    quanta = head_walk_quanta(names, max_units_per_quantum=1)
-    assert len(quanta) == 2
-    first, second = sorted(names)
-    assert quanta[0]["units"] == [first] and quanta[1]["units"] == [second]
-
-    fresh = bridge.load_measured_anchor_input(config, verify_payloads=False,
-                                              head_checkpoint=tmp_path / "fresh-walk")
-    shards = []
-    for index, quantum in enumerate(quanta):
-        journal = tmp_path / f"shard-{index}"
-        data = _quantum_intake(bridge, config, names, quantum, journal)
-        assert data.progress_committed == 1
-        assert unit_path(journal, quantum["units"][0]).is_file()
-        shards.append({"quantum": quantum, "journal_dir": str(journal)})
-
-    joined = join_head_walk_journals(shards, dest=tmp_path / "joined-walk", names=names)
-    assert joined["units"] == sorted(names) and joined["quanta"] == 2
-    manifest = json.loads((tmp_path / "joined-walk" / "manifest.json").read_text())
-    assert "quantum" not in manifest["identity"], "the joined journal is the walk's own"
-    assert manifest["identity"]["roster_sha256"] == roster_digest(names)
-
-    resumed = bridge.load_measured_anchor_input(config, verify_payloads=False,
-                                                head_checkpoint=tmp_path / "joined-walk",
-                                                head_resume=True)
-    assert resumed.head_walk_resumed_units == 2
-    assert (resumed.cells, resumed.formats_by_qname, resumed.progress_committed) == \
-           (fresh.cells, fresh.formats_by_qname, fresh.progress_committed)
-
-
-def test_join_refuses_gap_tampering_and_an_existing_dest(tmp_path):
-    from prismaquant import tessera_joint_aura as bridge
-
-    config, names, _fmt, _payload, _states = fixture(tmp_path)
-    quanta = head_walk_quanta(names, max_units_per_quantum=1)
-    shards = []
-    for index, quantum in enumerate(quanta):
-        journal = tmp_path / f"shard-{index}"
-        _quantum_intake(bridge, config, names, quantum, journal)
-        shards.append({"quantum": quantum, "journal_dir": str(journal)})
-
-    # A lost quantum is a refusal, not a silent hole.
-    with pytest.raises(ValueError, match="cover"):
-        join_head_walk_journals(shards[:1], dest=tmp_path / "gap-walk", names=names)
-    # A receipt retargeted at another descriptor does not match its journal.
-    retargeted = dict(shards[0]["quantum"], quantum_id="quantum-9999")
-    with pytest.raises(ValueError, match="another descriptor"):
-        join_head_walk_journals(
-            [{"quantum": retargeted, "journal_dir": shards[0]["journal_dir"]}, shards[1]],
-            dest=tmp_path / "retarget-walk", names=names)
-    # The collector never merges into a directory it did not create.
-    (tmp_path / "taken").mkdir()
-    with pytest.raises(ValueError, match="already exists"):
-        join_head_walk_journals(shards, dest=tmp_path / "taken", names=names)
 
 
 def test_join_refuses_a_missing_quantum_manifest_before_publication(tmp_path):

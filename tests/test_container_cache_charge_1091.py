@@ -21,7 +21,7 @@ CONTAINER_FIXTURE_ROOT = Path("/pq-fixture-cache-charge-1091")
 
 
 def _runner():
-    return importlib.import_module("tools.tessera_campaign_container")
+    return importlib.import_module("prismaquant.pact_campaign_container")
 
 
 def _layout(tmp_path, *, cache=None, pins=None):

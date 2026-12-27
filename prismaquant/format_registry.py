@@ -61,35 +61,22 @@ def __dir__():
 
 
 def normalize_format_input(fmt: object) -> str:
-    """Normalize a caller-supplied format token before canonicalization.
-
-    Preserves legacy ``strip().upper()`` behavior for stock and unknown names
-    (including non-lane strings containing ``'@'``), while keeping the
-    case-sensitive ``@activation_contract`` suffix intact for lane-owned
-    formats (such as Tessera ``<BASE>@<activation_contract>``).
-    """
+    """Uppercase a name and preserve the case of a lane's activation operator."""
     raw = str(fmt).strip()
     base, sep, operator = raw.partition("@")
-    if sep and format_family_of(base.upper()) is not None:
+    if sep and (base.upper().startswith("PQ_") or format_family_of(base.upper()) is not None):
         return f"{base.upper()}{sep}{operator}"
     return raw.upper()
 
 
 def canonical_format_name(name: str) -> str:
-    """Resolve a stock or lane-family format name to its canonical spelling.
-
-    Stock registry and alias spellings resolve via
-    ``stock_formats.canonical_stock_format_name``.  Lane-owned names such as
-    Tessera ``<BASE>@<activation_contract>`` uppercase only the family base
-    before ``'@'`` so case-sensitive ``@activation_contract`` suffixes stay
-    intact.
-    """
+    """Resolve stock aliases and normalize the base of a parameterized format."""
     resolved = canonical_stock_format_name(name)
     if resolved in REGISTRY or resolved in FORMAT_ALIASES:
         return resolved
     base, sep, operator = resolved.partition("@")
     upper_base = base.upper()
-    if format_family_of(upper_base) is not None:
+    if upper_base.startswith("PQ_") or format_family_of(upper_base) is not None:
         return f"{upper_base}{sep}{operator}"
     return resolved
 
@@ -123,25 +110,11 @@ def list_producer_formats(family: str | None = None) -> list[FormatSpec]:
 
 
 def format_is_producer_eligible(name: str, *, context_by_unit=None) -> bool:
-    """Whether a canonical/alias format may be newly produced.
+    """Check producer eligibility for a stock row or a synthesized format.
 
-    Resolved through :func:`get_format`, not through ``REGISTRY`` directly, so
-    a format whose spec is *synthesized* answers with its own
-    ``producer_eligible`` instead of with the silence of an absent registry row.
-    A continuous family addresses thousands of rungs and deliberately has no
-    static rows (``get_format``'s Tessera fallback); reading ``REGISTRY`` here
-    made every one of them ineligible and made the family's own two-gate
-    admission -- the wire can carry it AND a pinned runtime attests it --
-    unreachable, so the honest answer and the refusal were computed and then
-    thrown away.  An unknown name still raises ``KeyError`` inside
-    ``get_format``; that is "not a format", not "not producer-eligible", and it
-    is returned as False here exactly as the absent row was.
-
-    With explicit Tessera contexts this asks whether at least one unit admits
-    the rung. It is only shared-menu intake: each candidate must still pass
-    its own unit's scope. No context-free registry/spec claim is changed.
+    A shared menu can include a format that at least one unit admits.
+    Each candidate must still pass the check for its own unit.
     """
-
     canonical = canonical_format_name(name)
     family = format_family_of(canonical) if context_by_unit is not None else None
     if family is not None:
@@ -166,18 +139,13 @@ def format_is_producer_eligible(name: str, *, context_by_unit=None) -> bool:
 _UNSET_CONTAINER = object()
 
 
-def output_head_formats(model_path, profile, *, export_container=_UNSET_CONTAINER, tessera_scope=None,
+def output_head_formats(model_path, profile, *, export_container=_UNSET_CONTAINER, serving_scope=None,
                         assignment=None, requested_formats=()):
     """Resolve the head menu for a cache or validator reading an assignment."""
-    if tessera_scope is not None:
-        if export_container not in (_UNSET_CONTAINER, "tessera"):
-            raise ValueError("export_container conflicts with tessera_serving_scope")
-        export_container = "tessera"
-    if export_container == "tessera":
-        from .lane_spec import lane_plugin
-
-        return lane_plugin("tessera").assignment_output_head_formats(
-            model_path, profile, tessera_scope, assignment=assignment, requested_formats=requested_formats)
+    if serving_scope is not None:
+        if export_container not in (_UNSET_CONTAINER, "pqx"):
+            raise ValueError("export_container conflicts with serving_scope")
+        export_container = "pqx"
     if export_container in ("gguf", "pqx"):
         return frozenset()
     from .output_head import native_output_head_formats
@@ -193,7 +161,7 @@ def require_producer_formats(
 ) -> list[FormatSpec]:
     """Resolve a new-artifact menu without admitting reader-only wire ids.
 
-    Explicit Tessera contexts admit the union needed by a per-unit allocator.
+    Explicit serving contexts admit the union needed by a per-unit allocator.
     Returned specs remain context-free byte descriptions; scoped serving
     claims belong to the individual candidates, not a global spec mutation.
     """
@@ -249,6 +217,8 @@ def requires_production_render(name: object) -> bool:
     family = format_family_of(name)
     if family is not None:
         return family.requires_production_render
+    if isinstance(name, str) and name.upper().startswith("PQ_"):
+        return True
     spec = REGISTRY.get(canonical_format_name(str(name))) if isinstance(name, str) else None
     return bool(spec is not None and spec.requires_production_render)
 
@@ -280,9 +250,7 @@ def promotion_class_for(fmt: object) -> str:
     """The identity every member of one serving unit must share.
 
     A registry format is its own class. A family rung answers with the part
-    of its name the runtime dispatches on (for Tessera, the family without
-    the rate), so promotion can require the shared decoder and leave the rate
-    free per member.
+    of its name that selects the decoder. Members can have different rates.
     """
     if not isinstance(fmt, str):
         return str(fmt)
@@ -342,6 +310,18 @@ def parse_family_rung(fmt: object):
     ``ValueError``: silence there would put an unpriced format in front of
     the DP.
     """
+    if isinstance(fmt, str) and fmt.startswith("PQ_"):
+        from .activation_operators import FAMILY_ACTIVATIONS, base_rate_format, candidate_format, format_operator
+
+        if fmt in FAMILY_ACTIVATIONS or fmt == "PQ_INT8":
+            return None
+        family_name, _ = format_operator(fmt)
+        base = base_rate_format(fmt)
+        prefix, sep, rate = base.rpartition("_R")
+        if not sep or prefix != family_name or not rate.isdecimal():
+            raise ValueError(f"expected a PACT rate format, got {fmt!r}")
+        candidate_format(fmt)
+        return (family_name, int(rate))
     family = format_family_of(fmt)
     if family is None:
         return None
@@ -350,23 +330,60 @@ def parse_family_rung(fmt: object):
     return family_hook(family, "parse_format_name")(fmt)
 
 
+def _require_pact_render(weight):
+    raise ValueError("PACT rate formats require a measured production weight render")
+
+
+def _pact_rate_spec(canonical: str) -> FormatSpec:
+    """Describe a measured PACT rate without granting producer eligibility."""
+    from dataclasses import replace
+    import re
+
+    from .activation_operators import (
+        FP8_T2, NVFP4_T2, candidate_activation, candidate_format, candidate_scale_group_k,
+    )
+
+    # K1 has a static activation quantizer but no PACT search interval.
+    if match := re.fullmatch(r"PQ_FP4_K1_R([1-9][0-9]*)", canonical):
+        family, rate = "PQ_FP4_K1", int(match[1])
+    else:
+        rung = parse_family_rung(canonical)
+        if rung is None:
+            raise ValueError(f"expected a PACT rate format, got {canonical!r}")
+        family, rate = rung
+    canonical = candidate_format(canonical)
+    bpp = Fraction(rate, 256)
+    source = REGISTRY[{"PQ_BF16": "BF16", "PQ_FP8": "FP8_E4M3", "PQ_FP4": "NVFP4",
+                       "PQ_FP4_K1": "NVFP4", "PQ_INT8": "INT8_W8A16"}[family]]
+    selected = candidate_activation(canonical)
+    quantizer = source.activation_quantize_dequantize
+    static = source.static_activation_contract
+    if selected is not None:
+        from .exact_activation_contract import fp8_two_term_qdq
+        from .nvfp4_activation_contract import nvfp4_two_term_qdq
+
+        quantizer = {FP8_T2: fp8_two_term_qdq, NVFP4_T2: nvfp4_two_term_qdq}[selected]
+        static = None
+    elif static is not None:
+        static = replace(static, measured_as_served=True)
+    # The rate includes scales. Only the activation path uses the stock operator.
+    return FormatSpec(
+        name=canonical, family=family, weight_bits=float(bpp), exact_bits_per_param=bpp,
+        group_size=candidate_scale_group_k(canonical) or source.group_size,
+        scale_bits=0, scale_dtype_name="none", weight_element_dtype=source.weight_element_dtype,
+        act_bits=source.act_bits or 16, act_dtype_name=source.act_dtype_name or "bfloat16",
+        act_group_size=source.act_group_size or 0, min_capability_sm=source.min_capability_sm,
+        activation_contract=selected, activation_quantize_dequantize=quantizer,
+        static_activation_contract=static, quantize_dequantize=_require_pact_render,
+        requires_production_render=True, producer_eligible=False,
+    )
+
+
 def get_format(name: str, *, structure: str | None = None) -> FormatSpec:
     canonical = canonical_format_name(name)
     if canonical not in REGISTRY:
-        # A lane family's rungs are parameters of the family, not registry
-        # rows: one Tessera family addresses ~9500 rungs at 1/256-bpp
-        # resolution, and freezing those into REGISTRY would turn a continuous
-        # rate axis into a menu someone has to maintain. The owning lane's
-        # plugin synthesizes on demand so every consumer that resolves a
-        # format by name works unchanged, then fall through to the normal
-        # KeyError for anything no family claims.
-        #
-        # The prefix test is the family's own name grammar anchored at the
-        # start, declared by its lane, and it is here rather than inside the
-        # synthesizer because reaching the synthesizer imports the lane's
-        # code: an unknown name outside every family must raise KeyError
-        # naming the registry, not ModuleNotFoundError naming a package it was
-        # never asking for.  ``format_family_of`` above is that line.
+        if canonical.startswith("PQ_"):
+            return _pact_rate_spec(canonical)
         family = format_family_of(canonical)
         if family is not None:
             from .lane_spec import family_hook

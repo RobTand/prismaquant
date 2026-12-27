@@ -47,7 +47,7 @@ results are reused with tested/current source/test/owner/pin blob equality.
 Two modules compiled through PB action `a06067bdd4ec`.
 
 Commands: published `pbtest.py --checkout <owned-worktree> --python
-/home/rob/venvs/pq-pb95a59051-tessera-b40c93cb/bin/python --shards 4
+"$PYTHON" --shards 4
 --workers-per-shard 2 --threads-per-shard 1 --cpus-per-shard 2 --mem-gb 6
 --priority -10 --timeout-s 300 --wait-s 900` on
 `test_expert_calibration_digest_owner_1301`, `test_expert_empirical_cost`,
@@ -59,7 +59,7 @@ The corrected ratchet used one shard/worker/thread/core, mem_gb 4 and a
 over the touched module and new tests.
 
 Environment: dl380g10, CPU, Python 3.14.4, torch 2.11.0+cpu, Transformers
-5.16.1. PB verified installed Git provenance for PB `95a59051...` and Tessera
+5.16.1. PB verified installed Git provenance for PB `95a59051...` and producer
 `b40c93cb...`. Terminal/log/CAS evidence and five successful hashed claim/
 payload checks were consumed; claim verification excludes worker attestation.
 Thirty-two tested/current source/test/owner/pin/final-baseline blob comparisons
@@ -73,3 +73,5 @@ Artifacts: `/home/rob/tmp/astra-resume-20261002/pq_dedup/` contains
 typed `digest-*-action.json`, `digest-claims.json`, `digest-source-binding.json`
 and `digest-proof.git`. The failed ratchet is superseded by the corrected
 ratchet only; no unrelated test or source result is discarded.
+
+`$PYTHON` is the interpreter from the run with build pins `95a59051` and `b40c93cb`.

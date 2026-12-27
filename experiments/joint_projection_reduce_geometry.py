@@ -21,7 +21,7 @@ from prismaquant import joint_projection_backend as projection
 from prismaquant.joint_aura import SignedJointProjectionLease, activation_identity, prefetch_joint_cache
 from prismaquant.kernels import joint_projection_reduce as kernel
 from prismaquant.production_weight_cache import _cb_cache_tensor_identity
-from prismaquant.tessera_calibration_cache import prefetch_capture, require_capture_contract
+from prismaquant.calibration_capture_cache import prefetch_capture, require_capture_contract
 
 BINARY = ROOT / 'joint-fused-projection/actual-ab-01/pq_joint_projection_reduce_17d100e93d552b85.so'
 BINARY_SHA = '9305c183c5214dc5ff1f73382963f8275eb1b6197cb8d173c6a93bffd700c115'

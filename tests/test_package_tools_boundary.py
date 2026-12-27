@@ -149,7 +149,7 @@ def test_scanner_sees_path_calls_and_only_the_tools_of_this_repository():
     source = 'A = "/opt/fleet/tools/a.sh"\nB = "/source/tools/b.py"\nC = f"{ROOT}/tools/c.py"\nD = "tools/d.py"\n'
     assert sorted(tools_references(source, ["tools/b.py", "tools/c.py"])) == [
         ("path", "tools/b.py"), ("path", "tools/c.py"), ("path", "tools/d.py")]
-    # A piece of an f-string is the start of a path. tools/pact_host_stage.py is in the repository.
+    # A piece of an f-string is the start of a path. tools/pact_runtime_measure.py is in the repository.
     source = 'A = f"{source}/tools/pact_{stage}.py"\nB = "/mnt/shared/lead/tools/fxe.sh"\n'
     assert tools_references(source, _repository()) == [("path", "tools/pact_")]
     # "." and ".." name the same file. A path that leaves tools is not a path of tools.
@@ -157,7 +157,7 @@ def test_scanner_sees_path_calls_and_only_the_tools_of_this_repository():
               'C = f"{root}/tools/ci/../host_stage.py"\nD = "/mnt/shared/tools/fxe.sh"\nE = "/source/tools/../to"\n')
     assert sorted(tools_references(source, ["tools/host_stage.py", "tools/ci/x.py"])) == [
         ("path", "tools/./host_"), ("path", "tools/./host_stage.py"), ("path", "tools/ci/../host_stage.py")]
-    # The same on the tools tree of the repository, which has tools/pact_host_stage.py.
+    # The same on the tools tree of the repository, which has tools/pact_runtime_measure.py.
     source = 'A = f"{root}/tools/./pact_{stage}.py"\nB = "/mnt/shared/tools/fxe.sh"\n'
     assert tools_references(source, _repository()) == [("path", "tools/./pact_")]
     # A directory keeps its "/" in the normal form: tools/c/ is not the start of tools/ci/x.py.

@@ -10,12 +10,11 @@ The reported environment cannot produce the required receipts.
 #2812 also reports that inspected main has the roster and measured allocator plumbing.
 These reports are unverified. Source inspection and CPU fixtures do not establish
 complete capture, an admitted panel, original-wire byte equivalence, or served quality.
-Tessera's separate GPU test arm neither supplies the missing arm nor authorizes this work.
 
 The existing owner decision must authorize future qualification. This note authorizes
 no GPU run, model download, benchmark, or admission change. It adds no CPU implementation
 or child campaign. Preserve the independent producer, export, and runtime gates and the
-GLM source-precision pin. Tessera main support does not replace the PrismaQuant pin.
+GLM source-precision pin.
 
 ## Required evidence in the original measurement scope
 
@@ -25,10 +24,10 @@ The row numbers below follow #2812's scope, which includes capture before the pa
 
 4. Complete real visual and merger Fisher, Hessian, and activation capture.
    Compare requested, live, and measured coverage. Record residency and the disposition of out-of-memory cases.
-5. A legal per-shape Tessera rung panel at the exact PrismaQuant pin.
+5. A legal per-shape PQX rung panel at the exact PrismaQuant pin.
    Record quality, cost, serialized bytes, and runtime for each admitted cell.
    Distinguish measured, refused, and pending cells.
-   Bind the panel to the exact Tessera commit and packaged runtime contract SHA-256.
+   Bind the panel to the exact PQX runtime commit and packaged runtime contract SHA-256.
 6. Selected original-wire cache, export, and full-artifact witnesses.
    Record exact source, name, shape, recipe, and byte identities and complete selected coverage.
    Show unchanged wire bytes and reconcile the full artifact's byte count.

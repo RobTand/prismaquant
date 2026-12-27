@@ -455,8 +455,18 @@ def test_malformed_trust_admission_refuses_fail_closed(resume_dir):
 # the policy is a render input like `nvfp4_scale_rule`, it is resolved once
 # into the levers, and the identity carries it.
 
-W4A4 = "TESSERA_E2M1_K2_R896"
+W4A4 = "PQ_FP4_R896"
 POLICY_ENV = "PRISMAQUANT_NVFP4_INPUT_GSCALE_FP8_RANGE"
+
+
+@pytest.fixture
+def served_fp4(monkeypatch, priced_model_screen):
+    from dataclasses import replace
+    from prismaquant import format_registry as fr
+
+    spec = fr.get_format("NVFP4")
+    contract = replace(spec.static_activation_contract, measured_as_served=True)
+    monkeypatch.setitem(fr.REGISTRY, W4A4, replace(spec, name=W4A4, static_activation_contract=contract))
 
 
 def _scores(cache):
@@ -464,7 +474,7 @@ def _scores(cache):
 
 
 def test_resume_refuses_a_changed_activation_scale_policy(
-        tmp_path, monkeypatch):
+        tmp_path, monkeypatch, served_fp4):
     _fake_render_env(monkeypatch)
     calib_ids = torch.tensor([[0, 1]], dtype=torch.long)
 
@@ -521,7 +531,7 @@ def test_resume_refuses_a_changed_activation_scale_policy(
 
 
 def test_a_fresh_directory_under_the_full_range_policy_prices_at_that_policy(
-        tmp_path, monkeypatch):
+        tmp_path, monkeypatch, served_fp4):
     """The other policy is not broken, it is bound: a fresh cache-dir under it
     prices every W4A4 row at 448*6/amax and says so (#205's positive control
     kept honest by #227's provenance)."""

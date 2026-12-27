@@ -19,7 +19,7 @@ from types import SimpleNamespace
 import pytest
 
 from prismaquant import joint_catalog_extension as jce
-from tests.test_joint_catalog_extension import _overlay_case, _touch_ctime
+from tests.test_joint_catalog_extension import _overlay_case, _touch_ctime, catalog_contract  # noqa: F401
 from tests.test_joint_quanta_join import campaign, probe  # noqa: F401 - fixtures
 
 

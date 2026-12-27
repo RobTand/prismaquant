@@ -9,7 +9,7 @@ values. Excluding exactly those fields, all 41 files matched.
 
 ## Workload and implementation
 
-LFM2.5-8B-A1B; the completed 2,142-unit joint table, seven measured Tessera
+LFM2.5-8B-A1B; the completed 2,142-unit joint table, seven measured producer
 formats plus BF16; the original 114 budgets, 0.0001 bit precision and cost
 settings. Input SHA256:
 `5d08904df98d07d91fa29cffe9d5bb44080e63f8149037b1f29153b6457bd451`.
@@ -87,12 +87,12 @@ clone was also refused before submission. The final pair was submitted from
 DL380 using a complete clone and the correct measurement identity.
 
 Evidence root:
-`/mnt/shared/tessera-measurements/first-model-20260907/allocation-preparation-01/validation-pair-01/`.
+`first-model-20260907/allocation-preparation-01/validation-pair-01/`.
 It contains both profiles/logs/invocations/telemetry, `comparison.json` (original
 failed comparison), `difference-leaves.json`, `comparison-audited.json`,
 `performance-summary.json`, and `root-final-audit.json` with exact receipt and
 source hashes. Integrated test manifest:
-`/mnt/shared/tessera-measurements/joint-validation-integrated-tests-20260908.json`.
+`joint-validation-integrated-tests-20260908.json`.
 
 Reproduction uses the checked-in `tools/benchmarks/joint_validation_pair.py`
 through PB `--measurement --cpus 1 --demand mem_gb=8`, on the same DL380 runtime,

@@ -8,8 +8,8 @@ HISTORY_PREFIXES = (
     "docs/audits/", "docs/results/", "docs/measurements/", "docs/reports/", "docs/reviews/",
     "docs/research/", "docs/archive/", "docs/experiments/",
     "CHANGELOG.md", "experiments/measurements/", "tests/fixtures/", "tests/fixture-data/",
-    "reports/", "archive/", "fullstack-real-pq-report.md", "tools/fleet_interpreters.json",
-    "prismaquant/serving_runtime_patches/", "tests/g3job/data-manifest.json",
+    "reports/", "archive/", "fullstack-real-pq-report.md", "prismaquant/fleet_interpreters.json",
+    "prismaquant/serving_runtime_patches/",
 )
 
 BAN_DEFINITIONS = ("tests/test_prismabuild_ban.py",)

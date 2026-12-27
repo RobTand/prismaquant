@@ -1,6 +1,6 @@
 {
-  "source": "/home/rob/tessera-runs/measurement-208-183-2026-09-05/run208-03",
-  "archive": "/mnt/shared/tessera-runs/measurement-208-183-2026-09-05/run208-03",
+  "source": "measurement-208-183-2026-09-05/run208-03",
+  "archive": "measurement-208-183-2026-09-05/run208-03",
   "evidence": [
     {
       "path": "campaign.json",
@@ -178,5 +178,6 @@
     "triton",
     "inductor",
     "vllm-cache"
-  ]
+  ],
+  "extract": {"source_commit": "71aa1559124fafe11ba94c6034b97f45341c0f44", "source_sha256": "3e912f121facaa7f62aa89b18c89c64e6da925be7a9fa6b477722a20d082e275", "scope": "Historical extract. Execution identities and verdicts refer to the original evidence only."}
 }

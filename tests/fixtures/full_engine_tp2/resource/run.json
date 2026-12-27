@@ -1,0 +1,73 @@
+{
+  "fixture_provenance": "synthetic_cpu_protocol_fixture",
+  "plan_sha256": "a18d010908e192b78e79788b425d459c1cb0cc2a72b24e55ea86bac6a7501c8d",
+  "schema": "pqx.stock_engine_raw_resource_run.v1",
+  "workers": [
+    {
+      "device_id": 0,
+      "device_uuid": "GPU-rank-0",
+      "directory": "/home/rob/tmp/prismabuild-checkouts/a5b56cd19c70.mhng4si_/checkout/fixture-producer/tp2-protocol/resource/rank-0-worker-4242",
+      "host": {
+        "interface": "eth0",
+        "ip": "192.168.1.107",
+        "source": "synthetic CPU fixture; no actual interface observed"
+      },
+      "pid": 4242,
+      "rank": 0,
+      "receipt": {
+        "artifacts": {
+          "capture.json": {
+            "sha256": "4fc5c3817aaf21b947c9dc9eca22008beef6a3a001e35a4d2ac718075657342a"
+          }
+        }
+      },
+      "world_size": 2
+    },
+    {
+      "device_id": 0,
+      "device_uuid": "GPU-rank-1",
+      "directory": "/home/rob/tmp/prismabuild-checkouts/a5b56cd19c70.mhng4si_/checkout/fixture-producer/tp2-protocol/resource/rank-1-worker-4243",
+      "host": {
+        "interface": "eth0",
+        "ip": "192.168.1.108",
+        "source": "synthetic CPU fixture; no actual interface observed"
+      },
+      "pid": 4243,
+      "rank": 1,
+      "receipt": {
+        "artifacts": {
+          "capture.json": {
+            "sha256": "3fb1106dcef459ba9392c0cfdbab898f673eb0df846f11036d8494d801107892"
+          }
+        }
+      },
+      "world_size": 2
+    }
+  ],
+  "workload_arm": [
+    {
+      "device_id": 0,
+      "device_uuid": "GPU-rank-0",
+      "host": {
+        "interface": "eth0",
+        "ip": "192.168.1.107",
+        "source": "synthetic CPU fixture; no actual interface observed"
+      },
+      "pid": 4242,
+      "rank": 0,
+      "world_size": 2
+    },
+    {
+      "device_id": 0,
+      "device_uuid": "GPU-rank-1",
+      "host": {
+        "interface": "eth0",
+        "ip": "192.168.1.108",
+        "source": "synthetic CPU fixture; no actual interface observed"
+      },
+      "pid": 4243,
+      "rank": 1,
+      "world_size": 2
+    }
+  ]
+}

@@ -56,7 +56,7 @@ does not change the mandatory historical 64/zero gate or fill a shipcard.
 The physical A/B recipe is `docs/experiments/pq87_boundary_ab.md`. It first
 compares raw64 versus chat64 versus an uncensored context-bounded control on
 one Qwen BF16 session, with an A/A repeat. Its GPU slot remains ordered after
-Tessera #113/#5. No AQUA/Gridbook reproduction, candidate-model discrimination,
+producer issue #113/#5. No AQUA reproduction, candidate-model discrimination,
 power delta, profiler delta or default-policy validation has been measured.
 
 ## Review follow-up
@@ -80,7 +80,7 @@ discovery no longer calls a client a server because its image argument contains
   False` for the measurement client's image argument, a model-path argument,
   and a shell's quoted launch command. Legitimate server/worker cases passed.
 - Expanded post-review run `c5bf7e89fbbb`: 225 passed, 9 failed. All nine were
-  in `test_tessera_serve_fingerprint.py`: existing installed-Tessera versus
+  in the historical fingerprint tests: existing installed package versus
   PENDING-pin/schema drift. Only that failed file was run against pristine
   `483ff9ca`, action `860d5526cb14`: the identical 9 failures, 19 passes.
   The separate release consumer/v4 work owns those rows; no duplicate issue
@@ -128,13 +128,13 @@ sealed snapshot `79d2218cec02530ac9216e4898f15c9304b924f8`; CAS receipt
 `1d99c6cace6e6e5cf2c0474d5771a39edfee9d4f949078c11407fd6e7409bc8f`.
 **243 passed, 0 failed, 0 skipped**, 17.79 seconds. Population: CPU-only
 Sparky, one CPU, 3 GiB, `CUDA_VISIBLE_DEVICES=''`, the eleven explicit files
-from the prior nine-file population plus `test_tessera_serve_fingerprint.py`
+from the prior nine-file population plus the historical fingerprint tests
 and `test_measure_boundary_control_identity.py`. All selected modules
 collected; skip reasons: none. No CUDA-gated surface or master suite was run.
 The three changed executable modules also passed `py_compile`.
 
-This run used the immutable Tessera `1221d2a` source archive
-`/mnt/shared/pq-v4-source.o2Tc3O/tessera-1221d2a-src.tar`, verifying SHA-256
+This run used the immutable producer `1221d2a` source archive
+from the original capture, verifying SHA-256
 `b4755a30d60974ec2758c2060fc4d3954f2e1b7c7bb11602a05f0b783ba60bc8`
 before extracting it on the worker. The nine previously baselined fingerprint
 failures are now green with main's reviewed v4 consumer; no release sentinel

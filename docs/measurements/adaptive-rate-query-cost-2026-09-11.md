@@ -4,7 +4,7 @@ Date: 2026-09-11. Synthetic CPU measurement; no model-quality or campaign
 speedup claim.
 
 `experiments/adaptive_query_benchmark.py` compares the new
-`AdaptiveAnchoredCurve` with the existing `TesseraRateSurface`. Both log2
+`AdaptiveAnchoredCurve` with the existing `ChordRateSurface`. Both log2
 arms use identical measured anchor coordinates and values, and query every
 integer rate from 832 through 1088. The predictions match bit-for-bit across
 each query roster. A separate value-space arm has no paired prior baseline.
@@ -38,7 +38,7 @@ Sparks cover the same window. This CPU-only measurement has no GPU power or
 work-per-joule claim; the absent dl380g10 pqteld series is explicitly recorded.
 
 Evidence root:
-`/mnt/shared/tessera-measurements/glm-canonical-census-20260908/sparse-rate-20260911`.
+`glm-canonical-census-20260908/sparse-rate-20260911`.
 
 - PB measurement action:
   `880a798987598a153fd8bbc4b98a082db8385fdd1617125224a7f1dbd9c838cd`, exit 0.

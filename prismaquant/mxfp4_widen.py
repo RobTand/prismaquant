@@ -2,11 +2,7 @@
 
 WHY THIS EXISTS. DSv4-Flash stores its routed experts — body *and* MTP — as
 OCP-MX FP4: E2M1 nibble pairs packed two-per-byte along the reduce dim, with
-one E8M0 (UE8M0) power-of-two scale per 32 logical elements. Gridbook's served
-lanes for that wire were format-specific, and the MXFP8 dense lane
-(``mxfp8_e4m3_e8m0_g32``) read a *different* element plane. Widening lets a
-unit that is only available as MXFP4 in the source reach the MXFP8 lane without
-inventing any numerics.
+one E8M0 (UE8M0) power-of-two scale per 32 logical elements.
 
 WHY IT IS EXACT, AND WHY THAT IS A PROVABLE CLAIM RATHER THAN A HOPE. The E2M1
 value set is::
@@ -37,11 +33,7 @@ WHAT THIS MODULE DELIBERATELY DOES NOT DO. It does not decide *whether* a unit
 should be widened, does not touch the exporter's declaration, and does not
 claim a serving route. Widening doubles the element plane (4 -> 8 bits/weight,
 scales unchanged), and the MXFP8 route for *grouped/MoE* stacks has never been
-audited on sm_121 — and since 2026-09-02 the DENSE half is gone too, because
-the only MXFP8 lane that ever served it was Gridbook's
-(archive/gridbook_lane_2026-09-02/). Producing these bytes is a capability;
-serving them is a separate, evidence-gated question, and today no sanctioned
-lane answers it either way.
+audited on sm_121. The dense route retired on 2026-09-02.
 
 Standard-library + torch only, so the exactness property is testable on CPU
 with neither compressed-tensors nor vLLM present.
@@ -79,26 +71,14 @@ __all__ = [
 #:
 #: Widening is only interesting for a unit that is MXFP4 in the source, and in
 #: DSv4-Flash every such unit is a ROUTED-EXPERT stack — a grouped/MoE GEMM.
-#: Gridbook's MXFP8 lane (``mxfp8_e4m3_e8m0_g32``) was DENSE-ONLY; the audited
-#: grouped route on sm_121 is Marlin, and Marlin was audited for MXFP4, not
-#: MXFP8. So there was no measured grouped MXFP8 route on our target, and this
-#: module must not imply one. The status did not improve when that lane was
-#: retired on 2026-09-02 (``archive/gridbook_lane_2026-09-02/``): it got
-#: strictly worse, because the dense route went with it. ``pending`` is still
-#: the honest word -- nothing was ever MEASURED and refused for the grouped
-#: case, which is what ``blocked`` would claim.
+#: The retired MXFP8 lane served dense units only. Marlin was audited
+#: for grouped MXFP4. Grouped MXFP8 has no measured verdict on sm_121.
 MXFP8_GROUPED_ROUTE_STATUS = "pending"
 MXFP8_GROUPED_ROUTE_EVIDENCE = (
-    "Gridbook's MXFP8 dense lane served LINEAR units only "
-    "(gridbook/mxfp8_dense_lane.py, unit_kind='linear'); no grouped/MoE MXFP8 "
-    "kernel was ever audited on sm_121. The sm_121 grouped route that IS "
-    "audited is Marlin, for mxfp4_e2m1_ue8m0_g32. Since 2026-09-02 the dense "
-    "half is gone too: that lane was retired "
-    "(archive/gridbook_lane_2026-09-02/) and no sanctioned lane -- vanilla "
-    "vLLM, llama.cpp/vLLM-GGUF, the Tessera plugin -- serves MXFP8_UE8M0_G32 "
-    "at any unit kind. Widened stacks are producible and servable nowhere; "
-    "the DENSE case, which used to ride an OPT-IN Gridbook lane with no new "
-    "audit, now needs a route before it needs an audit."
+    "The retired MXFP8 dense lane served LINEAR units only "
+    "(unit_kind='linear'). No grouped/MoE MXFP8 kernel was audited on sm_121. "
+    "The Marlin audit covers mxfp4_e2m1_ue8m0_g32. No supported lane serves "
+    "MXFP8_UE8M0_G32 since the dense route retired on 2026-09-02."
 )
 
 #: The 16 E2M1 code points in code order (index == nibble value). Code 0x8 is

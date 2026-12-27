@@ -1,4 +1,4 @@
-"""Bare SHA-256 hex checks in seven modules share ``digests.is_sha256hex`` (#3061)."""
+"""Bare SHA-256 hex checks in six modules share ``digests.is_sha256hex`` (#3061)."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -9,10 +9,9 @@ import pytest
 from prismaquant import (
     calibration_data, joint_catalog_extension, joint_layer_quanta, shipcard_slots,
     streamed_model_identity, streaming_production_cache)
-from prismaquant import tessera_route_trace_gate as gate
 
 MODULES = (shipcard_slots, joint_layer_quanta, joint_catalog_extension,
-           streamed_model_identity, calibration_data, streaming_production_cache, gate)
+           streamed_model_identity, calibration_data, streaming_production_cache)
 # A quoted bare pattern; the 40-or-64 commit and ``@sha256:`` image patterns stay.
 BARE = re.compile(r"""["']\^?\[0-9a-f\]\{64\}\$?["']|[!=]= 64\b|_is_sha256_hex|_SHA256\b""")
 
@@ -21,16 +20,6 @@ BARE = re.compile(r"""["']\^?\[0-9a-f\]\{64\}\$?["']|[!=]= 64\b|_is_sha256_hex|_
 def test_no_hand_rolled_bare_hex_check(module):
     source = Path(module.__file__).read_text()
     assert BARE.findall(source) == []
-
-
-def test_trace_gate_refuses_a_trailing_newline_digest():
-    trace = {"schema": gate.ROUTE_TRACE_SCHEMA, gate.SERVING_SOURCE_FIELD: "a" * 64 + "\n"}
-    status, detail, _ = gate.serving_source_refusal([("0", trace)], "a" * 64)
-    assert status == gate.REFUSED and "malformed" in detail
-    with pytest.raises(gate.TesseraRouteTraceError, match="64 lowercase hex digits"):
-        gate.compare_route_traces(
-            [], expected_ranks=1, config={}, platform="x", executes_by_platform={},
-            formats={}, serving_source_sha256="a" * 64 + "\n")
 
 
 @pytest.mark.parametrize("value", [None, b"a" * 64, "A" * 64, "a" * 64 + "\n"])

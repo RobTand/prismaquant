@@ -19,7 +19,7 @@ python -m pytest -qs --tb=short tests/test_stageb_one_pass_spill.py::test_stage_
 
 ## Result
 
-The review follow-up test passed in 8.61 seconds. The Flux box reported 0.0 GPU seconds at its display precision. The earlier check used 0.2 GPU seconds for the candidate. The trace recorded 211 CUDA kernel launches. The review follow-up ran in a fresh pytest process with no CPU-only profile. The environment used Python 3.12.3, Torch 2.14.1+cu130, CUDA 13.0, cuBLAS 13.1.1, Transformers 5.16.1 and Tessera Quant 0.1.0. The device was an NVIDIA GB10 (sm_121). Torch used the native allocator. The tables below use the review follow-up results.
+The review follow-up test passed in 8.61 seconds. The Flux box reported 0.0 GPU seconds at its display precision. The earlier check used 0.2 GPU seconds for the candidate. The trace recorded 211 CUDA kernel launches. The review follow-up ran in a fresh pytest process with no CPU-only profile. The environment used Python 3.12.3, Torch 2.14.1+cu130, CUDA 13.0, cuBLAS 13.1.1, Transformers 5.16.1 and producer Quant 0.1.0. The device was an NVIDIA GB10 (sm_121). Torch used the native allocator. The tables below use the review follow-up results.
 
 The snapshot covers quantum `layer-001`, probe 0, group 0 and stored batches 0 and 1. The BF16 input and incoming gradient each had shape `[2, 8, 16]` and stride `[128, 16, 1]`. The recorder marked the history complete. It retained 339 events against a bound of 100,000.
 

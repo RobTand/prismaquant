@@ -40,11 +40,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from prismaquant.digests import DIRECT_ASCII_INDENT2_LAX, INSERTION_ASCII_SPACED_LAX, bytes_sha256hex
 from prismaquant.joint_catalog_extension import _artifact_fence, extended_roster
-from prismaquant.tessera_joint_aura import render_origin_census
+from prismaquant.joint_catalog_extension import count_render_origins
 from rebind_t4_qualified_results import SCHEMA as REBINDING_SCHEMA
 from rebind_t4_qualified_results import cell_sha256, require_rebound, result_path
 
-PANEL = Path('/mnt/shared/tessera-measurements/glm-campaign-takeover-20260913/allocation/joint-panel')
+PANEL = Path('/mnt/shared/pq-measurements/glm-campaign-takeover-20260913/allocation/joint-panel')
 OLDPLAN = PANEL / 'complete-512-seed237.executed-group.r607.a2v4.encoder-reuse-02.plan.json'
 OLDPREP = PANEL / 'complete-512-seed237.executed-group.r607.a2v4.encoder-reuse-02/prepare/prepared.json'
 
@@ -257,7 +257,7 @@ def main():
     planbinding = publish(overlay / 'plan.json', doc(plan))
     cache.metadata['inputs'] = plan['inputs']
     cache.metadata['plan_sha256'] = planbinding['sha256']
-    census = render_origin_census(r['render_origin'] for r in cache.metadata['verified_cells'].values())
+    census = count_render_origins(r['render_origin'] for r in cache.metadata['verified_cells'].values())
     cache.metadata.update(census)
     prepared.update(census)
     prepared['measured_cells'] = len(cache.weights)

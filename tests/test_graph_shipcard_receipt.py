@@ -7,6 +7,7 @@ import pytest
 from prismaquant.shipcard import SHIPCARD_FILENAME, open_shipcard, verify, weight_stat_attestation
 from prismaquant.shipcard_slots import make_record
 from tests.graph_receipt_fixtures import graph_fixture
+from tests.graph_lane_fixtures import bind_graph_verifier
 
 
 @pytest.fixture(scope="module")
@@ -55,11 +56,9 @@ def graph_card(artifact):
 @pytest.fixture
 def boundary_verifier(monkeypatch):
     """Isolate record/byte binding from the separately tested numerical owner."""
-    from prismaquant import tessera_lane
 
     calls = []
-    monkeypatch.setattr(tessera_lane, "graph_equality_verify",
-                        lambda receipt, scope: calls.append((receipt, scope)))
+    bind_graph_verifier(monkeypatch, lambda receipt, scope: calls.append((receipt, scope)))
     return calls
 
 
@@ -174,14 +173,8 @@ def test_partial_graph_record_ingests_without_qualifying_missing_slots(tmp_path,
 
 
 def test_missing_compatible_verifier_refuses(graph_card, monkeypatch):
-    from prismaquant import tessera_lane
-    import sys
-    import types
-
-    model, card, record, receipt = graph_card
-    package = types.ModuleType("tessera")
-    package.graph_receipt = types.SimpleNamespace(SCHEMA=receipt["schema"], verify=lambda *args: None)
-    monkeypatch.setitem(sys.modules, "tessera", package)
+    model, card, _, _ = graph_card
+    bind_graph_verifier(monkeypatch, lambda receipt, scope: "missing shared population_refusal")
     problems = verify(card, model_dir=model, required=["native_export.graph"])
     assert any("missing shared population_refusal" in problem for problem in problems), problems
 

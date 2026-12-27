@@ -497,7 +497,7 @@ def test_routed_draws_carry_a_high_and_a_low_quartile_member(selection):
 
 
 REAL_CENSUS = Path(
-    "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/workspace/census.json"
+    "/mnt/shared/pq-measurements/glm-canonical-census-20260908/workspace/census.json"
 )
 REAL_CENSUS_SHA = "b63f7bf6c4320714b4ceb38fbd6996e032e0f0c9b82ac2a30a8337d846e358fd"
 

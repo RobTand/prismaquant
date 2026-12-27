@@ -13,15 +13,7 @@ from collections import Counter
 from pathlib import Path
 
 
-BASE = Path('/mnt/shared/tessera-measurements/glm-campaign-takeover-20260913')
-PATHS = {
-    'cost': BASE / 'r13-stageb-20260923/a4/overlay/layer-quanta/layer-005/cost.pkl',
-    'slice': BASE / 'r13-stageb-20260923/meta-045-fae344d/adjoint-slices/layer-005.json',
-    'handoff': BASE / ('r13-stageb-20260923/a4/overlay/layer-quanta/layer-006/'
-                       'handoff/31f5259905fe4c35b91e678809f967f2/handoff.json'),
-    'plan': BASE / 'ws-sb4-1151/policy/overlay-plan.v8-chain.json',
-}
-FMT = 'TESSERA_E4M3_K1_R1024'
+FMT = 'PQ_FP8_R1024'
 
 
 def digest(value):
@@ -56,8 +48,16 @@ def audit_entries(records, *, boundary, kind, batches, probes=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--root', type=Path, required=True)
     args = parser.parse_args()
-    raw = {key: path.read_bytes() for key, path in PATHS.items()}
+    paths = {
+        'cost': args.root / 'r13-stageb-20260923/a4/overlay/layer-quanta/layer-005/cost.pkl',
+        'slice': args.root / 'r13-stageb-20260923/meta-045-fae344d/adjoint-slices/layer-005.json',
+        'handoff': args.root / ('r13-stageb-20260923/a4/overlay/layer-quanta/layer-006/'
+                           'handoff/31f5259905fe4c35b91e678809f967f2/handoff.json'),
+        'plan': args.root / 'ws-sb4-1151/policy/overlay-plan.v8-chain.json',
+    }
+    raw = {key: path.read_bytes() for key, path in paths.items()}
     cost = pickle.loads(raw['cost'])
     docs = {key: json.loads(value) for key, value in raw.items() if key != 'cost'}
     rows = [(name, formats[FMT]) for name, formats in cost['costs'].items() if FMT in formats]
@@ -94,7 +94,7 @@ def main():
         'schema': 'prismaquant.research.glm_l05_metadata_audit.v1',
         'scope': 'existing metadata and priced rows; no model/capture tensors loaded',
         'not_established': 'independent full-model cotangent/activation row correctness',
-        'inputs': {key: {'path': str(PATHS[key]), 'sha256': hashlib.sha256(value).hexdigest(),
+        'inputs': {key: {'path': str(paths[key]), 'sha256': hashlib.sha256(value).hexdigest(),
                          'bytes': len(value)} for key, value in raw.items()},
         'cost_top_keys': sorted(cost), 'format': FMT, 'priced_units': len(rows),
         'probe_identity': compact_probe, 'probe_digest': next(iter(probes)),

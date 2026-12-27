@@ -7,7 +7,7 @@ from prismaquant.pact_mtp import SCHEMA, capture_pair, select_mtp_tiers, time_st
 
 
 SMALL, LARGE = "a" * 64, "b" * 64
-LOW, HIGH = "TESSERA_BF16_K1_R384", "TESSERA_BF16_K1_R512"
+LOW, HIGH = "PQ_BF16_R384", "PQ_BF16_R512"
 BINDING = dict(prices_sha256="1" * 64, solved_sha256="2" * 64, gate_trace_sha256="3" * 64)
 
 
@@ -87,7 +87,7 @@ def test_speed_ties_and_slow_drafts_keep_the_target():
 
 @pytest.mark.parametrize("change", [
     dict(assignment_sha256=LARGE), dict(wire_sha256=""), dict(formats={}),
-    dict(formats={"mtp.proj": "TESSERA_E4M3_K1_R512"}), dict(positions=0), dict(positions=5),
+    dict(formats={"mtp.proj": "PQ_FP8_R512"}), dict(positions=0), dict(positions=5),
     dict(overlap_sum=-1), dict(overlap_sum=5), dict(overlap_sum=True), dict(overlap_sum=float("nan")),
     dict(target_ns=[99, 100]), dict(verify_ns=[0, 90]), dict(draft_ns=[True, 5]), dict(verify_ns=[4]),
     dict(body_resident_by_rank=[60, 64]), dict(body_resident_by_rank=[60.0, 65]),

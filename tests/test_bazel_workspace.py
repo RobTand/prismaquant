@@ -116,7 +116,7 @@ def test_every_extra_test_input_carries_a_reason():
 
 def test_arm64_disk_tests_remain_executable_on_amd64(rule_scope):
     # Both failed the real arm64 sweep at its disk-space preflight.
-    for name in ('test_capture_layer_chain', 'test_tessera_calibration_cache'):
+    for name in ('test_capture_layer_chain', 'test_calibration_capture_cache'):
         tags, properties, environment = rule_scope['nonhermetic'](name)
         assert 'hosted-arm64' in tags
         assert not {'manual', 'gate-lane-hosted', 'no-remote-exec'} & set(tags)

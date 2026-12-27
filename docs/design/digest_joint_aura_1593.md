@@ -1,8 +1,8 @@
-# Digest consolidation — `tessera_joint_aura` (PQ #1593)
+# Joint AURA digest consolidation (PQ #1593)
 
 Round-3 subsystem slice after the digest-site ratchet (#1508), continuing the
-#1512 (`tessera_calibration_cache`) shape on the next-largest gated file:
-`prismaquant/tessera_joint_aura.py` carried **12 gated primitive digest
+#1512 (`calibration_capture_cache`) shape on the next-largest gated file:
+The historical joint runner carried **12 gated primitive digest
 sites** (10 `hashlib`, 2 sorted-JSON; baseline 688 at origin/main
 `145ddd28`). This slice removes 11 of them onto `prismaquant/digests.py`;
 the ratchet baseline shrinks **688 → 677**. Every delegation is

@@ -1,8 +1,7 @@
 """A failed fused-mapping lookup must stop the export and the completeness check (#2443).
 
 THE DEFECT THESE TESTS PIN. ``profile.fused_sibling_leaf_mapping()`` can raise: the
-GLM profile reads its mapping from the Tessera runtime lane, and an interpreter
-without ``tessera.metadata`` fails the lookup. Two callers used to
+GLM profile reads its mapping from an ownership provider. Two callers used to
 swallow every exception from it:
 
 * ``export_native_compressed._fused_modules_mapping_for_profile`` fell through to
@@ -97,12 +96,12 @@ def test_completeness_check_propagates_a_failed_profile_lookup(tmp_path, monkeyp
 def test_glm_export_mapping_stops_when_the_lane_lookup_fails(monkeypatch):
     """The real case: the GLM lane lookup fails and the export must not return {}."""
 
-    from tessera import metadata
+    from prismaquant.model_profiles import glm5_next
 
     def lookup_failed():
-        raise ModuleNotFoundError("No module named 'tessera.metadata'")
+        raise ModuleNotFoundError("missing GLM ownership provider")
 
-    monkeypatch.setattr(metadata, "glm_fused_groups", lookup_failed)
+    monkeypatch.setattr(glm5_next, "glm_fused_ownership_provider", lookup_failed)
     with pytest.raises(ModuleNotFoundError):
         _fused_modules_mapping_for_profile(_glm_profile())
 

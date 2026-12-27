@@ -4,7 +4,6 @@ import json
 from prismaquant import digests, layer_config, select_validated_frontier as selector
 from prismaquant.footprint import assignment_serialization_sha256
 from prismaquant.layer_config import RESOLVED_ASSIGNMENT_SCHEMA
-from frontier_receipt_fixtures import fixture_kl_receipt
 
 
 def test_resolved_assignment_payload_uses_direct_utf8_strict(tmp_path, monkeypatch):
@@ -17,12 +16,18 @@ def test_resolved_assignment_payload_uses_direct_utf8_strict(tmp_path, monkeypat
         "assignment": assignment,
         "assignment_sha256": identity,
     }
+    from prismaquant.digests import DIRECT_UTF8_STRICT
+    scope = "last_token"
+    evidence = dict(kl_scope=scope, draw_digest="a"*32, cache_sha256="c"*64, render_files=[],
+                    source_binding={"checkpoint": "synthetic"})
+    payload["measurement_inputs"] = evidence
     expected = json.dumps(
         payload, sort_keys=True, separators=(",", ":"),
         ensure_ascii=False, allow_nan=False,
     ).encode("utf-8")
     validation = tmp_path / "validation.json"
-    receipt = fixture_kl_receipt({"results": [{
+    receipt = {"calibration": dict(kl_scope=scope, calib_hash=evidence["draw_digest"]), "results": [{
+        "kl_scope": scope,
         "label": "candidate",
         "path": source,
         "bpp": 2.3, "bpp_scope": "body_assignment_tensor_payload",
@@ -30,10 +35,7 @@ def test_resolved_assignment_payload_uses_direct_utf8_strict(tmp_path, monkeypat
         "assignment_sha256": identity,
         "resolved_assignment_payload": payload,
         "resolved_assignment_payload_sha256": hashlib.sha256(expected).hexdigest(),
-    }]})
-    payload = receipt["results"][0]["resolved_assignment_payload"]
-    expected = json.dumps(payload, sort_keys=True, separators=(",", ":"),
-                          ensure_ascii=False, allow_nan=False).encode("utf-8")
+    }]}
     validation.write_text(json.dumps(receipt))
 
     owner_outputs = []

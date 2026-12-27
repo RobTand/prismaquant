@@ -1752,16 +1752,10 @@ def _validate_sample_parallel_publication_state(
     producer_snapshot_root: str,
     execution_identity: Mapping[str, object],
 ) -> None:
-    """Replay source and runtime identity immediately before publication.
+    """Check runtime identity before publication.
 
-    The *source* half of that replay retired on 2026-09-02:
-    `validate_worker_local_source_census` was built on
-    `prismaquant.rtx4090_artifact_census`, the strict-Ada FP8-CB campaign's
-    closed Qwen3.8-27B layout, which went to
-    archive/gridbook_lane_2026-09-02/ with the Gridbook lane. The runtime half
-    below is unaffected. The sample-parallel worker entry refuses up front
-    rather than publishing with one leg of the replay missing (see the
-    `--sample-run-contract` branch in `main`).
+    The source census producer retired on 2026-09-02. The worker refuses
+    sample parallelism because it cannot verify the local source identity.
     """
     from prismaquant.sample_parallel_probe import (
         validate_local_producer_snapshot,
@@ -4607,10 +4601,8 @@ def _run_mtp_streaming_shard(
 #: places (parse time, and the deep branch it guards) so a restorer cannot
 #: delete one and leave the mode half-open with a different message.
 SAMPLE_PARALLEL_RETIRED = (
-    "sample-parallel probe is unavailable since 2026-09-02: its run contract "
-    "and per-worker source census were built on the strict-Ada FP8-CB "
-    "artifact census, archived with the Gridbook lane "
-    "(archive/gridbook_lane_2026-09-02/). Run without "
+    "sample-parallel probe is unavailable since 2026-09-02. "
+    "The worker cannot verify the source census. Run without "
     "--global-calibration-tensor/--sample-partition-index."
 )
 
@@ -4648,12 +4640,8 @@ def main():
     )
     ap.add_argument(
         "--sample-run-contract", default=None,
-        help="Closed source-censused execution contract. Required with "
-             "sample parallelism; arbitrary shared metadata is not accepted. "
-             "NOTE (2026-09-02): the `prepare-run-contract` subcommand that "
-             "minted these retired with the Gridbook lane "
-             "(archive/gridbook_lane_2026-09-02/), so this flag currently "
-             "has no producer and the branch refuses.",
+        help="The run contract requires a source census. Its producer "
+             "retired on 2026-09-02, so the worker refuses this mode.",
     )
     ap.add_argument(
         "--sample-cover", default=None,
@@ -4864,29 +4852,9 @@ def main():
     # contiguous slice for the GPU pass.
     sample_parallel_calib: torch.Tensor | None = None
     if args.global_calibration_tensor is not None:
-        # Retired 2026-09-02, fail-closed rather than degraded.
-        #
-        # The sample-parallel worker admitted a shared run contract only after
-        # revalidating THIS host's own source bytes against the contract's
-        # census (`validate_worker_local_source_census`) -- "a run contract
-        # produced on one host cannot authorize another host's bytes merely
-        # because the model path string agrees". Both that check and the
-        # `prepare-run-contract` minter were built on
-        # `prismaquant.rtx4090_artifact_census`, the strict-Ada FP8-CB
-        # campaign's closed Qwen3.8-27B layout, archived with the Gridbook
-        # lane (archive/gridbook_lane_2026-09-02/).
-        #
-        # Nothing can mint a contract now, and a contract left on disk from
-        # before the retirement would be admitted with one leg of its identity
-        # replay missing. That is the exact failure this branch existed to
-        # refuse, so it refuses. Re-enabling sample parallelism means giving
-        # the census a lane-independent source of truth, not deleting this
-        # gate. Recorded as debt D34.
-        #
-        # Unreachable from `main` since the same refusal moved to parse time
-        # above; kept as the second leg because everything below it is the
-        # SHAPE to restore, and a restorer must not be able to delete the
-        # parse-time guard and find this path silently live again.
+        # A matching model path cannot prove that hosts have the same bytes.
+        # Keep this refusal until each worker can verify its local source
+        # against the run contract, even if the parser admits the flags.
         raise SystemExit(SAMPLE_PARALLEL_RETIRED)
         from prismaquant.sample_parallel_probe import (
             _load_json_mapping,

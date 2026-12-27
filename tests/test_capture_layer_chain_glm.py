@@ -1,7 +1,6 @@
 """The capture chain over the real GLM skeleton and shard loader (PQ #1885).
 
-Needs transformers' ``glm5_next`` (the ``-tf516`` venv) and, for the campaign
-CLI, the pinned Tessera producer.
+These tests require the glm5_next module from Transformers.
 """
 
 import json
@@ -12,7 +11,7 @@ from pathlib import Path
 import pytest
 import torch
 
-from prismaquant import tessera_calibration_forward as calibration_forward
+from prismaquant import calibration_forward
 from test_glm_campaign_streaming import glm_checkpoint, write_original_layout_checkpoint  # noqa: F401
 from prismaquant.cost_streaming import build_streamed_causal_lm
 from prismaquant.model_profiles.glm5_next import Glm5NextProfile
@@ -45,7 +44,7 @@ class _Frontier:
 
 def _visit(runner, tokens, targets, *, start=None, stop_layer=None):
     """Captured X/H/rows/max per unit, the hidden after the last layer, and the visited layers."""
-    from prismaquant.tessera_calibration_forward import capture_activation_statistics
+    from prismaquant.calibration_forward import capture_activation_statistics
     captured, final, visited = [{}, {}, {}, {}], [], []
 
     def visit(layer, forward_batch):
@@ -180,14 +179,14 @@ def _chain_equals_the_monolith(tmp_path, monkeypatch, policy, ranges, *, device)
     from prismaquant import capture_layer_chain as chain
     from prismaquant import streamed_boundary_artifacts as cost_streaming_boundaries
     from prismaquant import streamed_model_identity as cost_streaming_identity
-    from prismaquant import tessera_calibration_cache as cache
-    from prismaquant import tessera_campaign as campaign
+    from prismaquant import calibration_capture_cache as cache
+    from prismaquant import calibration_capture as campaign
     # Controlled legacy-mechanism fixture, not a qualified immutable provider.
     # The independent automatic-admission matrix exercises the real refusal.
-    from prismaquant import tessera_calibration_cache as qualification_store
+    from prismaquant import calibration_capture_cache as qualification_store
     monkeypatch.setattr(qualification_store, 'require_automatic_capture_source_recording', lambda: None)
     from test_glm5_next_streamed_forward_parity import _build_model
-    from projection_producer_fixture import require_projection_producer
+    from expert_projection_fixtures import require_projection_producer
     require_projection_producer(monkeypatch)
     monkeypatch.setenv("PRISMAQUANT_TMPDIR", str(tmp_path / "staging"))
     if device == "cpu":
@@ -201,7 +200,7 @@ def _chain_equals_the_monolith(tmp_path, monkeypatch, policy, ranges, *, device)
     monkeypatch.setattr(campaign, '_calibration_tokens', lambda *_: (tokens, 'tiny GLM frozen draw'))
     census = tmp_path / 'census.json'
     common = ['--model', str(source), '--out', str(tmp_path / 'unused.pkl'),
-              '--menu-mode', 'research', '--nsamples', '2', '--seqlen', '257',
+              '--nsamples', '2', '--seqlen', '257',
               '--max-act-rows', '7', '--attention-implementation', 'eager', '--streaming',
               '--streaming-cache-headroom-gb', '0']
     capture = [*common, '--calibration-census', str(census)]
@@ -361,7 +360,7 @@ def _selected_units_file(tmp_path, source, census):
     selected = sorted(name for key in keys for name in groups[key])
     path = tmp_path / "units.json"
     path.write_text(json.dumps({
-        "schema": "prismaquant.tessera_campaign_units.v1",
+        "schema": "prismaquant.capture_units.v1",
         "model": str(source), "layer_stride": 1,
         "groups": [{"key": key, "members": sorted(groups[key])} for key in keys]}))
     return path, keys, selected
@@ -372,49 +371,48 @@ def test_selected_capture_scope_refusals():
     or exact-member selection refuses, while a whole routed ``s:`` group and
     a whole dense ``g:`` group derive their exact units."""
     from types import SimpleNamespace
-    from prismaquant import tessera_campaign as campaign
+    from prismaquant.calibration_census import selected_capture_unit_names
     resolved = {"s:model.layers.2.mlp.experts": ["m.a", "m.b"],
                 "g:model.layers.0.mlp.up_proj": ["d.a", "d.b"]}
-    args = SimpleNamespace(model="src", layer_stride=1, units="units.json",
-                           research_exact_member=None)
-    routed = {"schema": "prismaquant.tessera_campaign_units.v1",
+    args = SimpleNamespace(model="src", layer_stride=1, units="units.json")
+    routed = {"schema": "prismaquant.capture_units.v1",
               "model": "src", "layer_stride": 1, "groups": [
         {"key": "s:model.layers.2.mlp.experts", "members": ["m.a", "m.b"]}]}
-    assert campaign.selected_capture_unit_names(
+    assert selected_capture_unit_names(
         routed, request=args, resolved=resolved) == ["m.a", "m.b"]
-    mixed = {"schema": "prismaquant.tessera_campaign_units.v1",
+    mixed = {"schema": "prismaquant.capture_units.v1",
              "model": "src", "layer_stride": 1, "groups": [
         {"key": "g:model.layers.0.mlp.up_proj", "members": ["d.a", "d.b"]},
         {"key": "s:model.layers.2.mlp.experts", "members": ["m.a", "m.b"]}]}
-    assert campaign.selected_capture_unit_names(
+    assert selected_capture_unit_names(
         mixed, request=args, resolved=resolved) == ["d.a", "d.b", "m.a", "m.b"]
-    sampled = {"schema": "prismaquant.tessera_campaign_units.v2", "groups": [dict(
+    sampled = {"schema": "prismaquant.capture_units.v1", "groups": [dict(
         routed["groups"][0], sampled=["m.a"],
         inclusion_probability={"m.a": 0.5})]}
-    with pytest.raises(RuntimeError):
-        campaign.selected_capture_unit_names(sampled, request=args, resolved=resolved)
-    partition = {"schema": "prismaquant.tessera_campaign_units.v3", "groups": [dict(
+    with pytest.raises(RuntimeError, match="whole groups with only key and members"):
+        selected_capture_unit_names(sampled, request=args, resolved=resolved)
+    partition = {"schema": "prismaquant.capture_units.v1", "groups": [dict(
         key="s:model.layers.2.mlp.experts", members=["m.a", "m.b"],
-        partition={"schema": "prismaquant.tessera_campaign_expert_partition.v1",
+        partition={"schema": "prismaquant.capture_expert_partition.v1",
                    "experts_per_row": 8, "index": 0, "count": 2, "rate_q256": 64,
                    "members": ["m.a"]})]}
-    with pytest.raises(RuntimeError):
-        campaign.selected_capture_unit_names(partition, request=args, resolved=resolved)
-    exact = SimpleNamespace(**{**vars(args), "research_exact_member": "m.a"})
-    with pytest.raises(RuntimeError):
-        campaign.selected_capture_unit_names(routed, request=exact, resolved=resolved)
+    with pytest.raises(RuntimeError, match="whole groups with only key and members"):
+        selected_capture_unit_names(partition, request=args, resolved=resolved)
+    exact = dict(routed, groups=[dict(routed["groups"][0], members=["m.a"])])
+    with pytest.raises(RuntimeError, match="has members"):
+        selected_capture_unit_names(exact, request=args, resolved=resolved)
     other_model = SimpleNamespace(**{**vars(args), "model": "other"})
-    with pytest.raises(ValueError):
-        campaign.selected_capture_unit_names(routed, request=other_model, resolved=resolved)
-    outside = {"schema": "prismaquant.tessera_campaign_units.v1",
+    with pytest.raises(ValueError, match="model/layer_stride disagrees"):
+        selected_capture_unit_names(routed, request=other_model, resolved=resolved)
+    outside = {"schema": "prismaquant.capture_units.v1",
                "groups": [{"key": "elsewhere", "members": ["m.a", "m.b"]}]}
-    with pytest.raises(RuntimeError):
-        campaign.selected_capture_unit_names(outside, request=args, resolved=resolved)
-    partial = {"schema": "prismaquant.tessera_campaign_units.v2", "groups": [dict(
+    with pytest.raises(RuntimeError, match="scope does not contain"):
+        selected_capture_unit_names(outside, request=args, resolved=resolved)
+    partial = {"schema": "prismaquant.capture_units.v1", "groups": [dict(
         key="s:model.layers.2.mlp.experts", members=["m.a", "m.b"],
         sampled=["m.a", "m.b"], inclusion_probability={"m.a": 0.5, "m.b": 0.25})]}
-    with pytest.raises(RuntimeError):
-        campaign.selected_capture_unit_names(partial, request=args, resolved=resolved)
+    with pytest.raises(RuntimeError, match="whole groups with only key and members"):
+        selected_capture_unit_names(partial, request=args, resolved=resolved)
 
 
 def test_chain_quantum_empty_range_scope_rules():
@@ -450,12 +448,12 @@ def test_glm_selected_capture_chain_equals_the_monolith_on_its_units(
     still holds the full layer tiling and witness, and the published manifest
     carries exactly the selected units under an explicit selected scope."""
     from prismaquant import capture_layer_chain as chain
-    from prismaquant import tessera_calibration_cache as cache
-    from prismaquant import tessera_campaign as campaign
-    from prismaquant import tessera_calibration_cache as qualification_store
+    from prismaquant import calibration_capture_cache as cache
+    from prismaquant import calibration_capture as campaign
+    from prismaquant import calibration_capture_cache as qualification_store
     monkeypatch.setattr(qualification_store, 'require_automatic_capture_source_recording', lambda: None)
     from test_glm5_next_streamed_forward_parity import _build_model
-    from projection_producer_fixture import require_projection_producer
+    from expert_projection_fixtures import require_projection_producer
     require_projection_producer(monkeypatch)
     monkeypatch.setenv("PRISMAQUANT_TMPDIR", str(tmp_path / "staging"))
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
@@ -467,7 +465,7 @@ def test_glm_selected_capture_chain_equals_the_monolith_on_its_units(
     monkeypatch.setattr(campaign, '_calibration_tokens', lambda *_: (tokens, 'tiny GLM frozen draw'))
     census_path = tmp_path / 'census.json'
     common = ['--model', str(source), '--out', str(tmp_path / 'unused.pkl'),
-              '--menu-mode', 'research', '--nsamples', '2', '--seqlen', '257',
+              '--nsamples', '2', '--seqlen', '257',
               '--max-act-rows', '7', '--attention-implementation', 'eager', '--streaming',
               '--streaming-cache-headroom-gb', '0']
     capture = [*common, '--calibration-census', str(census_path)]
@@ -513,7 +511,7 @@ def test_glm_selected_capture_chain_equals_the_monolith_on_its_units(
     other_key = sorted(outside)[0]
     other_units = tmp_path / 'units-outside.json'
     other_units.write_text(json.dumps({
-        "schema": "prismaquant.tessera_campaign_units.v1",
+        "schema": "prismaquant.capture_units.v1",
         "model": str(source), "layer_stride": 1,
         "groups": [{"key": other_key, "members": sorted(outside[other_key])}]}))
     with pytest.raises(RuntimeError, match="scope mismatch"):

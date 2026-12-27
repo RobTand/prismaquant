@@ -7,8 +7,8 @@ import torch
 
 import prismaquant.aura_cost as aura
 from prismaquant.kl_fisher import fisher_probe_scalar
-from test_joint_aura_streamed import _fixture
-from test_streamed_cost_checkpoints import _model_identity
+from joint_aura_streamed_fixtures import _fixture
+from streamed_cost_checkpoints_fixtures import _model_identity
 
 
 @pytest.mark.parametrize('scope', ['all', 'last', 'causal'])

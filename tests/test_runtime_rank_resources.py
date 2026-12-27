@@ -618,7 +618,7 @@ def _sealed_per_rank_partition(tmp_path, *, startup=(1024, 4096), world=2,
     """
     from prismaquant.full_engine_resource_report import consume_full_engine_resource_report
     from prismaquant.runtime_provenance import FIXED_TERM_FIELDS
-    from test_full_engine_resource_report import fixed_terms_report, written
+    from full_engine_resource_report_fixtures import fixed_terms_report, written
 
     models = model_sha256 or ("a" * 64,) * world
     workloads = workload_sha256 or ("a" * 64,) * world
@@ -702,7 +702,7 @@ def test_a_redistributed_partition_is_refused_term_by_term(tmp_path):
     value while each rank held a number its own capture never observed.
     """
     from prismaquant.runtime_provenance import recompute_rank_fixed_charge
-    from test_full_engine_resource_report import written
+    from full_engine_resource_report_fixtures import written
 
     reference, partition = _sealed_per_rank_partition(tmp_path)
     assert partition["ranks"][0]["terms"] != partition["ranks"][1]["terms"]
@@ -721,7 +721,7 @@ def test_a_redistributed_partition_is_refused_term_by_term(tmp_path):
 
 def test_a_partition_that_moves_a_report_its_rank_or_its_world_is_refused(tmp_path):
     from prismaquant.runtime_provenance import recompute_rank_fixed_charge
-    from test_full_engine_resource_report import written
+    from full_engine_resource_report_fixtures import written
 
     _reference, partition = _sealed_per_rank_partition(tmp_path)
     forged = copy.deepcopy(partition)
@@ -753,7 +753,7 @@ def test_a_partition_that_moves_a_report_its_rank_or_its_world_is_refused(tmp_pa
 def test_a_rank_whose_own_capture_cannot_recompute_a_term_is_refused_by_name(tmp_path):
     """A capture that observed no fixed terms charges nothing, rather than zero."""
     from prismaquant.runtime_provenance import recompute_rank_fixed_charge
-    from test_full_engine_resource_report import fixed_terms_report, written
+    from full_engine_resource_report_fixtures import fixed_terms_report, written
 
     _reference, partition = _sealed_per_rank_partition(tmp_path)
     blind = copy.deepcopy(partition)

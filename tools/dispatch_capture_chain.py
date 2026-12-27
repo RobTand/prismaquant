@@ -18,7 +18,7 @@ from dispatch_stage_a_split import (  # noqa: E402
     _write_json,
     native_ending,
 )
-from prismaquant.tessera_campaign_rows import (  # noqa: E402
+from prismaquant.campaign_rows import (  # noqa: E402
     load_spec, campaign_row, row_memory_gb,
 )
 
@@ -45,7 +45,7 @@ def seal(spec_path, workspace, *, ranges, boundary_storage, timeout_s, bookend_t
                                                  require_layer_tiling)
     from prismaquant.streamed_boundary_artifacts import check_boundary_storage
     from prismaquant.digests import DIRECT_ASCII_SPACED_LAX
-    from prismaquant.tessera_calibration_cache import sha256
+    from prismaquant.calibration_capture_cache import sha256
     for value, flag in ((timeout_s, "--timeout-s"), (bookend_timeout_s, "--bookend-timeout-s")):
         if type(value) is not int or value <= 0:
             raise ChainDispatchRefused(f"every chain row needs an explicit positive {flag}")
@@ -99,7 +99,7 @@ def seal(spec_path, workspace, *, ranges, boundary_storage, timeout_s, bookend_t
 
 
 def load_capture_round(round_dir) -> dict:
-    from prismaquant.tessera_calibration_cache import sha256
+    from prismaquant.calibration_capture_cache import sha256
     document = json.loads((Path(round_dir) / ROUND_NAME).read_text())
     if document.get("schema") != ROUND_SCHEMA:
         raise ChainDispatchRefused(f"{round_dir} holds no sealed capture chain")
@@ -114,7 +114,7 @@ load_round = load_capture_round
 def require_outputs(document, entry) -> None:
     """What a finished row leaves on disk, checked as its successor's reader checks it."""
     from prismaquant import capture_layer_chain as chain
-    from prismaquant.tessera_calibration_cache import require_capture_contract
+    from prismaquant.calibration_capture_cache import require_capture_contract
     root = document["capture_root"]
     try:
         prep = chain.read_prep(root)

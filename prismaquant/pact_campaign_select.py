@@ -107,8 +107,9 @@ def _read_arm(record):
 
 def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
     from .pact_stage2_affine import read_ahead
+    from .pqx_runtime import PIN
     from .pact_campaign_gold import campaign_export_metadata, matches_serving_scope, payload_accounting, serving_ranks, verify_teacher
-    from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_bytes, read_pin, read_tensors, require, receipt_trace_digests, recorded_trace_digests, write
+    from .pact_campaign_io import campaign_json, campaign_label, pin, read_pin, read_tensors, require, receipt_trace_digests, recorded_trace_digests, write
 
     from .pact_campaign_io import (
         recorded_wave2c, recorded_wave2c_runtime, require_campaign_runtime, require_plan_serving_image, require_spark_host,
@@ -119,7 +120,7 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
         replay_recipe["select"] | {"scope":replay_recipe["scope"]})
     tail_eta = parse_tail_eta(spec.get("tail_eta", "auto"))
     scope = ComminglingScope.parse(read_pin(base, spec["scope"]))
-    require(scope.tessera_serve_mode == "resident", "selection requires a resident Stage 2 scope")
+    require(scope.serve_mode == "resident", "selection requires a resident Stage 2 scope")
     # A tiered campaign checks each arm against its own tier's prices and frontier. One tier is the key None.
     default, arm_tiers = spec.get("default_tier"), spec.get("arm_tiers", {})
     sources = spec.get("tier_sources", {None: spec})
@@ -135,21 +136,20 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
                     and tier_priced["schedule"]["sha256"] == tier_solved["inputs"]["schedule"]["sha256"], "different price schedule")
             tiers[tier] = tier_priced, tier_solved, pin(tier_base, source["frontier_summary"]).path.parent
     priced, solved, stage3 = tiers[default]
-    bound_inputs = ("receipt", "plan_inputs", "topology", "image", "runtime_contract")
+    bound_inputs = ("receipt", "plan_inputs", "topology", "image", "runtime")
     require(all(p["members"] == priced["members"] and all(p["inputs"].get(k) == priced["inputs"].get(k) for k in bound_inputs)
                 for p, _, _ in tiers.values()), "tiers differ in receipt, plan, topology, runtime or members")
     inputs = priced["inputs"]
     receipt_ref = inputs["receipt"]
     price_root = Path(priced["input_directory"])
     image = inputs["image"]
-    contract_ref = inputs["runtime_contract"]
+    recorded = recorded_wave2c_runtime(replay_recipe) if historical else None
     if historical:
-        require((image, contract_ref) == (replay_recipe["price"]["image"], replay_recipe["price"]["runtime_contract"]),
+        require((image, scope.contract_sha256) == (replay_recipe["price"]["image"], recorded[1]),
                 "different recorded runtime image or contract")
     table, _, contract, image = require_campaign_runtime(
-        scope.tessera_commit, scope.contract_sha256, scope.serving_source_sha256,
-        scope.runtime_image_digest, image=image, contract_raw=pinned_bytes(price_root, contract_ref),
-        recorded_runtime=recorded_wave2c_runtime(replay_recipe) if historical else None)
+        recorded[0] if historical else PIN["commit"], scope.contract_sha256, scope.serving_source_sha256,
+        scope.runtime_image_digest, image=image, recorded_runtime=recorded)
     plan = {} if historical else read_pin(price_root, inputs["plan_inputs"])
     if not historical:
         require(inputs["plan_inputs"]["sha256"] == scope.profile_sha256
@@ -250,7 +250,7 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
                                 and e["resident_by_rank"] == resident for e in priced["uniform_endpoints"].values()),
                             f"{name}: control differs from measured uniform endpoint")
                 elif historical:
-                    require(arm.get("tessera_serving_scope"), f"{name}: missing serving scope")
+                    require(arm.get("serving_scope"), f"{name}: missing serving scope")
             require(arm["kind"] in ("pact", "uniform"), f"{name}: unknown arm kind")
             served = arm
             if arm["kind"] == "pact":
@@ -261,6 +261,7 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
                 receipt = arm["promotion_receipt"]
                 served = read_pin(arm_dir, receipt)
                 require(served["live_resident_bytes"] == resident and served["native_dispatches"] == arm["native_dispatches"]
+                        and served["runtime_contract_sha256"] == scope.contract_sha256 and served["serve_mode"] == scope.serve_mode
                         and served["scope_digest"] == scope.digest() and served["assignment_sha256"] == artifact["assignment_sha256"],
                         f"{name}: receipt differs from the served arm")
             if not historical:
@@ -304,9 +305,9 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
                     require(len(platforms) == 1, f"{name}: expected one workload platform")
                     export = campaign_export_metadata(scope, plan=plan, image=image, platform=platforms.pop(),
                                                       modules=modules, assignment=measured, manifest=manifest)
-                    require(arm.get("tessera_serving_scope") == export["tessera_serving_scope"],
+                    require(arm.get("serving_scope") == export["serving_scope"],
                             f"{name}: serving scope differs from the verified workload")
-                    require(arm.get("hessian") == export.get("tessera_hessian"),
+                    require(arm.get("hessian") == export.get("hessian"),
                             f"{name}: Hessian differs from the deployed manifest")
             if arm["kind"] == "uniform":
                 assignment = read_pin(arm_dir, arm["assignment"])
@@ -328,12 +329,14 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
                 continue
             path = output / name / "admitted.json"
             path.parent.mkdir(parents=True)
+            price_dir = pin(frontier_base or base, sources[arm_tiers.get(name)]["prices"]).path.parent
+            schedule = pin(price_dir, priced["schedule"])
             admit_served_pact_v2_proposal(pin(stage3, proposal).path, pin(arm_dir, receipt).path, path,
                 proposal_config_sha256=proposal["sha256"], served_validation_receipt_sha256=receipt["sha256"],
                 frontier=pin(stage3, case["frontier"]).path, frontier_sha256=case["frontier"]["sha256"],
-                expected_teacher_sha256=teacher_sha, expected_runtime_contract_sha256=scope.contract_sha256,
+                schedule=schedule.path, schedule_sha256=schedule.sha256, expected_teacher_sha256=teacher_sha,
                 expected_exported_wire_sha256=artifact["exported_wire_sha256"], max_resident_delta_bytes=0,
-                tessera_hessian=arm.get("hessian"), tessera_serving_scope=arm.get("tessera_serving_scope"))
+                hessian=arm.get("hessian"), serving_scope=arm.get("serving_scope"))
             admitted = build_validated_frontier_row(path, label=name, expected_receipt_sha256=receipt["sha256"])
             require(all(admitted.get(key) == value for key, value in row.items()), f"{name}: served metrics differ")
             rows[name] = admitted | {"path": str(path.relative_to(output))}

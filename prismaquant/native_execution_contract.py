@@ -7,7 +7,7 @@ from .digests import DIRECT_ASCII_STRICT, is_sha256hex
 from .joint_aura_rows import joint_identity_sha256
 
 INPUT_SCHEMA = "prismaquant.native_dense_inputs.v1"
-PANEL_SCHEMA = "tessera.native_dense_panel.v1"
+PANEL_SCHEMA = "pqx.native_dense_panel.v1"
 EXECUTION = {"owner_kind": "single_dense", "mode": "resident",
              "execution_mode": "eager", "tensor_parallel": 1, "bias": False}
 PHASES = ("prefill", "decode")
@@ -16,7 +16,7 @@ PHASES = ("prefill", "decode")
 def operator_route_identity(route):
     """The route class a table binding names, not the GEMM symbol alone.
 
-    `TESSERA_FP8` and `TESSERA_NVFP4` both execute `torch._scaled_mm`, on
+    `PQ_FP8` and `PQ_FP4` both execute `torch._scaled_mm`, on
     differently packed operands under different activation contracts. A
     binding that carried only the symbol made the two indistinguishable in the
     one field a downstream consumer compares, so two route classes read as one.
@@ -50,13 +50,13 @@ RUNTIME_OPTIONAL_FIELDS = ("schema", "distributed", "resource_collector")
 
 
 def admit_panel_record(value, where, required, optional=()):
-    """One Tessera-published object under the #1548 rule, refusing as ``ValueError``."""
+    """One runtime record under the #1548 rule, refusing as ``ValueError``."""
     return record_fields.admit_fields(value, f"native {where}", required=required,
                                       optional=optional, error=ValueError)
 
 
 def _executed(published, declared, name):
-    """Tessera's executed block, compared on the fields this tree declared.
+    """The executed block, compared on the fields this tree declared.
 
     The runtime echoes the execution (or rendezvous) it ran under. A field the
     runtime adds is not one this tree declared, so it cannot contradict the
@@ -70,9 +70,9 @@ def _executed(published, declared, name):
 
 
 def require_native_execution(inputs, preflight):
-    """Bind independently declared execution to Tessera's observed preflight.
+    """Bind independently declared execution to the observed preflight.
 
-    This is the bytes-only consumer of Tessera #639's execution/rendezvous
+    This is the bytes-only consumer of the runtime execution/rendezvous
     grammar, not an import of its serving runtime. Both dense freezers use it.
     Legacy inputs lacking execution mean TP1, never the preflight's world.
     TP2 references/identities must already be rank-local; freezing cannot

@@ -1,8 +1,7 @@
-"""Pin the helpers moved out of the retired codebook lane's modules (#1304).
+"""Check the budget and imatrix helpers after their move (#1304).
 
-The whole-artifact budget helpers moved from ``nvfp4_cb_footprint`` to
-``footprint``, and the imatrix helpers moved from ``cb_imatrix`` to
-``moe_imatrix`` (#3448 later removed the probe-derived ones). The move is a pure refactor: every expected value below was
+``footprint`` owns the whole-artifact budget helpers. ``moe_imatrix`` owns the
+remaining imatrix helpers after #3448. The expected values below were
 computed by the pre-move functions on ``origin/main`` 253cc885c28, so a drift
 in any digest, stamp field, or provenance record fails here.
 """
@@ -126,7 +125,6 @@ def test_budget_measurement_refuses_missing_artifact_without_changes(tmp_path):
 
 
 def test_the_helpers_have_one_owner():
-    # The retired codebook lane's modules were archived in step 2 of #1304.
     for name in ("cb_imatrix", "nvfp4_cb_footprint"):
         assert importlib.util.find_spec(f"prismaquant.{name}") is None, name
 

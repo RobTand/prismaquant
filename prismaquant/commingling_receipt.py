@@ -18,32 +18,30 @@ from functools import cached_property, lru_cache
 from itertools import product
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Literal, NamedTuple, TypeVar
+from typing import Any, NamedTuple, TypeVar
 
 from .contract_checks import Contract, unique_json_object
 from .digests import DIRECT_ASCII_STRICT, bytes_sha256hex
 from .staged_manifest import open_regular
-from .activation_operators import FP8_T2, candidate_format, e2m1_multiclass_supported, resolve_activation_contract
+from .activation_operators import FAMILY_ACTIVATIONS, candidate_format, resolve_activation_contract, validate_pact_rate
 
 __all__ = [
-    "COMMINGLING_RECEIPT_SCHEMA", "E4M3_LAYOUT_EVIDENCE", "EdgeKey", "LaunchPair", "PhaseKeys", "SiteKey",
+    "COMMINGLING_RECEIPT_SCHEMA", "EdgeKey", "LaunchPair", "PhaseKeys", "SiteKey",
     "BoundaryRow", "CheckpointRow", "ComminglingReceipt", "ComminglingScope", "CoverageReport", "EvidenceRef",
     "FusedAdditiveModel", "RateBracketModel", "RoutedClassAdditiveModel", "FusedControl", "HeldOutTuple", "LatencyPrice", "OperatorScope", "Phase",
     "ResidentInventoryRow", "SiteRow", "TensorOwner", "classify_interval", "exact_ms", "exact_receipt_json",
     "load_commingling_penalties", "verify_coverage",
 ]
 
-COMMINGLING_RECEIPT_SCHEMA = "prismaquant.commingling_penalties.v1"
+COMMINGLING_RECEIPT_SCHEMA = "prismaquant.commingling_penalties.v2"
 LaunchPair = tuple[str, str]  # Executed symbol and decoder, in trace order.
 EdgeKey = tuple[str, LaunchPair, LaunchPair]
 SiteKey = tuple[str, tuple[str, ...], tuple[str, ...]]
 K = TypeVar("K")
 PhaseKeys = Mapping[str, Iterable[K]] | Iterable[K]
 check = Contract(prefix="commingling: ")
-_E4M3 = "TESSERA_E4M3_K1"
+_E4M3 = "PQ_FP8"
 _DECODED = ("decoded.weight", "decoded.scale")
-_LAYOUT_COMMIT = "e89757b9e39866dd253ca76215c112226724921f"
-E4M3_LAYOUT_EVIDENCE = f"pinned_e4m3_prefill_layout@{_LAYOUT_COMMIT[:8]}"
 
 
 def exact_receipt_json(raw: bytes) -> Any:
@@ -156,7 +154,7 @@ def _normalize_raw_scope(value):
         if isinstance(op, Mapping) and "activation_contract" in op:
             family = op.get("family")
             contract = op.get("activation_contract")
-            if contract is None or (family in _receipt_families()
+            if contract is None or (family in FAMILY_ACTIVATIONS
                                     and contract == resolve_activation_contract(family)):
                 op = {k: v for k, v in op.items() if k != "activation_contract"}
         normalized[label] = op
@@ -341,10 +339,10 @@ class OperatorScope:
         d = _record_fields(cls, {"activation_contract": None, "reference_scale_group_k": (),
                                  "default_scale_group_k": None, **check.mapping(raw, where=cls.__name__)})
         check.require(d["structure"] in ("dense", "routed_moe"), "invalid operator structure")
-        family = _bound_label(d["family"], (*_receipt_families(), "stock"), "operator family")
+        family = _bound_label(d["family"], (*FAMILY_ACTIVATIONS, "stock"), "operator family")
         operator = d["activation_contract"]
         if family == "stock":
-            check.require(operator is None, "stock operator cannot declare Tessera activation_contract")
+            check.require(operator is None, "stock operator cannot declare an activation_contract")
         else:
             try:
                 d["activation_contract"] = resolve_activation_contract(family, operator)
@@ -358,15 +356,15 @@ class OperatorScope:
             d[key] = tuple(_positive_coordinate(x, key) for x in _row_array(d[key], key))
             check.require(len(d[key]) == len(d["role_order"]), f"{key} differs from role_order width")
         if "default_scale_group_k" in raw:
-            check.require(family == "TESSERA_E2M1_K2" and d["default_scale_group_k"] is not None, "invalid default_scale_group_k")
+            check.require(family == "PQ_FP4" and d["default_scale_group_k"] is not None, "invalid default_scale_group_k")
             candidate_format(f"{family}_R{d['reference_rungs'][0]}", scale_group_k=d["default_scale_group_k"])
         if "reference_scale_group_k" in raw:
             groups = tuple(_row_array(d["reference_scale_group_k"], "reference_scale_group_k"))
-            check.require(family in ("TESSERA_E2M1_K2", "TESSERA_E4M3_K1") and len(groups) == len(d["role_order"]) and any(groups),
+            check.require(family in ("PQ_FP4", "PQ_FP8") and len(groups) == len(d["role_order"]) and any(groups),
                           "invalid reference_scale_group_k")
             for q, k in zip(d["reference_rungs"], groups):
                 candidate_format(f"{family}_R{q}", scale_group_k=k)
-            if family == "TESSERA_E4M3_K1" and d["structure"] == "routed_moe":
+            if family == "PQ_FP8" and d["structure"] == "routed_moe":
                 from .activation_operators import require_routed_scale_groups
 
                 require_routed_scale_groups(groups, family)
@@ -382,11 +380,9 @@ class ComminglingScope:
     checkpoint_sha256: str
     profile_sha256: str
     runtime_image_digest: str
-    tessera_commit: str
     contract_sha256: str
     kernel_build_sha256: str
-    tessera_serve_mode: str
-    tessera_e4m3_decode_once: Literal["unset", "0", "1"]
+    serve_mode: str
     forward_compiled: bool
     execution_mode: str
     runtime_flags: Mapping[str, str]
@@ -421,19 +417,11 @@ class ComminglingScope:
         if d["runtime_image"] is not None:
             check.require(check.string(d["runtime_image"], where="runtime_image").endswith("@" + d["runtime_image_digest"]),
                           "serving image differs from its digest")
-        check.string(d["tessera_commit"], where="tessera_commit", pattern=re.compile("[0-9a-f]{40}"))
         if d["serving_source_sha256"] is not None:
             check.sha256(d["serving_source_sha256"], where="serving_source_sha256")
-        check.require(d["tessera_serve_mode"] in ("resident", "streamed"), "invalid tessera_serve_mode")
-        check.require(d["tessera_e4m3_decode_once"] in ("unset", "0", "1"), "invalid tessera_e4m3_decode_once")
+        check.require(d["serve_mode"] in ("resident", "streamed"), "invalid serve_mode")
         check.require(type(d["forward_compiled"]) is bool, "invalid forward_compiled")
-        check.require(not (d["tessera_e4m3_decode_once"] == "1"
-                           and d["tessera_serve_mode"] == "resident"
-                           and (d["forward_compiled"] or d["execution_mode"] == "compiled")),
-                      "tessera_e4m3_decode_once conflicts with forward_compiled or compiled execution_mode")
         d["runtime_flags"] = _receipt_map(d["runtime_flags"], "runtime_flags", lambda v: check.string(v, where="flag"))
-        check.require(not {"TESSERA_SERVE_MODE", "TESSERA_E4M3_DECODE_ONCE"}.intersection(d["runtime_flags"]),
-                      "runtime_flags repeats an explicit scope flag")
         check.require(d["execution_mode"] in ("eager", "compiled", "cuda_graph"), "invalid execution_mode")
         check.require(d["graph_mode"] in ("none", "full_replay"), "invalid graph_mode")
         check.require(d["execution_mode"] != "eager" or d["graph_mode"] == "none",
@@ -458,11 +446,6 @@ class ComminglingScope:
             check.require(d["structure"] == "routed_moe" or op.structure == "dense", "routed operator in a dense scope")
             check.integer(op.rank, where="operator rank", minimum=0, maximum=d["tensor_parallel"] - 1)
             check.require(op.launches.keys() == d["phases"].keys(), "operator launches differ from phases")
-            check.require(
-                not (d["tessera_e4m3_decode_once"] == "1" and op.structure == "dense"
-                     and op.family == _E4M3 and op.activation_contract == FP8_T2),
-                "tessera_e4m3_decode_once=1 is unsupported for two-term dense E4M3",
-            )
             owners.extend((op.rank, module, *op.format_scope) for module in op.modules)
         _distinct(owners, "rank/module/format")
         d["fixed_launches"] = _receipt_map(d["fixed_launches"], "fixed_launches", lambda pairs:
@@ -749,23 +732,7 @@ class FusedAdditiveModel:
         return model
 
 
-def require_pricing_pin(scope):
-    from .tessera_serving_runtime_pin import load_tessera_serving_runtime_pin, require_pinned_tessera_runtime
-
-    pin = load_tessera_serving_runtime_pin()
-    require_pinned_tessera_runtime(pin)
-    check.require(scope.contract_sha256 == pin.contract_sha256, "pricing scope differs from the Tessera runtime pin")
-    if scope.tessera_commit != pin.commit:
-        from .tessera_runtime_contract import installed_runtime_snapshot
-        cells = [c for c in installed_runtime_snapshot().eligibility.cells if c.runtime_image == scope.runtime_image]
-        check.require(cells and scope.serving_source_sha256 and all(c.runtime_exact_image_only
-                      and (c.runtime_tessera_commit, c.runtime_serving_source_sha256) ==
-                          (scope.tessera_commit, scope.serving_source_sha256) for c in cells),
-                      "pricing scope differs from the Tessera runtime pin")
-
-
 def _model_fields(cls, raw, scope, evidence, kind, predicate):
-    require_pricing_pin(scope)
     d = _record_fields(cls, raw)
     check.require((d["kind"], d["predicate"]) == (kind, predicate), "unknown timing model or predicate")
     op = scope.operators[_bound_label(d["operator"], scope.operators, "operator")]
@@ -776,96 +743,22 @@ def _model_fields(cls, raw, scope, evidence, kind, predicate):
     return d, op
 
 
-@lru_cache(maxsize=1)
-def _pricing_metadata():
-    from .lane_eligibility import _allowable_rung_tables
-    from .tessera_runtime_contract import installed_runtime_snapshot
-
-    snapshot = installed_runtime_snapshot()
-    snapshot.require_exact_pin()
-    rates = {family: _allowable_rung_tables(row, family) for family, row in snapshot.published_formats.items()}
-    launches = defaultdict(set)
-    for cell in snapshot.eligibility.cells:
-        if cell.structure == "routed_moe":
-            launches[cell.activation_contract].update(cell.executes)
-    return rates, launches
-
-
 def _admit_rungs(op, domain):
     admit_family_rungs(op.family, op.structure, getattr(op, "activation_contract", None), domain)
 
 
-@lru_cache(maxsize=1)
-def _receipt_families():
-    from .tessera_legal_domain import CONTROL_FAMILIES, PRIMARY_FAMILIES
-
-    return (*PRIMARY_FAMILIES, *CONTROL_FAMILIES)
-
-
 def admit_family_rungs(family, structure, activation_contract, domain):
-    from tessera.window_layout import WINDOW_GEMM_RATE_MAX
-    from tessera.fragment_rates import FRAGMENT_RATES
-    from tessera.metadata import FP8_T2
-    from .tessera_formats import tessera_served_wire_recipe, validate_body_rate_q256
-
-    tables = _pricing_metadata()[0].get(family, {})
-    for q in set(domain):
-        check.require(q in tables, f"rung {q} outside family allowable_rungs")
-        if structure == "routed_moe":
-            check.require(max(tables[q]) <= WINDOW_GEMM_RATE_MAX, f"unsupported routed rung {q}")
-        recipe = tessera_served_wire_recipe(family, q, structure=structure, refuse_unattested=False)
-        validate_body_rate_q256(family, q, recipe=recipe)
-        if structure == "routed_moe" and activation_contract == FP8_T2:
-            check.require(q % 256 == 0 and q // 256 in FRAGMENT_RATES, f"unsupported fragment rung {q}")
+    """Validate offline measurements. Device admission uses the serving runtime."""
+    if family in FAMILY_ACTIVATIONS:
+        resolve_activation_contract(family, activation_contract)
+    for rate in domain:
+        validate_pact_rate(family, rate)
 
 
-# The contract uses the uniform symbol as the census alias for the class launch.
-_WINDOW_CLASS_SYMBOL = "tessera::routed_window_classes"
-
-
-@lru_cache(maxsize=1)
-def _window_decoders():
-    from tessera.metadata import BF16_ACTIVATION_CONTRACT, FP8_ACTIVATION_CONTRACT
-    launches = _pricing_metadata()[1]
-    return {(symbol, decoder): (contract, library)
-            for contract, library, decoder in (
-                (BF16_ACTIVATION_CONTRACT, "value", "native_routed_window_classes_bf16"),
-                (FP8_ACTIVATION_CONTRACT, "e4m3mma", "native_routed_window_classes_e4m3mma"),
-                (FP8_ACTIVATION_CONTRACT, "e4m3", "native_routed_window_classes"))
-            for symbol, observed in launches[contract]
-            if observed == decoder or (library == "e4m3" and observed == "native_routed_fused_window")}
-
-
-@lru_cache(maxsize=32)
 def _window_uniform(lane):
-    if lane in _window_decoders():
-        return True
-    if lane[0] == _WINDOW_CLASS_SYMBOL and any(decoder == lane[1] for _, decoder in _window_decoders()):
-        return False
+    """No supported decoder imposes a class count outside the measured bounds."""
+    _launch_pair(list(lane))
     return None
-
-
-def is_rdna_routed_lane(lane) -> bool:
-    """True when a launch pair targets the RDNA register-direct routed lane."""
-    return (isinstance(lane, (tuple, list)) and len(lane) == 2
-            and isinstance(lane[0], str) and isinstance(lane[1], str)
-            and (lane[0].startswith("tessera::rdna_regdirect_") or lane[1].startswith("native_rdna_regdirect_")))
-
-
-def _routed_library(lane, contract, *, uniform):
-    from tessera.metadata import FP8_T2, NVFP4_ACTIVATION_CONTRACT, NVFP4_T2
-    from tessera.regdirect_launch import REGDIRECT_T2_PAIR
-
-    if contract == FP8_T2:
-        check.require(lane == REGDIRECT_T2_PAIR, "wrong register-direct launch")
-        return None
-    if contract in (NVFP4_ACTIVATION_CONTRACT, NVFP4_T2):
-        check.require(uniform and lane in _pricing_metadata()[1][contract], "wrong E2M1 routed launch")
-        return None
-    libraries = {library for (_, decoder), (activation, library) in _window_decoders().items()
-                 if activation == contract and decoder == lane[1]}
-    check.require(_window_uniform(lane) is uniform and len(libraries) == 1, "wrong routed class-count launch pair")
-    return libraries.pop()
 
 
 def expert_projection_name(role):
@@ -943,10 +836,7 @@ class RoutedClassAdditiveModel:
         check.require(observed == expected, "routed control timings differ from measurements")
 
     def admits_classes(self, count: int) -> bool:
-        if not self.class_count_bounds[0] <= count <= self.class_count_bounds[1]:
-            return False
-        uniform = _window_uniform(self.lane)
-        return uniform is None or uniform == (count == 1)
+        return self.class_count_bounds[0] <= count <= self.class_count_bounds[1]
 
     def ticks_for(self, expert_profiles, *, lane: LaunchPair) -> int:
         check.require(lane == self.lane, "routed lane crossing")
@@ -981,14 +871,7 @@ class RoutedClassAdditiveModel:
                           "expert weights differ from scope routing histogram")
         bounds = d["class_count_bounds"] = _rungs(d["class_count_bounds"])
         check.require(len(bounds) == 2 and bounds[0] <= bounds[1] <= len(weights), "invalid class_count_bounds")
-        base_lib = _routed_library(op.launches[d["phase"]], op.activation_contract, uniform=True)
-        uniform = _window_uniform(d["lane"])
-        check.require(_routed_library(d["lane"], op.activation_contract, uniform=uniform is not False) == base_lib,
-                      "routed library differs from uniform reference")
-        if op.family == "TESSERA_E2M1_K2" and bounds != (1, 1):
-            if is_rdna_routed_lane(d["lane"]):
-                raise check.exception("RDNA E2M1 requires a single expert class")
-            check.require(e2m1_multiclass_supported(), "E2M1 requires a single expert class on this Tessera runtime")
+        check.require(d["lane"] == op.launches[d["phase"]], "routed launch differs from reference")
         domains = []
         for group in ("w13", "w2"):
             key = f"covered_{group}_rungs"
@@ -999,9 +882,9 @@ class RoutedClassAdditiveModel:
             d[controls] = _controls(d[controls], domain, d["lane"], ref, d["reference_ticks"], scope.phases[d["phase"]])
         check.require(bounds[1] <= len(domains[0]) * len(domains[1]), "unreachable class count")
         d["class_overhead_ticks"] = _controls(d["class_overhead_ticks"], range(bounds[0], bounds[1]+1),
-                                              d["lane"], 1 if bounds[0] == 1 and uniform is not False else None,
+                                              d["lane"], 1 if bounds[0] == 1 else None,
                                               d["reference_ticks"], scope.phases[d["phase"]])
-        reachable_ks = [k for k in range(bounds[0], bounds[1] + 1) if uniform is None or uniform == (k == 1)]
+        reachable_ks = [k for k in range(bounds[0], bounds[1] + 1)]
         check.require(reachable_ks, "no reachable routed class count for launch pair")
         sorted_weights = sorted(weights)
         total_weight = sum(sorted_weights)
@@ -1082,8 +965,6 @@ class RateBracketModel:
         check.require(set(op.reference_rungs) in ({lo}, {hi}) and d["lane"] == op.launches[d["phase"]],
                       "bracket anchor differs from reference lane or rung")
         _admit_rungs(op, domain)
-        if op.structure == "routed_moe":
-            _routed_library(d["lane"], op.activation_contract, uniform=True)
         for key in ("anchor_lo_ticks", "anchor_hi_ticks"):
             d[key] = _positive_coordinate(_tick_integer(d[key]), key)
         model = cls(**d, expected_width=len(op.role_order))
@@ -1167,15 +1048,10 @@ class ResidentInventoryRow:
 
 def _resident_inventory(raw, scope, basis, evidence):
     check.require(basis in ("resident_tensors", "decoded_copy_only"), "unknown resident inventory basis")
-    decoded_ops = {}
-    # Tessera defaulted TESSERA_E4M3_DECODE_ONCE on only at _LAYOUT_COMMIT; every later commit defaults it off.
-    decode_once = scope.tessera_e4m3_decode_once == "1" or (
-        scope.tessera_e4m3_decode_once == "unset" and scope.tessera_commit == _LAYOUT_COMMIT)
-    if decode_once and scope.tessera_serve_mode == "resident" and not scope.forward_compiled:
-        decoded_ops = {
-            k: op for k, op in scope.operators.items()
-            if op.structure == "dense" and op.family == _E4M3 and op.activation_contract != FP8_T2
-        }
+    decoded_ops = {k: op for k, op in scope.operators.items()
+                   if op.structure == "dense" and op.family == _E4M3 and scope.serve_mode == "resident"
+                   and not scope.forward_compiled} if basis == "decoded_copy_only" else {}
+    check.require(basis == "resident_tensors" or decoded_ops, "decoded_copy_only needs a dense FP8 inventory")
     rows, seen_tensors, seen_backings = [], set(), set()
     for item in _row_array(raw, "resident_inventory"):
         d = _record_fields(ResidentInventoryRow, item)
@@ -1184,11 +1060,7 @@ def _resident_inventory(raw, scope, basis, evidence):
         check.require((rank, backing) not in seen_backings, f"duplicate resident backing {backing} on rank {rank}")
         seen_backings.add((rank, backing))
         size = _positive_coordinate(d["byte_count"], "resident byte_count")
-        if d["evidence"] == E4M3_LAYOUT_EVIDENCE:
-            check.require(basis == "decoded_copy_only" and scope.tessera_commit == _LAYOUT_COMMIT,
-                          "pinned E4M3 layout requires its Tessera commit and decoded_copy_only basis")
-        else:
-            _bound_label(d["evidence"], evidence, "resident evidence")
+        _bound_label(d["evidence"], evidence, "resident evidence")
         owners = []
         for raw_owner in _row_array(d["owners"], "owners"):
             owner = TensorOwner(**_record_fields(TensorOwner, raw_owner))

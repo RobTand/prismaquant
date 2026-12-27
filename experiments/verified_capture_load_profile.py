@@ -20,7 +20,7 @@ import weakref
 
 import torch
 from experiments.workspace_netdata import NetdataWriter, sample_netdata
-from prismaquant import tessera_calibration_cache as cc, perturbed_x_cache as px
+from prismaquant import calibration_capture_cache as cc, perturbed_x_cache as px
 from prismaquant.cost_stage_checkpoint import _load_unit, unit_path, prepare_journal, write_unit
 from prismaquant.memory_management import CaptureMemoryGuard
 

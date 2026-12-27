@@ -1,8 +1,6 @@
 """Hard serving constraints as a second selection axis — ultraplan P5c.
 
-The historical Gridbook policy, retained under
-``archive/gridbook_lane_2026-09-02/docs/lanes/nvfp4-cb/format-speed-policy.md``,
-defined the selection problem that this module evaluates:
+This module evaluates the following selection problem.
 
     minimize    predicted_quality_loss(a)
     subject to  exact_whole_artifact_bytes(a) <= B
@@ -489,7 +487,7 @@ def lane_key_for(lane: Any, arena_m: int | None) -> str:
     A route without declared fused backing uses the fallback row. A backed
     route uses the fused row only inside its declared M range. Missing arena
     M or range evidence also selects fallback. These fields describe the
-    resolved route; the retired Gridbook lane supplies no current admission.
+    resolved route; the retired codebook lane supplies no current admission.
     """
     if lane is None:
         return "native"

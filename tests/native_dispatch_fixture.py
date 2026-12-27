@@ -3,7 +3,7 @@ from dataclasses import asdict
 import json
 from pathlib import Path
 
-from prismaquant import flux_jobs, tessera_campaign_rows
+from prismaquant import flux_jobs, campaign_rows
 
 NATIVE_SUBMISSION_SCHEMA = "prismaquant.split.native-submission.v1"
 
@@ -13,8 +13,8 @@ class FakeNative:
         self.submitted = []
         self.states = {}
         self.results = {}
-        monkeypatch.setattr(tessera_campaign_rows, 'validate_row', lambda row: None)
-        monkeypatch.setattr(tessera_campaign_rows, 'collect_rows', self.collect)
+        monkeypatch.setattr(campaign_rows, 'validate_row', lambda row: None)
+        monkeypatch.setattr(campaign_rows, 'collect_rows', self.collect)
         monkeypatch.setattr(flux_jobs, 'load_submission', lambda record: self.states[str(Path(record).parents[1])])
 
     def seed(self, root, entry):

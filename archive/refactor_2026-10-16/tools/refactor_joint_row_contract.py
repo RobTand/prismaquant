@@ -255,10 +255,6 @@ def _row_migration_finish(root):
             ('from .digests import bytes_sha256hex, file_sha256hex',
              'from .digests import file_sha256hex'),
         ],
-        'prismaquant/tessera_campaign_table.py': [
-            ('prismaquant.allocator_candidates.joint_row_binds_cell',
-             'prismaquant.joint_aura_rows.joint_row_binds_cell'),
-        ],
         'prismaquant/glm_mtp_quantum.py': [
             ('``joint_aura.make_joint_aura_entry``', '``joint_aura_rows.make_joint_aura_entry``'),
         ],

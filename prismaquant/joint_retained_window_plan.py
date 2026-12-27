@@ -523,6 +523,23 @@ def planned_source_window_bytes(retained_execution):
     return min(source, cap_share)
 
 
+def planned_source_window(config):
+    """The prefetch note's bound from the sealed plan (PQ #1134), as kwargs.
+
+    A plan with retained operator windows budgets the replay after the head
+    phase inside its cap; only its source reserve is the source window. A
+    plan without one gives no bound and the note reads the measured budget.
+    """
+    try:
+        window = planned_source_window_bytes(
+            config.get('execution', {}).get('retained_operator_windows'))
+    except Exception as exc:  # noqa: BLE001 - a log note must never stop a run
+        print(f"prefetch note: the plan's source window is unreadable ({exc!r}); "
+              f"the note reads the measured budget", flush=True)
+        return {}
+    return {} if window is None else {'planned_source_window_bytes': window}
+
+
 def _roster_maximum(targets, field):
     """The largest declared value of ``field``, and the target that sets it."""
     winner = max(targets, key=lambda target: (getattr(target, field), target.name))

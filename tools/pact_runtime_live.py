@@ -29,11 +29,12 @@ class TraceIndex:
 
 
 class LiveProbe:
+    """Optional route_tracer(path, record_dispatch) supplies a context manager for launch evidence."""
+
     embedding = None
 
-    def __init__(self, model, names, manifests, expected_rank_count, scratch, position_channels, embedding=None):
+    def __init__(self, model, names, manifests, expected_rank_count, scratch, position_channels, embedding=None, *, route_tracer=None):
         import torch
-        from tessera.serving import telemetry
         from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
         from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 
@@ -78,13 +79,9 @@ class LiveProbe:
             self.stack.enter_context(patch.object(model, "forward", forward))
             self.stack.enter_context(model.register_forward_pre_hook(self.before))
             self.stack.enter_context(model.register_forward_hook(self.after, with_kwargs=True))
-            tracer = telemetry.start_route_trace(str(Path(scratch) / f"route-rank-{self.rank}.json"))
-            self.stack.callback(telemetry.stop_route_trace)
-            original = tracer.count
-            def count(layer, record):
-                original(layer, record)
-                self.record_dispatch(layer, record)
-            self.stack.enter_context(patch.object(tracer, "count", count))
+            if route_tracer is not None:
+                path = Path(scratch) / f"route-rank-{self.rank}.json"
+                self.stack.enter_context(route_tracer(path, self.record_dispatch))
             cuda_graph = getattr(torch.cuda, "CUDAGraph", None)
             if cuda_graph is not None and callable(getattr(cuda_graph, "replay", None)):
                 original_replay = cuda_graph.replay
@@ -251,7 +248,7 @@ class LiveProbe:
         return {name: a.elapsed_time(b) for name,(a,b) in events.items()}
 
     def extensions(self, patterns):
-        """Hash each mapped Tessera kernel from the worker that issued its launch."""
+        """Hash each mapped kernel from the worker that issued its launch."""
         from fnmatch import fnmatchcase
         from prismaquant.digests import file_digest_sha256hex
         import os
@@ -263,15 +260,15 @@ class LiveProbe:
             path = Path(fields[5].removesuffix(" (deleted)"))
             if not any(fnmatchcase(path.name, pattern) for pattern in patterns):
                 continue
-            require(fields[5] == str(path), f"mapped Tessera extension was deleted: {path}")
+            require(fields[5] == str(path), f"mapped extension was deleted: {path}")
             with path.open("rb") as handle:
                 st = os.fstat(handle.fileno())
                 device = tuple(int(n, 16) for n in fields[3].split(":"))
                 require((os.major(st.st_dev), os.minor(st.st_dev)) == device and st.st_ino == int(fields[4]),
-                        f"mapped Tessera extension changed: {path}")
+                        f"mapped extension changed: {path}")
                 digest = file_digest_sha256hex(handle)
             require(found.setdefault(path.name, digest) == digest, "different builds of one mapped extension")
-        require(found, "no mapped Tessera kernel")
+        require(found, "no mapped kernel")
         return found
 
     def inventory(self, labels):
@@ -288,7 +285,7 @@ class LiveProbe:
                     fixed.add(name)
         for name, mod in self.live.items():
             for tensor, value in mod.quant_method.resident_tensors(mod):
-                add(labels[name], name, tensor.removeprefix("tessera_native.") if tensor.startswith("tessera_native.decoded.") else tensor, value)
+                add(labels[name], name, tensor, value)
         for native, mod in self.model.named_modules():
             name = self.prefixes.get(id(mod), native or "<root>")
             op = labels.get(name, stock)

@@ -102,13 +102,13 @@ def hessian(n, seed=0):
     return dict(H=x.T @ x, count=4 * n, finalized=False)
 
 
-def test_modules_import_without_torch_exllamav3_safetensors_or_tessera():
+def test_modules_import_without_torch_exllamav3_safetensors_or_pqx():
     subprocess.run([sys.executable, "-c", """
 import sys
-for name in ('torch', 'exllamav3', 'safetensors', 'numpy', 'tessera'):
+for name in ('torch', 'exllamav3', 'safetensors', 'numpy', 'pqx'):
     sys.modules[name] = None
 from prismaquant import pqx_backend, exl3_encode
-assert not any(m.startswith('prismaquant.tessera') for m in sys.modules)
+assert not any(m.startswith('prismaquant.pqx_runtime') for m in sys.modules)
 """], check=True)
 
 

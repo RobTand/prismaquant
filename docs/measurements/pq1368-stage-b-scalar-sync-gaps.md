@@ -4,7 +4,7 @@
 
 ## Retained inputs
 
-The CPU check box exposed the `ws-ra-1291` Tessera measurement workspace. Each completed profile has a timing receipt, key averages, and a compressed trace under `pass-profile/`, with stem `layer-007-w5-render`.
+The CPU check box exposed the `ws-ra-1291` measurement workspace. Each completed profile has a timing receipt, key averages, and a compressed trace under `pass-profile/`, with stem `layer-007-w5-render`.
 
 | Arm | Identity check |
 | --- | --- |

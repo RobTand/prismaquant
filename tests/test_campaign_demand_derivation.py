@@ -54,7 +54,7 @@ def test_the_row_refusal_detail_carries_every_term_of_its_predicate():
     the coin flip #522 was filed on, and neither outcome was visible in the
     old message.
     """
-    from prismaquant.tessera_campaign import memory_admission_detail
+    from prismaquant.calibration_capture import memory_admission_detail
     admitted = memory_admission_detail(plan_bytes=108_630_000_000,
                                        cap_bytes=102 * GIB,
                                        baseline_bytes=880_000_000)

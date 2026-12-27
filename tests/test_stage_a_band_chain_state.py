@@ -52,7 +52,7 @@ def _request(path, *, run, plan=None, prepared=None, env=None, extra=()):
     prepared = prepared or (run.prepared, run.prepared_sha256)
     spec = {"env": {BF16_REDUCTION_ENV: "off"} if env is None else env}
     path.write_text(json.dumps({"action_key": "f" * 64, "params": {"command": [
-        "python3", "-m", "tools.tessera_campaign_container", "--spec", json.dumps(spec), "--",
+        "python3", "-m", "prismaquant.pact_campaign_container", "--spec", json.dumps(spec), "--",
         "python3", "-m", "prismaquant.joint_cost_stage_a",
         "--plan", str(plan[0]), "--plan-sha256", plan[1],
         "--prepared", str(prepared[0]), "--prepared-sha256", prepared[1],
@@ -65,7 +65,7 @@ def _run(tmp_path, monkeypatch, name, *, prepared_implementation):
     """One fixture Stage A run with bf16 reduction off, plus its plan and preparation."""
     from prismaquant import joint_cost_stage_a as stage_a
     from test_joint_cost_quantum_runtime import _execution, _stage_a
-    from test_streamed_cost_checkpoints import _model_identity
+    from streamed_cost_checkpoints_fixtures import _model_identity
 
     base = tmp_path / name
     base.mkdir()

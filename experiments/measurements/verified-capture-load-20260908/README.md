@@ -132,7 +132,7 @@ terminal exits, CAS result bytes, canonical receipts and executed source.
 
 Full traces, individual operation records, Netdata/pqteld samples and failed
 attempt evidence are under
-`/mnt/shared/tessera-measurements/glm-canonical-census-20260908/verified-capture-load-native-{01,02,03}/`;
+`glm-canonical-census-20260908/verified-capture-load-native-{01,02,03}/`;
 CPU regressions, reviewed invocations, pinned ATen source and audits are under
 `verified-capture-load-design-01/` beside those directories. Runtime changes
 are `65f1e1b01` (read windows/page exposure) and `063ab5a05a` (scalar finite

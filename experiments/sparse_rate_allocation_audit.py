@@ -21,7 +21,7 @@ from experiments.sparse_rate_study_seal import CURRENCY, SEAL_SCHEMA, StudySealE
 SCHEMA = "prismaquant.sparse_rate_allocation_audit.v1"
 DATASET_SCHEMA = "prismaquant.sparse_rate_dataset.v1"
 STUDY_SCHEMA = "prismaquant.sparse_rate_model_study.v1"
-FAMILY = "TESSERA_E4M3_K1"
+FAMILY = "PQ_FP8"
 RATES = (832, 960, 1088)
 MAX_STATES = 200_000
 MAX_TRANSITIONS = 8_000_000

@@ -1,6 +1,6 @@
 """A set PRISMAQUANT_TRELLIS_SURFACE must stop the run, not be ignored.
 
-The Gridbook trellis rate surface was archived on 2026-09-02 under
+The trellis rate surface was archived on 2026-09-02 under
 ``archive/trellis_wire_2026-09-02/`` (RobTand/prismaquant#118). Deleting the
 seam that consumed ``PRISMAQUANT_TRELLIS_SURFACE`` without also refusing on
 the variable would leave a driver that still exports it getting a *different*
@@ -29,10 +29,8 @@ def test_a_set_surface_flag_refuses_and_names_the_retired_wire(monkeypatch):
     with pytest.raises(ValueError) as excinfo:
         ac.build_candidates({}, {}, []).candidates
     message = str(excinfo.value)
-    # The retired wire, by name -- not Tessera's, which is a different
-    # plane set and deliberately not a port of it.
-    assert "gridbook.trellis.wire.v1" in message
-    assert "prismaquant.tessera.v1" in message
+    assert "retired.trellis.wire.v1" in message
+    assert f"Unset {ENV} to solve on the stock menu" in message
     # Where the decision and the bytes went.
     assert "#118" in message
     assert "archive/trellis_wire_2026-09-02/" in message

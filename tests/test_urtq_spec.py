@@ -75,7 +75,7 @@ def test_lane_family_resolves_through_the_registry():
     assert (spec.weight_bits, spec.family, spec.render_owner, spec.requires_production_render) == (6.5, "urtq1", "urtq1", True)
     assert spec.bits_for_shape_fn((48, 5120)) == 8 * 210_020
     assert trellis_lane("URTQ1_KA2_M0000").__name__.endswith("urtq_lane")
-    assert trellis_lane("EXL3_K3").__name__.endswith("exl3_lane") and trellis_lane("TESSERA_X") is None
+    assert trellis_lane("EXL3_K3").__name__.endswith("exl3_lane") and trellis_lane("PQ_X") is None
 
 
 def _qwen3_0p6b_body(rate):

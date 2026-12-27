@@ -3,7 +3,7 @@
 
     profile_summary.py ARM_DIR [ARM_DIR ...] [--json OUT]
 
-For each arm this reads files the harness wrote (run_arm.sh, entry.py):
+Each arm supplies the following files.
 
 * ``host.txt``: action start and end, so row wall is ``end - start``.
 * ``campaign.log``: the first timestamp of each head milestone, relative to
@@ -16,14 +16,9 @@ For each arm this reads files the harness wrote (run_arm.sh, entry.py):
   are reported as bytes read before that point and after it.
 * ``pyspy.raw.txt``: collapsed stacks. Inclusive samples are counted for each
   named function, and the top self frames are listed. A name counts the frames
-  of the code that wrote the stacks: ``_measure_anchor_batch`` and
-  ``_encode_and_render`` read arms profiled before cell measurement moved to
-  ``tessera_cell_measurement`` (2026-10-16), ``measure_cells`` and
-  ``encode_tessera_unit`` read later arms. The pairs are distinct spans, not
-  renames: ``measure_cells`` also wraps one-unit batches, which used to run
-  through ``_measure_anchor``, and the ``encode_tessera_unit`` needle also
-  matches the batched ``encode_tessera_units``, while ``_encode_and_render``
-  was the scalar adapter alone. ``_campaign_checkpoint_identity`` is one
+  of the code that wrote the stacks. Earlier runs used ``_measure_anchor_batch``
+  and ``_encode_and_render``. Later runs used ``measure_cells``, which also
+  wraps one-unit batches. ``_campaign_checkpoint_identity`` is one
   function under two spellings and reads both.
 
 Power is reported against the GB10's 140 W envelope. GPU utilization is not
@@ -43,7 +38,7 @@ NAMED = ("_campaign_checkpoint_identity", "canonical_hessian_reference_descripto
          "_prefetch_seal_digests", "prefetch_capture", "_verified_capture_entry",
          "tensor_identity", "_stream_unit_identity", "finalize_row_stream", "RowStream",
          "_read ", "admit ", "_measure_anchor_batch", "_encode_and_render",
-         "measure_cells", "encode_tessera_unit",
+         "measure_cells",
          "write_export_inputs", "snapshot_selected_weights", "_project_expert_population")
 NAMED_NEEDLES = {"_campaign_checkpoint_identity": "campaign_checkpoint_identity"}
 MILESTONES = (("row_head", "[campaign] row head:"),

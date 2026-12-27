@@ -1,0 +1,82 @@
+{
+  "schema": "prismaquant.fleet_interpreters.v1",
+  "_why": "Each tag gives the host instruction set and GPU runtime. Each interpreter path has the ID of a job that ran it on that tag. A container uses the interpreter in its pinned image.",
+  "tags": {
+    "dl380g10": {
+      "isa": "x86_64",
+      "gpu_runtime": "none",
+      "boxes": [
+        "dl380g10"
+      ],
+      "interpreters": {
+        "/home/rob/venvs/pq-task-suite-layer-20261008/bin/python": {
+          "attested_by": "6ae7bb235555502193e14fdc8398d751346a1cd0751ea615f659a0de1521ac11",
+          "observed": "The SDK4 task suite layer passed all 50 row class tests on dl380g10."
+        },
+        "/home/rob/venvs/pq-task-suite-layer-sdk5-20261009/bin/python": {
+          "attested_by": "975efe59c9d63ae5de43a3a001b1b9a8d5369da9a82d1e6bc5dc3dc1a56243cd",
+          "observed": "The SDK5 layer passed all 10 cost currency tests on dl380g10 at f6960f8c76a03f825b382d8f52d00a9c1b8d2ed7. The host used Python 3.14.4 and torch 2.11.0+cpu."
+        }
+      }
+    },
+    "gb10": {
+      "isa": "sm121",
+      "gpu_runtime": "nvidia",
+      "boxes": [
+        "sparky",
+        "gx10-6b77"
+      ],
+      "interpreters": {}
+    },
+    "sparky": {
+      "isa": "sm121",
+      "gpu_runtime": "nvidia",
+      "boxes": [
+        "sparky"
+      ],
+      "interpreters": {}
+    },
+    "sparklina": {
+      "isa": "sm121",
+      "gpu_runtime": "nvidia",
+      "boxes": [
+        "sparklina"
+      ],
+      "interpreters": {}
+    },
+    "gx10-6b77": {
+      "isa": "sm121",
+      "gpu_runtime": "nvidia",
+      "boxes": [
+        "gx10-6b77"
+      ],
+      "interpreters": {}
+    },
+    "gfx1201": {
+      "isa": "gfx1201",
+      "gpu_runtime": "rocm-wsl",
+      "boxes": [
+        "DESKTOP-P5UOGNJ"
+      ],
+      "interpreters": {
+        "/home/rob/ml-venvs/torch-rocm7/bin/python": {
+          "attested_by": "53861600dc18eaac42663b371bd3a984b67581452249ca913966560de1ce2f8c",
+          "observed": "torch 2.11.0+rocm7.2.4.git5fbd98f3, HIP 7.2.53211, Python 3.12.14, AMD Radeon RX 9070 XT (gfx1201). PB action done, rc 0, on DESKTOP-P5UOGNJ under --tag wsl-gpu --demand gpu=1; the command names this interpreter path. Re-observed 2026-09-13 by action c6563be4124bc3bd87880c592454dedde3f3c438a3b9829c99067c8c6d21943f."
+        }
+      }
+    },
+    "wsl-gpu": {
+      "isa": "gfx1201",
+      "gpu_runtime": "rocm-wsl",
+      "boxes": [
+        "DESKTOP-P5UOGNJ"
+      ],
+      "interpreters": {
+        "/home/rob/ml-venvs/torch-rocm7/bin/python": {
+          "attested_by": "7e5561c153f951b7ac057377a0031cd1f983c8b5f2691062eed19c528da99d05",
+          "observed": "The recorded GPU job on DESKTOP-P5UOGNJ used the wsl-gpu tag and exited with status 0. It reserved 1.69 GB of device memory."
+        }
+      }
+    }
+  }
+}

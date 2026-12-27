@@ -418,9 +418,9 @@ def _stage_pins(refs, *roles):
     return {role: refs[role] for role in roles}
 
 
-def _solve_spec(cases, stage2, price):
+def _solve_spec(cases, price):
     solve = {k: v for k, v in cases.items() if k not in ("price", "report")}
-    return solve | _stage_pins(stage2, "receipt", "scope") | _stage_pins(price, "schedule")
+    return solve | _stage_pins(price, "schedule")
 
 
 def _one(parents, stage):
@@ -589,12 +589,11 @@ def _prepare(docs, name, parents, row=None):
             return dict(roster_kind="tiers", tiers={tier: parents[tier_node(stage, tier)] for tier in tiers})
         tier, cases, case = _stage3_row(docs, name)
     if stage == "price":
-        return dict(trial_evidence="trace") | cases["price"] | plan | _stage_pins(parents["stage2"], "scope", "receipt") | dict(
-            catalog=parents["stage1"]["catalog"], sensitivity=_doc(parents["stage1"]["sensitivity"]))
+        return cases["price"] | plan | dict(sensitivity=_doc(parents["stage1"]["sensitivity"]))
     if stage == "solve":
         if case:
             cases = cases | {"cases": {case: cases["cases"][case]}}
-        request = _solve_spec(cases, parents["stage2"], _one(parents, "price"))
+        request = _solve_spec(cases, _one(parents, "price"))
         if case or len(cases["cases"]) == 1:
             return request
         # Join one solve row per case. The join reads each accepted case summary pin and writes the full summary.
@@ -778,8 +777,8 @@ def _worker_launcher(profile, fleet=BUILTIN_FLEET):
 
 
 @lru_cache(maxsize=1)
-def _worker_checks(checkout, commit, producer_manifest):
-    """Keep successful host checks for one immutable checkout and pinned tree in this process."""
+def _worker_checks(checkout, commit, runtime):
+    """Keep successful host checks for one immutable checkout and runtime in this process."""
     return {}
 
 
@@ -998,19 +997,14 @@ def _graph(docs, out, until, capacities=None, *, family=None):
 
 def coverage(spec):
     """Use the solver's own binding for every requested objective before submitting solve."""
-    from .commingling_receipt import load_commingling_penalties
-    from .pact_v2_binder import CoverageError, PhysicalSchedule, WorkloadCaps, WorkloadSpec, _bind_problem
+    from .pact_campaign_io import campaign_case_inputs
+    from .pact_v2_binder import CoverageError, _bind_case
 
-    ref = pin(Path("/"), spec["receipt"])
-    receipt = load_commingling_penalties(ref.path, expected_sha256=ref.sha256, expected_scope=_doc(spec["scope"]),
-                                         evidence_root=ref.path.parent)
-    schedule = PhysicalSchedule.read(pin(Path("/"), spec["schedule"]))
+    schedule = pin(Path("/"), spec["schedule"])
     failures = {}
     for name, case in spec["cases"].items():
         try:
-            _bind_problem(receipt, schedule, WorkloadSpec(**case["workload"]), WorkloadCaps(**case["caps"]),
-                          objective=case["objective"], require_positive_times=any(case.get(k) is not None
-                          for k in ("balanced_selection", "max_loss_rel")) or case["caps"].get("max_loss_rel") is not None)
+            _bind_case(**campaign_case_inputs(spec, case, schedule=schedule))
         except CoverageError as exc:
             failures[name] = dict(objective=case["objective"], errors=str(exc).removeprefix("coverage_error: ").split(" | "))
     return failures
@@ -1029,7 +1023,7 @@ def _case_summaries(request):
 
 
 def _check_runtime(plan, runtime):
-    from .pact_campaign_report import campaign_rank_count
+    from .pact_campaign_ranks import campaign_rank_count
 
     ep = runtime.get("ep", runtime.get("ep_size", runtime.get("expert_parallel", 1)))
     degree = campaign_rank_count(plan, runtime, dict(tp_size=runtime["tp"], ep_size=ep))
@@ -1040,7 +1034,7 @@ def _check_runtime(plan, runtime):
 
 
 def _bind_rank_census(plan, census, export, binding, rank):
-    from .pact_campaign_report import campaign_rank_count
+    from .pact_campaign_ranks import campaign_rank_count
 
     degree = _check_runtime(plan, census["runtime"])
     campaign_rank_count(plan, census, census["measurement"])
@@ -1191,16 +1185,9 @@ def _check_package_inputs(request, output, *, publish=False):
 def _verify_package(root, package):
     from . import shipcard
 
-    from .pact_campaign_plan import require_merged_partition
-
     path = Path(package["path"])
     spec = _doc(package)
-    for arm in spec.get("exports", ()):  # A release refuses merged parts that only a size binds.
-        binding = read_pin(path.parent, arm["binding"])
-        manifest = read_pin(path.parent / arm["checkpoint"],
-                            dict(path="tessera_serving_manifest.json", sha256=binding["manifest_sha256"]))
-        if "merged_from" in manifest:
-            require_merged_partition(manifest, binding["files"], require_digests=True)
+    require(not spec.get("exports"), "legacy exported frames cannot be verified")
     if path == root / "package.json":
         _check_bound_pins(spec["campaign"])
         root = root / "revisions"
@@ -1253,38 +1240,7 @@ def accept(stage, request, output):
         arm, = request["arms"]
         plan = _doc(request["plan_inputs"])
         degree = world_size(plan, request["measurement"], request["arms"][arm])
-        if stage in EXPORT_ARMS:
-            from .pact_campaign_report import _catalog_parallelism
-            from .pact_checkpoint_files import catalog_stored_blobs, require_stored_blobs
-
-            root = output / "work" / f"export-arm-{arm}"
-            refs = dict(manifest=_file(root / "checkpoint/tessera_serving_manifest.json"),
-                        export_binding=_file(root / "export_binding.json"))
-            binding = _doc(refs["export_binding"])
-            require(binding["manifest_sha256"] == refs["manifest"]["sha256"]
-                    and binding["plan_inputs_sha256"] == request["plan_inputs"]["sha256"]
-                    and binding["source_files_sha256"] == request["measurement"]["source_files"]["sha256"],
-                    "wrong export binding")
-            manifest = _doc(refs["manifest"])
-            from .pact_campaign_ranks import producer_fit
-            fit = producer_fit(manifest["totals"].get("per_rank"), plan, binding)
-            require(fit is not None or plan.get("expert_parallel", 1) == 1, "missing export ep_size")
-            _catalog_parallelism(plan, _doc(request["topology"]), fit)
-            if "stored_blobs" in binding:
-                catalog = _doc(request["measurement"]["catalog"])
-                require(catalog["plan_inputs"]["sha256"] == request["plan_inputs"]["sha256"], "different producer plan")
-                require_stored_blobs(binding, catalog_stored_blobs(catalog["catalog"]))
-            view = output / "view"
-            if shared := plan["shared_files"]:
-                require(binding["tensors"].keys().isdisjoint(shared["weight_map"]), "file-backed table in body export")
-                require(_file(view / INDEX)["sha256"] == binding["index_sha256"], "different shared checkpoint index")
-                refs["checkpoint_mounts"] = _file(view / "mounts.json")
-                mounts = _doc(refs["checkpoint_mounts"])
-                require(all(mounts.get(k) == dict(source=v["source"], read_only=True) for k, v in shared["files"].items()),
-                        "different shared checkpoint mounts")
-            elif view.exists():
-                refs["checkpoint_mounts"] = _file(view / "mounts.json")
-            return refs
+        require(stage not in EXPORT_ARMS, "legacy export arms are retired")
         root = output / "work" / f"stage2-{arm}"
         refs = {}
         export = request["arms"][arm]["export_binding"]
@@ -1336,7 +1292,7 @@ def accept(stage, request, output):
         root = output / "work" / OPERATIONS[stage]
         ref = _resolve_pins(campaign_json((root / "hessian_capture.pin.json").read_bytes()), root)
         require(ref["path"] == str(root / "hessian_capture.references.json"), "wrong Hessian reference")
-        from .tessera_calibration_cache import open_hessian_reference
+        from .calibration_capture_cache import open_hessian_reference
         with open_hessian_reference(Path(ref["path"])) as owner:
             identity = owner.canonical_manifest()["identity"]
             outputs = dict(hessian_reference=ref)
@@ -1896,7 +1852,7 @@ def _run_campaign(stack, spec, out, until, dry_run, backend, ledger, records, fe
 
     def gate(name, accepted):
         doc = priced.get(name)
-        return coverage(_solve_spec(doc, accepted["stage2"], accepted[name])) if doc else {}
+        return coverage(_solve_spec(doc, accepted[name])) if doc else {}
 
     if "measurement" in docs and (world := world_size(docs["plan"])) > 1:
         name = f"measure[{docs['measurement']['canary']}]"
@@ -1910,11 +1866,15 @@ def _run_campaign(stack, spec, out, until, dry_run, backend, ledger, records, fe
     if hasattr(backend, "check_worker"):
         verified = {}
         if native:
-            from .campaign_container_spec import TESSERA_PINS_ROOT
-            from .tessera_producer_tree import MANIFEST
-            from .tessera_serving_pin_core import load_tessera_serving_runtime_pin
-            manifest = TESSERA_PINS_ROOT / load_tessera_serving_runtime_pin().producer_commit / MANIFEST
-            verified = _worker_checks(checkout, source, _file(manifest)["sha256"])
+            from .pqx_runtime import PIN
+
+            require(docs["plan"].get("lane", "pqx") == "pqx", "native preflight requires a PQX plan")
+            runtime = codec.sha256(dict(
+                lane="pqx", pin=PIN,
+                environment=docs["plan"].get("environment"), stages=sorted({stage_of(n) for n in graph.nodes}),
+                draw=docs.get("draw"), measurement=docs.get("measurement"), execution=docs["execution"],
+            ))
+            verified = _worker_checks(checkout, source, runtime)
         _preflight(graph, docs, backend, verified)
     publish_atomic(out / "revisions", raw, name=plan["recipe"])
 
@@ -1970,7 +1930,6 @@ def resolve_campaign(out, node, *, backend=None, ledger=LEDGER, records=RECORDS,
 
 def main(argv):
     if argv[:2] == ["run", "--check-worker"] and argv[2:] in ([], ["host"], ["container"]):
-        import tessera  # noqa: F401
         from . import pact_campaign_jobs  # noqa: F401
         if argv[2:] != ["container"]:
             import torch  # noqa: F401

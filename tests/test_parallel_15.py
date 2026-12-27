@@ -13,15 +13,12 @@ import weakref
 
 import pytest
 from safetensors.torch import load_file, save_file
-from tessera.fused_frame import parse_fused
-from tessera.manifest import ScalePlaneKind as Plane
 import torch
 from torch import nn
 
-from prismaquant import pact_qad as qad, pact_qad_diag_sv as diag, pact_rco_runner as rco, pqx_qad, urtq_dual_gn as gn, urtq_spec
-from prismaquant.digests import bytes_sha256hex, file_sha256hex
+from prismaquant import pact_qad as qad, pact_rco_runner as rco, pqx_qad, urtq_dual_gn as gn, urtq_spec
+from prismaquant.digests import file_sha256hex
 from prismaquant.pact_shared_expert_fit import SharedExpertFitConfig, fit_shared_expert, fit_shared_experts
-from tests.pact_qad_fixtures import DIAG_SV_CODEC, diag_sv_unit, fused_frame, rewrite_diag_sv
 
 def thread_map(workers, fn, items):
     with ThreadPoolExecutor(workers) as pool:
@@ -149,6 +146,26 @@ def _arms(root):
     save_file(urtq1_leaf(K, N), src)
     arm = lambda name, r: (src, root / f"{name}.safetensors", {"p": torch.full((N,), r)}, {"p": (K, N)})
     return dict(selected=arm("s", 1.125), control=arm("c", .875))
+
+
+def test_output_adapter_materializes_the_same_projection(tmp_path):
+    arms = _arms(tmp_path)
+    src, dst, ratios, _ = arms["selected"]
+    x = torch.arange(K, dtype=torch.float32)
+    weight = torch.eye(N, K)
+    adapter = pqx_qad.TrellisScaleAdapter(lambda value: value @ weight.T, K, N)
+    scales = torch.ones(K, dtype=torch.float16)
+    with torch.no_grad():
+        adapter.log_r_v.copy_(torch.tensor([.5, 1.] * (N // 2)).log())
+    u, v, plan = adapter.materialize_scales(scales, scales)
+    assert plan.alpha == 1 and torch.equal(u, scales) and torch.equal(v[N:], scales[N:])
+    assert torch.equal(adapter(x), x[:N] * torch.tensor([.5, 1.] * (N // 2)))
+    assert torch.equal(adapter(x), ((x * u) @ weight.T) * v[:N])
+    ratios["p"] = adapter.r_v.detach()
+    pqx_qad.fit_selected_and_uniform_arms(arms, ordered_map=THREADS["reversed"])
+    before, after = load_file(src), load_file(dst)
+    assert torch.equal(after["p.sv"], before["p.sv"] * v[:N])
+    assert all(torch.equal(after[k], before[k]) for k in before if k != "p.sv")
 
 
 def test_both_arms_overlap_and_match_the_serial_files(tmp_path, monkeypatch):
@@ -302,175 +319,6 @@ def test_arm_edge_cases(tmp_path):
     receipts = pqx_qad.fit_selected_and_uniform_arms(arms)
     assert arms["selected"][0].read_bytes() == source
     assert {n: file_sha256hex(arm[1]) for n, arm in arms.items()} == {n: r.after_sha256 for n, r in receipts.items()}
-
-
-# ------------------------------------------------------------------------------------------- DIAG_SV shard rewrite
-ROWS = 64
-
-
-@pytest.fixture(scope="module")
-def unit():
-    return diag_sv_unit(Plane.CHANNEL)
-
-
-def _checkpoint(root, unit, files=5):
-    """Two wires with two members each in every shard. The keys of the shards interleave."""
-    root.mkdir()
-    mapping, modules, digests = {}, {}, {}
-    for f in range(files):
-        shard = {}
-        for owner in (f"m{f}", f"m{f + files}"):
-            shard[owner + ".wire_bytes"] = fused_frame((owner + "a", ROWS, unit), (owner + "b", ROWS, unit))
-            modules[owner] = dict(roles=[dict(role=owner + s, rows=ROWS, tensor=f"{owner}{s}.weight",
-                                              **(dict(cached_blob_sha256="old") if s == "a" else {})) for s in "ab"])
-        save_file(shard, root / f"{f}.safetensors")
-        mapping |= dict.fromkeys(shard, f"{f}.safetensors")
-        digests |= {k: bytes_sha256hex(t.numpy().tobytes()) for k, t in shard.items()}
-    pins = {name: "old" for name in [*set(mapping.values()), "kept"]}
-    manifest = dict(modules=modules, release=dict(output_sha256=dict(pins)), export_partition=dict(output_sha256={"0.safetensors": "old"}))
-    slots, _ = diag.collect_diag_sv_slots(root, modules, mapping, codec_fns=DIAG_SV_CODEC)
-    # The last wire keeps its scales, so its shard changes once and no digest of that wire is reported.
-    last = max(s.wire_key for s in slots)
-    news = [s.old_sv if s.wire_key == last else (s.old_sv.float() * (1 + (i + 1) / 64)).half() for i, s in enumerate(slots)]
-    return manifest, mapping, digests, slots, news, last
-
-
-def _serial_rewrite(root, manifest, mapping, digests, slots, news):
-    """The walk before the file workers (71aa1559) on this fixture, with one member rewrite at a time."""
-    from safetensors import safe_open
-    changes, updates = {}, {}
-    for slot, sv in zip(slots, news):
-        if not torch.equal(slot.old_sv, sv):
-            changes.setdefault(slot.wire_key, []).append((slot, sv))
-    tensors = {name: load_file(root / name) for name in set(mapping.values())}
-    for key in sorted(changes):
-        members = [(m.name, m.rows, m.blob) for m in parse_fused(tensors[mapping[key]][key].numpy().tobytes())]
-        for slot, sv in changes[key]:
-            blob = rewrite_diag_sv(members[slot.member_index][2], sv)
-            members[slot.member_index] = (*members[slot.member_index][:2], blob)
-            role = manifest["modules"][slot.owner]["roles"][slot.role_index]
-            if "cached_blob_sha256" in role:
-                role["cached_blob_sha256"] = bytes_sha256hex(blob)
-        frame = fused_frame(*members)
-        updates[key] = bytes_sha256hex(frame.numpy().tobytes())
-        path = root / mapping[key]
-        with safe_open(path, framework="pt") as shard:
-            data = {k: shard.get_tensor(k) for k in shard.keys()}
-        raw = path.read_bytes()
-        path.write_bytes(raw.replace(data[key].numpy().tobytes(), frame.numpy().tobytes()))
-    for pins in (manifest["release"]["output_sha256"], manifest["export_partition"]["output_sha256"]):
-        for name in {mapping[k] for k in updates} & pins.keys():
-            pins[name] = file_sha256hex(root / name)
-    return updates
-
-
-@pytest.mark.parametrize("workers", [1, 2, 8])
-def test_file_workers_write_the_serial_bytes_pins_and_updates(tmp_path, unit, monkeypatch, workers):
-    monkeypatch.setattr(diag, "FILE_WORKERS", workers)
-    roots = tmp_path / "new", tmp_path / "old"
-    (manifest, mapping, digests, slots, news, last), (old_manifest, *old, _) = (_checkpoint(r, unit) for r in roots)
-    expected = _serial_rewrite(roots[1], old_manifest, *old)
-    updates, changed, dirty = diag.rewrite_diag_sv_wires(roots[0], manifest, mapping, digests, {}, slots, news, codec_fns=DIAG_SV_CODEC)
-    assert updates == expected and list(updates) == sorted(updates) and last not in updates and changed == 18 and dirty
-    assert manifest == old_manifest and manifest["release"]["output_sha256"]["kept"] == "old"
-    for name in set(mapping.values()):
-        assert (roots[0] / name).read_bytes() == (roots[1] / name).read_bytes()
-
-
-def test_one_inode_has_one_worker_also_through_a_hard_link(tmp_path, unit, monkeypatch):
-    """Two names of one shard: the workers of different files overlap (barrier), the two names never do."""
-    root = tmp_path / "c"
-    manifest, mapping, digests, slots, news, _ = _checkpoint(root, unit, files=2)
-    os.link(root / "0.safetensors", root / "alias.safetensors")
-    mapping["m2.wire_bytes"] = "alias.safetensors"
-    owners, meet, first = {}, Barrier(2), set()
-    work = diag._rewrite_file
-
-    def spy(wires, *args):
-        owners.update({key: get_ident() for key, _ in wires})
-        if get_ident() not in first:
-            first.add(get_ident())
-            meet.wait(60)
-        return work(wires, *args)
-
-    monkeypatch.setattr(diag, "_rewrite_file", spy)
-    updates, _, _ = diag.rewrite_diag_sv_wires(root, manifest, mapping, digests, {}, slots, news, codec_fns=DIAG_SV_CODEC)
-    assert owners["m0.wire_bytes"] == owners["m2.wire_bytes"] != owners["m1.wire_bytes"]
-    stored = load_file(root / "0.safetensors")
-    assert {k: bytes_sha256hex(t.numpy().tobytes()) for k, t in stored.items()} == {k: updates[k] for k in stored}
-
-
-@pytest.mark.parametrize("workers", [1, 2, 8])
-def test_the_failure_of_the_least_key_is_raised_and_the_manifest_stays(tmp_path, unit, monkeypatch, workers):
-    monkeypatch.setattr(diag, "FILE_WORKERS", workers)
-    manifest, mapping, digests, slots, news, _ = _checkpoint(tmp_path / "c", unit)
-    before = deepcopy(manifest)
-    # m5 is the second wire of the first shard. m1 is the first wire of the second shard and has the lesser key.
-    digests |= {"m5.wire_bytes": "0" * 64, "m1.wire_bytes": "0" * 64}
-    with pytest.raises(ValueError, match="changed before rewrite at m1.wire_bytes"):
-        diag.rewrite_diag_sv_wires(tmp_path / "c", manifest, mapping, digests, {}, slots, news, codec_fns=DIAG_SV_CODEC)
-    assert manifest == before
-
-
-@pytest.mark.parametrize("workers", [1, 2, 4])
-@pytest.mark.parametrize("failure", ["pin", "codec"])
-def test_a_refusal_stops_the_remaining_files(tmp_path, unit, monkeypatch, workers, failure):
-    """Neon F-15-01 and Fable 15-P2-1: a failure at the least key used to rewrite all other shards. Now only the files of
-    its own window can have started."""
-    monkeypatch.setattr(diag, "FILE_WORKERS", workers)
-    root = tmp_path / "c"
-    manifest, mapping, digests, slots, news, _ = _checkpoint(root, unit, files=8)
-    before, state = deepcopy(manifest), _files(root)
-    read, rewrite = DIAG_SV_CODEC
-    bad = news[next(i for i, s in enumerate(slots) if s.wire_key == "m0.wire_bytes")]
-
-    def refuse(blob, sv):
-        if sv is bad:
-            raise ValueError("codec at m0.wire_bytes")
-        return rewrite(blob, sv)
-
-    if failure == "pin":
-        digests["m0.wire_bytes"] = "0" * 64
-    with pytest.raises(ValueError, match="at m0.wire_bytes"):
-        diag.rewrite_diag_sv_wires(root, manifest, mapping, digests, {}, slots, news, codec_fns=(read, refuse if failure == "codec" else rewrite))
-    changed = {name for name, data in _files(root).items() if data != state[name]}
-    assert changed <= {f"{f}.safetensors" for f in range(1, workers)} and manifest == before
-
-
-def test_a_refused_rewrite_leaves_nothing_at_the_publication_boundary(tmp_path, unit, monkeypatch):
-    """``publish_qad`` stages in its own directory: a refusal after some rewrites must not reach the source or the output."""
-    source, out = tmp_path / "source", tmp_path / "out"
-    manifest, mapping, digests, slots, news, _ = _checkpoint(source, unit, files=6)
-    before, staged = _files(source), []
-
-    def stage(src, root):
-        for path in src.iterdir():
-            (root / path.name).write_bytes(path.read_bytes())
-        (root / qad.CONFIG).write_text("{}")
-        (root / qad.MANIFEST).write_bytes(qad.codec.encoded(manifest))
-        return mapping, digests | {"m5.wire_bytes": "0" * 64}, {}, {}
-
-    def rewrite(root, *args, **options):
-        try:
-            return diag.rewrite_diag_sv_wires(root, *args, **options)
-        finally:
-            staged.append((root, {n for n, data in _files(root).items() if data != before.get(n, data)}))
-
-    monkeypatch.setattr(qad, "_stage_checkpoint", stage)
-    monkeypatch.setattr(qad, "_checkpoint_digest", lambda *a: "d")
-    monkeypatch.setattr(qad, "_wire_parts", lambda *a: dict.fromkeys(mapping))
-    monkeypatch.setattr(qad, "_student_model", lambda *a: None)
-    monkeypatch.setattr(qad, "_write_updates", lambda *a: {})
-    monkeypatch.setattr(qad, "collect_diag_sv_slots", lambda *a, **k: (slots, 0))
-    monkeypatch.setattr(qad, "DiagSvController", lambda *a: type("C", (), dict(new_sv=lambda self, slot: news[slots.index(slot)]))())
-    monkeypatch.setattr(qad, "rewrite_diag_sv_wires", rewrite)
-    monkeypatch.setattr(diag.DiagSvSlot, "__eq__", object.__eq__)
-    fit = lambda *a: (type("R", (), dict(trainable_tensor_names=(), diag_sv_changed=0))(), None)
-    with pytest.raises(ValueError, match="changed before rewrite at m5.wire_bytes"):
-        qad.publish_qad(source, out, qad.QadConfig(), fit, schema="s", codec_fns=DIAG_SV_CODEC)
-    (root, changed), = staged
-    assert changed and not root.exists()  # Some shards were rewritten, and the staging directory took them away.
-    assert os.listdir(tmp_path) == ["source"] and _files(source) == before
 
 
 # ------------------------------------------------------------------------------------ ordered optimizers and probes
@@ -748,19 +596,3 @@ def test_false_finite_winner_refuses_on_the_live_model(fit):
     args, options, *_ = _dual_case()
     with pytest.raises(ValueError, match="winning KL differs"):
         fit(*args, **options, evaluate=lambda candidates: [(i, 0.) for i, *_ in candidates])
-
-
-def test_late_file_hash_error_leaves_all_manifest_pins_intact(tmp_path, unit, monkeypatch):
-    root = tmp_path / "c"
-    manifest, mapping, digests, slots, news, _ = _checkpoint(root, unit)
-    before, sha = deepcopy(manifest), diag.file_sha256hex
-
-    def fail(path):
-        if path.name == "1.safetensors":
-            raise OSError("file pin")
-        return sha(path)
-
-    monkeypatch.setattr(diag, "file_sha256hex", fail)
-    with pytest.raises(OSError, match="file pin"):
-        diag.rewrite_diag_sv_wires(root, manifest, mapping, digests, {}, slots, news, codec_fns=DIAG_SV_CODEC)
-    assert manifest == before

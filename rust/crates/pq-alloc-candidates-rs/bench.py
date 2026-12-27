@@ -35,7 +35,7 @@ def menus(workload):
         params = rows * cols
         out.append([(params * (int(low * 256) + k) // 2048,
                      math.exp(-1.4 * (low + k / 256)) * params * 1e-9 * (1 + 0.002 * rng.random()),
-                     f"tessera_t1_q{int(low * 256) + k}")
+                     f"pqx_t1_q{int(low * 256) + k}")
                     for k in range(rungs)])
     return out
 

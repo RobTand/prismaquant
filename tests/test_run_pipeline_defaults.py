@@ -120,43 +120,8 @@ def test_production_cache_union_is_archived_and_blocked():
     assert "tools.build_union_cache" not in script
 
 
-# RETIRED 2026-09-25 (#1304): `test_production_render_score_is_unlicensed_on_a_cb_menu`
-# pinned run-pipeline.sh's refusal of COST_MODE=production-render-score on a
-# codebook menu. A codebook rung no longer resolves at all (RetiredFormatError,
-# tests/test_retired_codebook_refusals_1304.py), so the guard and its test went
-# to archive/gridbook_lane_2026-09-02/ with the lane.
-
-
-# RETIRED 2026-09-02 with the Gridbook codebook lane
-# (archive/gridbook_lane_2026-09-02/): two tests that drove the CB export gate
-# (`test_cb_export_gate_accepts_inherited_lane_and_wires_strict_producer_policy`,
-# `test_cb_activation_scope_is_validated_exported_and_stage_bound`). Their
-# subject -- `EXPORT_CONTAINER=nvfp4_cb`'s lane inheritance, strict producer
-# policy and CB_ACTIVATION_SCOPE plumbing -- no longer exists; that container
-# now `exit 2`s.
-
-
-# RETIRED 2026-09-02 with the Gridbook codebook lane
-# (archive/gridbook_lane_2026-09-02/). Every gate these tests executed --
-# the CB learned-bundle trainer-version enum and its four v2 preconditions,
-# CB_ACTIVATION_SCOPE, the three `EXPORT_CONTAINER=nvfp4_cb` preconditions,
-# and the three CB producer-policy resolutions -- lived behind that container,
-# which now `exit 2`s before any of them is reached. They are deleted, not
-# skipped: a gate test for a gate that cannot be reached asserts nothing.
-
-
 def test_retired_codebook_lane_is_refused_by_the_container_gate():
-    """Execute the retired-container gate's real predicate.
-
-    Until 2026-09-25 this also executed a `FORMATS == *_CB_*` limb inside the
-    `production-render-score` cost mode, because the CB format/cost/render
-    plumbing outlived the Gridbook lane (debt D34) and a CB menu was still
-    nameable. That plumbing is archived now (#1304), and the registry refuses
-    every NVFP4_CB_K* / FP8_CB_K* name with `RetiredFormatError` before any
-    stage prices it (pinned per reader in
-    `tests/test_retired_codebook_refusals_1304.py`). A shell guard for an input
-    the registry already refuses would be a second gate for the same fact.
-    """
+    """Execute the retired container check from the script."""
     import subprocess
 
     path = (

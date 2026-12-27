@@ -14,6 +14,15 @@ fn a_non_object_root_is_python_s_refusal() {
 }
 
 #[test]
+fn only_supported_pqx_reports_reach_envelope_validation() {
+    for version in [1, 2, 3] {
+        let raw = format!(r#"{{"schema":"pqx.full_engine_resource_report.v{version}"}}"#);
+        assert!(outcome(&raw).contains("missing envelope member"));
+        assert!(outcome(&raw.replace("pqx.", "other.")).contains("unsupported schema"));
+    }
+}
+
+#[test]
 fn an_unknown_schema_is_refused_with_its_repr() {
     assert!(outcome(r#"{"schema": "x'y"}"#)
         .contains(r#"unsupported schema \"x'y\"; this consumer reads only"#));

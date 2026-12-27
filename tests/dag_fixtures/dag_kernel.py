@@ -14,8 +14,8 @@ def pinned(root, name, doc):
 
 
 def kernel():
-    from prismaquant.tessera_serving_runtime_pin import load_tessera_serving_runtime_pin
-    return load_tessera_serving_runtime_pin().contract_sha256
+    from prismaquant.pqx_runtime import PIN
+    return PIN["contract_sha256"]
 
 
 def held(root, *, numeric_class="sm_86", rate=1.05, image=IMAGE, kernel_sha=None):

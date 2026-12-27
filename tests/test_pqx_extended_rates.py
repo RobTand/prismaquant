@@ -498,9 +498,9 @@ def test_extended_import_isolation(tmp_path):
     subprocess.run([sys.executable, "-B", "-c", """
 import runpy, sys
 from pathlib import Path
-sys.modules["tessera"] = sys.modules["exllamav3"] = None
+sys.modules["pqx"] = sys.modules["exllamav3"] = None
 ns = runpy.run_path(sys.argv[1])
 s = ns["prices"](Path(sys.argv[2]), ns["DENSE"], [ns["EXT45"]], compat_profile="extended", must_understand=[ns["HALF"]])
 assert ns["bind_pqx_problem"](s, ns["CAPS"]).plan.blocks[0][0].wire == 9732
-assert not any(m.partition(".")[0] in ("tessera", "exllamav3") and mod is not None for m, mod in sys.modules.items())
+assert not any(m.partition(".")[0] in ("pqx", "exllamav3") and mod is not None for m, mod in sys.modules.items())
 """, __file__, str(tmp_path)], check=True, timeout=120)

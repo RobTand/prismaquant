@@ -4,10 +4,9 @@
 This benchmark deliberately has no model, GPU, calibration, or accuracy input.
 Its monotone synthetic curve exists only to force deterministic adaptive
 refinement to fixed anchor counts.  In log2 mode it compares the new shared
-curve with ``TesseraRateSurface`` over identical anchors and query coordinates;
-the values must agree bit-for-bit before timing is reported.  Value mode is
-reported as an unpaired implementation measurement because Tessera's prior
-surface is log2-only.
+curve with the reference surface at identical anchors and query coordinates.
+The values must agree bit for bit before timing starts. The reference surface
+supports only log2, so value mode has no paired measurement.
 """
 from __future__ import annotations
 
@@ -28,7 +27,7 @@ import time
 from typing import Callable
 
 from prismaquant.adaptive_anchored_shape import AdaptiveAnchoredCurve
-from prismaquant.tessera_rate_surface import TesseraRateSurface
+from prismaquant.rate_surface import ChordRateSurface
 
 
 SCHEMA = "prismaquant.adaptive_query_benchmark.v1"
@@ -77,11 +76,11 @@ def _adaptive(anchor_count: int, mode: str) -> AdaptiveAnchoredCurve:
     return curve
 
 
-def _tessera(anchor_coordinates: tuple[int, ...]) -> TesseraRateSurface:
+def _synthetic_query_chord(anchor_coordinates: tuple[int, ...]) -> ChordRateSurface:
     values = tuple(synthetic_value(rate) for rate in anchor_coordinates)
-    return TesseraRateSurface(
+    return ChordRateSurface(
         unit_name="synthetic.cpu.query",
-        family="TESSERA_E2M1_K1",
+        family="PQ_FP4_K1",
         layout="tight",
         currency="synthetic_scalar_only",
         anchor_q256=anchor_coordinates,
@@ -145,7 +144,7 @@ def _quantiles(samples: list[float]) -> dict[str, float]:
 def _measure_construction(anchor_count: int, mode: str) -> dict[str, object]:
     starts_ns: list[int] = []
     acquisition_ns: list[int] = []
-    tessera_ns: list[int] = []
+    chord_ns: list[int] = []
     anchor_digest = None
     for _ in range(CONSTRUCTION_REPEATS):
         start = time.perf_counter_ns()
@@ -172,8 +171,8 @@ def _measure_construction(anchor_count: int, mode: str) -> dict[str, object]:
             raise BenchmarkError("adaptive anchor selection was not deterministic")
         if mode == "log2":
             start = time.perf_counter_ns()
-            _tessera(anchors)
-            tessera_ns.append(time.perf_counter_ns() - start)
+            _synthetic_query_chord(anchors)
+            chord_ns.append(time.perf_counter_ns() - start)
     return {
         "samples": CONSTRUCTION_REPEATS,
         "anchor_roster_sha256": anchor_digest,
@@ -181,9 +180,9 @@ def _measure_construction(anchor_count: int, mode: str) -> dict[str, object]:
         "adaptive_acquisition_us": {
             key: value / 1e3 for key, value in _quantiles(acquisition_ns).items()
         },
-        "tessera_construction_us": (
-            {key: value / 1e3 for key, value in _quantiles(tessera_ns).items()}
-            if tessera_ns else None
+        "chord_construction_us": (
+            {key: value / 1e3 for key, value in _quantiles(chord_ns).items()}
+            if chord_ns else None
         ),
     }
 
@@ -210,10 +209,7 @@ def run(output: Path) -> dict[str, object]:
             "OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS",
             "NUMEXPR_NUM_THREADS",
         )},
-        "package_versions": {
-            "tessera": _version("tessera"),
-            "torch": _version("torch"),
-        },
+        "package_versions": {"torch": _version("torch")},
     }
     report: dict[str, object] = {
         "schema": SCHEMA,
@@ -234,18 +230,18 @@ def run(output: Path) -> dict[str, object]:
     for anchor_count in ANCHOR_COUNTS:
         curves = {mode: _adaptive(anchor_count, mode) for mode in ("log2", "value")}
         anchors = tuple(sorted(curves["log2"].measurements))
-        tessera = _tessera(anchors)
+        chord = _synthetic_query_chord(anchors)
         adaptive_log_values = _predictions(curves["log2"].predict)
-        tessera_values = _predictions(tessera.predict)
-        if adaptive_log_values != tessera_values:
-            raise BenchmarkError("log2 adaptive and Tessera predictions differ on identical anchors")
+        chord_values = _predictions(chord.predict)
+        if adaptive_log_values != chord_values:
+            raise BenchmarkError("log2 adaptive and reference predictions differ on identical anchors")
         log_checksum = _checksum(adaptive_log_values)
-        if log_checksum != _checksum(tessera_values):
+        if log_checksum != _checksum(chord_values):
             raise BenchmarkError("log2 checksum mismatch")
         value_checksum = _checksum(_predictions(curves["value"].predict))
         predict_arms: list[tuple[str, Callable[[int], float], str, bool]] = [
             ("adaptive_log2", curves["log2"].predict, log_checksum, True),
-            ("tessera_log2", tessera.predict, log_checksum, True),
+            ("chord_log2", chord.predict, log_checksum, True),
             ("adaptive_value", curves["value"].predict, value_checksum, False),
         ]
         samples: dict[str, list[float]] = {name: [] for name, _, _, _ in predict_arms}
@@ -285,8 +281,7 @@ def run(output: Path) -> dict[str, object]:
             "construction": construction,
             "wall": arm_records,
             "comparison_note": (
-                "Only adaptive_log2 and tessera_log2 are a matched comparator pair. "
-                "adaptive_value has no Tessera value-PWL baseline."
+                "Both log2 methods use the same anchors. The value method has no paired baseline."
             ),
         })
     report_path = output / "report.json"

@@ -11,10 +11,6 @@ Rows that never touched the quantiser are the exemption, and it is a
 mathematical one: a weight-only or dynamically scored row has no static G, so
 its cost does not depend on which A-side arithmetic the run bound.
 
-These tests call the reuse validators directly with records in the shape
-``_render_score_record`` writes.  Building a served record through the writer
-needs a Tessera format, which needs the pinned ``tessera`` package; the
-validator is the surface under test and it is reachable without one.
 """
 from __future__ import annotations
 
@@ -47,7 +43,7 @@ MODEL = owner.ServedQuantizerIdentity(backend=owner.SERVED_QUANTIZER_BACKEND_MOD
 
 def _record(*, identity, max_abs: float = 1.6796875, static: bool = True):
     record = {
-        "qname": QNAME, "format": "TESSERA_E2M1_K2_R896",
+        "qname": QNAME, "format": "PQ_FP4_R896",
         "activation_max_abs": max_abs,
         "input_global_scale": (
             owner.input_global_scale_from_max_abs(max_abs, policy=POLICY)
@@ -56,7 +52,7 @@ def _record(*, identity, max_abs: float = 1.6796875, static: bool = True):
     }
     if identity is not None:
         record["served_quantizer"] = identity.as_record()
-    return {f"{QNAME}|TESSERA_E2M1_K2_R896": record}
+    return {f"{QNAME}|PQ_FP4_R896": record}
 
 
 def _bind(identity) -> None:
@@ -188,7 +184,7 @@ def test_a_contract_bound_build_reuses_through_the_real_read(monkeypatch):
     _registry_with(monkeypatch, owner.StaticActivationContract(
         measured_as_served=True, served_quantizer=explicit))
     records = _record(identity=explicit)
-    records[f"{QNAME}|TESSERA_E2M1_K2_R896"]["format"] = "NVFP4"
+    records[f"{QNAME}|PQ_FP4_R896"]["format"] = "NVFP4"
 
     assert _check_resumed_render_score_policies(
         records, policy=POLICY, where="test") == 1
@@ -207,7 +203,7 @@ def test_the_real_read_still_rejects_another_build(monkeypatch):
     _registry_with(monkeypatch, owner.StaticActivationContract(
         measured_as_served=True, served_quantizer=explicit))
     records = _record(identity=REGISTERED)
-    records[f"{QNAME}|TESSERA_E2M1_K2_R896"]["format"] = "NVFP4"
+    records[f"{QNAME}|PQ_FP4_R896"]["format"] = "NVFP4"
 
     with pytest.raises(owner.ServedQuantizerUnboundError, match="differing axes are backend"):
         _check_resumed_render_score_policies(records, policy=POLICY, where="test")

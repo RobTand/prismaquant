@@ -39,10 +39,7 @@ def _receipt(path: Path, *, image_ref: str = IMAGE_REF) -> Path:
         json.dumps(
             {
                 "git_commit": COMMIT,
-                # An extra per-lane block the tool no longer reads: the
-                # --require-receipt-image cross-check that consumed it retired
-                # 2026-09-02 with its lane (archive/gridbook_lane_2026-09-02/).
-                # Kept as a shape the reader must tolerate, not require.
+                # Accept the optional image block in older receipts.
                 "campaign": {"image": image_ref},
             }
         ),

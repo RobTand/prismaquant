@@ -1,7 +1,6 @@
 # Artifact collections: probe once, solve and export many
 
-Status: **CURRENT foundation, not pipeline-wired** (branch
-`codex/rtx5060-fp4-gridbook-pilot-20260824`, based on `55602f9`).  The live
+This design records the foundation at `55602f9`. The
 implementation is `prismaquant/artifact_collection.py`; the read-only bridge
 for existing exports is `prismaquant/artifact_collection_legacy.py`.  This
 foundation changes no format menu, allocator default, export codec, runtime
@@ -121,89 +120,22 @@ duplicate references also fail.  `write_record` publishes via a no-clobber
 hard-link operation; it will not replace a file or symlink that already
 exists.
 
-## 4. Candidates, including learned versus lattice bases
+## 4. Candidate eligibility
 
-A format name is presentation, not candidate identity.  The candidate record
-binds:
+`make_candidate` computes `behavior_id` from format semantics, basis, render
+contract, scale contract and activation contract. The basis records its kind,
+scope and exact asset references. A learned basis and a lattice basis can have
+the same format label and different numerical behavior.
 
-- format semantics and parameters (family and rung are data, not schema
-  enums);
-- basis kind, scope, and exact asset references;
-- renderer, scale, and activation contracts;
-- serialization and runtime contracts;
-- required probe and runtime feature sets;
-- applicability rules; and
-- shared physical resources.
+The full candidate also binds the serialization and runtime contracts, required
+probe and runtime features, applicability rules and shared resources. Two
+containers can share a `behavior_id` and still have different candidate IDs
+and payload bytes.
 
-Consequently `NVFP4_CB_K12` backed by a lattice and the same label backed by a
-learned book are distinct candidates.  Two containers for the same numerical
-candidate are also distinct candidates, but share the computed `behavior_id`;
-validation can therefore be reused without pretending the exported bytes are
-the same.  Lattice assets are content-bound just like learned assets—"fixed"
-does not mean provenance-free.
-
-The schema encodes no intrinsic minimum, maximum, or contiguous rung range.
-K1, a future research K32, holes between them, and overlaps with FP8 are all
-representable as explicit catalog members. That data-model capability is not
-format authority. The current public NVFP4 format catalog is exactly K1–K25;
-K26–K32 have no parser, registry, contract, chooser, assignment, bundle, or
-export identity. Promotion policy remains external: lattice-first is the safe
-production default, while a learned candidate must earn its extra asset,
-training, and runtime complexity under the same target and qualification
-contract. Learned NVFP4 remains receipt-gated and refused today.
-
-The same separation applies to W8A16/source FP8. The generic schema may census
-or reference a compatibility candidate for an already-published source-model
-artifact without making it a maintained candidate for a new target. The
-Qwen3.8 SM120/RTX50 collection is BF16-sourced and its exact serving profile
-explicitly denies `W8A16_COMPAT_FORMAT_NAMES`; its catalog-to-assignment and
-materialization steps must therefore intersect both source applicability and
-that profile before recording an accepted Solve/Export/ReleaseDecision. The
-current resident and streaming CB materializers already enforce the assignment
-half when `layer_config.json` carries its allocator-stamped `target_profile`:
-they refuse a denied format before opening an output transaction. Target v1 is
-not pipeline-wired and does not yet perform the catalog intersection itself, so
-free-form `exclusions` are not format authority and no collection record may
-claim the earlier gate has run without its own receipt. Legacy readers remain
-broad; maintained performance eligibility is target-specific and fail-closed.
-
-The range study retains a **direct-codec/kernel research span through K32** but
-recommends a public artifact catalog of **K1–K25**. With two four-value-vector
-product subtables, the index split is `(ceil(K/2), floor(K/2))`; K1 is therefore
-the valid `(1, 0)` degenerate product, not malformed metadata. An E2M1 value
-has 15 distinct numeric possibilities (the two signed-zero encodings compare
-equal), so a four-value tuple has `15^4 = 50,625` distinct numeric vectors. A
-width-16 table can therefore fill 65,536 physical rows only by deterministic
-duplicate fill. K32 is still useful for a low-level uint32 packing boundary
-test, not as a shippable format.
-
-The sidecar grows much earlier.  An FP16 sidecar product dictionary occupies
-`2 * (4*2^ceil(K/2) + 4*2^floor(K/2))` bytes: 65,536 at K24, 98,304 at K25,
-and 131,072 at K26. The present GB10 full-dictionary staging budget is 101,376
-bytes (`gridbook/csrc/cb_gemv_v2.cu`), making K25 the last rung compatible with
-that whole-dictionary staging architecture. Gridbook's generic global-LUT
-kernel can structurally exercise larger direct-codec words, but the accepted
-performance cutoff is K25 and there is no legacy artifact reason to preserve
-K26–K32 as public wire ids. The external v11 contract must therefore declare
-both NVFP4 `rungs` and `producer_rungs` as K1–K25, and every eligibility cell
-must be a subset. Its current sm120 evidence is only `compile_only`: dense and
-routed decode are `backed`; routed batch is `backed` only for
-`role_split=false` through persistent-B, with a generic expand-to-BF16
-`fallback`; dense batch is likewise only the expand-to-BF16 `fallback`.
-Accordingly:
-
-- enumerate and export K1–K25 as explicit artifact candidates;
-- keep K26–K32 confined to direct-codec, lattice-asset, and kernel research
-  tests with no public format spelling;
-- advertise every new band only as validation-only while its exact target,
-  structure, regime, rung, and predicate winner remains `compile_only` or
-  `fallback`;
-- promote no rung to a shipping chooser until both decode and batch have exact
-  `device_qualified` backed winners and physical parity/speed gates pass; and
-- keep lattice and learned versions conceptually distinct at every public rung,
-  with lattice the baseline and learned promotion driven by measured artifact
-  quality after its shared asset cost is charged exactly once; the current
-  NVFP4 producer refuses learned bases until that receipt exists.
+The catalog can describe a historical artifact without approving it for a new
+target. Before selection, check the source model, required measurements and
+serving profile. Check compressed-tensors and PQX independently. Include
+fixed tables and alignment in the byte cost.
 
 ## 5. Byte accounting
 

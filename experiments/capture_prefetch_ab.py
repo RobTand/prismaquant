@@ -1,8 +1,7 @@
 """Cold/warm A/B of the verified capture prefetch at one or more reader counts.
 
-One campaign row's capture file set is loaded exactly the way
-``tessera_campaign._prefetch_selected_capture`` loads it: the row's own
-identity, census, verified load policy, memory guard, ``release_file_pages``
+The experiment uses the campaign prefetch settings for one row. These include
+its identity, census, verified load policy, memory guard, ``release_file_pages``
 and device. The only knob is ``PRISMAQUANT_CAPTURE_READ_THREADS``.
 
 The arms run inside one process so the interpreter, the guard baseline and
@@ -165,7 +164,7 @@ def row_inputs(base, row_id):
 def run_arm(*, arm, readers, capture, identity, census, names, policy, device, guard,
             sampler):
     """One prefetch, instrumented only by the guard callback the campaign passes."""
-    from prismaquant import tessera_calibration_cache as cc
+    from prismaquant import calibration_capture_cache as cc
     import torch
     events = []
     lock = threading.Lock()
@@ -267,7 +266,7 @@ def phase_summary(events):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--base', default='/mnt/shared/tessera-measurements/glm-canonical-census-20260908')
+    parser.add_argument('--base', default='/mnt/shared/pq-measurements/glm-canonical-census-20260908')
     parser.add_argument('--row', required=True)
     parser.add_argument('--readers', type=int, required=True)
     parser.add_argument('--arms', default='cold,warm')
@@ -285,7 +284,7 @@ def main():
     if args.profile:
         PROFILE_TO = args.out
     import torch
-    from prismaquant import tessera_calibration_cache as cc
+    from prismaquant import calibration_capture_cache as cc
     from prismaquant.memory_management import CaptureMemoryGuard
 
     torch.set_num_threads(1)

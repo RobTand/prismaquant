@@ -29,7 +29,7 @@
       "tests/test_glm_native_wire_screen_plan.py",
       "tests/test_selected_source_authentication_ab.py"
     ],
-    "stdout_tail": "{\"output\": \"/mnt/shared/tessera-measurements/glm-canonical-census-20260908/selected-source-authentication-ab-01/resource-plan.json\", \"sha256\": \"27c4ced90ae380de283337e22639258f6f3474cf6fb3fa9861a33f258a7e4c43\", \"bytes\": 39049, \"status\": \"DERIVED_UNMEASURED_CONDITIONAL\", \"physical_bytes\": 66264248880, \"gpu_bytes\": 42625151536, \"guard_bytes\": 111036884064, \"mem_gib\": 104, \"full_payload_bytes\": 642652070880, \"unconditional_guard_bytes\": 689122948064}\n"
+    "stdout_tail": "{\"output\": \"glm-canonical-census-20260908/selected-source-authentication-ab-01/resource-plan.json\", \"sha256\": \"27c4ced90ae380de283337e22639258f6f3474cf6fb3fa9861a33f258a7e4c43\", \"bytes\": 39049, \"status\": \"DERIVED_UNMEASURED_CONDITIONAL\", \"physical_bytes\": 66264248880, \"gpu_bytes\": 42625151536, \"guard_bytes\": 111036884064, \"mem_gib\": 104, \"full_payload_bytes\": 642652070880, \"unconditional_guard_bytes\": 689122948064}\n"
   },
   {
     "action": "b79c60d7ce65f5f478fed1ca62b8f6e09954caa583ecad282dbd0119253f1ba4",
@@ -110,7 +110,7 @@
       "experiments/measurements/selected-source-authentication-ab-20260908/source-audit.json",
       "experiments/selected_source_authentication_ab.py"
     ],
-    "stdout_tail": "{\"output\": \"/mnt/shared/tessera-measurements/glm-canonical-census-20260908/selected-source-authentication-ab-01/resource-plan.json\", \"sha256\": \"272da75e558c3696f541cc754f8744fc9e929ea798494aa93b17a90e2a49c23a\", \"bytes\": 39274, \"status\": \"DERIVED_UNMEASURED_CONDITIONAL\", \"physical_bytes\": 66264248880, \"gpu_bytes\": 42625151536, \"guard_bytes\": 111036884064, \"mem_gib\": 104, \"full_payload_bytes\": 642652070880, \"unconditional_guard_bytes\": 689122948064}\n"
+    "stdout_tail": "{\"output\": \"glm-canonical-census-20260908/selected-source-authentication-ab-01/resource-plan.json\", \"sha256\": \"272da75e558c3696f541cc754f8744fc9e929ea798494aa93b17a90e2a49c23a\", \"bytes\": 39274, \"status\": \"DERIVED_UNMEASURED_CONDITIONAL\", \"physical_bytes\": 66264248880, \"gpu_bytes\": 42625151536, \"guard_bytes\": 111036884064, \"mem_gib\": 104, \"full_payload_bytes\": 642652070880, \"unconditional_guard_bytes\": 689122948064}\n"
   },
   {
     "action": "f3943c9859b8886dd57c4fa4b0baa6cc50103d9735a8b3ecff0c7158f403ff30",

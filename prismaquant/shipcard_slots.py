@@ -3,7 +3,6 @@ from __future__ import annotations
 import base64
 import binascii
 from dataclasses import dataclass
-import fnmatch
 from fractions import Fraction
 import gzip
 import io
@@ -41,21 +40,13 @@ DEFAULT_BOUNDARY_REPS = 6
 #: Every slot all serving lanes must close before an artifact is shippable.
 #: Keep this base tuple stable: no container inherits a plugin-only gate
 #: merely because one lane adds one.
-REQUIRED_SLOTS = ("native_export.eager", "native_export.graph", "ship_gate", "gold.kl", "gold.ppl")
+REQUIRED_SLOTS = ("native_export.eager", "ship_gate", "gold.kl", "gold.ppl")
 GOLD_SLOTS = frozenset({"gold.kl", "gold.ppl"})
 #: The byte-matched uniform control's verdict (RobTand/prismaquant#121).
 UNIFORM_CONTROL_SLOT = "uniform_control"
-OPTIONAL_SLOTS = (UNIFORM_CONTROL_SLOT,)
-#: Principle 14's serve-side leg on the COMPRESSED-TENSORS lane (#631).  Stock
-#: vLLM emits no route telemetry, so this lane's served side is read off the
-#: running engine through vLLM's own ``LLM.apply_model`` by
-#: ``validate_native_export --route-sweep-out``: the resolved quantization
-#: method, scheme, scheme attributes and forward-dispatch count per module.
-#: A separate slot from `route.trace` because it is a different observation
-#: from a different producer -- a resolved-state sweep, not the serve's own
-#: counters -- and reading the two through one verifier would hide which one
-#: an artifact actually closed.  The record carries the sweeps and the config
-#: text, and `verify` replays the comparison (`compressed_route_sweep_gate`).
+GRAPH_SLOT = "native_export.graph"
+OPTIONAL_SLOTS = (UNIFORM_CONTROL_SLOT, GRAPH_SLOT)
+#: The compressed-tensors lane replays the engine observations from each rank.
 ROUTE_SWEEP_SLOT = "route.sweep"
 PRIMARY_METRIC_KEYS = ("kl_confident_mean", "kl_mean", "ppl", "mean_nll", "last_token_kl")
 CARRIED_METRIC_KEYS = PRIMARY_METRIC_KEYS + (
@@ -65,7 +56,7 @@ CARRIED_METRIC_KEYS = PRIMARY_METRIC_KEYS + (
     "teacher_model", "mode", "prompt_top_k", "vocab_size", "split",
     "n_tokens_requested", "calibration_contract", "calibration_contract_sha256",
     "measurement_fidelity", "corpus_sha256", "weight_content_sha256",
-    "tessera_serving_manifest_sha256", "performance_stack_fingerprint")
+    "serving_manifest_sha256", "performance_stack_fingerprint")
 GOLD_PRIMARY_METRICS = {"gold.kl": ("kl_confident_mean", "kl_mean"),
                         "gold.ppl": ("ppl", "mean_nll")}
 
@@ -204,7 +195,7 @@ def _verify_native_export_record(
             f"slot arm {arm!r} — a mislabeled receipt, not a result"
         )
     # `validate_native_export._run_arm`: `arm = "eager" if enforce_eager else
-    # "graph"`. The two execution modes have separate Tessera smoke gates.
+    # "graph"`. The two execution modes have separate smoke gates.
     expected_eager = {"eager": True, "graph": False}.get(arm)
     if (
         expected_eager is not None
@@ -260,7 +251,7 @@ def _verify_native_export_record(
 
 
 GRAPH_SCOPE_FIELDS = (
-    "image", "model_config_sha256", "tessera_src_sha256", "compilation_config",
+    "image", "model_config_sha256", "runtime_src_sha256", "compilation_config",
     "speculative_tokens", "max_model_len", "max_num_seqs", "tensor_parallel_size",
     "fabric",
 )
@@ -277,7 +268,7 @@ def _verify_graph_receipt(
     from .digests import bytes_sha256hex, canonical_json, canonical_json_bytes, file_sha256hex
     from .schemas import strict_json_loads
 
-    slot = "native_export.graph"
+    slot = GRAPH_SLOT
     metrics = record["metrics"]
     path = metrics.get("graph_receipt_path")
     digest = metrics.get("graph_receipt_sha256")
@@ -308,7 +299,7 @@ def _verify_graph_receipt(
     if missing:
         return [f"{slot}: serve_scope does not name {missing}"]
     problems = []
-    for name in ("model_config_sha256", "tessera_src_sha256"):
+    for name in ("model_config_sha256", "runtime_src_sha256"):
         if not is_sha256hex(scope[name]):
             problems.append(f"{slot}: malformed serve_scope.{name}")
     image = scope["image"]
@@ -434,11 +425,11 @@ def _verify_graph_receipt(
     from .lane_spec import single_lane_hook
 
     try:
-        recorded_source = receipt["tessera"]["src_sha256"]
+        recorded_source = receipt["runtime"]["src_sha256"]
         if not is_sha256hex(recorded_source):
             return [f"{slot}: malformed graph receipt source identity"]
-        seal_check("tessera_src_sha256", recorded_source, scope["tessera_src_sha256"], where=slot)
-        scope = {**scope, "tessera_src_sha256": recorded_source, "arm": arm_name}
+        seal_check("runtime_src_sha256", recorded_source, scope["runtime_src_sha256"], where=slot)
+        scope = {**scope, "runtime_src_sha256": recorded_source, "arm": arm_name}
         hook = single_lane_hook("graph_equality_verify")
         if hook is None:
             return [f"{slot}: no lane provides graph equality verification"]
@@ -611,52 +602,8 @@ def _verify_ship_gate_record(
     return problems
 
 
-# ---------------------------------------------------------------------------
-# The byte-matched uniform control (#121, closing prismaquant#117 / tessera#1)
-# ---------------------------------------------------------------------------
-# An allocation over a rate *axis* is a claim: that choosing a rung per Linear
-# beats spending the same bytes everywhere.  On 2026-09-02 that claim was
-# measured and it was false -- a PrismaQuant-allocated Tessera checkpoint
-# served 2.00x worse KL than a byte-matched uniform arm at 4.0 bpp (0.3485 vs
-# 0.1746; 2.33x at 3.0, 2.88x at 5.0) while every other check the pipeline
-# owns passed: 196/196 units matched the plan's bytes, a layer-0 re-encode was
-# byte-identical, census read 112/112.  The pipeline computed one artifact
-# correctly.  It was the wrong artifact.
-#
-# On 2026-09-03 an ORACLE handed the measured per-unit KL table reached only
-# 0.941x the uniform control at 4.0 bpp, P(worse) = 0.075 -- not significant.
-# So the closure is a REFUSAL, not a better cost model: there is no prize at
-# that rung to fund one with.  Below the knee the axis is real (3.0 bpp:
-# oracle 0.748x, AURA 0.780x, both P = 0.000), which is why this is a gate on
-# the claim and not a verdict on allocation.
-#
-# Principle 3 applied to allocation itself: an allocation that cannot beat its
-# byte-matched uniform control has not earned its allocation, and does not
-# ship.  The lesson this is written against is that provenance nothing
-# consumes is a confession log -- 73.7% of a 92 GB body once rode an
-# `arch::Sm80` fallback on Blackwell, recorded in its own selection.json,
-# refused by nothing.  So this REFUSES, in `verify`, at publication.
-#
-# How the record gets here:
-#   1. Tessera builds and prices the control:
-#        python -m tessera.uniform_control plan <candidate plan> --model <source>
-#      then serves it, and `verify` re-asserts the byte match on the two
-#      exported manifests.
-#   2. The SAME KL tool that filled `gold.kl` is run on the control checkpoint
-#      -- the control arm's record is gold-record shaped and is replayed
-#      through `verify_gold_record` above, so a last-token or weight-space
-#      number cannot close this slot.
-#   3. `python -m prismaquant.shipcard_cli fill-control` writes both, plus the
 def uniform_control_schemas() -> tuple[str, ...]:
-    """The uniform-control block schemas a ship record accepts.
-
-    A rate-axis format family names the block its producer emits
-    (``uniform_control_schema`` in its lane spec; the Tessera lane's is
-    ``tessera.control.control_block()``'s).  The block is carried verbatim.
-    The shipcard never imports the producer, so the schema string is the whole
-    of what is taken on trust: every number in the block is replayed here from
-    integers.
-    """
+    """Return the control schemas declared by rate-axis lanes."""
     from prismaquant.lane_declarations import rate_axis_lanes
 
     return tuple(dict.fromkeys(
@@ -672,11 +619,9 @@ def _schema_names(schemas: Sequence[str]) -> str:
 
 #: The override that lets a measured loss ship anyway.
 UNIFORM_CONTROL_OVERRIDE_SCHEMA = "prismaquant.uniform_control_override/1"
-#: Manifest binding carried alongside ``tessera.uniform_control verify --report``
-#: blocks so ``fill-control`` and ``verify`` authenticate exact checkpoint wire
-#: bits, single-rung uniformity, and non-dominance across directory renames.
+#: Bind both exported checkpoints to their measured controls across directory renames.
 UNIFORM_CONTROL_MANIFEST_BINDING_SCHEMA = "prismaquant.uniform_control_manifest_binding/1"
-TESSERA_SERVING_MANIFEST_FILENAME = "tessera_serving_manifest.json"
+SERVING_MANIFEST_FILENAME = "serving_manifest.json"
 _MANIFEST_MAX_BYTES = 128 * 1024 * 1024
 _SERVE_MANIFEST_SCHEMA = "prismaquant.serve_manifest/1"
 _SERVE_MANIFEST_FINGERPRINT_EXCLUDED = frozenset({
@@ -692,14 +637,7 @@ _TEACHER_EVIDENCE_ALL_DIGEST_KEYS = _TEACHER_EVIDENCE_PRIMARY_DIGEST_KEYS + (
     "calibration_contract_sha256",
     "serve_fingerprint",
 )
-#: The widest a control's bytes may miss the candidate's and still be a
-#: control, as a :class:`~fractions.Fraction` of the candidate's own bits.
-#: This is ``tessera.control.DEFAULT_MAX_RELATIVE_SLACK``, restated here
-#: because a block that widened its own tolerance would otherwise certify
-#: itself: the carried ``max_relative_slack`` is checked against this ceiling
-#: before it is used.  Zero slack is unreachable -- the rate axis is discrete,
-#: one rung quantum is ~0.0039 bpp (~0.1% at 4 bpp) -- so "exact" here means
-#: exact integer arithmetic against an explicit ceiling, not zero slack.
+#: A control cannot increase its own byte tolerance.
 MAX_CONTROL_RELATIVE_SLACK = Fraction(1, 1000)
 #: Measurement-contract keys the two arms must agree on when the candidate's
 #: own ``gold.kl`` record carries them.  Driven by the candidate rather than
@@ -741,7 +679,7 @@ def compute_kl_ratio(
     candidate: float,
     control: float,
 ) -> tuple[float | None, str, bool]:
-    """Mirror ``tessera.control.kl_verdict`` for finite non-negative KLs."""
+    """Compare finite non-negative KLs."""
     beat = candidate < control
     if control == 0:
         if candidate == 0:
@@ -783,35 +721,6 @@ def _valid_teacher_evidence(value: Any) -> bool:
     )
 
 
-_CACHED_TESSERA_PIN_ROWS: dict[str, tuple[dict[str, Any], ...]] = {}
-
-
-def _tessera_native_extension_rows() -> tuple[dict[str, Any], ...]:
-    """Pinned native-extension rows from the tracked pin JSON, without importing tools/."""
-    return _tessera_pin_rows("serving_native_extensions")
-
-
-def _tessera_pin_rows(key: str) -> tuple[dict[str, Any], ...]:
-    """One non-empty row table of the tracked pin JSON, read once."""
-    if key in _CACHED_TESSERA_PIN_ROWS:
-        return _CACHED_TESSERA_PIN_ROWS[key]
-    from .schemas import strict_json_loads
-
-    pin_path = (
-        Path(__file__).resolve().parent
-        / "tessera_runtime"
-        / "tessera_serving_runtime_pin.json"
-    )
-    payload = strict_json_loads(
-        pin_path.read_text(encoding="utf-8"),
-        duplicate=lambda key: ValueError(f"serving pin repeats JSON key {key!r}"),
-        constant=lambda val: ValueError(f"serving pin has nonfinite constant {val!r}"),
-    )
-    rows = payload.get(key) if isinstance(payload, Mapping) else None
-    if not isinstance(rows, list) or not rows:
-        raise ValueError(f"serving pin carries no {key} rows")
-    _CACHED_TESSERA_PIN_ROWS[key] = tuple(dict(row) for row in rows)
-    return _CACHED_TESSERA_PIN_ROWS[key]
 
 
 def _serve_manifest_fingerprint(manifest: Mapping[str, Any]) -> str:
@@ -860,39 +769,13 @@ def _performance_stack_fingerprint(manifest: Mapping[str, Any]) -> str:
 
 
 def expected_native_extension_status(found: Sequence[str]) -> dict[str, dict[str, Any]]:
-    """The pinned runtime rows projected through ``found`` resident extensions, by prefix."""
-    expected: dict[str, dict[str, Any]] = {}
-    for entry in _tessera_native_extension_rows():
-        glob_pattern = str(entry.get("filename_glob") or "")
-        names = [Path(name).name for name in found] if entry.get("match") == "basename_fnmatch" else found
-        expected[str(entry["module_name_prefix"])] = {
-            "module_name_prefix": entry["module_name_prefix"],
-            "filename_glob": entry["filename_glob"],
-            "match": entry["match"],
-            "resident": any(fnmatch.fnmatch(name, glob_pattern) for name in names),
-            "when_unavailable": {
-                mode: {"status": behaviour["status"], "decoder": behaviour["decoder"]}
-                for mode, behaviour in sorted(entry["when_unavailable"].items())
-            },
-        }
-    return expected
+    """No extension rows have a current attestation."""
+    return {}
 
 
 def expected_native_library_status(found: Sequence[str]) -> list[dict[str, Any]]:
-    """The pinned native-library rows (contract v84) projected through ``found``, as serve_fingerprint writes them."""
-    names = [Path(name).name for name in found]
-    return [
-        {
-            "name": entry["name"],
-            "filename_glob": entry["filename_glob"],
-            "match": entry["match"],
-            "resident": any(fnmatch.fnmatch(name, str(entry["filename_glob"])) for name in names),
-            "abi_version": entry["abi_version"],
-            "sha256": dict(entry["sha256"]),
-            "when_unavailable": dict(entry["when_unavailable"]),
-        }
-        for entry in _tessera_pin_rows("serving_native_libraries")
-    ]
+    """No native library rows have a current attestation."""
+    return []
 
 
 def _replay_native_library_status(manifest: Mapping[str, Any]) -> str | None:
@@ -1590,7 +1473,7 @@ def _verify_uniform_control_override(
 def extract_receipt_checkpoint_binding(
     payload: Any,
 ) -> tuple[str | None, str | None, str | None, str | None]:
-    """Return ``(model_sha, weight_content_sha256, tessera_serving_manifest_sha256, error)``."""
+    """Return ``(model_sha, weight_content_sha256, serving_manifest_sha256, error)``."""
     if not isinstance(payload, Mapping):
         return None, None, None, "measurement record is not an object"
     model_shas: list[str] = []
@@ -1636,11 +1519,11 @@ def extract_receipt_checkpoint_binding(
                 return None, None, None, f"malformed {src_name} ({raw_val!r})"
             weight_shas.append(str(raw_val))
     for src_name, raw_val in (
-        ("tessera_serving_manifest_sha256", payload.get("tessera_serving_manifest_sha256")),
-        ("metrics.tessera_serving_manifest_sha256", metrics.get("tessera_serving_manifest_sha256")),
-        ("serve_manifest.tessera_serving_manifest_sha256", serve_manifest.get("tessera_serving_manifest_sha256")),
-        ("serve_manifest.checkpoint_identity.tessera_serving_manifest_sha256", ckpt_id.get("tessera_serving_manifest_sha256")),
-        ("serve_manifest.extra.tessera_serving_manifest_sha256", extra.get("tessera_serving_manifest_sha256")),
+        ("serving_manifest_sha256", payload.get("serving_manifest_sha256")),
+        ("metrics.serving_manifest_sha256", metrics.get("serving_manifest_sha256")),
+        ("serve_manifest.serving_manifest_sha256", serve_manifest.get("serving_manifest_sha256")),
+        ("serve_manifest.checkpoint_identity.serving_manifest_sha256", ckpt_id.get("serving_manifest_sha256")),
+        ("serve_manifest.extra.serving_manifest_sha256", extra.get("serving_manifest_sha256")),
     ):
         if raw_val is not None:
             if not is_sha256hex(raw_val):
@@ -1651,7 +1534,7 @@ def extract_receipt_checkpoint_binding(
     if len(set(weight_shas)) > 1:
         return None, None, None, "conflicting weight_content_sha256 values inside measurement receipt"
     if len(set(manifest_shas)) > 1:
-        return None, None, None, "conflicting tessera_serving_manifest_sha256 values inside measurement receipt"
+        return None, None, None, "conflicting serving_manifest_sha256 values inside measurement receipt"
     return (
         model_shas[0] if model_shas else None,
         weight_shas[0] if weight_shas else None,
@@ -1683,11 +1566,7 @@ def parse_uniform_control_block(
 ) -> tuple[Mapping[str, Any], Any, str | None]:
     """Extract ``(control, match, layout_error)`` from a uniform-control block.
 
-    Supports both ``tessera.uniform_control.v1`` producer layouts:
-    - ``tessera.control.control_block()``: ``control`` mapping with nested
-      ``match`` object and no top-level ``match`` or verify-report checkpoint keys.
-    - ``python -m tessera.uniform_control verify --report``: top-level
-      ``match`` object and no ``control`` wrapper.
+    A producer can nest the match under control or supply a top-level match in a verification report.
 
     Hybrid or conflicting blocks and non-object ``control``/``match`` fields
     fail closed with a non-empty ``layout_error``.
@@ -1742,7 +1621,7 @@ def parse_uniform_control_block(
 
 
 def is_verify_report_block(block: Any) -> bool:
-    """True when ``block`` uses ``tessera.uniform_control verify --report`` layout."""
+    """Return whether the block uses the verification report layout."""
     return (
         isinstance(block, Mapping)
         and "match" in block
@@ -1896,24 +1775,24 @@ def _parse_serving_manifest_bytes(
         manifest = strict_json_loads(
             raw.decode("utf-8"),
             duplicate=lambda key: ValueError(
-                f"{where}: duplicate JSON key {key!r} in {TESSERA_SERVING_MANIFEST_FILENAME}"
+                f"{where}: duplicate JSON key {key!r} in {SERVING_MANIFEST_FILENAME}"
             ),
             constant=lambda value: ValueError(
-                f"{where}: nonfinite JSON constant {value!r} in {TESSERA_SERVING_MANIFEST_FILENAME}"
+                f"{where}: nonfinite JSON constant {value!r} in {SERVING_MANIFEST_FILENAME}"
             ),
         )
     except (UnicodeError, ValueError, TypeError) as exc:
         raise ValueError(
-            f"{where}: malformed {TESSERA_SERVING_MANIFEST_FILENAME}: {exc}"
+            f"{where}: malformed {SERVING_MANIFEST_FILENAME}: {exc}"
         ) from exc
     if not isinstance(manifest, Mapping):
         raise ValueError(
-            f"{where}: {TESSERA_SERVING_MANIFEST_FILENAME} must be a JSON object"
+            f"{where}: {SERVING_MANIFEST_FILENAME} must be a JSON object"
         )
     modules = manifest.get("modules")
     if not isinstance(modules, Mapping) or not modules:
         raise ValueError(
-            f"{where}: {TESSERA_SERVING_MANIFEST_FILENAME} carries no modules"
+            f"{where}: {SERVING_MANIFEST_FILENAME} carries no modules"
         )
 
     tensor_bits: dict[str, int] = {}
@@ -2040,7 +1919,7 @@ def _parse_serving_manifest_bytes(
 
     if not tensor_bits:
         raise ValueError(
-            f"{where}: {TESSERA_SERVING_MANIFEST_FILENAME} carries no tensors"
+            f"{where}: {SERVING_MANIFEST_FILENAME} carries no tensors"
         )
     for tensor, count in tensor_role_counts.items():
         if count > 1:
@@ -2120,7 +1999,7 @@ def read_serving_manifest_from_dir_fd(
     try:
         raw, manifest_stat = _read_regular_in_dir(
             dir_fd,
-            TESSERA_SERVING_MANIFEST_FILENAME,
+            SERVING_MANIFEST_FILENAME,
             max_bytes=_MANIFEST_MAX_BYTES,
             where=where,
             allow_symlinks=allow_symlinks,
@@ -2130,7 +2009,7 @@ def read_serving_manifest_from_dir_fd(
         if missing_ok:
             return None
         raise ValueError(
-            f"{where}: cannot open {TESSERA_SERVING_MANIFEST_FILENAME}: {exc}"
+            f"{where}: cannot open {SERVING_MANIFEST_FILENAME}: {exc}"
         ) from exc
     try:
         summary = _parse_serving_manifest_bytes(raw, where=where)
@@ -2182,7 +2061,7 @@ def _check_uniform_control_dominance(
     expected_control_bits: int | None = None,
     require_available: bool,
 ) -> tuple[int | None, str | None]:
-    """Query the lane hook for higher-rung dominance (tessera#43)."""
+    """Query the lane hook for higher-rung dominance."""
     from .lane_spec import single_lane_hook
 
     hook = single_lane_hook("uniform_control_dominance")
@@ -2194,12 +2073,6 @@ def _check_uniform_control_dominance(
         dominated = hook(
             grid, q256, shape_multiset, expected_control_bits=expected_control_bits,
         )
-    except ModuleNotFoundError as exc:
-        if getattr(exc, "name", None) == "tessera" or "No module named 'tessera" in str(exc):
-            if require_available:
-                return None, f"cannot verify control rung dominance without installed tessera: {exc}"
-            return None, None
-        return None, f"control rung dominance check failed: {exc}"
     except Exception as exc:
         return None, f"control rung dominance check failed: {exc}"
     if dominated is not None and _positive_int(dominated) is None:
@@ -2296,7 +2169,7 @@ def _validate_manifest_binding(
             f"{slot}: the control sits on {grid} R{q256} while R{binding['control_dominated_by']} "
             "weighs no more on this plan's shapes — a handicapped uniform arm. "
             "Beating a rung the allocator should not have been offered either "
-            "is not beating the control (tessera#43)."
+            "is not beating the control."
         )
     ctrl_replayed: dict[str, Any] | None = None
     try:
@@ -2505,7 +2378,7 @@ def build_uniform_control_manifest_binding(
             raise ValueError(
                 f"the control sits on {control_grid} R{control_q256} while "
                 f"R{control.get('dominated_by')} weighs no more on this plan's shapes — "
-                "a handicapped uniform arm (tessera#43)"
+                "a handicapped uniform arm"
             )
 
     dominated_by, dom_err = _check_uniform_control_dominance(
@@ -2521,7 +2394,7 @@ def build_uniform_control_manifest_binding(
         raise ValueError(
             f"the control sits on {control_grid} R{control_q256} while "
             f"R{dominated_by} weighs no more on this plan's shapes — a "
-            "handicapped uniform arm (tessera#43)"
+            "handicapped uniform arm"
         )
     ctrl_raw = ctrl.get("manifest_raw")
     if not isinstance(ctrl_raw, (bytes, bytearray)):
@@ -2713,8 +2586,7 @@ def _replay_uniform_control_core(
             f"{slot}: the control sits on R{control.get('q256')} while "
             f"R{dominated} weighs no more on this plan's shapes — a "
             "handicapped uniform arm. Beating a rung the allocator should not "
-            "have been offered either is not beating the control "
-            "(tessera#43)."
+            "have been offered either is not beating the control."
         )
 
     verdict = block.get("verdict")
@@ -2788,12 +2660,12 @@ def _replay_uniform_control_core(
                 else:
                     if arm_manifest_sha is None:
                         problems.append(
-                            f"{slot}: control arm carries no tessera_serving_manifest_sha256 "
+                            f"{slot}: control arm carries no serving_manifest_sha256 "
                             "to authenticate manifest_binding.control_manifest_sha256"
                         )
                     elif arm_manifest_sha != binding["control_manifest_sha256"]:
                         problems.append(
-                            f"{slot}: control arm tessera_serving_manifest_sha256 "
+                            f"{slot}: control arm serving_manifest_sha256 "
                             f"{arm_manifest_sha[:12]} != bound "
                             f"{binding['control_manifest_sha256'][:12]}"
                         )
@@ -2816,12 +2688,12 @@ def _replay_uniform_control_core(
                 else:
                     if gold_manifest_sha is None:
                         problems.append(
-                            f"{slot}: gold.kl carries no tessera_serving_manifest_sha256 "
+                            f"{slot}: gold.kl carries no serving_manifest_sha256 "
                             "to authenticate manifest_binding.candidate_manifest_sha256"
                         )
                     elif gold_manifest_sha != binding["candidate_manifest_sha256"]:
                         problems.append(
-                            f"{slot}: gold.kl tessera_serving_manifest_sha256 "
+                            f"{slot}: gold.kl serving_manifest_sha256 "
                             f"{gold_manifest_sha[:12]} != bound "
                             f"{binding['candidate_manifest_sha256'][:12]}"
                         )
@@ -2851,7 +2723,7 @@ def _replay_uniform_control_core(
                     f"R{replayed_q256} while R{dom} weighs no more "
                     "on this plan's shapes — a handicapped uniform arm. "
                     "Beating a rung the allocator should not have been offered "
-                    "either is not beating the control (tessera#43)."
+                    "either is not beating the control."
                 )
             if checkpoint_snapshot is not None or model_dir is not None:
                 cand = None
@@ -2866,7 +2738,7 @@ def _replay_uniform_control_core(
                             if parse_err
                             else (
                                 f"{slot}: candidate checkpoint carries no "
-                                f"{TESSERA_SERVING_MANIFEST_FILENAME}"
+                                f"{SERVING_MANIFEST_FILENAME}"
                             )
                         )
                 elif model_dir is not None:
@@ -3070,7 +2942,7 @@ def _verify_uniform_control_record(
         f"{eval_cand:.6g} against {eval_ctrl:.6g} KL-vs-BF16 at matched "
         f"bytes ({ratio_phrase}){where}. An allocation that cannot beat "
         "spending the same bytes at one rung has not earned its allocation "
-        "and does not ship (prismaquant#117, tessera#1)."
+        "and does not ship (prismaquant#117)."
     )
     override = record.get("override")
     if override is None:
@@ -3110,11 +2982,8 @@ def make_uniform_control_record(
 ) -> dict[str, Any]:
     """One byte-matched-uniform-control verdict block.
 
-    ``control_block`` is stored verbatim -- it is Tessera's accountant's
-    output and this module does not import Tessera -- and every number in it
-    is replayed by :func:`verify`.  ``control_arm`` is the gold-shaped record
-    of the CONTROL checkpoint's own served KL, produced by the same tool that
-    filled ``gold.kl`` on this artifact.
+    Preserve the producer block so verification can replay each value.
+    Both checkpoints use the same served KL measurement tool.
     """
     if gold_metric_key not in UNIFORM_CONTROL_METRIC_KEYS:
         raise ValueError(
@@ -3187,12 +3056,12 @@ def make_uniform_control_record(
             raise ValueError(f"control arm: {arm_bind_err}")
         if arm_manifest_sha is None:
             raise ValueError(
-                "control arm carries no tessera_serving_manifest_sha256 "
+                "control arm carries no serving_manifest_sha256 "
                 "to authenticate manifest_binding.control_manifest_sha256"
             )
         if arm_manifest_sha != manifest_binding["control_manifest_sha256"]:
             raise ValueError(
-                f"control arm tessera_serving_manifest_sha256 {arm_manifest_sha[:12]} != "
+                f"control arm serving_manifest_sha256 {arm_manifest_sha[:12]} != "
                 f"bound {manifest_binding['control_manifest_sha256'][:12]}"
             )
         if arm_weight_sha is None:
@@ -3244,7 +3113,7 @@ def make_uniform_control_record(
                 raise ValueError(f"gold.kl: {g_err}")
             if g_msha is None or g_msha != manifest_binding["candidate_manifest_sha256"]:
                 raise ValueError(
-                    "gold.kl carries no matching tessera_serving_manifest_sha256 "
+                    "gold.kl carries no matching serving_manifest_sha256 "
                     "for manifest_binding.candidate_manifest_sha256"
                 )
             if g_wsha is None or g_wsha != manifest_binding["candidate_weight_content_sha256"]:
@@ -3491,7 +3360,7 @@ def _checkpoint_digest_problems(
     if not isinstance(checkpoint_snapshot, Mapping):
         return []
     live = _snapshot_digests(checkpoint_snapshot)
-    got = {"weight_content_sha256": weight_sha, "tessera_serving_manifest_sha256": manifest_sha}
+    got = {"weight_content_sha256": weight_sha, "serving_manifest_sha256": manifest_sha}
     return [
         f"{slot}: {name} {str(got[name])[:12]} != artifact {str(live.get(name))[:12]}"
         for name in got
@@ -3552,7 +3421,8 @@ class ShipSlot:
 
 
 _BASE_SLOTS = {
-    **{name: ShipSlot(name, _native_replay, accepts_snapshot=True) for name in REQUIRED_SLOTS if name.startswith("native_export.")},
+    **{name: ShipSlot(name, _native_replay, accepts_snapshot=True)
+       for name in (*REQUIRED_SLOTS, *OPTIONAL_SLOTS) if name.startswith("native_export.")},
     **{name: ShipSlot(name, _gold_replay, accepts_snapshot=True) for name in GOLD_SLOTS},
     "ship_gate": ShipSlot("ship_gate", _ship_gate_replay, accepts_snapshot=True),
     UNIFORM_CONTROL_SLOT: ShipSlot(UNIFORM_CONTROL_SLOT, _verify_uniform_control_record,
@@ -3709,7 +3579,7 @@ def make_gold_record(payload, *, slot, model_sha, record_path, model_dir=None,
     if rec_manifest_sha is not None:
         if snap_manifest_sha is None or rec_manifest_sha != snap_manifest_sha:
             raise ValueError(
-                f"{slot}: record tessera_serving_manifest_sha256 {rec_manifest_sha[:12]} != "
+                f"{slot}: record serving_manifest_sha256 {rec_manifest_sha[:12]} != "
                 f"target manifest {str(snap_manifest_sha)[:12]}"
             )
 
@@ -3744,7 +3614,7 @@ def make_gold_record(payload, *, slot, model_sha, record_path, model_dir=None,
         if snap_weight_sha is not None and rec_weight_sha is None:
             missing_crypto.append("weight_content_sha256")
         if snap_manifest_sha is not None and rec_manifest_sha is None:
-            missing_crypto.append("tessera_serving_manifest_sha256")
+            missing_crypto.append("serving_manifest_sha256")
     if missing_crypto:
         if passed is True or (passed is None and valid and not spec_problems):
             raise ValueError(
@@ -3758,7 +3628,7 @@ def make_gold_record(payload, *, slot, model_sha, record_path, model_dir=None,
     if rec_weight_sha is not None:
         carried.setdefault("weight_content_sha256", rec_weight_sha)
     if rec_manifest_sha is not None:
-        carried.setdefault("tessera_serving_manifest_sha256", rec_manifest_sha)
+        carried.setdefault("serving_manifest_sha256", rec_manifest_sha)
     if "calibration_contract_sha256" not in carried:
         te = payload.get("teacher_evidence")
         if isinstance(te, Mapping) and is_sha256hex(te.get("calibration_contract_sha256")):

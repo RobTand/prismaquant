@@ -1,6 +1,6 @@
 """Measured per-(format-family, phase, M-regime) serving costs — canon.
 
-The producer-side mirror of the dispatch table in gridbook
+The producer-side mirror of the dispatch table in
 ``docs/audits/ultraplan_perf_2026-08-01.md`` §2 ("Why NVFP4-CB trails FP8-CB —
 the structural diagnosis"). §6, item **P5c** asks for it by name:
 
@@ -46,12 +46,8 @@ worse one.
 Statuses, and what a table may claim
 ------------------------------------
 
-The historical policy in
-``archive/gridbook_lane_2026-09-02/docs/lanes/nvfp4-cb/format-speed-policy.md``
-§1 distinguishes candidate-generating timing tables from final evidence.
-Every table declares a ``status``. No example table ships in the active tree;
-the former ``proposal_data`` example was archived with Gridbook. Admission
-still requires the served NATIVE-PARITY protocol.
+Each table declares a ``status``. A table with ``proposal_data`` can generate
+candidates. Admission still requires the served NATIVE-PARITY protocol.
 
 Arenas whose metric is not a whole-phase metric (``operator_ms``: an isolated
 GEMM or operator microbenchmark) are loaded, kept, and marked
@@ -562,15 +558,7 @@ def load_dispatch_table(path: str | Path) -> ServeDispatchTable:
 
 
 def example_table_path() -> Path | None:
-    """The shipped example table, or None when the tree ships none.
-
-    It shipped one until 2026-09-02: a proposal-data table built from the
-    retired Gridbook codebook lane's published measurements, which went to
-    ``archive/gridbook_lane_2026-09-02/prismaquant/serve_dispatch_tables/``
-    with that lane. Returning None rather than a dead path is the honest
-    answer, and it keeps the "a row without a source is refused at load" rule
-    intact: there is no in-tree table to mistake for a qualified one.
-    """
+    """There is no in-tree example table. Supply measured costs."""
     return None
 
 
@@ -580,7 +568,7 @@ def dispatch_family_for_format(fmt: str) -> str:
     Every format keys on its own canonical name, because
     ``format_registry``'s coarse ``family`` puts BF16 and FP8_E4M3 in one
     bucket ('fp') and those two have nothing in common at serve time. A
-    retired codebook rung (the Gridbook lane, archived 2026-09-25, #1304) is
+    retired codebook rung (archived 2026-09-25, #1304) is
     refused with ``RetiredFormatError`` rather than keyed.
     """
     from . import format_registry as fr

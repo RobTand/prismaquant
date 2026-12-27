@@ -6,47 +6,14 @@ import pytest
 import torch
 
 from prismaquant import aura_provenance
-from prismaquant.joint_statistics_replay import SCHEMA, normalize_operator_windows
+from prismaquant.joint_statistics_replay import normalize_operator_windows
 import prismaquant.aura_cost as aura
-from test_joint_aura_streamed import _fixture, _run
-
-
-#: The window worker count this fixture asks for when the shard is wide
-#: enough to hold it. Two is what these suites were written against.
-FIXTURE_PREFETCH_WORKERS = 2
-
-
-def admissible_prefetch_workers(want=FIXTURE_PREFETCH_WORKERS):
-    """Window workers that fit the CPUs this process was assigned.
-
-    ``ProductionWeightCache._window_limits`` refuses a window whose worker
-    count exceeds ``len(os.sched_getaffinity(0))``, and that refusal is
-    correct production behavior: a shard admitted with one CPU may not open
-    two loaders. A test that hardcodes the count therefore asserts on the
-    host's CPU count rather than on the code (PQ #888), so the fixture asks
-    for what it was given. The mask is read the same bare way the guard
-    reads it, so the two can never disagree.
-    """
-
-    return max(1, min(int(want), len(os.sched_getaffinity(0))))
-
-
-def policy(**overrides):
-    # Merged, not splatted: a keyword this already names must override it
-    # rather than raise `dict() got multiple values`, so a test that wants
-    # a wider window than the mask allows can still ask for one by name.
-    base = dict(schema=SCHEMA, max_statistics_bytes=2048, max_candidate_bytes=1024,
-        max_render_resident_bytes=1024*1024, max_load_buffer_bytes=1024*1024,
-        workspace_reserve_bytes=1024*1024, max_replay_cotangent_bytes=1024*1024,
-        prefetch_workers=admissible_prefetch_workers())
-    base.update(overrides)
-    return base
+from joint_aura_streamed_fixtures import _fixture, _run, check_output_residuals, check_resume
+from joint_operator_windows_fixtures import FIXTURE_PREFETCH_WORKERS, policy
 
 
 def test_dense_windows_match_independent_full_model_fp64_oracle(monkeypatch):
-    import test_joint_aura_streamed as original
-    monkeypatch.setattr(original, '_run', partial(_run, operator_windows=policy()))
-    original.test_joint_streamed_matches_full_model_output_residual_oracle(monkeypatch)
+    check_output_residuals(monkeypatch, operator_windows=policy())
 
 
 def test_packed_windows_match_independent_fp64_oracle(monkeypatch):
@@ -99,9 +66,7 @@ def test_window_resume_refuses_changed_budget_before_forward(tmp_path, monkeypat
 
 
 def test_partial_resume_preserves_signed_samples(tmp_path, monkeypatch):
-    import test_joint_aura_streamed as original
-    monkeypatch.setattr(original, '_run', partial(_run, operator_windows=policy()))
-    original.test_joint_interrupted_resume_preserves_signed_samples(tmp_path, monkeypatch)
+    check_resume(tmp_path, monkeypatch, operator_windows=policy())
 
 
 @pytest.mark.parametrize('change', [{'extra': 1}, {'max_statistics_bytes': True},
@@ -186,29 +151,29 @@ def test_shared_cotangent_forks_preserve_multi_consumer_probe_sums(tmp_path, mon
 
 def test_campaign_admits_only_explicit_candidate_windows_and_checks_later_donor(tmp_path):
     from types import SimpleNamespace
-    from prismaquant.tessera_joint_aura import _admit_candidate_phase
+    from prismaquant.joint_statistics_replay import admit_candidate_phase
     small = tmp_path/'small'; small.write_bytes(b'1'*64)
     large = tmp_path/'large'; large.write_bytes(b'2'*256)
     data = SimpleNamespace(cells={('a','fmt'): {'render': str(small)},
                                   ('b','fmt'): {'render': str(large)}})
     config = {'execution': {}, 'max_render_bytes': 256}
     with pytest.raises(ValueError, match='largest measured candidate layer'):
-        _admit_candidate_phase('run', config, data, {0: 320})
+        admit_candidate_phase('run', config, data, {0: 320})
     window = policy(); window['max_render_resident_bytes'] = 256; window['max_load_buffer_bytes'] = 256
     config['execution'].update(operator_windows=window, boundary_storage={'explicit': 'owner'})
-    assert _admit_candidate_phase('run', config, data, {0: 320}) == window
+    assert admit_candidate_phase('run', config, data, {0: 320}) == window
     with pytest.raises(ValueError, match='largest measured candidate layer'):
-        _admit_candidate_phase('prepare', config, data, {0: 320})
+        admit_candidate_phase('prepare', config, data, {0: 320})
     window['max_load_buffer_bytes'] = 128
     with pytest.raises(ValueError, match='read buffer budget'):
-        _admit_candidate_phase('run', config, data, {0: 320})
+        admit_candidate_phase('run', config, data, {0: 320})
     del config['execution']['boundary_storage']
     with pytest.raises(ValueError, match='exact boundary'):
-        _admit_candidate_phase('run', config, data, {0: 320})
+        admit_candidate_phase('run', config, data, {0: 320})
 
 
 def test_passthrough_only_target_refuses_instead_of_emitting_unmeasured_diagnostics():
-    from test_streamed_cost_checkpoints import _model_identity
+    from streamed_cost_checkpoints_fixtures import _model_identity
     _, context, runner, cache = _fixture()
     with pytest.raises(ValueError, match='measured candidate for every target'):
         aura.compute_aura_cost_streamed(runner, torch.tensor([[1,2,3,4]]), ['BF16'],
@@ -309,7 +274,7 @@ def test_candidate_windows_hold_what_the_operator_policy_admits(tmp_path):
 
     paths, weights, expected = {}, {}, {}
     for index in range(6):
-        key = (f'unit{index}', 'TESSERA_E4M3_K1_R1024')
+        key = (f'unit{index}', 'PQ_FP8_R1024')
         value = torch.arange(16, dtype=torch.bfloat16).reshape(4, 4) + index
         path = tmp_path / f'render{index}.pt'
         torch.save(value, path)
@@ -373,7 +338,7 @@ def test_policy_windows_open_under_a_one_cpu_shard(tmp_path, monkeypatch):
     from prismaquant.production_weight_cache import ProductionWeightCache
 
     monkeypatch.setattr(os, 'sched_getaffinity', lambda pid: {0})
-    key = ('unit0', 'TESSERA_E4M3_K1_R1024')
+    key = ('unit0', 'PQ_FP8_R1024')
     value = torch.arange(16, dtype=torch.bfloat16).reshape(4, 4)
     path = tmp_path / 'render0.pt'
     torch.save(value, path)

@@ -32,7 +32,7 @@ def fixture_plan(tmp_path):
 
 
 def complete_fixture(plan, tmp_path, *, status='complete'):
-    from prismaquant import tessera_calibration_cache as cache
+    from prismaquant import calibration_capture_cache as cache
     plan['capture'] = bound(tmp_path/'capture.json', dict(schema=cache.SCHEMA, status=status))
     for name in ('terminal', 'receipt', 'output'):
         plan['producer'][name] = bound(tmp_path/('completed-'+name+'.json'), dict(fixture=name))
@@ -80,7 +80,7 @@ def test_actual_incomplete_capture_validator_still_refuses_before_model(tmp_path
 
 @pytest.fixture
 def controlled(tmp_path, monkeypatch):
-    from prismaquant import joint_aura, tessera_calibration_cache as cache
+    from prismaquant import joint_aura, calibration_capture_cache as cache
     # The CPU state issuance requires, whatever device the shard has (#1169).
     # The gate still runs; its refusal has its own test below.
     monkeypatch.setattr(torch.cuda, 'is_available', lambda: False)

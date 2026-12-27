@@ -265,12 +265,12 @@ def test_kl_propagates_student_checkpoint_identity_and_manifest_sha(tmp_path, mo
     art.mkdir()
     (art / "config.json").write_text('{"model_type":"qwen3"}')
     (art / "model.safetensors").write_bytes(b"weights")
-    (art / "tessera_serving_manifest.json").write_text(json.dumps({"modules": {"m": {"roles": [{"tensor": "m.w", "rows": 64, "cols": 64, "grid": "E4M3", "q256": 1024, "wire_bytes": 2048}]}}, "totals": {"quantized_params": 4096}}))
+    (art / "serving_manifest.json").write_text(json.dumps({"modules": {"m": {"roles": [{"tensor": "m.w", "rows": 64, "cols": 64, "grid": "E4M3", "q256": 1024, "wire_bytes": 2048}]}}, "totals": {"quantized_params": 4096}}))
     cid = gold.checkpoint_identity(art)
     rec = _run_kl(tmp_path, _dump(tmp_path, "t.json"), _dump(tmp_path, "s.json", serve_session_id="s" * 64, models_endpoint_row={"id": "qwen", "created": 123}, **cid), monkeypatch)
     assert len(cid["model_sha"]) == 64 and len(cid["weight_content_sha256"]) == 64
     assert rec["model_sha"] == cid["model_sha"] and rec["weight_content_sha256"] == cid["weight_content_sha256"]
-    assert rec["tessera_serving_manifest_sha256"] == cid["tessera_serving_manifest_sha256"] and rec["serve_session_id"] == "s" * 64
+    assert rec["serving_manifest_sha256"] == cid["serving_manifest_sha256"] and rec["serve_session_id"] == "s" * 64
     # Empty confident set must emit strict JSON null, never NaN (Finding 11).
     low_conf = [{"1": math.log(0.4), "2": math.log(0.4), "3": math.log(0.2)}, {"1": math.log(0.35), "2": math.log(0.35), "3": math.log(0.3)}]
     out_raw = tmp_path / "strict_out.json"
@@ -466,7 +466,7 @@ def test_staged_checkpoint_view_defeats_swap_restore_and_resolves_hub_symlinks(t
 def test_collect_manifest_artifact_dir_binds_non_cb_and_checks_launch_model(tmp_path, monkeypatch):
     from tools import serve_fingerprint as sf
 
-    art = tmp_path / "tessera_ckpt"
+    art = tmp_path / "served_ckpt"
     other = tmp_path / "other_ckpt"
     for d, payload in ((art, b"wt-a"), (other, b"wt-b")):
         d.mkdir()

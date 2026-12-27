@@ -16,7 +16,7 @@ Validation through the published PrismaBuild runtime `67a44bb72cf7`:
 | `6d4412cc3afb7c02752b643135255874b70e593d5132439e03656508b01978e6` | Python compilation of both tools and the new test module; exit 0. |
 
 Terminal records, successful CAS payload hashes and logs were checked. Evidence:
-`/mnt/shared/tessera-measurements/first-model-20260907/validation/container/receipts.json`.
+`first-model-20260907/validation/container/receipts.json`.
 The Docker tests used `prismaquant-qwen38-producer:20260827-tf516-hf128`;
 the broader checks used `/home/rob/dq-runs/venvs/prismaquant-cu130/bin/python`.
 

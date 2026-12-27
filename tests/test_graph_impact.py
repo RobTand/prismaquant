@@ -281,7 +281,7 @@ def test_every_spelling_of_an_import_is_found():
         'def later():\n'
         '    import g3_lib\n'
         'CODE = "import sys; from prismaquant import shipcard"\n'
-        'loaded = importlib.import_module("tessera_campaign_container")\n'
+        'loaded = importlib.import_module("prismaquant.pact_campaign_container")\n'
         'pytest_plugins = ("prismaquant.test_bound",)\n'
         '"""\n'
         'import the data, then read it.\n'
@@ -290,7 +290,7 @@ def test_every_spelling_of_an_import_is_found():
     names = fanout.imported_names(source, 'tests/test_x.py')
     assert {'prismaquant', 'prismaquant.allocator', 'prismaquant.digests', 'prismaquant.model_profiles',
             'prismaquant.model_profiles.registry', 'g3_lib', 'sys', 'prismaquant.shipcard',
-            'tessera_campaign_container', 'prismaquant.test_bound'} <= names
+            'prismaquant.pact_campaign_container', 'prismaquant.test_bound'} <= names
     assert 'the' not in names
 
 

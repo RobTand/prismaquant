@@ -14,8 +14,8 @@ export/serving format, pin or stage topology changed.
 
 ## Regression and syntax checks
 
-All execution used PrismaBuild on eligible x86, with the main-matching
-`/home/rob/venvs/pq-pb059953bc-tessera-b40c93cb/bin/python`, priority -10,
+All execution used PrismaBuild on eligible x86 hosts with
+the Python environment with build pins `059953bc` and `b40c93cb`, priority -10,
 one CPU/native thread and one test shard. The U4 sentinel was independently
 checked before each client. Tests reserved 4 GiB and 120 s for RED or 300 s for
 GREEN; profiles reserved 4 GiB/120 s and compilation 2 GiB/120 s. No GPU ran.

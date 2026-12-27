@@ -29,12 +29,12 @@ MENU = [K2, HALF, K3, "EXL3_K3P5", "EXL3_K4", EXT45, "EXL3_K5", EXT55, HEAD, EXT
 EXT = dict(compat_profile="extended", must_understand=["extended_half_rates"])
 
 
-def checkpoint(root, *, packed=None, shards=None):
+def checkpoint(root, *, packed=None, shards=None, linears=(DENSE,)):
     moe = packed is not None
     config = dict(model_type="qwen3_moe" if moe else "qwen3",
                   architectures=["Qwen3MoeForCausalLM" if moe else "Qwen3ForCausalLM"],
                   num_hidden_layers=1, hidden_size=256, vocab_size=64, tie_word_embeddings=False)
-    shapes = {DENSE + ".weight": (64, 256), "model.embed_tokens.weight": (64, 256), "lm_head.weight": (64, 256)}
+    shapes = {name + ".weight": (64, 256) for name in (*linears, "model.embed_tokens", "lm_head")}
     menus = dict(dense=[K2, HALF], lm_head=[HEAD])
     spec = dict(model=".", lane="pqx", tensor_parallel=1, candidate_formats=menus)
     if moe:
@@ -57,10 +57,20 @@ def checkpoint(root, *, packed=None, shards=None):
     return spec
 
 
+def test_qwen3_dense_linears_have_independent_blocks(tmp_path):
+    names = [f"model.layers.0.{role}_proj" for role in (
+        "self_attn.q", "self_attn.k", "self_attn.v", "self_attn.o", "mlp.gate", "mlp.up", "mlp.down")]
+    spec = checkpoint(tmp_path, linears=names)
+    del spec["candidate_formats"]["lm_head"]
+    _, topology = planner.campaign_plan_documents(spec, tmp_path)
+    assert sorted((b["module"], list(b["members"])) for b in topology["blocks"]) == [
+        (name, [name]) for name in sorted(names)]
+
+
 @pytest.mark.parametrize("packed", [True, False])
 def test_strict_plan_pricing_and_serialization(tmp_path, monkeypatch, packed):
     spec = checkpoint(tmp_path, packed=packed)
-    monkeypatch.setitem(sys.modules, "tessera", None)
+    monkeypatch.setitem(sys.modules, "pqx", None)
     planner.build_campaign_plan(spec, tmp_path, tmp_path / "output")
     data = (tmp_path / "output/plan_inputs.json").read_bytes()
     plan = json.loads(data)
@@ -255,7 +265,7 @@ def test_refused_options(tmp_path, options, pattern):
 
 def test_pqx_unavailable_extensions(tmp_path):
     spec = checkpoint(tmp_path, packed=True)
-    with pytest.raises(KeyError, match="unknown lane"):
+    with pytest.raises(ValueError, match="unsupported PACT campaign lane"):
         planner.campaign_plan_documents(spec | dict(lane="unknown_lane"), tmp_path)
     with pytest.raises(ValueError, match="unsupported packed layout"):
         planner.campaign_plan_documents(spec | dict(packed_source_layout="unknown"), tmp_path)
@@ -330,47 +340,37 @@ def test_extended_menu_prices_and_binding(tmp_path):
     assert topology["blocks"][0]["candidate_formats"] == tuple((f, f) for f in [*MENU[::2], whole])
 
 
-def test_tessera_lane_does_not_enter_pqx_plan(tmp_path, monkeypatch):
+def test_unsupported_lane_does_not_enter_pqx_plan(tmp_path, monkeypatch):
     spec = checkpoint(tmp_path)
-    spec.update(lane="tessera", candidate_formats=dict(dense=["TESSERA_E4M3_K1_R1024"]),
+    spec.update(lane="legacy", candidate_formats=dict(dense=["PQ_FP8_R1024"]),
                 tensor_parallel=2, serving_profile="research")
-    monkeypatch.setattr(planner, "_pqx_plan", lambda *a, **k: pytest.fail("Tessera entered PQX planning"))
-    with pytest.raises(ValueError, match="serving profile and campaign world sizes differ"):
+    monkeypatch.setattr(planner, "_pqx_plan", lambda *a, **k: pytest.fail("An unsupported lane entered PQX planning"))
+    with pytest.raises(ValueError, match="unsupported PACT campaign lane"):
         planner.campaign_plan_documents(spec, tmp_path)
-    planner.require_tessera_plan({}, "legacy")
-    planner.require_tessera_plan({"lane": "tessera"}, "current")
 
 
-def test_tessera_only_stages_refuse_pqx_plan(tmp_path, monkeypatch):
-    monkeypatch.setitem(sys.modules, "tessera", None)
-    monkeypatch.setitem(sys.modules, "tessera.export_serving", None)
-    from prismaquant import pact_campaign_package, pact_campaign_report, pact_campaign_wire, plan_view
+def test_retired_stages_refuse_pqx_plan(tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "pqx", None)
+    monkeypatch.setitem(sys.modules, "pqx.export_serving", None)
+    from prismaquant import pact_campaign_report, plan_view
     from tools import pact_runtime_measure
 
     plan, topo = planner.campaign_plan_documents(checkpoint(tmp_path, packed=True), tmp_path)
     assert plan["stacks"]
     for topology in (topo, None):
-        with pytest.raises(ValueError, match=r"block_owners requires a tessera plan, got lane='pqx'"):
+        with pytest.raises(ValueError, match=r"block_owners cannot use retired producer plans"):
             planner.block_owners(plan, topology)
-        with pytest.raises(ValueError, match=r"deployed requires a tessera plan, got lane='pqx'"):
+        with pytest.raises(ValueError, match=r"deployed cannot use retired producer plans"):
             planner.deployed(plan, topology, {})
-    with pytest.raises(ValueError, match=r"plan_view requires a tessera plan, got lane='pqx'"):
+    with pytest.raises(ValueError, match=r"plan_view requires a legacy plan, got lane='pqx'"):
         plan_view._frames(plan, None, None, topo, {}, {})
     inputs = dict(plan_inputs=write(tmp_path, "plan_inputs.json", codec.encoded(plan)))
     priced = dict(input_directory=str(tmp_path), inputs=inputs)
-    with pytest.raises(ValueError, match=r"catalog packaging requires a tessera plan, got lane='pqx'"):
+    with pytest.raises(ValueError, match=r"catalog packaging cannot use retired producer plans"):
         pact_campaign_report._catalog_source({}, tmp_path, priced)
-    with pytest.raises(ValueError, match=r"package_campaign requires a tessera plan, got lane='pqx'"):
-        pact_campaign_package._arm_variants({}, tmp_path, tmp_path, {}, priced, plan, topo, expected={}, pruned={},
-            fixed={}, extra_fixed=[], fixed_floor=0, residency={}, fixed_source={}, config={}, scratch=tmp_path,
-            catalog={}, stored_blobs={})
-    with pytest.raises(ValueError, match=r"wire_shard requires a tessera plan, got lane='pqx'"):
-        pact_campaign_wire._encode_module(plan, {}, tmp_path, tmp_path, "cpu", DENSE, [DENSE], [K2], None, None)
     request = dict(action="open", args={})
-    for tp, world in ((1, 1), (2, 2)):
-        with pytest.raises(ValueError, match=r"runtime measurement requires a tessera plan, got lane='pqx'"):
-            pact_runtime_measure._worker_replies(
-                None, dict(plan, tensor_parallel=tp, expert_parallel=1), request, group=SimpleNamespace(world_size=world))
+    with pytest.raises(ValueError, match=r"different live world size"):
+        pact_runtime_measure._worker_replies(None, plan, request, group=SimpleNamespace(world_size=2))
     reply = runtime_reply(dict(request, rank=0), lambda: 0)
     llm = SimpleNamespace(apply_model=lambda worker: [reply])
     assert pact_runtime_measure._worker_replies(llm, plan, request) == [0]
@@ -378,17 +378,8 @@ def test_tessera_only_stages_refuse_pqx_plan(tmp_path, monkeypatch):
         pact_runtime_measure._worker_replies(llm, plan, dict(action="close", args={}))
 
     from prismaquant import pact_checkpoint_catalog as catalog
-
-    for name in (catalog.INDEX, catalog.SENSITIVITY, catalog.SERVING):
-        write(tmp_path, name, b"{}")
-    prices = write(tmp_path, "prices.json", codec.encoded(priced))
-    spec = tmp_path / "spec.json"
-    spec.write_text(json.dumps(dict(assets={}, variants=dict(blackwell=dict(prices=prices)))))
-    stub = SimpleNamespace(table=dict(assets={}), _serving_recipe=lambda raw: {})
-    monkeypatch.setattr(catalog, "CheckpointCatalog", lambda *args: stub)
-    monkeypatch.setattr(pact_campaign_report, "authenticate_catalog_recipe", lambda *args: {})
-    with pytest.raises(ValueError, match=r"checkpoint catalog verification requires a tessera plan, got lane='pqx'"):
-        catalog._verify_catalog_revisions(dict(catalog=tmp_path), {}, {}, spec, {}, None, {})
+    with pytest.raises(ValueError, match=r"retired frame catalogs"):
+        catalog._verify_catalog_revisions(dict(catalog=tmp_path), {}, {}, None, {}, None, {})
 
 
 ROUTED, SHARED = "layers.0.ffn.experts", "layers.0.ffn.shared_experts"
@@ -441,7 +432,7 @@ def dsv41(root, *, edit=lambda rows: None, config_edit=lambda config: None, **te
 
 
 def test_dsv41_text_plan_binds_paired_sources(tmp_path, monkeypatch):
-    monkeypatch.setitem(sys.modules, "tessera", None)
+    monkeypatch.setitem(sys.modules, "pqx", None)
     spec, header = dsv41(tmp_path)
     plan, topo = planner.campaign_plan_documents(spec, tmp_path)
     attention = [f"layers.0.attn.{leaf}" for leaf in ("wq_a", "wq_b", "wkv", "wo_a.g0", "wo_a.g1", "wo_b")]
@@ -589,7 +580,7 @@ TABLES = [dict(tensor="embed.weight", kind="raw", tier="resident", rank=0),
 
 
 def test_stage_partition_prices_each_rank(tmp_path, monkeypatch):
-    monkeypatch.setitem(sys.modules, "tessera", None)
+    monkeypatch.setitem(sys.modules, "pqx", None)
     spec, header = dsv41(tmp_path, num_hidden_layers=2)
     plan, topo = planner.campaign_plan_documents(dict(spec, partition=STAGES, table_placements=TABLES,
                                                       unified_memory=True), tmp_path)
@@ -797,7 +788,6 @@ RANK_BUDGET = {
 @pytest.mark.parametrize("topology", RANK_BUDGET)
 def test_dsv41_release_matches_the_audited_rank_budget(tmp_path, monkeypatch, topology):
     """46,681 leaves and 550,723,911,680 parameters. Each rank holds the bytes of the audited budget, byte for byte."""
-    monkeypatch.setitem(sys.modules, "tessera", None)
     dsv41_1214(tmp_path)
     tables = [dict(tensor=f"layers.{i}.engram.embed.weight", kind="raw", tier="local_nvme") for i in (1, 14)]
     routed, shared = ([format_urtq_name(k) for k in rates] for rates in ((1, 1.5, 2, 2.5, 3, 3.5), (3, 3.5, 4, 4.5, 5)))

@@ -17,7 +17,7 @@ from staged_native_fixtures import bind, native_staged_state, publish_inputs
 from prismaquant.cost_stage_checkpoint import canonical_json_sha256
 from prismaquant.staged_tier_policy import staged_tier_policy_test_context
 
-FORMATS = ("TESSERA_BF16_K1_R1792", "TESSERA_E4M3_K1_R896")
+FORMATS = ("PQ_BF16_R1792", "PQ_FP8_R896")
 
 
 @pytest.fixture(autouse=True)

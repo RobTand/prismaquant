@@ -8,8 +8,7 @@ import xml.etree.ElementTree as ElementTree
 import pytest
 import torch
 
-from prismaquant import tessera_calibration_forward as calibration_forward
-from prismaquant import tessera_campaign_selection as campaign_selection
+from prismaquant import calibration_capture, calibration_forward
 from test_glm5_next_streamed_forward_parity import (
     _build_tiny_model, _torch_only_causal_conv1d,
 )
@@ -68,9 +67,7 @@ def glm_checkpoint(tmp_path, monkeypatch):
 
 def test_campaign_glm_checkpoint_has_profile_aware_source_route(source, tmp_path):
     """A GLM campaign must get past model loading through the profile route."""
-    from prismaquant import tessera_campaign as campaign
-    # Exercise the production entry point up to its first post-load boundary.
-    # This sentinel avoids external producer/calibration work, not model loading.
+    # Stop after the real loader resolves the GLM profile and model.
     class SourceLoaded(Exception):
         pass
     def population(model, profile, stride):
@@ -78,11 +75,9 @@ def test_campaign_glm_checkpoint_has_profile_aware_source_route(source, tmp_path
         assert len(model.model.language_model.layers) == 2
         raise SourceLoaded
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(campaign, "_require_campaign_population", population)
-        from prismaquant import tessera_render
-        patch.setattr(tessera_render, "tessera_encoder_hessian_status", lambda: {"accepted": True})
+        patch.setattr(calibration_capture, "require_capture_population", population)
         with pytest.raises(SourceLoaded):
-            campaign.main(["--model", str(source), "--out", str(tmp_path / "unused.pkl"),
+            calibration_capture.main(["--model", str(source), "--out", str(tmp_path / "unused.pkl"),
                 "--cache-dir", str(tmp_path / "cache"), "--census-out", str(tmp_path / "census.json"),
                 "--attention-implementation", "eager", "--streaming",
                 "--streaming-cache-headroom-gb", "0"])
@@ -120,7 +115,7 @@ def test_real_glm_streamed_source_matches_checkpoint(glm_checkpoint, tmp_path):
 
 
 def test_layer_visit_preserves_campaign_prefix_and_full_hessian(glm_checkpoint, tmp_path):
-    from prismaquant.tessera_calibration_forward import capture_activation_statistics
+    from prismaquant.calibration_forward import capture_activation_statistics
     from prismaquant.routed_experts import profile_declared_packed_expert_projections
     reference, source = glm_checkpoint
     profile = Glm5NextProfile()
@@ -183,7 +178,7 @@ def test_streamed_resource_plan_prices_layer_capture_and_packer_transients(glm_c
 def bounded_capture_child_needed(capture_policy, *, cuda, environ):
     """Whether this process lacks the bounded-capture release policy it needs.
 
-    ``tessera_campaign.main`` refuses a bounded CUDA capture unless
+    ``calibration_capture.main`` refuses a bounded CUDA capture unless
     ``autoscale.BOUNDED_CAPTURE_ENV`` holds; on CPU it does not check. The
     policy has to be in the environment before the process starts --
     ``MIMALLOC_PURGE_DELAY`` is read when the allocator initialises -- so a
@@ -249,7 +244,7 @@ def test_bounded_capture_child_is_needed_only_where_main_checks_the_policy():
 @pytest.mark.parametrize('capture_policy', ['shared-inputs-release-v1', 'shared-inputs-bounded-v1'])
 def test_streamed_campaign_publishes_original_layout_census_and_capture(
         glm_checkpoint, tmp_path, monkeypatch, capture_policy, request, legacy_capture_mechanism):
-    """Legacy CLI mechanics publish a complete capture from real GLM forwards.
+    """The calibration CLI publishes a complete capture from real GLM forwards.
 
     The named test-only seam preserves numerical and lifecycle assertions;
     this fixture does not qualify an immutable original-generation provider.
@@ -260,10 +255,9 @@ def test_streamed_campaign_publishes_original_layout_census_and_capture(
         return
     import json
     from pathlib import Path
-    from prismaquant import tessera_campaign as campaign
-    from prismaquant import tessera_calibration_cache as capture
+    from prismaquant import calibration_capture_cache as capture
     from test_glm5_next_streamed_forward_parity import _tiny_config, _build_model
-    from projection_producer_fixture import require_projection_producer
+    from expert_projection_fixtures import require_projection_producer
     require_projection_producer(monkeypatch)
     config = _tiny_config()
     config.text_config.hidden_size = 256
@@ -274,19 +268,19 @@ def test_streamed_campaign_publishes_original_layout_census_and_capture(
     source = tmp_path/"campaign-source"
     write_original_layout_checkpoint(_build_model(config).to(torch.bfloat16), source)
     tokens = [torch.arange(257).remainder(126).add(2).reshape(1, -1)]
-    monkeypatch.setattr(campaign, '_calibration_tokens', lambda *_: (tokens, 'tiny GLM frozen draw'))
+    monkeypatch.setattr(calibration_capture, '_calibration_tokens', lambda *_: (tokens, 'tiny GLM frozen draw'))
     census = tmp_path/'census.json'
     root = tmp_path/'capture'
     common = ['--model', str(source), '--out', str(tmp_path/'unused.pkl'),
-        '--menu-mode', 'research', '--nsamples', '1', '--seqlen', '257', '--max-act-rows', '7',
+        '--nsamples', '1', '--seqlen', '257', '--max-act-rows', '7',
         '--attention-implementation', 'eager', '--streaming',
         '--streaming-cache-headroom-gb', '0']
-    campaign.main([*common, '--cache-dir', str(tmp_path/'census-cache'), '--census-out', str(census)])
+    assert calibration_capture.main([*common, '--cache-dir', str(tmp_path/'census-cache'), '--census-out', str(census)]) == 0
     result = json.loads(census.read_text())
     assert result['model_load_contract']['schema'] == 'prismaquant.streaming_initialization.v1'
     assert result['counts'] and min(result['counts'].values()) > 7
-    campaign.main([*common, '--cache-dir', str(tmp_path/'capture-cache'),
-        '--calibration-census', str(census), '--capture-calibration-out', str(root)])
+    assert calibration_capture.main([*common, '--cache-dir', str(tmp_path/'capture-cache'),
+        '--calibration-census', str(census), '--capture-calibration-out', str(root)]) == 0
     manifest = root/'capture_manifest.json'
     capture.require_capture_contract(manifest)
     assert json.loads(manifest.read_text())['status'] == 'complete'
@@ -303,9 +297,9 @@ def test_streamed_campaign_publishes_original_layout_census_and_capture(
         released.append(layer)
     monkeypatch.setattr(StreamingContext, 'release_completed_layer', track_release)
     shared_root = tmp_path/'shared-capture'
-    campaign.main([*common, '--cache-dir', str(tmp_path/'shared-capture-cache'),
+    assert calibration_capture.main([*common, '--cache-dir', str(tmp_path/'shared-capture-cache'),
         '--calibration-census', str(census), '--capture-calibration-out', str(shared_root),
-        '--streaming-capture-policy', capture_policy])
+        '--streaming-capture-policy', capture_policy]) == 0
     shared_manifest = shared_root/'capture_manifest.json'
     capture.require_capture_contract(shared_manifest)
     baseline = json.loads(manifest.read_text())
@@ -336,121 +330,6 @@ def test_streamed_campaign_publishes_original_layout_census_and_capture(
             else:
                 assert guard is None
 
-        # Reuse that actual complete capture through the selected-source CLI,
-        # including one real pinned-producer anchor and a checkpoint resume.
-        import pickle
-        dense_group = next(key for key in result['anchor_groups']
-                           if key.startswith('u:') and '.experts.' not in key)
-        names = result['anchor_groups'][dense_group]
-        selection_path = tmp_path/'selected-units.json'
-        selection_path.write_text(json.dumps(dict(schema=campaign_selection.UNITS_SCHEMA,
-            model=str(source), layer_stride=1,
-            groups=[dict(key=dense_group, members=names)])))
-        def no_forward(*args, **kwargs):
-            pytest.fail('selected anchor reuse repeated calibration')
-        monkeypatch.setattr(calibration_forward, 'capture_activation_statistics', no_forward)
-        original_menus = campaign.expand_menus_for_targets
-        def two_rungs(weights, targets, **kwargs):
-            # TWO rungs, so the row runs two encode steps. One step cannot
-            # separate the runtime's one-time first-use cost from the
-            # steady-state cost the plan charges for; the second step can
-            # (RobTand/prismaquant#390).
-            assert set(weights) == set(names)
-            assert all(not value.is_meta for value in weights.values())
-            menus = original_menus(weights, targets, **kwargs)
-            narrowed = {}
-            for name, rows in menus.items():
-                measured = [row for row in rows
-                            if row.format_name == 'TESSERA_E4M3_K1_R1024']
-                other = [row for row in rows
-                         if row.format_name.startswith('TESSERA_E4M3_K1_R')
-                         and row.format_name != 'TESSERA_E4M3_K1_R1024']
-                assert measured and other, (
-                    'native fixture must admit two measured rungs', name,
-                    sorted({row.format_name for row in rows}))
-                narrowed[name] = [*measured, other[0]]
-            return narrowed
-        monkeypatch.setattr(campaign, 'expand_menus_for_targets', two_rungs)
-        selected_out = tmp_path/'selected-cost.pkl'
-        selected_argv = [*common, '--out', str(selected_out),
-            '--cache-dir', str(tmp_path/'selected-cache'), '--units', str(selection_path),
-            '--calibration-census', str(census), '--calibration-cache', str(shared_manifest),
-            '--calibration-cache-sha256', capture.sha256(shared_manifest),
-            '--max-rounds', '1']
-        profile_root = os.environ.get('PRISMAQUANT_SELECTED_SOURCE_PROFILE')
-        if profile_root:
-            import time
-            profile_root = Path(profile_root)
-            profile_root.mkdir(parents=True, exist_ok=True)
-            activities = [torch.profiler.ProfilerActivity.CPU]
-            if torch.cuda.is_available():
-                activities.append(torch.profiler.ProfilerActivity.CUDA)
-                torch.cuda.reset_peak_memory_stats()
-            started = time.time()
-            with torch.profiler.profile(activities=activities, profile_memory=True,
-                                       record_shapes=True) as prof:
-                assert campaign.main(selected_argv) == 0
-            prof.export_chrome_trace(str(profile_root/'selected-anchor.trace.json'))
-            (profile_root/'window.json').write_text(json.dumps(dict(start_unix=started,
-                end_unix=time.time(), cuda_max_allocated_bytes=(
-                    torch.cuda.max_memory_allocated() if torch.cuda.is_available() else None))))
-        else:
-            assert campaign.main(selected_argv) == 0
-        with selected_out.open('rb') as handle:
-            selected = pickle.load(handle)
-        assert set(selected['costs']) == set(names)
-        receipt = selected['provenance']['selected_source_preparation']
-        if profile_root:
-            (profile_root/'selected-source-receipt.json').write_text(json.dumps(receipt, indent=2)+'\n')
-        # The guard reads absolute process bytes; the plan states deltas.
-        # Nothing but the plan can cover the growth the guard observed on this
-        # row: declared headroom is zero (--streaming-cache-headroom-gb 0)
-        # (RobTand/prismaquant#390).
-        selected_guard = receipt['memory_guard']
-        baseline = receipt['baseline']
-        if torch.cuda.is_available():
-            assert baseline is not None and baseline['measured_in_process'] is True
-            assert baseline['bytes'] > 0 and selected_guard['peak_checkpoint']
-            assert selected_guard['last_checkpoint']['cuda_reserved_bytes'] > 0
-            plan = receipt['resources']
-            assert plan['baseline_policy'] == 'declared-headroom-pre-run-measured-in-row'
-            assert plan['phases']['source_preparation']['declared_headroom_bytes'] == 0
-            # The admission arithmetic the row itself ran: a delta plan is
-            # admitted against the cap less the measured floor, never against
-            # the raw cap.
-            assert plan['memory_bytes'] <= (
-                selected_guard['budget_bytes'] - baseline['bytes'])
-            # The steady state, which the plan does charge for. The first
-            # encode step carries the runtime's one-time first-use cost (the
-            # first CUDA factorisation, the first encode_linear); every later
-            # step is the per-anchor cost the resident_anchors phase bounds,
-            # so THAT is what must fit, and a term someone forgets fails here
-            # rather than disappearing into headroom or into a whole-row
-            # figure the first batch dominates.
-            growths = receipt['anchor_batch_growth_bytes']
-            assert len(growths) >= 2, growths
-            resident = sum(plan['phases']['resident_anchors'].values())
-            # A string, not a mapping: a repr is elided long before it
-            # reaches peak_by_checkpoint_prefix.
-            evidence = json.dumps(dict(anchor_batch_growth_bytes=growths,
-                resident_anchors_bytes=resident,
-                whole_row_growth=selected_guard['peak_conservative_bytes']
-                                 - baseline['bytes'],
-                guard=selected_guard, plan=plan), indent=2, sort_keys=True)
-            assert max(growths[1:]) <= resident, evidence
-        else:
-            assert selected_guard is None and baseline is None
-        assert receipt['source_forward_count'] == 0
-        assert receipt['full_source_initialization_repeated'] is False
-        assert all(row['source'] != 'cold' for row in receipt['layers'])
-        journal = selected_out.with_suffix('.anchors.json')
-        first = json.loads(journal.read_text())
-        assert campaign.main(selected_argv) == 0
-        second = json.loads(journal.read_text())
-        assert first['identity_sha256'] == second['identity_sha256']
-        with selected_out.open('rb') as handle:
-            resumed = pickle.load(handle)
-        assert selected['costs'] == resumed['costs']
 
 
 def test_streamed_bf16_keeps_hf_strict_fp32_source_slots(source, tmp_path):
@@ -563,10 +442,10 @@ def test_layer_visit_releases_derived_batch_metadata(source, tmp_path, monkeypat
         runner.shutdown()
 
 
-@pytest.mark.parametrize('extra', [[], ['--streaming'],
+@pytest.mark.parametrize('extra', [['--census-out', '/unused/census'], ['--streaming', '--census-out', '/unused/census'],
     ['--capture-calibration-out', '/unused/capture']])
 def test_shared_capture_policy_refuses_other_routes_before_loading(extra, tmp_path, capsys):
-    from prismaquant.tessera_campaign import main
+    from prismaquant.calibration_capture import main
     with pytest.raises(SystemExit) as caught:
         main(['--model', '/missing/source', '--out', str(tmp_path/'unused.pkl'),
               '--cache-dir', str(tmp_path/'cache'),
@@ -581,7 +460,7 @@ def test_streamed_glm_calibration_collects_the_admitted_terminal_head(
         tmp_path, monkeypatch, admit_head, legacy_capture_mechanism):
     import json
 
-    from prismaquant import tessera_campaign as campaign
+    from prismaquant import calibration_capture as campaign
     from prismaquant.autoscale import streamed_calibration_resources
     from test_glm5_next_streamed_forward_parity import _build_model, _tiny_config
 
@@ -596,13 +475,12 @@ def test_streamed_glm_calibration_collects_the_admitted_terminal_head(
     tokens = [torch.arange(257).remainder(126).add(2).reshape(1, -1)]
     monkeypatch.setattr(campaign, "_calibration_tokens", lambda *_: (tokens, "terminal head draw"))
     common = ["--model", str(source), "--out", str(tmp_path / "unused.pkl"),
-              "--menu-mode", "research", "--nsamples", "1", "--seqlen", "257",
+              "--nsamples", "1", "--seqlen", "257",
               "--max-act-rows", "7", "--attention-implementation", "eager", "--streaming",
               "--streaming-cache-headroom-gb", "0"]
-    if admit_head:
-        common += ["--tessera-platform", "sm_121", "--tessera-residency", "resident",
-                   "--tessera-execution-mode", "eager", "--tessera-runtime-image",
-                   "localhost/prismaquant/spark-vllm-nccl230@sha256:5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a"]
+    roster = campaign.capture_roster
+    monkeypatch.setattr(campaign, "capture_roster", lambda *a, **kw:
+                        roster(*a, **kw, head_admitted=admit_head))
     census, root = tmp_path / "census.json", tmp_path / "capture"
     assert campaign.main([*common, "--cache-dir", str(tmp_path / "census-cache"),
                           "--census-out", str(census)]) == 0
@@ -623,60 +501,3 @@ def test_streamed_glm_calibration_collects_the_admitted_terminal_head(
         head = torch.load(root / entries["lm_head"]["path"], weights_only=True)
         assert head["inputs"].shape == (7, 256) and torch.count_nonzero(head["inputs"]) > 0
         assert head["hessian"].shape == (256, 256) and head["hessian"].trace() > 0
-    import math
-    import pickle
-
-    selection = tmp_path / "head-selection.json"
-    selection.write_text(json.dumps(dict(
-        schema=campaign_selection.UNITS_SCHEMA, model=str(source), layer_stride=1,
-        groups=[dict(key="u:lm_head", members=["lm_head"])],
-    )))
-    manifest = root / "capture_manifest.json"
-    from prismaquant import tessera_calibration_cache as capture
-
-    if admit_head:  # Both snapshot policies encode the same lm_head anchors: reuse only an argument-identical encode.
-        from copy import deepcopy
-        from prismaquant import tessera_render
-        encode, seen = tessera_render.encode_tessera_unit, []
-
-        def same(a, b):
-            if isinstance(a, torch.Tensor):
-                return (isinstance(b, torch.Tensor) and (a.dtype, a.shape, a.device) == (b.dtype, b.shape, b.device)
-                        and torch.equal(a, b))
-            if isinstance(a, dict):
-                return isinstance(b, dict) and a.keys() == b.keys() and all(same(a[k], b[k]) for k in a)
-            if isinstance(a, (list, tuple)):
-                return type(a) is type(b) and len(a) == len(b) and all(map(same, a, b))
-            return type(a) is type(b) and a == b
-
-        def memo(*args, **kwargs):
-            hit = next((out for call, out in seen if same(call, (args, kwargs))), None)
-            if hit is not None:
-                return hit[0].clone(), hit[1]
-            render, blob = encode(*args, **kwargs)
-            seen.append((deepcopy((args, kwargs)), (render.clone(), blob)))
-            return render, blob
-        monkeypatch.setattr(tessera_render, "encode_tessera_unit", memo)
-    for policy in ("whole-layer-v1", "selected-tensors-v1") if admit_head else ("whole-layer-v1",):
-        out = tmp_path / f"{policy}.pkl"
-        argv = [*common, "--out", str(out), "--cache-dir", str(tmp_path / policy),
-                "--units", str(selection), "--calibration-census", str(census),
-                "--calibration-cache", str(manifest), "--calibration-cache-sha256", capture.sha256(manifest),
-                "--source-snapshot-policy", policy, "--rate-band", "1024,1024", "--max-rounds", "1"]
-        if not admit_head:
-            with pytest.raises(RuntimeError, match=r"lm_head"):
-                campaign.main(argv)
-            assert not out.exists()
-            continue
-        assert campaign.main(argv) == 0
-        costs = pickle.loads(out.read_bytes())
-        assert set(costs["costs"]) == {"lm_head"}
-        head_cost = costs["costs"]["lm_head"]["TESSERA_E4M3_K1_R1024"]
-        assert 0 < head_cost["output_mse"] < math.inf
-        assert head_cost["output_mse_measured"] is True
-        preparation = costs["provenance"]["selected_source_preparation"]
-        assert preparation["layers"] == [] and preparation["terminal_units"] == ["lm_head"]
-        assert preparation["resident_bytes"] == config.text_config.vocab_size * 256 * 2
-        assert preparation["resources"]["phases"]["source_preparation"]["source_window_bytes"] == 0
-        if policy == "selected-tensors-v1":
-            assert preparation["source_tensor_keys"] == ["lm_head.weight"]

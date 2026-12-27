@@ -17,7 +17,6 @@ from types import MappingProxyType
 
 import pytest
 
-from prismaquant import tessera_campaign_table as campaign_table
 from prismaquant import (
     artifact_collection,
     artifact_collection_legacy,
@@ -27,15 +26,12 @@ from prismaquant import (
     joint_served_activation,
     joint_stageb_resources,
     measured_runtime_prices,
-    native_runtime_cohort,
     quality_prefill_contract,
     quality_prefill_coverage,
     quality_prefill_knee,
     quality_prefill_screen,
     runtime_provenance,
     schemas,
-    tessera_joint_aura,
-    tessera_sampled_stack_proposal,
 )
 from tests.golden_table import GoldenTable, outcome
 
@@ -68,7 +64,6 @@ BYTE_DOCUMENTS = tuple(text.encode("utf-8") for text in DOCUMENTS) + (b"\xff\xfe
 TEXT_LOADERS = {
     "quality_prefill_contract": lambda text: quality_prefill_contract.decode_strict_json(text, where="manifest"),
     "runtime_provenance": lambda text: runtime_provenance._strict_json(text, "/p/m.json", "manifest"),
-    "tessera_campaign": campaign_table.parse_family_restriction,
 }
 
 BYTE_LOADERS = {
@@ -220,8 +215,6 @@ REQUIRE_SITES = {
     "joint_head_walk_quanta": joint_head_walk_quanta,
     "joint_served_activation": joint_served_activation,
     "joint_stageb_resources": joint_stageb_resources,
-    "tessera_joint_aura": tessera_joint_aura,
-    "tessera_sampled_stack_proposal": tessera_sampled_stack_proposal,
 }
 
 
@@ -233,8 +226,6 @@ def test_require_refuses_as_before(site, condition, message):
 
 
 FAIL_SITES = {
-    "native_runtime_cohort": (
-        native_runtime_cohort, native_runtime_cohort.RuntimePriceError, "native runtime cohort: "),
     "quality_prefill_coverage": (
         quality_prefill_coverage, quality_prefill_coverage.CoverageError, ""),
     "quality_prefill_knee": (quality_prefill_knee, quality_prefill_knee.KneeSelectionError, ""),

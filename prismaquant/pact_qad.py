@@ -1,10 +1,10 @@
-"""Distill retained parameters and optional Tessera row scales against cached teacher windows."""
+"""Distill retained parameters against cached teacher windows."""
 from __future__ import annotations
 
 import argparse
 from collections import Counter
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass
 from inspect import signature
 from itertools import islice
 from math import isfinite, prod
@@ -20,19 +20,14 @@ import torch
 from torch import Tensor, nn
 
 from . import pact_campaign_gold as gold, shipcard
-from .activation_operators import TESSERA_QUANT_METHODS
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, chunks_sha256hex
 from .io_buffers import rename_new_at
 from .io_engine import ordered_io_windows
 from .kl_fisher import forward_kl_per_token
 from .pact_campaign_io import INDEX as WEIGHT_INDEX, loader_inventory, read_tensors
-from .pact_campaign_roles import validate_serving_targets
-from .pact_checkpoint_files import TableUse, authenticated_tables, loader_json, tensor_parts, verified_module_tensors
-from .pact_qad_diag_sv import (
-    CHECK, DiagSvController, collect_diag_sv_slots, load_diag_sv_codec, require, rewrite_diag_sv_wires,
-    row_view, source_position, wire_members, write_tensor_span,
-)
-from .shipcard import SHIPCARD_FILENAME as SHIPCARD, TESSERA_SERVING_MANIFEST_FILENAME as MANIFEST
+from .pact_checkpoint_files import loader_json, tensor_parts
+from .pact_qad_diag_sv import CHECK, DiagSvController, load_diag_sv_codec, require, write_tensor_span
+from .shipcard import SHIPCARD_FILENAME as SHIPCARD
 from .shipcard import WEIGHT_CONTENT_MANIFEST_FILENAME as WEIGHT_CONTENT
 from .tensor_digests import tensor_payload_buffer, tensor_sha256
 
@@ -370,11 +365,7 @@ def _stage_checkpoint(source, root):
     from .pact_checkpoint_files import checked_tensor_header, pinned_shard_identities
     from .pact_campaign_offload import each_on_io_pool
 
-    from tessera.shared_alphabet import SIDECAR_NAME
-
-    tables = authenticated_tables(source)
     content = shipcard.read_weight_content_manifest(source) or shipcard.build_weight_content_manifest(source)
-    require((SIDECAR_NAME in content["files"]) == bool(tables), "shared alphabet file inventory differs")
     identities = {}
 
     def copy_shard(name):
@@ -394,70 +385,26 @@ def _stage_checkpoint(source, root):
         else:
             shutil.copyfile(file, root / file.name)
     (root / WEIGHT_CONTENT).write_bytes(codec.encoded(content))
-    identities.pop(SIDECAR_NAME, None)
-    require(authenticated_tables(root) == tables, "staged shared alphabets differ")
     mapping = loader_inventory(root)
     require(sum(map(len, identities.values())) == len(mapping) and
             mapping == {key: file for file, rows in identities.items() for key in rows}, "shard inventory differs")
-    return mapping, {key: row[2] for rows in identities.values() for key, row in rows.items()}, content, tables
+    return mapping, {key: row[2] for rows in identities.values() for key, row in rows.items()}, content
 
 
 def _checkpoint_digest(root, content):
-    # The receipt cannot hash itself. Bind the three loader files and every weight file.
-    identity = shipcard.snapshot_checkpoint_identity(root, observed_weight_content=content, require_serving_manifest=True)
+    identity = shipcard.snapshot_checkpoint_identity(root, observed_weight_content=content)
     index = root / WEIGHT_INDEX
-    return codec.sha256(dict(config=bytes_sha256hex(identity["config_bytes"]), manifest=identity["manifest_sha256"],
+    return codec.sha256(dict(config=bytes_sha256hex(identity["config_bytes"]),
                              index=bytes_sha256hex(index.read_bytes()) if index.exists() else None,
                              weights=identity["weight_content_sha256"]))
 
 
-def _wire_parts(root, mapping, config, modules, digests, tables=None):
-    use = TableUse(authenticated_tables(root) if tables is None else tables)
-    quant = config["quantization_config"]
-    require(quant["quant_method"] in TESSERA_QUANT_METHODS, "expected a Tessera checkpoint")
-    validate_serving_targets(quant, modules, architectures=config.get("architectures"))
-    remaining, parts, headers = set(mapping), {}, {}
-    for group in quant["config_groups"].values():
-        name, = group["targets"]
-        module = modules[name]
-        found = verified_module_tensors(name, module, group, root, mapping, remaining, headers,
-                                        head=name.rsplit(".", 1)[-1] == "lm_head", pinned_wires=digests, tables=use)
-        parts.update(found)
-        remaining.difference_update(found)
-    require(parts and not any(k.endswith((".wire", ".wire_bytes", ".input_global_scale", ".trellis_input_global_scale"))
-                              for k in remaining), "missing or unowned wire or scale")
-    require(use.keys() == use.used, "unreferenced shared alphabet table")
-    return parts
-
-
-def _decode_wires(root, modules, mapping, device, tables, state, slots, *, only=None, map_name=None):
-    from tessera.unit_artifact import read_unit_artifact
-
-    for *_, role, member in wire_members(root, modules, mapping, only=only):
-        src_key, rows, offset, spec = source_position(role)
-        key = src_key if map_name is None else map_name(src_key)
-        if key is None:
-            continue
-        require(key in slots and src_key not in mapping, f"invalid wire owner {src_key}")
-        if key not in state:
-            state[key] = torch.full_like(slots[key], torch.nan, dtype=torch.bfloat16, device=device)
-        dest = row_view(state[key], rows, offset, spec)
-        if member.blob.startswith(b"MCW1"):
-            from tessera.mcw1 import decode_mcw1
-            decoded = decode_mcw1(member.blob).to(device)
-        else:
-            decoded = read_unit_artifact(member.blob, device=device, shared_tables=tables)
-        require(decoded.shape == (role["rows"], role["cols"]) and dest.shape == decoded[:rows].shape
-                and (only is not None or dest.isnan().all()), f"invalid or overlapping role {src_key}")
-        dest.copy_(decoded[:rows])
-
-
-def _student_model(root, config, modules, mapping, wires, factory, device, tables=None, extend=None, map_name=None):
-    """Load the stock skeleton or a caller's matching module, then let extend add modules. Decode frozen roles."""
+def _student_model(root, config, mapping, factory, device, extend=None, map_name=None):
+    """Load the unquantized student and any additional draft modules."""
     from safetensors import safe_open
 
     config = config.copy()
-    config.pop("quantization_config")
+    require(not config.get("quantization_config"), "encoded checkpoints require their own QAD adapter")
     if factory is None:
         from .streaming_skeleton import build_streaming_skeleton, load_streaming_config_from_bytes
         cfg = load_streaming_config_from_bytes(str(root), codec.encoded(config))
@@ -471,13 +418,11 @@ def _student_model(root, config, modules, mapping, wires, factory, device, table
     for file in sorted(set(mapping.values())):
         with safe_open(root / file, framework="pt") as shard:
             for name in shard.keys():
-                if name not in wires:
-                    live = name if map_name is None else map_name(name)
-                    if live is None:
-                        continue
-                    require(live not in state, f"duplicate live tensor {live}")
-                    state[live] = shard.get_tensor(name).to(device, copy=True)
-    _decode_wires(root, modules, mapping, device, tables, state, model.state_dict(), map_name=map_name)
+                live = name if map_name is None else map_name(name)
+                if live is None:
+                    continue
+                require(live not in state, f"duplicate live tensor {live}")
+                state[live] = shard.get_tensor(name).to(device, copy=True)
     text_cfg = config.get("text_config")
     tied = config.get("tie_word_embeddings") or (isinstance(text_cfg, dict) and text_cfg.get("tie_word_embeddings"))
     if tied and "lm_head.weight" not in state:
@@ -528,28 +473,24 @@ def publish_qad(checkpoint, output, config, fit, *, schema, codec_fns=None, mode
                 extend=None, scope=None, map_name=None, **fields):
     """Fit a staged copy. fit(model, retained, controller) returns the result and a function that measures again.
 
-    With a scope prefix, only retained tensors and DIAG_SV wires under it may change. Other tensors keep their digests.
+    Only retained tensors under the scope prefix may change.
     When map_name is set, it maps checkpoint keys to live skeleton names (or None to skip loading) while preserving
     source keys for verification and writes.
     """
+    require(codec_fns is None and not config.tune_diag_sv, "DIAG_SV checkpoint rewriting is retired")
     source, output = Path(checkpoint).resolve(strict=True), Path(output).absolute()
     require(not output.exists() and not output.resolve().is_relative_to(source), "output must be new and outside the source")
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output.parent, prefix=".qad-") as tmp:
         root = Path(tmp)
-        mapping, digests, content, tables = _stage_checkpoint(source, root)
+        mapping, digests, content = _stage_checkpoint(source, root)
         base = _checkpoint_digest(root, content)
         cfg = loader_json((root / CONFIG).read_bytes())
-        manifest = loader_json((root / MANIFEST).read_bytes())
-        modules = manifest["modules"]
-        wires = _wire_parts(root, mapping, cfg, modules, digests, tables)
-        tuned = {owner: module for owner, module in modules.items() if owner.startswith(scope or "")}
-        slots, skipped = collect_diag_sv_slots(root, tuned, mapping, codec_fns=codec_fns) if codec_fns else ([], 0)
-        controller = DiagSvController(slots, device)
+        controller = DiagSvController((), device)
         torch.manual_seed(config.seed)
-        model = _student_model(root, cfg, modules, mapping, wires, model_factory, device, tables, extend, map_name)
+        model = _student_model(root, cfg, mapping, model_factory, device, extend, map_name)
         live_to_source = None
-        retained = mapping.keys() - wires.keys()
+        retained = mapping.keys()
         if map_name is not None:
             live_to_source = {}
             for src_key in retained:
@@ -558,45 +499,18 @@ def publish_qad(checkpoint, output, config, fit, *, schema, codec_fns=None, mode
                     require(live not in live_to_source, f"duplicate live tensor {live}")
                     live_to_source[live] = src_key
             retained = live_to_source.keys()
-        result, measure_again = fit(model, retained, controller)
+        result, _ = fit(model, retained, controller)
         updates = _write_updates(root, model, result.trainable_tensor_names, mapping, digests, live_to_source)
-        wire_updates = {}
-        if slots:
-            wire_updates, changed, dirty = rewrite_diag_sv_wires(
-                root, manifest, mapping, digests, tables, slots, map(controller.new_sv, slots),
-                codec_fns=codec_fns, retained_updates=updates)
-            require(changed == result.diag_sv_changed, "DIAG_SV role count differs")
-            if dirty:
-                (root / MANIFEST).write_bytes(codec.encoded(manifest))
-        require(updates or wire_updates, "no checkpoint bytes changed")
-        require(all(key.startswith(scope or "") for key in updates.keys() | wire_updates.keys()),
-                f"QAD changed a tensor outside {scope}")
-        expected = digests | updates | wire_updates
-        from tessera.shared_alphabet import SIDECAR_NAME
-        require(authenticated_tables(root) == tables, "shared alphabets changed during QAD")
+        require(updates, "no checkpoint bytes changed")
+        require(all(key.startswith(scope or "") for key in updates), f"QAD changed a tensor outside {scope}")
         observed = shipcard.verify_safetensors_content_once(
-            root, expected_weight_manifest=None, expected_tensor_sha256=expected | {k: k for k in tables},
-            expected_tensor_to_file=mapping | dict.fromkeys(tables, SIDECAR_NAME), expected_files=content["files"])
-        before = {k: digests[k] for k in wires if k not in wire_updates}
-        frozen_bytes = sum(end - start for k, (_, (_, start, end)) in wires.items() if k in before)
-        if before:
-            verify_frozen_wires(before, {k: observed["files"][mapping[k]]["tensor_sha256"][k] for k in before})
+            root, expected_weight_manifest=None, expected_tensor_sha256=digests | updates,
+            expected_tensor_to_file=mapping, expected_files=content["files"])
         if scope is not None:
             body = {k: digests[k] for k in digests if not k.startswith(scope)}
             identical = body == {k: observed["files"][mapping[k]]["tensor_sha256"][k] for k in body}
             require(identical, f"a tensor outside {scope} changed")
             fields["body_tensors_identical"] = identical
-        if config.tune_diag_sv:
-            modules = loader_json((root / MANIFEST).read_bytes())["modules"]
-            _wire_parts(root, mapping, cfg, modules, expected, tables)
-            result = replace(result, diag_sv_skipped_unsupported=skipped)
-        if wire_updates:
-            # Scaling an already rounded BF16 row can differ from rounding the decoded replacement.
-            state = model.state_dict()
-            _decode_wires(root, modules, mapping, device, tables, state, state, only=wire_updates, map_name=map_name)
-            after = measure_again()
-            require(after["eval_kl_after"] < result.eval_kl_before, "held-out KL did not improve after reload")
-            result = replace(result, **after, eval_kl_delta=after["eval_kl_after"] - result.eval_kl_before)
         content = shipcard.safetensors_content_receipt_manifest(observed)
         (root / WEIGHT_CONTENT).write_bytes(codec.encoded(content))
         quant_path = root / "quant_config.json"
@@ -607,9 +521,9 @@ def publish_qad(checkpoint, output, config, fit, *, schema, codec_fns=None, mode
                 quant_path.write_bytes(codec.encoded(quant))
         receipt = dict(schema=schema, base_checkpoint_sha256=base,
                        output_checkpoint_sha256=_checkpoint_digest(root, content), **fields,
-                       frozen_wire_count=len(before), frozen_wire_bytes=frozen_bytes,
-                       frozen_wire_digest_sha256=codec.sha256(before), frozen_wires_identical=True,
-                       updated_tensor_digests=updates, diag_sv_updated_wire_digests=wire_updates, **asdict(result), **asdict(config))
+                       frozen_wire_count=0, frozen_wire_bytes=0, frozen_wire_digest_sha256=codec.sha256({}),
+                       frozen_wires_identical=True, updated_tensor_digests=updates,
+                       diag_sv_updated_wire_digests={}, **asdict(result), **asdict(config))
         (root / RECEIPT).write_bytes(codec.encoded(receipt))
         parent = os.open(output.parent, os.O_DIRECTORY)
         try:

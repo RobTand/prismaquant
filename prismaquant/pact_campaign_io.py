@@ -23,7 +23,6 @@ from .pact_wire_catalog import Wave2CRecords, catalog_record, catalog_roles, rol
 from .pact_exact_v2 import Limits
 from .fleet_defaults import BUILTIN_FLEET
 from .pact_v2_binder import BalancedSelectionPolicy, PinnedFile, WorkloadCaps, WorkloadSpec
-from .tessera_runtime_contract import evidence_admitted_cells, qualified_image
 
 
 RESOURCE_EXIT = 3
@@ -91,10 +90,10 @@ def effective_image(plan, spec, operation, platform=None, *, base=Path("/")):
 
 def host_needs(plan, spec, operation, platform="aarch64-cuda", *, base=Path("/")):
     """The image and kernel that an operation runs. A new host must be measured with exactly these."""
-    from .tessera_serving_runtime_pin import load_tessera_serving_runtime_pin
+    from .pqx_runtime import PIN
 
     return dict(image=effective_image(plan, spec, operation, platform, base=base), kernel=campaign_experts(plan)[0]
-                if HOST_ROLE[operation] in ("capture", "probe") else load_tessera_serving_runtime_pin().contract_sha256)
+                if HOST_ROLE[operation] in ("capture", "probe") else PIN["contract_sha256"])
 
 
 def admitted_host(plan, spec, operation, *, base=Path("/"), platform=None):
@@ -403,21 +402,19 @@ def source_model_config(plan, *, source=None):
     return config
 
 
-def campaign_case_inputs(spec, case, *, receipt, schedule, scope, replay_cache=None):
-    from .pact_campaign_roles import format_lane
-
+def campaign_case_inputs(spec, case, *, schedule, receipt=None, scope=None, replay_cache=None):
+    require(spec.get("lane", "pqx") == "pqx" and receipt is scope is replay_cache is None
+            and not {"receipt", "scope"} & spec.keys(),
+            "PQX requires a pinned schedule without a commingling receipt")
     policy = case.get("balanced_selection")
     require(policy is None or isinstance(policy, Mapping), "balanced_selection must be a mapping")
     if policy is not None:
         policy = BalancedSelectionPolicy(**{k: str(v) if isinstance(v, float) else v for k, v in policy.items()})
-    mode = (scope["execution_mode"] if replay_cache is None else
-            replay_cache.verify(receipt, schedule, scope).scope.execution_mode)
-    return dict(receipt=receipt, expected_scope=scope, schedule=schedule, mode=mode,
-                **({"replay_cache": replay_cache} if replay_cache is not None else {}),
+    return dict(lane="pqx", schedule=schedule,
                 goal=spec["goal"], limits=Limits(**spec["limits"]),
                 **({"backend": spec["backend"]} if "backend" in spec else {}),
                 workload=WorkloadSpec(**case["workload"]), caps=WorkloadCaps(**case["caps"]),
-                objective=case["objective"], max_loss_rel=case.get("max_loss_rel"), format_check=format_lane,
+                objective=case["objective"], max_loss_rel=case.get("max_loss_rel"),
                 **({"balanced_selection": policy} if policy is not None else {}))
 
 
@@ -646,12 +643,12 @@ def campaign_fit_draw(plan, spec, base, *, include_mask=False):
 
     ``include_mask`` also returns the file's ``completion_mask`` (None when it holds none) from the same read."""
     import torch
-    from tessera.export import HESSIAN_IDENTITY
+    from .hessian_capture import HESSIAN_IDENTITY_FIELDS
     from .digests import is_sha256hex
     from .tensor_digests import token_ids_int32_sha256
 
     calibration = read_pin(base, spec["calibration"])
-    require(set(HESSIAN_IDENTITY) <= calibration.keys() and calibration.pop("hessian_role", "fit") == "fit",
+    require(set(HESSIAN_IDENTITY_FIELDS) <= calibration.keys() and calibration.pop("hessian_role", "fit") == "fit",
             "missing Hessian calibration identity or conflicting hessian_role")
     tensors = read_tensors(base, spec["fit_ids"])
     fit = tensors["input_ids"]
@@ -906,7 +903,7 @@ def immutable_serving_runtime(runtime):
     flags = runtime.get("flags")
     return (
         isinstance(runtime.get("image_digest"), str) and bool(_IMAGE_DIGEST.fullmatch(runtime["image_digest"]))
-        and isinstance(runtime.get("tessera_commit"), str) and bool(_HEX40.fullmatch(runtime["tessera_commit"]))
+        and isinstance(runtime.get("commit"), str) and bool(_HEX40.fullmatch(runtime["commit"]))
         and isinstance(runtime.get("contract_sha256"), str) and bool(_HEX64.fullmatch(runtime["contract_sha256"]))
         and isinstance(runtime.get("serving_source_sha256"), str)
         and bool(_HEX64.fullmatch(runtime["serving_source_sha256"]))
@@ -1032,7 +1029,6 @@ def lane_bound(plan, pins, lane, *, upgrade=False, contract=None):
 
 
 def expected_wire_producer(plan, spec):
-    from .tessera_serving_runtime_pin import load_tessera_serving_runtime_pin
 
     environment = spec.get("environment") or {}
     images = wire_producer_images(plan.get("environment"), environment)
@@ -1043,9 +1039,9 @@ def expected_wire_producer(plan, spec):
     else:
         require("producer_platform" not in spec and (not environment or spec["image"] == environment["serving"]["image"]),
                 "wire producer differs from the single campaign image")
-    pin = load_tessera_serving_runtime_pin()
-    return dict(platform=platform, image=spec["image"], gpu_arch=WIRE_GPU_ARCH[platform],
-                tessera_commit=pin.producer_commit, contract_sha256=pin.contract_sha256)
+    from .pqx_runtime import PIN
+    require(plan.get("lane") == "pqx", "wire provenance requires an explicit PQX plan")
+    return dict(platform=platform, image=spec["image"], gpu_arch=WIRE_GPU_ARCH[platform], runtime=PIN)
 
 
 def require_wire_producer_receipt(plan, shard):
@@ -1084,89 +1080,13 @@ def measured_environment(plan, spec, lane, *, capture_only=False, launcher=True,
         require(version(package) == wanted, f"different {package} in {lane} image")
 
 
-def pinned_campaign_contract(raw):
-    from .tessera_serving_runtime_pin import load_tessera_serving_runtime_pin, require_exact_tessera_runtime_pin
-
-    require_exact_tessera_runtime_pin(load_tessera_serving_runtime_pin(), installed_contract_sha256=bytes_sha256hex(raw))
-    return campaign_json(raw)
-
-
 def cell_attests_launch(table, scope, op, pair, platform, m, image, *, rung=None):
-    from .lane_eligibility import (
-        ServingContext, cell_evidence_admits, cell_matches_serving_context, cell_rung_launches,
-    )
-
-    regime = "decode" if m == 1 else "batch"
-    if rung is None:
-        rung, = set(op.reference_rungs)
-    context = ServingContext(platform=platform, structure=op.structure, residency=scope.tessera_serve_mode,
-                             runtime_image=image, execution_mode=scope.execution_mode,
-                             activation_contract=op.activation_contract,
-                             graph_mode=getattr(scope, "graph_mode", "none"))
-    symbol, decoder = pair
-    # The modular MoE census appends one backend suffix to the published symbol.
-    base, _, suffix = symbol.partition(":")
-    alias = (base, decoder) if (op.structure == "routed_moe" and base == "vllm.fused_moe.modular_kernel"
-                                and ":" not in suffix) else pair
-    for cell in table.cells:
-        if (cell.qualification != "device_qualified" or cell.requires_plugin != "tessera"
-                or cell.family != op.family or cell.regime != regime or cell.predicates
-                or not cell.covers_rate(rung)):
-            continue
-        if (not cell_matches_serving_context(cell, context,
-                                            serving_source_sha256=scope.serving_source_sha256)
-                or not cell_evidence_admits(cell)[0]):
-            continue
-        admits, _, launches = cell_rung_launches(cell, rung, table.lanes)
-        if admits and (pair in launches or alias in launches):
-            return True
-    return False
-
-
-def serving_cell_code(cells):
-    from .lane_eligibility import parse_runtime_code
-
-    codes = {parse_runtime_code(cell["runtime"], cell["id"]) for cell in cells}
-    require(len(codes) == 1, "qualified cells disagree on Tessera serving code")
-    for cell in cells:
-        for flag in cell["requires_serve_flags"]:
-            name, _, modes = flag.partition("=")
-            require(name == "TESSERA_SERVE_MODE" and "resident" in modes.split("|"),
-                    "qualified cell requires different serving flags")
-    return codes.pop()
+    raise ValueError("a cell table cannot verify a PQX launch. Use the PQX runtime census")
 
 
 def require_campaign_runtime(commit, digest, source, image_digest, *, image=None, contract_raw=None,
                              recorded_runtime=None, require_installed=False):
-    from .tessera_runtime_contract import RuntimeContractSnapshot, installed_runtime_snapshot
-    from .tessera_serving_runtime_pin import require_pinned_tessera_runtime
-
-    snapshot = (installed_runtime_snapshot() if contract_raw is None
-                else RuntimeContractSnapshot.from_bytes(contract_raw, "PACT runtime contract"))
-    if recorded_runtime is None:
-        if require_installed:
-            require_pinned_tessera_runtime()
-        pinned_commit = snapshot.require_exact_pin().commit
-    else:
-        pinned_commit, pinned_digest = recorded_runtime
-        require(snapshot.sha256 == pinned_digest, "different recorded runtime contract")
-        if require_installed:
-            require(installed_runtime_snapshot().sha256 == pinned_digest, "installed runtime contract differs")
-    require(digest == snapshot.sha256, "measured runtime contract differs from the pinned contract")
-    table = snapshot.eligibility
-    contract = campaign_json(snapshot.raw)
-    cells = evidence_admitted_cells(contract, table=table)
-    if image is None:
-        images = {c["runtime"]["image"] for c in cells if c["runtime"]["image"].endswith("@" + image_digest)}
-        require(len(images) == 1, "measured image does not identify one qualified Tessera image")
-        image = images.pop()
-    require(image.endswith("@" + image_digest), "measured runtime image differs from the priced image")
-    matched = [c for c in cells if c["runtime"]["image"] == image]
-    require(matched, "serving image has no qualified Tessera cell")
-    cell_commit, cell_source = serving_cell_code(matched)
-    require((commit, source or "") == (cell_commit or pinned_commit, cell_source),
-            "measured Tessera serving code differs from the qualified cells")
-    return table, cells, contract, image
+    raise ValueError("the legacy campaign runtime is retired. PQX requires a pinned schedule and runtime census")
 
 
 def plan_serving_image(plan):
@@ -1177,7 +1097,7 @@ def require_export_image(binding, plan, image, manifest):
     """An export serves on the image of its export-arm (#6184).
 
     The binding names that image. An older binding names none, and the plan's serving image then stands for it.
-    The Tessera manifest of an export with an output head names the image also. Each name must be ``image``.
+    All image references must agree.
     """
     pinned, recorded = plan_serving_image(plan), manifest.get("export_identity", {}).get("runtime_image")
     names = [binding["image"]] if "image" in binding else [] if pinned is None else [pinned]
@@ -1186,15 +1106,10 @@ def require_export_image(binding, plan, image, manifest):
 
 
 def priced_serving_image(priced):
-    """The serving image of the prices. Prices that name none used the one qualified image of the Stage 2 digest."""
-    inputs, root = priced["inputs"], Path(priced["input_directory"])
-    if inputs.get("image") is not None:
-        return inputs["image"]
-    digest = read_pin(root, inputs["scope"])["runtime_image_digest"]
-    cells = evidence_admitted_cells(campaign_json(pinned_bytes(root, inputs["runtime_contract"])))
-    images = {cell["runtime"]["image"] for cell in cells if cell["runtime"]["image"].endswith("@" + digest)}
-    require(len(images) == 1, "measured image does not identify one qualified Tessera image")
-    return images.pop()
+    image = priced["inputs"].get("image")
+    require(isinstance(image, str) and re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", image),
+            "prices require an explicit serving image digest")
+    return image
 
 
 def at_plan_serving_image(plan, environment):
@@ -1204,9 +1119,17 @@ def at_plan_serving_image(plan, environment):
 
 
 def require_plan_serving_image(plan, image, *, contract=None):
-    """The qualified cells of a serving image that is the plan's, or the plan's runtime with other Tessera code."""
     require_wire_serving_image(plan.get("environment"), image)
-    return qualified_image(plan, image, contract=contract, pinned=plan_serving_image(plan))
+    architectures = plan.get("architectures")
+    require(isinstance(architectures, list) and architectures
+            and all(isinstance(name, str) and name.strip() for name in architectures),
+            "campaign plan requires a non-empty architectures list")
+    pinned = plan_serving_image(plan)
+    require(image and pinned is not None and image == pinned,
+            "serving image differs from the construction census")
+    require(plan.get("lane", "pqx") == "pqx",
+            "PQX requires the plan's pinned serving image")
+    return image
 
 
 def publish_wire(target, size, digest, populate, *, source=None, verify_digests=True):
@@ -1265,15 +1188,8 @@ def readonly_files(paths):
 
 
 def loader_inventory(checkpoint, *, snapshot=None, readonly=False):
-    from tessera.checkpoint_identity import source_inventory
-    from tessera.shared_alphabet import SIDECAR_NAME
+    from .checkpoint_identity import source_inventory
     shards = regular_shards(checkpoint)
-    if SIDECAR_NAME in shards:
-        shards.remove(SIDECAR_NAME)
-        if snapshot is not None:
-            snapshot.watch(checkpoint / SIDECAR_NAME)
-        if readonly:
-            readonly_files([checkpoint / SIDECAR_NAME])
     if readonly:
         readonly_files(checkpoint/n for n in shards | {"config.json"})
         if (checkpoint/INDEX).exists():
@@ -1281,8 +1197,6 @@ def loader_inventory(checkpoint, *, snapshot=None, readonly=False):
             declared = campaign_json((checkpoint/INDEX).read_bytes())["weight_map"]
             require(set(declared.values()) == shards, "read-only shard inventory differs from the checkpoint index")
     mapping = source_inventory(checkpoint, snapshot=snapshot)
-    if not (checkpoint / INDEX).exists():
-        mapping = {k: v for k, v in mapping.items() if v != SIDECAR_NAME}
     require(set(mapping.values()) == shards, "safetensors loader inventory differs from the checkpoint index")
     return mapping
 
@@ -1307,7 +1221,7 @@ def require_shard_digests(files):
 
 
 def carry_shard_digests(identity, files, sizes=None):
-    """Keep the producer's digests for Tessera. Never put unchecked values into its digest cache."""
+    """Keep the producer's digests. Never put unchecked values into its digest cache."""
     require_shard_digests(files)
     actual = identity["files"]
     require(actual.keys() == files.keys() and (sizes is None or actual == sizes),
@@ -1328,9 +1242,9 @@ def bind_body(spec, plan, source_id, proof):
 
 
 def export_source(plan, spec, base, *, body, container, verify_digests=True):
-    """Stage 1 verifies the source. The export carries its pins under a snapshot until Tessera verifies them."""
-    from tessera.checkpoint_identity import SourceSnapshot, source_identity
-    from tessera.source_digest_cache import SourceDigestCache
+    """Keep the authenticated checkpoint under one snapshot until the last weight read."""
+    from .checkpoint_identity import SourceSnapshot, source_identity
+    from .streamed_model_identity import SourceDigestCache
 
     source = Path(spec["body_source"] if body else plan["model"])
     view = body and plan["shared_files"]

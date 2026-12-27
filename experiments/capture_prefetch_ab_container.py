@@ -23,7 +23,7 @@ def row_spec(base, row_id):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--base', default='/mnt/shared/tessera-measurements/glm-canonical-census-20260908')
+    parser.add_argument('--base', default='/mnt/shared/pq-measurements/glm-canonical-census-20260908')
     parser.add_argument('--row', required=True)
     parser.add_argument('--readers', type=int, required=True)
     parser.add_argument('--out', required=True)
@@ -35,7 +35,7 @@ def main():
                         help='extra environment entry for the container, repeatable')
     args = parser.parse_args()
 
-    from tools.tessera_campaign_container import main as run_container
+    from prismaquant.pact_campaign_container import main as run_container
     spec = row_spec(args.base, args.row)
     extra = dict(item.split('=', 1) for item in args.env)
     spec['env'] = dict(spec['env'], PRISMAQUANT_CAPTURE_READ_THREADS=str(args.readers), **extra)

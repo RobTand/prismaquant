@@ -10,13 +10,13 @@ import pytest
 from prismaquant import native_results
 from prismaquant.cost_stage_checkpoint import canonical_json_sha256
 from prismaquant.joint_catalog_extension import (
-    ADOPTION_SCHEMA, CATALOG_SCHEMA_V2, R13_ADDED_FORMAT as ADDED_FORMAT,
-    added_format_recipe, extended_roster,
+    ADOPTION_SCHEMA, CATALOG_SCHEMA_V2,
+    SCHEMA, added_format_recipes, extended_roster,
 )
 from prismaquant.production_weight_cache import ProductionWeightCache
 from prismaquant.stage_a_produced_output import publish_document
 from prismaquant.streamed_model_identity import STREAMED_MODEL_IDENTITY_SCHEMA
-from prismaquant.tessera_joint_aura import PREPARED_SCHEMA
+from prismaquant.joint_head_walk_quanta import PREPARED_SCHEMA
 from produced_native_fixtures import selected_publications
 from tools.prepare_extended_joint_quanta import extend_parent
 
@@ -151,25 +151,6 @@ def test_stage_b_spec_envelope_must_equal_the_resource_policy(tmp_path):
     path, spec = _stage_b_spec(tmp_path, 600)
     with pytest.raises(ValueError, match='resource policy'):
         check_stage_b_spec(path, spec, {'limits': {**_POLICY['limits'], 'gpu_bytes': 64 * 1024 ** 3}})
-
-
-def _scope_bindings(root, units):
-    root = root / 'scope'
-    root.mkdir()
-    census = {'schema': 'prismaquant.tessera_campaign_census.v1', 'model': '/fixture/model',
-              'text_sha256': 'a' * 64, 'fit_ids_sha256': 'b' * 64, 'seed': 0, 'layer_stride': 1,
-              'nsamples': 512, 'seqlen': 512, 'unit_shapes': {name: [16, 16] for name in units},
-              'anchor_groups': {'g0': sorted(units)}}
-    bound = _write(root, 'census.json', census)
-    plan = {'schema': 'prismaquant.tessera_campaign_plan.v1', 'census': bound['path'],
-            'rows': [{'row_id': 'row-0', 'members': sorted(units), 'groups': ['g0']}]}
-    checkpoint = {'identity': {'units': {name: {'menu': ['BF16', 'TESSERA_E4M3']} for name in units}}}
-    return {
-        'census': bound, 'campaign_plan': _write(root, 'campaign-plan.json', plan),
-        'calibration_input': _write(root, 'calibration_tokens.safetensors', b'calibration tokens'),
-        'canonical_capture': _write(root, 'capture_manifest.json', b'{"schema": "capture"}'),
-        'merged_checkpoint': _write(root, 'cost.anchors.json', checkpoint),
-    }
 
 
 RECEIPT_SCHEMA = "prismaquant.joint_adjoint_capture.v1"
@@ -311,7 +292,7 @@ def campaign():
         "schema": "prismaquant.prismabuild.data_manifest.v1", "produced_by": {"tool": "fixture"},
         "mount_prefix": "/mnt/shared", "entries": entries, "entry_count": len(entries),
         "total_bytes": phases[-1]["cumulative_bytes"],
-        "annotations": {"entry_point": "prismaquant.tessera_joint_aura:run",
+        "annotations": {"entry_point": "prismaquant.joint_stage_b_head:read_stage_renders",
                         "plan_sha256": "a" * 64, "layers": list(range(N_LAYERS)),
                         "campaign_scope": scope, "phases": phases},
     }
@@ -327,80 +308,36 @@ def _write(root, name, value, *, binary=False):
     return {"path": str(path), "sha256": hashlib.sha256(raw).hexdigest()}
 
 
-FIXTURE = 'f'*64
+ADDED_FORMAT = "PQ_FP4_R896"
+CONTRACT = {"formats": [dict(family="PQ_FP4", kind="pqx_wire", grid="E2M1x2",
+                             reader_rate_range_q256=[896, 896], reader_rate_step_q256=1,
+                             attested_wire=[dict(q256=896, span=2)])]}
 
 
-def _recipe(family, rate):
-    """Return the body and plane recorded in a wire receipt."""
-    if family == 'TESSERA_E2M1_K2':
-        return ('tcq', 'lut16') if rate >= 896 else ('window', 'lut16')
-    return ('window', 'channel')
+@pytest.fixture
+def catalog_contract(monkeypatch):
+    from prismaquant import joint_catalog_extension as extension
+
+    def verify(adoption, *, fmt):
+        assert fmt == ADDED_FORMAT
+        proof = adoption["encoder_source_proof"]
+        raw = Path(proof["path"]).read_bytes()
+        assert hashlib.sha256(raw).hexdigest() == proof["sha256"]
+        assert json.loads(raw) == {key: adoption[key + "_encoding_identity"]["encoder_source_sha256"]
+                                  for key in ("reference", "candidate")}
+        return {"fences": ()}
+
+    monkeypatch.setattr(extension, "added_format_recipes", lambda: added_format_recipes(CONTRACT))
+    monkeypatch.setattr(extension, "validated_encoder_adoption", verify)
 
 
-ENGAGED = dict(encode_windows=4, stage1_admitted=256, stage1_refused=0, stage1_fused=256, stage1_refusals={},
-               stage2_admitted=40, stage2_refused=0, stage2_fused=40, stage2_tripped=0, stage2_nonfinite=0,
-               stage2_refusals={}, stage1_counts_agree=True, stage2_counts_agree=True)
+def test_catalog_requires_an_explicit_contract_and_rejects_retired_proofs():
+    from prismaquant.joint_catalog_extension import validated_encoder_adoption
 
-
-def _arm_result(path, old, new, *, routed_rates=(832, 960, 1088), dense_rates=(832, 960, 1088),
-                dropped=(), environment=None, engagement=ENGAGED, e2m1_rates=(896,)):
-    cells = []
-    def cell(qname, family, rate):
-        body, plane = _recipe(family, rate)
-        cells.append(dict(ok=True, byte_identical=True, dloss=0.5, stored_dloss=0.5, qname=qname, family=family,
-                          format_name=f'{family}_R{rate}', body_rate_q256=rate, blob_sha256='e'*64, blob_bytes=10,
-                          encoder_fixture_id=FIXTURE, recipe_body=body, recipe_plane=plane))
-    for rate in routed_rates:
-        for j in range(4):
-            cell(f'layers.0.mlp.experts.{j}.down_proj', 'TESSERA_E4M3_K1', rate)
-    for rate in dense_rates:
-        for family in ('TESSERA_BF16_K1', 'TESSERA_E4M3_K1'):
-            for j in range(2):
-                cell(f'layers.{j}.mlp.gate_proj', family, rate)
-    for rate in e2m1_rates:
-        cell('layers.0.mlp.up_proj', 'TESSERA_E2M1_K2', rate)
-    result = dict(kind='dense', comparison=dict(
-        kind='comparison', ok=True, old_pins=old, new_pins=new, identity_matches_with_pins_substituted=True,
-        dropped_settings=list(dropped), cells=cells))
-    if environment is not None:
-        result['environment'] = environment
-    if engagement is not None:
-        result['fused_engagement'] = dict(summary=dict(engagement))
-    path.write_text(json.dumps(result))
-    return path
-
-
-def _fixture_result(path, old_seal, new_seal):
-    path.write_text(json.dumps(dict(kind='fixture_id', ok=True, fixture_id_equal=True,
-                                    encoder_source_sha256={'old': old_seal, 'new': new_seal},
-                                    encoder_fixture_ids={'old': FIXTURE, 'new': FIXTURE})))
-    return path
-
-
-def _encoder_proof(tmp_path):
-    old = {'prismaquant_source_sha256': 'a'*64, 'encoder_source_sha256': '4'*64}
-    new = {**old, 'encoder_source_sha256': '8'*64}
-    arm_path = _arm_result(tmp_path/'source-proof-arm.json', old, new)
-    arm = json.loads(arm_path.read_text())
-    routed = copy.deepcopy(arm['comparison']['cells'][-1])
-    routed['qname'] = 'model.layers.0.mlp.experts.0.down_proj'
-    arm['comparison']['cells'].append(routed)
-    arm_bound = _write(tmp_path, arm_path.name, arm)
-    fixture_path = _fixture_result(tmp_path/'source-fixture.json', old['encoder_source_sha256'], new['encoder_source_sha256'])
-    fixture_bound = {'path': str(fixture_path), 'sha256': hashlib.sha256(fixture_path.read_bytes()).hexdigest()}
-    cells, strata = [], {}
-    for cell in arm['comparison']['cells']:
-        kind = 'routed' if '.experts.' in cell['qname'] else 'dense'
-        cells.append({**cell, 'kind': kind})
-        strata.setdefault(kind, {}).setdefault(cell['family'], []).append(cell['body_rate_q256'])
-    proof = {'schema': 'prismaquant.reseal_proof_bundle.v1', 'ok': True,
-        'pins': {'old': old, 'new': new}, 'encoder_fixture_id_equal': True,
-        'arms': [{'result': arm_bound['path'], 'result_sha256': arm_bound['sha256']}],
-        'fixture_id': {'result': fixture_bound['path'], 'result_sha256': fixture_bound['sha256'],
-                       'ids': {'old': 'f'*64, 'new': 'f'*64}},
-        'source_checks': {'encoder': {'sha256': '8'*64, 'tree': str(tmp_path/'candidate-producer')}},
-        'cells': cells, 'strata': strata, 'cell_count': len(cells), 'min_cells': 24}
-    return _write(tmp_path, 'source-proof.json', proof)
+    with pytest.raises(ValueError, match="explicit format contract"):
+        added_format_recipes()
+    with pytest.raises(ValueError, match="retired proof format"):
+        validated_encoder_adoption({}, fmt=ADDED_FORMAT)
 
 
 def _receipt(inputs, campaign, probe, *, scope, identity=None):
@@ -423,16 +360,17 @@ def _receipt(inputs, campaign, probe, *, scope, identity=None):
 def _pair(tmp_path, campaign, probe):
     qnames = campaign['roster']
     added = {ADDED_FORMAT: list(qnames)}
-    oldfmt = 'TESSERA_E4M3_K1_R1024'
+    oldfmt = 'PQ_FP8_R1024'
     source = {'content_sha256': '1'*64, 'shape': [4, 4], 'dtype': 'torch.bfloat16', 'logical_bytes': 32}
-    proof = _encoder_proof(tmp_path)
+    proof = _write(tmp_path, "source-proof.json", {"reference": "4"*64, "candidate": "8"*64})
+    recipe = added_format_recipes(CONTRACT)
     old_weights, old_cells, new_weights, new_cells = {}, {}, {}, {}
     declared, rosters = [], {}
     for name in qnames:
         identity = {'unit': name, 'source': {'sha256': '2'*64, 'shape': [4, 4]},
             'projection': {'kind': 'synthetic'}, 'calibration': {'hessian_sha256': '3'*64},
             'encoder_fixture_id': 'f'*64, 'encoder_source_sha256': '4'*64,
-            'recipe': {**added_format_recipe(ADDED_FORMAT), 'grid': 'E4M3', 'q256': 1024, 'span': 1}}
+            'recipe': {**recipe(ADDED_FORMAT), 'grid': 'E4M3', 'q256': 1024, 'span': 1}}
         oldcell = {'source_weight': source, 'rendered_weight': {**source, 'content_sha256': '5'*64},
             'activation': {'input_global_scale': None}, 'encoding_identity_sha256': canonical_json_sha256(identity, where="synthetic identity"),
             'wire_sha256': '6'*64, 'render_file_sha256': '7'*64,
@@ -443,7 +381,7 @@ def _pair(tmp_path, campaign, probe):
         for fmt, names in sorted(added.items()):
             if name not in names:
                 continue
-            candidate = {**copy.deepcopy(identity), 'recipe': added_format_recipe(fmt), 'encoder_source_sha256': '8'*64}
+            candidate = {**copy.deepcopy(identity), 'recipe': recipe(fmt), 'encoder_source_sha256': '8'*64}
             newcell = {**copy.deepcopy(oldcell), 'activation': {'input_global_scale': 0.5},
                 'encoding_identity_sha256': canonical_json_sha256(candidate, where="synthetic candidate"),
                 'catalog_source_adoption': {'schema': ADOPTION_SCHEMA,
@@ -461,20 +399,12 @@ def _pair(tmp_path, campaign, probe):
         'projection_backend': {'backend': 'synthetic'},
         'calibration_input': {'artifact_sha256': '9'*64, 'calibration_sha256': probe['calibration_sha256'],
                               'shape': probe['calibration_shape']}}
-    oldplan = {'schema': 'prismaquant.tessera_joint_aura.plan.v1', 'model': '/mnt/shared/models/TEST',
+    oldplan = {'schema': 'prismaquant.joint_aura.plan.v1', 'model': '/mnt/shared/models/TEST',
         'calibration_input': {'path': '/fixture/calib.pt', 'sha256': '9'*64},
         'inputs': {'fixture': 'old'}, 'output_root': str(tmp_path / 'old-output'),
         'retained_window_budget_derivation': {'windows_by_layer': {str(i): 1 for i in range(3)}},
         'execution': {'n_probes': probe['n_probes'], 'seed_base': probe['seed_base'],
                       'source_derivative': {'fixture': 'bf16-exact'}, 'temperature': 1.0}}
-    bindings = _scope_bindings(tmp_path, qnames)
-    oldplan['calibration_input'] = bindings['calibration_input']
-    oldplan['canonical_capture'] = bindings['canonical_capture']
-    oldplan['inputs'] = {'census': bindings['census'], 'campaign_plan': bindings['campaign_plan'],
-                         'merged_checkpoint': bindings['merged_checkpoint'],
-                         'required_source_units': len(qnames), 'required_campaign_groups': 1}
-    oldplan['execution'].update(calib_seqlen=512, n_calib_samples=512)
-    common['calibration_input']['artifact_sha256'] = bindings['calibration_input']['sha256']
     catalog = {'schema': CATALOG_SCHEMA_V2, 'formats': sorted({cell['format'] for cell in declared}),
                'sources': [{'cost': {'path': '/fixture/cost.pkl', 'sha256': 'c'*64}, 'reseal_proof': proof}],
                'cell_sources': [0] * len(declared), 'cells': declared}
@@ -497,20 +427,6 @@ def _pair(tmp_path, campaign, probe):
     return inputs
 
 
-def _campaign_identity(tmp_path, inputs):
-    """The frozen campaign identity an operator seals once, bound by path and digest."""
-    from prismaquant.tessera_campaign_scope import (campaign_identity, joint_campaign_scope)
-    plan = json.loads(Path(inputs['original_plan']['path']).read_bytes())
-    return _write(tmp_path, 'campaign-identity.json', campaign_identity(joint_campaign_scope(plan)))
-
-
-def _expected_scope(inputs, identity):
-    """Build the campaign scope from the original plan and identity."""
-    from prismaquant.tessera_campaign_scope import (joint_campaign_scope)
-    plan = json.loads(Path(inputs['original_plan']['path']).read_bytes())
-    return {**joint_campaign_scope(plan), 'campaign_identity_sha256': identity['sha256']}
-
-
 def admitted_owner(tmp_path, declaration, monkeypatch):
     binding = publish_document(tmp_path / 'declaration.json', declaration)
     record = tmp_path / 'record'; record.mkdir()
@@ -526,29 +442,22 @@ def admitted_owner(tmp_path, declaration, monkeypatch):
     return producer
 
 
+@pytest.mark.usefixtures("catalog_contract")
 @pytest.mark.parametrize('produced_output', [False, True])
 def test_prepare_reaches_the_generator_with_the_scope_the_proofs_seal(tmp_path, campaign, probe, monkeypatch, produced_output):
-    """The real ``prepare()`` flow on a band that seals ``campaign_scope: null``
-    and names, as what its run read, a parent that annotates the campaign's
-    scope under an older plan (R13, PQ #1126). The parent is admitted by the
-    sealed read, the extension derives the scope from the original plan and
-    the frozen identity, and the generator it launches produces records under
-    the parent's scope (RV-1127 F1 and F2)."""
+    """The original run read the older parent and sealed the scope for every output."""
     import gzip
     from types import SimpleNamespace
     from prismaquant.joint_adjoint_slices import write_band_receipt
-    from prismaquant.joint_catalog_extension import SCHEMA_V3
     from prismaquant.joint_layer_quanta import layer_quanta
     import tools.prepare_extended_joint_quanta as pe
 
     inputs = _pair(tmp_path, campaign, probe)
-    identity = _campaign_identity(tmp_path, inputs)
-    scope = _expected_scope(inputs, identity)
-    parent = copy.deepcopy(campaign['parent_manifest'])
-    parent['annotations']['campaign_scope'] = scope
+    parent = campaign['parent_manifest']
+    scope = parent['annotations']['campaign_scope']
     assert parent['annotations']['plan_sha256'] != inputs['original_plan']['sha256']
     parent_bound = _write(tmp_path, 'parent.json', parent)
-    receipt = _receipt(inputs, campaign, probe, scope=None,
+    receipt = _receipt(inputs, campaign, probe, scope=scope,
                        identity={'read_manifest_sha256': parent_bound['sha256']})
     band = band_from_receipt(receipt, 3)
     band_path = tmp_path / 'band-003.json'
@@ -613,17 +522,16 @@ def test_prepare_reaches_the_generator_with_the_scope_the_proofs_seal(tmp_path, 
         spec=Path(stub['path']), spec_sha256=stub['sha256'],
         adjoint_receipt=None, adjoint_receipt_sha256=None,
         adjoint_band=[band_path], adjoint_band_sha256=[band_sha],
-        metadata_root=root, data_manifest_sha256=None, allowed_tiers=None, produced_output=produced_output,
-        campaign_identity=Path(identity['path']), campaign_identity_sha256=identity['sha256'])
+        metadata_root=root, data_manifest_sha256=None, allowed_tiers=None, produced_output=produced_output)
     pe.prepare(args)
     published = json.loads(gzip.decompress((root / 'parent.json.gz').read_bytes()))
     assert published['produced_by']['parent_admitted_by'] == {
         'rule': 'original_run_read_manifest', 'parent_plan_sha256': parent['annotations']['plan_sha256']}
     assert published['annotations']['campaign_scope'] == scope
     document = json.loads((root / 'catalog-extension.json').read_bytes())
-    assert document['schema'] == SCHEMA_V3
-    assert document['original_campaign_scope']['scope'] == scope
-    assert document['original_campaign_scope']['derived_from']['campaign_identity'] == identity
+    assert document['schema'] == SCHEMA
+    assert document['adjoint_run_header']['run_identity']['campaign_scope'] == scope
+    assert 'original_campaign_scope' not in document
     assert seen['extension']['path'] == str(root / 'catalog-extension.json')
     records = seen['produced']['records']
     assert len(records) == 3
@@ -648,6 +556,22 @@ def test_prepare_reaches_the_generator_with_the_scope_the_proofs_seal(tmp_path, 
     before = {p.name: p.read_bytes() for p in root.iterdir() if p.is_file()}
     pe.prepare(args)
     assert before == {p.name: p.read_bytes() for p in root.iterdir() if p.is_file()}
+
+
+@pytest.mark.usefixtures("catalog_contract")
+def test_extension_cannot_supply_a_scope_for_an_unsealed_run(tmp_path, campaign, probe, monkeypatch):
+    from prismaquant.joint_catalog_extension import create_extension
+
+    monkeypatch.setenv('PRISMAQUANT_DEV_MODE', '0')
+    inputs = _pair(tmp_path, campaign, probe)
+    receipt = _write(tmp_path, 'receipt.json', _receipt(inputs, campaign, probe, scope=None))
+    output = tmp_path / 'extension.json'
+    with pytest.raises(ValueError, match='the original run sealed no campaign scope'):
+        create_extension(inputs=inputs, adjoint_capture=receipt, output=output)
+    identity = _write(tmp_path, 'identity.json', campaign['parent_manifest']['annotations']['campaign_scope'])
+    with pytest.raises(ValueError, match='the Stage A header must seal its own campaign scope'):
+        create_extension(inputs=inputs, adjoint_capture=receipt, output=output, campaign_identity=identity)
+    assert not output.exists()
 
 
 # -- control closure over v1 and v2 catalogs (PQ #1437) ------------------------
@@ -680,7 +604,7 @@ def test_control_closure_reads_a_v1_catalog_as_before(tmp_path):
     from tools.prepare_extended_joint_quanta import control_digests
 
     def v1(root):
-        return {'schema': 'prismaquant.t4_adopted_catalog.v1', 'format': 'TESSERA_E2M1_K2_R896',
+        return {'schema': 'prismaquant.t4_adopted_catalog.v1', 'format': 'PQ_FP4_R896',
                 'cost': _write(root, 'cost.pkl', b'cost'), 'reseal_proof': _reseal_proof(root, 'proof')}
     inputs, plan, prepared = _closure_case(tmp_path, v1)
     digests = control_digests(inputs, plan, prepared)
@@ -710,23 +634,19 @@ def test_control_closure_reads_every_source_of_a_v2_catalog(tmp_path):
     assert 'cost.pkl' not in names
 
 
-def test_v3_control_closure_binds_the_frozen_campaign_identity_without_writes(tmp_path):
-    import hashlib
-    from prismaquant.joint_catalog_extension import SCHEMA_V3
+def test_control_closure_refuses_a_derived_scope_without_writes(tmp_path):
     from tools.prepare_extended_joint_quanta import control_digests
 
     def catalog(root):
-        return {'schema': 'prismaquant.t4_adopted_catalog.v1', 'format': 'TESSERA_E2M1_K2_R896',
+        return {'schema': 'prismaquant.t4_adopted_catalog.v1', 'format': 'PQ_FP4_R896',
                 'cost': _write(root, 'cost.pkl', b'cost'), 'reseal_proof': _reseal_proof(root, 'proof')}
     inputs, plan, prepared = _closure_case(tmp_path, catalog)
     identity = _write(tmp_path, 'campaign-identity.json', {'campaign': 'frozen'})
-    extension = _write(tmp_path, 'extension.json', {'schema': SCHEMA_V3,
+    extension = _write(tmp_path, 'extension.json', {'schema': 'prismaquant.joint_catalog_extension.v3',
         'original_campaign_scope': {'derived_from': {'campaign_identity': identity}}})
     before = {path: path.read_bytes() for path in tmp_path.iterdir()}
     arguments = copy.deepcopy((inputs, plan, prepared, extension))
-    expected = {str(path): hashlib.sha256(data).hexdigest() for path, data in before.items()}
-    expected[str(tmp_path / 'proof.fixture.json')] = None
-    expected[str(tmp_path / 'proof.arm.json')] = None
-    assert control_digests(inputs, plan, prepared, extension) == expected
+    with pytest.raises(ValueError, match='derived campaign scope is retired'):
+        control_digests(inputs, plan, prepared, extension)
     assert (inputs, plan, prepared, extension) == arguments
     assert {path: path.read_bytes() for path in tmp_path.iterdir()} == before

@@ -544,21 +544,7 @@ def test_pipeline_contract_places_the_gate_before_export():
 
 
 def test_run_pipeline_invokes_the_gate_before_every_export_lane():
-    """Every export lane, DERIVED from the script -- not a list kept here.
-
-    A literal lane list has to be wrong in one of two directions every time
-    the lane set moves, and it was wrong in both at once: it still named
-    ``CB_EXPORT_ARGS`` after the Gridbook lane was retired on 2026-09-02, so
-    it failed on a lane that no longer exists, and it had never heard of the
-    Tessera lane, so it would have gone on passing while the gate stopped
-    covering one.  The second failure is the dangerous one, because a passing
-    test that checks nothing reads exactly like a passing test.
-
-    So the lanes are read out of ``run-pipeline.sh``: every ``EXPORT_CONTAINER``
-    arm, plus the default arm that runs when none matches.  The property is
-    that the gate precedes all of them, which is what "refuses the run before
-    ANY export lane starts" means.
-    """
+    """Check every export branch in the script, including the default branch."""
     import re
 
     script = _run_pipeline_script()

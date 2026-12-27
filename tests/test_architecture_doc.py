@@ -75,10 +75,10 @@ def _architecture_84_rows() -> list[dict[str, str]]:
         "structure spec",
         "default_serving_profile",
         "supported_lanes (preferred)",
-        "gridbook opt-in",
         "MTP",
     ], f"ARCHITECTURE.md §8.4 table headers drifted: {headers!r}"
     separator = lines[header_index + 1]
+    assert len(cells(separator)) == len(headers), "§8.4 table separator width drifted"
     assert re.fullmatch(r"\|(?:\s*:?-+:?\s*\|)+", separator), (
         f"ARCHITECTURE.md §8.4 table separator is invalid: {separator!r}"
     )
@@ -185,10 +185,7 @@ def _documented_lane_claim(
     )
     assert match is not None
 
-    # Derived from EXPORT_LANES, not re-typed: this table listed the retired
-    # `nvfp4_cb` and not `tessera` for a day after the vocabulary moved, so a
-    # correct §8.4 cell failed while a stale one passed. One spelling alias
-    # (the table's shorthand for the native lane) is declared on top.
+    # The table abbreviates only the default export lane.
     from prismaquant.model_profiles.structure import EXPORT_LANES
 
     aliases = {lane: lane for lane in EXPORT_LANES}
@@ -534,16 +531,6 @@ def test_model_profile_conformance_table_matches_registered_profiles():
                 ),
             )
 
-        # `Arch` is a human label containing aliases and smoke examples; no
-        # profile/spec field canonically serializes that prose. `gridbook
-        # opt-in` combines an external consumer contract with dated validation
-        # status and loader commentary, none of which is derivable from the
-        # model or serving specs. The MTP capability, explicit source prefix,
-        # and passthrough claim above are checkable; class names, routes,
-        # evidence tags, and historical notes elsewhere in that cell are not.
-        # The R22/L1 annotations and "all 8 overrides" count are audit history,
-        # not schema fields; their underlying spec presence and IDs are pinned.
-
 
 def test_selection_mode_default_documented():
     """SELECTION_MODE is no longer a single ':=' default — it is surrogate,
@@ -604,17 +591,6 @@ def test_tail_veto_default_on_with_kl_max_is_documented():
     assert DEFAULT_TAIL_ETA == "auto"
     assert "DEFAULT-ON, contract statistic `kl_max`" in doc
     assert "--tail-eta` defaults to `auto`" in doc
-
-
-# RETIRED 2026-09-02 with the Gridbook codebook lane
-# (archive/gridbook_lane_2026-09-02/): `test_cb_defaults_match_the_shipped_drivers`
-# pinned D15's four CB pipeline defaults against the four CB production drivers.
-# Both sides are gone -- `CB_EXPERT_EMPIRICAL` was guarded by
-# `EXPORT_CONTAINER == nvfp4_cb` at all three of its call sites, and the drivers
-# are archived -- so the test had nothing left to compare. It is deleted rather
-# than narrowed to the surviving `PRISMAQUANT_CB_LDLQ` / `_CB_MINCHAIN` pair,
-# because that pair belongs to the CB render plumbing (debt D34), not to a lane,
-# and a doc/driver agreement test with no driver is theatre.
 
 
 def test_each_architecture_diagram_is_present():

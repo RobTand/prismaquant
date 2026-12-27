@@ -96,7 +96,7 @@ by PB content `a0b85c050cdd73a00488f46e1f5a436d5fd31abbf09a0c23b3e51be54a176918`
 and PQ launcher content
 `8334f06b9a47e0ee398750e8f9a2c21e389792c25b622fc690c90025f3db86ba`
 (the two digests use different schemes). The reviewed noneditable installed
-PB95 and TesseraB40 Git provenance and RECORDs passed, 43 and 102 files.
+PB95 and producer b40 Git provenance and RECORDs passed, 43 and 102 files.
 The producer capture records Transformers 5.16.1; the reused frozen runtime
 image records 5.17.0. The check compares original tensor values and layout.
 
@@ -187,7 +187,7 @@ retains the complete official launcher/spec/embedded pin guard/program;
 program SHA256 is `8eddbc9bf77b544ad35ff10b0c8bc06e2ce892028d5ac0b926a2c8ffa481dca7`,
 argv SHA256 `2b3355f2b80f4b9db1084935b5553bf136261735541083e6aae82de7f783c799`.
 Shared outputs are under
-`/mnt/shared/tessera-measurements/pq2039-performance-20261002/original-check-dd76-v1/`.
+`pq2039-performance-20261002/original-check-dd76-v1/`.
 Review packets are on both hosts under
 `/home/rob/tmp/astra-resume-20261002/pq2039_performance/`.
 Replay requires a new output namespace and an explicitly bound new request;

@@ -108,40 +108,7 @@
     "sampling.so",
     "trtllm_utils.so"
   ],
-  "native_extension_status": [
-    {
-      "module_name_prefix": "tessera_nvfp4_",
-      "filename_glob": "tessera_nvfp4_*.so",
-      "match": "basename_fnmatch",
-      "resident": false,
-      "when_unavailable": {
-        "resident": {
-          "status": "substituted",
-          "decoder": "torch_materialize_stock"
-        },
-        "streamed": {
-          "status": "refused",
-          "decoder": null
-        }
-      }
-    },
-    {
-      "module_name_prefix": "tessera_window_gemv",
-      "filename_glob": "tessera_window_gemv*.so",
-      "match": "basename_fnmatch",
-      "resident": false,
-      "when_unavailable": {
-        "resident": {
-          "status": "substituted",
-          "decoder": "torch_window"
-        },
-        "streamed": {
-          "status": "substituted",
-          "decoder": "torch_window"
-        }
-      }
-    }
-  ],
+  "native_extension_status": [],
   "residency_readable": true,
   "processes": [
     {
@@ -195,8 +162,7 @@
     "schema": "prismaquant.server_process_environment/1",
     "allowlist": [
       "PYTHONPATH",
-      "PYTHONSAFEPATH",
-      "TESSERA_SERVE_MODE"
+      "PYTHONSAFEPATH"
     ],
     "readable_pids": [
       205,
@@ -343,5 +309,10 @@
   "gpu_count": 1,
   "serve_session_id": "108d96f06123ebb42180162e81fffa937b0c256d86a312a74e099281569726c9",
   "performance_stack_fingerprint": "03ea2d38644b95fbef30ab6eadb4c919ce7f9c5c6f2f22739e8d52843efdb8db",
-  "serve_fingerprint": "47d5de6095ba1c9e3be655dcbc8c1b356ca0d90faafa4f2e36b7e6564ac02155"
+  "serve_fingerprint": "47d5de6095ba1c9e3be655dcbc8c1b356ca0d90faafa4f2e36b7e6564ac02155",
+  "extract": {
+    "source_commit": "71aa1559124fafe11ba94c6034b97f45341c0f44",
+    "source_sha256": "d680d872c03d62eb16ff67572d7826579957203ec38d3c23302751cc16e355f9",
+    "scope": "Historical extract. Execution identities and verdicts refer to the original evidence only."
+  }
 }

@@ -30,32 +30,26 @@ Every field here is derived from bytes on disk, never declared:
 ``full_engine_extra_libraries``
     exactly the full-engine production libraries no native run needed.
 
-The document is written and then read back through ``load_runtime_relation``
-with the context the panels themselves derive, so this tool cannot emit a
-relation it has not seen the loader's verdict on.
+Supply --context to check the written relation with the runtime loader.
+Without this input, the report marks the relation as unchecked.
 """
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from prismaquant.measured_runtime_prices import RuntimePriceError, parse_runtime_context  # noqa: E402
+from prismaquant.digests import file_sha256hex as sha256  # noqa: E402
+from prismaquant.measured_runtime_prices import RuntimePriceError, load_runtime_context  # noqa: E402
 from prismaquant.runtime_provenance import (  # noqa: E402
     INDEX_IMAGE_MANIFEST_TYPES, SCHEMA, _resolve_image_index_entry,
     identity_sha256, load_runtime_relation,
 )
 
 INSTRUMENTATION_ROLES = ("resource_collector", "blas_workspace_observer")
-
-
-def sha256(path) -> str:
-    with Path(path).open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def reference(path) -> dict:
@@ -106,11 +100,8 @@ def declared_instrumentation(record, scope, *, libraries, build_receipt, sources
                         "artifact": reference(sources[role]["artifact"]),
                         "source": reference(sources[role]["source"]),
                         "build_receipt": reference(build_receipt)})
-    python_sources = {}
-    for key, digest in record["source"].items():
-        if key in ("tessera_package_sha256", "runtime_contract_sha256"):
-            continue
-        python_sources[key] = digest
+    python_sources = {key: digest for key, digest in record["source"].items()
+                      if key != "runtime_contract_sha256"}
     if scope == "native_operator":
         python_sources["resource_analysis_source_sha256"] = record["resource_collector"]["analysis_source_sha256"]
     return entries, python_sources
@@ -224,21 +215,13 @@ def build(args) -> int:
                              "error": f"{len(unbound)} native production libraries have no full-engine bytes"}
     else:
         try:
-            panels = [read(item["panel"] if isinstance(item["panel"], str) else item["panel"]["path"])
-                      for item in read(args.panels)] if args.panels else []
-            if panels:
-                from prismaquant.native_operator_panel import operator_route_identity
-                from prismaquant.native_receipt_table import derive_context
-
-                context = derive_context(panels, relation=relation)
-                context["operator_routes"] = {panel["unit"]: {panel["format"]: operator_route_identity(
-                    panel["phases"]["prefill"]["expected_route"])} for panel in panels}
-                load_runtime_relation({"path": out.name, "sha256": sha256(out)},
-                                      context=parse_runtime_context(context), root=out.parent)
+            if args.context:
+                load_runtime_relation({"path": out.name, "sha256": report["relation_sha256"]},
+                                      context=load_runtime_context(args.context), root=out.parent)
                 report["verdict"] = {"status": "loaded", "error": None}
             else:
                 report["verdict"] = {"status": "unchecked",
-                                     "error": "no panels supplied; the loader's verdict needs a context"}
+                                     "error": "no runtime context supplied"}
         except RuntimePriceError as exc:
             report["verdict"] = {"status": "refused", "error": str(exc)}
     Path(str(out) + ".emission.json").write_text(json.dumps(report, indent=1, sort_keys=True) + "\n")
@@ -255,7 +238,7 @@ def main(argv=None) -> int:
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--plan", required=True, help="JSON naming every run's evidence")
     parser.add_argument("--out", required=True, help="relation document to write")
-    parser.add_argument("--panels", help="receipt manifest whose panels derive the checking context")
+    parser.add_argument("--context", help="runtime context JSON for the relation check")
     args = parser.parse_args(argv)
     try:
         return build(args)

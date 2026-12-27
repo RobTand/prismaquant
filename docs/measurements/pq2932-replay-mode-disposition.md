@@ -18,7 +18,7 @@ When enabled, [`profiled_spill_capture`](../../prismaquant/joint_cost_quantum.py
 A profiled row is a measurement, not a campaign row. These probes do not establish that sync-free windowed replay beats spill.
 The [retained replay](../../prismaquant/joint_statistics_replay.py#L759-L785) still supports both paths.
 
-The Flux CPU maker job checked the #1269 delivery copy at `tessera-measurements/ws-prof-1269` on its read-only shared mount.
+The Flux CPU maker job checked the #1269 delivery copy at `ws-prof-1269` on its read-only shared mount.
 It found `stage-b-spec.v9-pass-profile-1269.json` and the layer 007 profiles.
 The spec sets `PRISMAQUANT_STAGE_B_PASS_PROFILE_SPEC=capture=1+2:stack,windowed=1,shadow_batches=48,wait=8,warmup=1,active=2,shadow_wait=16,shadow_warmup=2,shadow_active=8`.
 It sets `PRISMAQUANT_STAGE_B_SPILL_MAX_BYTES` to 196494753792 bytes.
@@ -47,9 +47,9 @@ The supplied issue evidence places `ws-handoff/phase3/analysis/ab-table.txt` und
 The issue does not name the host or environment.
 The Flux CPU maker job did not verify that original table.
 
-The shared owner copy is `tessera-measurements/ws-handoff-1251/ab-l007`.
+The shared owner copy is `ws-handoff-1251/ab-l007`.
 The job found neither run ID in the owner files it searched.
-It found no readable `bands/band-008.json` under `tessera-measurements/glm-campaign-takeover-20260913/r13-stageb-20260923` to confirm the band.
+It found no readable `bands/band-008.json` under `glm-campaign-takeover-20260913/r13-stageb-20260923` to confirm the band.
 The rows below use the arm labels from `{control,streamed}/layer-quanta/layer-{007,006}/counters.json` in the owner copy.
 The sampler gives a power median and a sample count for each layer.
 The UTC intervals below use the first and last I/O span timestamps and the individual handoff spans on 2026-09-25. They are not raw sampler timestamps.

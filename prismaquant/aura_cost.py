@@ -122,7 +122,7 @@ def aura_unit_topology(
 ) -> dict[str, dict]:
     """Per-unit topology for AURA stats rows, from the probe's own sources.
 
-    ``tessera_serving_scope.unit_structure_from_stats`` reads these facts to
+    ``serving_scope.unit_structure_from_stats`` reads these facts to
     classify a unit under an explicit serving target (PQ #1278). They are the
     fields the incremental probe writes, taken from the same places:
 
@@ -130,7 +130,7 @@ def aura_unit_topology(
       ``sensitivity_probe.discover_moe_structure`` -- ``(None, None)`` when the
       walk places it under no router;
     * a packed expert's per-expert view gets ``_packed_experts_module`` and
-      ``num_experts``, as ``tessera_campaign`` records for the same members.
+      ``num_experts``, as ``calibration_census`` records for the same members.
       The count is the number of experts the profile split out of that packed
       parameter (``packed_members`` is the full, unfiltered split), never the
       subset a format plan or unit filter kept.
@@ -486,7 +486,6 @@ def compute_aura_cost_streamed(
     diagnostic_weight_mse_pairs: Sequence[tuple[str, str]] | None = None,
     joint_activation: bool = False,
     joint_projection_backend=None,
-    source_transition=None,
     boundary_storage=None,
     operator_windows=None,
     retained_operator_windows=None,
@@ -581,12 +580,6 @@ def compute_aura_cost_streamed(
             else:
                 future += retained_budget.workspace_reserve_bytes
             check_operator_allocation(operator_guard, f'admit_retained_{stage}:{layer}', reserve_bytes=future)
-    if source_transition is not None:
-        from prismaquant.joint_aura_transition_base import verify_issued_transition
-        source_transition = verify_issued_transition(
-            source_transition, checkpoint_dir=checkpoint_dir,
-            resume=resume, joint_activation=joint_activation,
-        )
     if type(probe_microbatch) is not int or probe_microbatch < 0:
         raise ValueError("probe_microbatch must be a nonnegative integer")
     if calib_ids.ndim != 2 or min(calib_ids.shape) < 1:
@@ -888,8 +881,7 @@ def compute_aura_cost_streamed(
             source_model=validate_streamed_model_identity(model_identity, where="joint AURA"),
             n_probes=n_probes, seed_base=seed_base,
             token_scope=token_scope, temperature=temperature,
-            producer_source_sha256=(aura_provenance.producer_package_sha256() if source_transition is None
-                                    else source_transition.measurement_source_sha256),
+            producer_source_sha256=aura_provenance.producer_package_sha256(),
             source_execution=source_execution_identity(runner.model),
             arithmetic=arithmetic(runner.dtype, joint_projection_backend, aggregation=aggregation),
         )
@@ -1199,8 +1191,6 @@ def compute_aura_cost_streamed(
             git_commit=checkpoint_git_commit,
             extra_identity=extra,
         )
-        if source_transition is not None:
-            identity = source_transition.measurement_identity(identity)
         checkpoint_journal = aura_checkpoint_journal.AuraCheckpointJournal.open(
             checkpoint_dir, resume=resume, identity=identity, names=names)
         completed_checkpoint_units = checkpoint_journal.resume_units(
@@ -1242,9 +1232,7 @@ def compute_aura_cost_streamed(
                 raise RuntimeError("joint AURA source execution backend changed during measurement")
             price.prepare_rows(targets, sidecar=completed_sidecar)
         if checkpoint_journal is not None:
-            checkpoint_journal.publish_group(measurements if price is None else price, targets,
-                extra_state=({"execution_provenance": source_transition.execution_provenance}
-                             if source_transition is not None else None))
+            checkpoint_journal.publish_group(measurements if price is None else price, targets)
             if cost_read_schedule is not None:
                 cost_read_schedule.enter_phase(cost_read_schedule.current_phase,
                                                 len(completed_checkpoint_units))
@@ -1285,8 +1273,6 @@ def compute_aura_cost_streamed(
             payload['provenance']['cost_read_schedule'] = cost_read_schedule.identity
         if retained_budget is not None:
             payload['provenance']['retained_operator_windows'] = retained_operator_windows
-        if source_transition is not None:
-            payload["provenance"]["source_transition"] = source_transition.final_provenance()
         if execution_partition is not None:
             payload["provenance"]["streamed_microbatch"] = execution_partition
         if joint_activation:

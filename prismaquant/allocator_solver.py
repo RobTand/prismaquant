@@ -57,7 +57,7 @@ _SOLVER_TRACE = os.environ.get("PRISMAQUANT_SOLVER_TRACE", "") not in ("", "0")
 #: (``profile.fused_sibling_group``) or a packed-expert unit
 #: (``profile.packed_expert_format_group``) -- never a restatement of the
 #: member names, so a renamed leaf cannot change a component's kind.  Only a
-#: fused kind may enter the family relaxation: the pinned Tessera contract's
+#: fused kind may enter the family relaxation: the pinned serving contract's
 #: ``fused_module`` block scopes the per-member licence to one vLLM-fused
 #: module, and its ``expert_parallel`` world is closed with no unit in it.
 _GROUP_KIND_FUSED = "fused"
@@ -66,8 +66,8 @@ _GROUP_KINDS = frozenset({_GROUP_KIND_FUSED, _GROUP_KIND_PACKED})
 
 #: ``promote_serving_units`` / ``_promote_group_components`` default: read the
 #: pinned contract's ``fused_module`` block on first need, through
-#: :func:`lane_fused_module_licence` (for Tessera,
-#: ``tessera_menu.fused_module_licence``, that module's declared one read).  An
+#: :func:`lane_fused_module_licence` (for rate families,
+#: the lane's declared read of the module). An
 #: explicit ``None`` is the ABSENCE of a licence -- one rung per group -- not
 #: a request to read.
 _LICENCE_FROM_CONTRACT: object = object()
@@ -114,7 +114,7 @@ class Candidate:
     memory_bytes: int
     predicted_dloss: float
     # Versioned producer-layout identity. None for formats whose FormatSpec is
-    # already a complete serialized description; a Tessera rung carries its
+    # already a complete serialized description; a rate rung carries its
     # pre-render recipe identity here. Kept out of solver logic; reports and
     # assertions use it to distinguish serializations of one format name.
     serialized_identity: str | None = None
@@ -141,7 +141,7 @@ class Candidate:
     # this is route provenance. The opt-in runtime solver reads its separate
     # measured resource table, never a speed inferred from this lane label.
     serving_lane: ResolvedServingLane | None = None
-    # For a whole-GROUP option (``tessera_formats.is_tessera_group_option``):
+    # For a whole-group option,
     # the rung each member of the fused/packed serving unit holds. One family
     # across the group -- that is the serving constraint -- and a rate per
     # member, which is not. None for every ordinary candidate, so a stock run
@@ -865,9 +865,9 @@ def _resolve_family_group(
     Reached only for a component every one of whose groups is a fused module
     -- ``promote_serving_units`` tags the groups by kind, and packed-expert or
     untagged components never enter (issue #140).  The per-member rates are
-    licensed, not asserted: ``fused_licence`` is the pinned Tessera contract's
+    licensed, not asserted: ``fused_licence`` is the pinned serving contract's
     ``fused_module`` block parsed into a
-    :class:`~prismaquant.tessera_runtime_contract.FusedModuleLicence`, and the
+    the fused module licence, and the
     relaxation runs only while that block marks the rate field
     (``q256``) ``per_member``.  ``None`` -- no contract pinned, no table to
     derive the rate's freedom from -- declines rather than asserting it, so a
@@ -949,7 +949,7 @@ def _promote_group_components(
     (``_resolve_family_group``) is entered only for a component every one of
     whose groups is fused AND under a ``q256: per_member`` licence; a packed
     or untagged component takes the uniform path even when its max-rank
-    format is a Tessera rung, and a component that unions a fused group with
+    format is a rate rung, and a component that unions a fused group with
     a packed one REFUSES, because neither licence scope covers the mix and
     picking a side would assert what nothing attests (issue #140).  The
     refusal fires only where the kind matters -- on a stock menu the uniform
@@ -1004,7 +1004,7 @@ def _promote_group_components(
         promotion_class = format_promotion_class(best_fmt)
         if promotion_class != best_fmt:
             # A format whose serving identity is coarser than its name: the
-            # unit has to share the FAMILY, not the rate. Only Tessera rungs
+            # unit has to share the FAMILY, not the rate. Only rate rungs
             # answer to this today, so no stock menu reaches the branch.
             if _GROUP_KIND_FUSED in kinds_here and _GROUP_KIND_PACKED in kinds_here:
                 # One component coupled by a fused group and a packed group.
@@ -1022,7 +1022,7 @@ def _promote_group_components(
                     f"(representative {min(members)!r}) unions a fused group "
                     f"with a packed-expert group: fused {fused_side}, packed "
                     f"{packed_side}. Per-member rungs are licensed only "
-                    "inside one vLLM-fused module (the pinned Tessera "
+                    "inside one vLLM-fused module (the pinned serving "
                     "contract's fused_module block) and uniform promotion is "
                     "the packed unit's own constraint -- the mix satisfies "
                     "neither scope, so promotion refuses instead of choosing "
@@ -1144,7 +1144,7 @@ def promote_fused(assignment: dict[str, str],
                    ) -> dict[str, str]:
     """Promote each fused-sibling group to one shared serving format.
 
-    ``fused_licence`` is the pinned Tessera contract's ``fused_module``
+    ``fused_licence`` is the pinned serving contract's ``fused_module``
     block parsed into a ``FusedModuleLicence``; ``None`` is the absence of
     a licence (one rung per group), and the default reads the contract on
     first need through :func:`lane_fused_module_licence` -- lazily, so
@@ -1172,7 +1172,7 @@ def promote_fused(assignment: dict[str, str],
     def _group_is_licensed(members_present: list[str]) -> bool:
         """Is this group's format mix a licensed per-member family, not drift?
 
-        True only while the members share one promotion family (one Tessera
+        True only while the members share one promotion family (one rate
         decoder) AND the ``q256`` word licenses per-member rates. A mix
         across families is unservable under any licence and answers False
         without touching the contract, so a stock run never imports the
@@ -1259,7 +1259,7 @@ def _charged_bins(d_avg_bits: float, bit_precision: float) -> int:
 
 
 # ---------------------------------------------------------------------------
-# Making a continuous menu tractable, exactly (moved from tessera_menu, #1552)
+# Exact reduction of a continuous menu (#1552)
 # ---------------------------------------------------------------------------
 #
 # Both reductions are the DP's own: they drop only rows this solver could never
@@ -1317,7 +1317,7 @@ def collapse_to_dp_bins(
     rates look coarse, this tells you whether the campaign priced few rungs
     (a campaign result) or the DP's bin width swallowed them (a
     ``--bit-precision`` result).  On a 0.6B model a 3M-parameter Linear holds a
-    fraction near 0.007 of the body, so Tessera's 1/256-bpp step is ~2.7e-5
+    fraction near 0.007 of the body, so the 1/256-bpp step is ~2.7e-5
     average bits and the default ``bit_precision=1e-4`` resolves roughly one
     rung in four.  Neither number is a constant here: both are reported.
     """

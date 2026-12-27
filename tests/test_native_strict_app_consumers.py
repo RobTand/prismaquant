@@ -94,7 +94,7 @@ def test_native_read_preserves_explicit_canonical_metadata_fence(tmp_path, monke
 
 
 def _pwc(tmp_path):
-    key = ('unit0', 'TESSERA_E4M3_K1_R1024')
+    key = ('unit0', 'PQ_FP8_R1024')
     expected = torch.arange(16, dtype=torch.bfloat16).reshape(4, 4)
     source = tmp_path / 'render.pt'
     torch.save(expected, source)
@@ -174,7 +174,7 @@ def test_pwc_allocation_failure_releases_actual_descriptor_window(tmp_path, monk
 
 @pytest.mark.parametrize('fault', ['none', 'corrupt', 'unmapped'])
 def test_wire_known_bytes_and_digest_or_refusal_without_source_read(tmp_path, monkeypatch, fault):
-    from prismaquant.tessera_joint_aura import _read_verified_wire_blob
+    from prismaquant.staged_whole_file import read_staged_whole_file
     raw = b'independent-wire-content\x00\xff'
     source = tmp_path / 'cell.wire'
     source.write_bytes(raw)
@@ -188,15 +188,14 @@ def test_wire_known_bytes_and_digest_or_refusal_without_source_read(tmp_path, mo
         obj.write_bytes(b'X' + raw[1:])
     source.unlink()
     opened = _forbid_source(monkeypatch, source)
-    cell = {'wire': str(source), 'record': {'blob_bytes': len(raw), 'blob_sha256': sha(raw)}}
     with staged_tier_policy_test_context('ssd'):
         if fault == 'none':
-            got, digest = _read_verified_wire_blob(cell)
-            assert got == raw and digest == sha(raw)
+            got = read_staged_whole_file(source, sha(raw), label='wire')
+            assert got == raw and sha(got) == sha(raw)
             assert resolver.report()['bytes_from_stage'] == len(raw)
         else:
             with pytest.raises((TierPolicyRefused, RuntimeError, ValueError)):
-                _read_verified_wire_blob(cell)
+                read_staged_whole_file(source, sha(raw), label='wire')
             assert resolver.report()['bytes_from_stage'] == 0
     assert opened == [] and resolver._windows == 0
     assert resolver.report()['bytes_from_pool'] == 0

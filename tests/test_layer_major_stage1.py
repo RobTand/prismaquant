@@ -15,7 +15,7 @@ from prismaquant.pact_campaign_probe import _stage1_route_at, _trace_unrouted, c
 from tests.full_model_b2 import full_model_windows
 from tests.priced_model_screen import priced_model_screen  # noqa: F401
 
-FP8 = "TESSERA_E4M3_K1_R1024@e4m3_per_row_unfloored_t2"
+FP8 = "PQ_FP8_R1024@e4m3_per_row_unfloored_t2"
 PROBES, SEED = 3, 5920
 
 
@@ -240,7 +240,7 @@ def test_masked_b2_never_excuses_a_silent_dense_projection_or_embedding():
     cotangent under any position mask."""
     ids, expert = torch.tensor([[1, 2, 3]]), frozenset({"layers.0.experts.0.gate"})
     proj, lookup = torch.nn.Linear(4, 4, bias=False), torch.nn.Embedding(5, 4)
-    fmt = "TESSERA_BF16_K1_R1024"
+    fmt = "PQ_BF16_R1024"
     for name, module, structures in (("proj", proj, None), ("embed", lookup, {"embed": "embedding"})):
         x = ids if structures else torch.ones(1, 3, 4)
         window = [((name,), x, (module.weight,), torch.zeros(PROBES, 3, 4))]
@@ -973,7 +973,7 @@ def test_lookup_pullback_matches_full_qwen4_probe_with_repeated_ids():
     lookup = model.get_input_embeddings()
     dense = {name: lookup}
     source = lookup.weight
-    fmt = "TESSERA_BF16_K1_R1024"
+    fmt = "PQ_BF16_R1024"
     candidate = source.roll(1, 0)
     expected = 0.
     reference = list(full_model_windows(model, fit, dense, [], PROBES, SEED))
@@ -1009,7 +1009,7 @@ def test_grouped_projection_scores_sum_before_squaring(probes):
     from tests.deepseek_v41_fixtures import boundary_draw
 
     model, fit, dense, _ = boundary_draw()
-    name, fmt = "model.layers.0.attn.wo_a", "TESSERA_BF16_K1_R1024"
+    name, fmt = "model.layers.0.attn.wo_a", "PQ_BF16_R1024"
     module = dense[name]
     rng = torch.Generator().manual_seed(6379)
     x = torch.randint(-2, 3, (1, 8, 2, 32), generator=rng).float()

@@ -27,7 +27,7 @@
         "format": "json",
         "input_metadata_sha256": "b5b4fcd65f246975ad2299ca5f4719fe893325c7d258ac995ab6631251ad4cef",
         "keys": [],
-        "path": "/mnt/shared/tessera-measurements/glm-campaign-takeover-20260913/t4-reuse-20260922/render-paths.json"
+        "path": "glm-campaign-takeover-20260913/t4-reuse-20260922/render-paths.json"
       },
       "scope": "serialization boundary, not producer rerun",
       "site": "tools/audit_t4_render_paths.py::main@23",
@@ -106,7 +106,7 @@
         "format": "docker-manifest",
         "input_metadata_sha256": "b4c6cba29563602203bb88b572ffc1b0163829e2120b66716d7b3ddfbc4bbdda",
         "keys": [],
-        "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-original-graph-implementation-01/derivative-image-build-03/corrected-image.tar"
+        "path": "glm-canonical-census-20260908/joint-original-graph-implementation-01/derivative-image-build-03/corrected-image.tar"
       },
       "scope": "serialization boundary, not producer rerun",
       "site": "tools/build_glm_derivative_image.py::main@101",
@@ -183,7 +183,7 @@
         "format": "json",
         "input_metadata_sha256": "5f9652b5b3a20b3ccb807be1625ec7036180ff844bf2350a64147b56ad6e6e0f",
         "keys": [],
-        "path": "/mnt/shared/tessera-measurements/glm-campaign-takeover-20260913/r13-split-r5-46edac57eda/package/split-package.json"
+        "path": "glm-campaign-takeover-20260913/r13-split-r5-46edac57eda/package/split-package.json"
       },
       "scope": "serialization boundary, not producer rerun",
       "site": "tools/build_stagea_split_package.py::main@468",
@@ -204,7 +204,7 @@
         "index": "/tmp/pq2320-census-inputs-g5X0Iz/index.json",
         "record": 2,
         "scope": "original unqualified CPU metadata fixture; no campaign measurement",
-        "test": "tests/test_tessera_census_cache.py::test_plan_layer_config_out_drops_the_outside_bf16_rows_after_the_refusal[BF16]"
+        "test": "historical test census_cache::test_plan_layer_config_out_drops_the_outside_bf16_rows_after_the_refusal[BF16]"
       },
       "new_source": "DIRECT_ASCII_SPACED_LAX.text({key: summary[key] for key in (\"units\", \"formats\", \"blob_bytes\", \"sha256\",\n                                                     \"seconds\")})",
       "old_source": "json.dumps({key: summary[key] for key in (\"units\", \"formats\", \"blob_bytes\", \"sha256\",\n                                                     \"seconds\")}, sort_keys=True)",
@@ -223,7 +223,7 @@
         "path": "/tmp/pq2320-census-inputs-g5X0Iz/2.pickle"
       },
       "scope": "serialization boundary, not producer rerun",
-      "site": "tools/build_tessera_census_cache.py::main@161",
+      "site": "historical build census_cache::main@161",
       "status": "equal"
     },
     {
@@ -259,7 +259,7 @@
         "path": "/tmp/pq2320-original-inputs-VSMR5f/1.pickle"
       },
       "scope": "serialization boundary, not producer rerun",
-      "site": "tools/build_tessera_hessian_collection.py::main@82",
+      "site": "historical build hessian_collection::main@82",
       "status": "equal"
     },
     {
@@ -270,7 +270,7 @@
       "omitted_computation": "no boundary executed",
       "original_commit": "99a578e071b",
       "scope": "serialization boundary, not producer rerun",
-      "site": "tools/build_tessera_mtp_cached_units.py::main@93",
+      "site": "historical build mtp_cached_units::main@93",
       "status": "input not yet held"
     },
     {
@@ -319,7 +319,7 @@
         "format": "json",
         "input_metadata_sha256": "d9cfc8315f8e707aba26230bd23ca2f7ea55ea4912970eb63c6b3645815c0813",
         "keys": [],
-        "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/activation-runtime-allocation-20260911/extension-e2m1-01/anchor-spec.extension-e2m1-r896.reseal-c92826fa4.json"
+        "path": "glm-canonical-census-20260908/activation-runtime-allocation-20260911/extension-e2m1-01/anchor-spec.extension-e2m1-r896.reseal-c92826fa4.json"
       },
       "scope": "serialization boundary, not producer rerun",
       "site": "tools/chain_roll_bench.py::cmd_spec@199",
@@ -369,8 +369,8 @@
       "candidate_line": 17,
       "fixture_provenance": {
         "action": "694361eb9834c2e91534ef7e092ba2214c272b2d0e1545933d28f76d5d7739f9",
-        "input_plan": "/mnt/shared/tessera-measurements/glm-campaign-takeover-20260913/r13-stageb-20260923/a4/overlay/plan.json",
-        "input_prepared": "/mnt/shared/tessera-measurements/glm-campaign-takeover-20260913/r13-stageb-20260923/a4/overlay/prepare/prepared.json",
+        "input_plan": "glm-campaign-takeover-20260913/r13-stageb-20260923/a4/overlay/plan.json",
+        "input_prepared": "glm-campaign-takeover-20260913/r13-stageb-20260923/a4/overlay/prepare/prepared.json",
         "scope": "actual retained campaign metadata checker, no tensors/model execution"
       },
       "new_source": "DIRECT_ASCII_SPACED_LAX.text({'plan_sha256':a.plan_sha256,'prepared_sha256':a.prepared_sha256,'production_act_scales':os.environ['PRISMAQUANT_PROD_ACT_SCALES'],'cells':sum(counts.values()),'counts':[{'format':f,'clip_enabled':c,'cells':v} for (f,c),v in sorted(counts.items())],'mismatches':len(mismatch),'examples':mismatch[:3]})",
@@ -403,7 +403,7 @@
       "scope": "serialization boundary, not producer rerun",
       "site": "tools/check_stageb_a4_group_quantizer.py::<module>@55",
       "status": "native runtime prerequisite failed before a valid serialization output",
-      "blocker": "Bare CUDA interpreter lacks registered scaled_fp4_quant; held container could not import the mounted Tessera package. Metadata diagnosis observed PermissionError reading /tessera-pin/src/tessera/__init__.py. Correct container user/access context still needs a new observed native run."
+      "blocker": "Bare CUDA interpreter lacks registered scaled_fp4_quant; held container could not import the mounted producer package. Metadata diagnosis observed PermissionError reading the producer package initializer. Correct container user/access context still needs a new observed native run."
     },
     {
       "call": 18,
@@ -415,7 +415,7 @@
       "scope": "serialization boundary, not producer rerun",
       "site": "tools/check_stageb_a4_quantizer.py::<module>@29",
       "status": "native runtime prerequisite failed before a valid serialization output",
-      "blocker": "Bare CUDA interpreter lacks registered scaled_fp4_quant; held container could not import the mounted Tessera package. Metadata diagnosis observed PermissionError reading /tessera-pin/src/tessera/__init__.py. Correct container user/access context still needs a new observed native run."
+      "blocker": "Bare CUDA interpreter lacks registered scaled_fp4_quant; held container could not import the mounted producer package. Metadata diagnosis observed PermissionError reading the producer package initializer. Correct container user/access context still needs a new observed native run."
     },
     {
       "call": 19,
@@ -531,7 +531,7 @@
         "path": "/tmp/pq2320-composition-inputs-o5l2L6/1.pickle"
       },
       "scope": "serialization boundary, not producer rerun",
-      "site": "tools/compose_tessera_cached_units.py::main@75",
+      "site": "historical compose cached_units::main@75",
       "status": "equal"
     },
     {
@@ -556,7 +556,7 @@
         "format": "json",
         "input_metadata_sha256": "d9cfc8315f8e707aba26230bd23ca2f7ea55ea4912970eb63c6b3645815c0813",
         "keys": [],
-        "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/activation-runtime-allocation-20260911/extension-e2m1-01/anchor-spec.extension-e2m1-r896.reseal-c92826fa4.json"
+        "path": "glm-canonical-census-20260908/activation-runtime-allocation-20260911/extension-e2m1-01/anchor-spec.extension-e2m1-r896.reseal-c92826fa4.json"
       },
       "scope": "serialization boundary, not producer rerun",
       "site": "tools/dispatch_joint_quanta.py::_container_wrap@2017",
@@ -656,10 +656,10 @@
         "format": "json",
         "input_metadata_sha256": "d9cfc8315f8e707aba26230bd23ca2f7ea55ea4912970eb63c6b3645815c0813",
         "keys": [],
-        "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/activation-runtime-allocation-20260911/extension-e2m1-01/anchor-spec.extension-e2m1-r896.reseal-c92826fa4.json"
+        "path": "glm-canonical-census-20260908/activation-runtime-allocation-20260911/extension-e2m1-01/anchor-spec.extension-e2m1-r896.reseal-c92826fa4.json"
       },
       "scope": "serialization boundary, not producer rerun",
-      "site": "tools/dispatch_tessera_campaign.py::_row@1679",
+      "site": "historical dispatch campaign::_row@1679",
       "status": "equal"
     },
     {
@@ -684,10 +684,10 @@
         "format": "json",
         "input_metadata_sha256": "d9cfc8315f8e707aba26230bd23ca2f7ea55ea4912970eb63c6b3645815c0813",
         "keys": [],
-        "path": "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/activation-runtime-allocation-20260911/extension-e2m1-01/anchor-spec.extension-e2m1-r896.reseal-c92826fa4.json"
+        "path": "glm-canonical-census-20260908/activation-runtime-allocation-20260911/extension-e2m1-01/anchor-spec.extension-e2m1-r896.reseal-c92826fa4.json"
       },
       "scope": "serialization boundary, not producer rerun",
-      "site": "tools/dispatch_tessera_campaign.py::_pbrun_argv@2804",
+      "site": "historical dispatch campaign::_pbrun_argv@2804",
       "status": "equal"
     },
     {
@@ -698,7 +698,7 @@
       "omitted_computation": "no boundary executed",
       "original_commit": "99a578e071b",
       "scope": "serialization boundary, not producer rerun",
-      "site": "tools/expand_probe_onto_tessera_census.py::main@68",
+      "site": "historical expand_probe_onto census::main@68",
       "status": "input not yet held"
     },
     {
@@ -788,7 +788,7 @@
         "format": "json",
         "input_metadata_sha256": "98349bbb5cf94ef0c71ebf9c851d80febeef89662cec8e061c9b6558ec94397d",
         "keys": [],
-        "path": "/mnt/shared/tessera-measurements/glm-campaign-takeover-20260913/cpu-export-codex-20260922/source-adoption-readback.json"
+        "path": "glm-campaign-takeover-20260913/cpu-export-codex-20260922/source-adoption-readback.json"
       },
       "scope": "serialization boundary, not producer rerun",
       "site": "tools/prove_glm_source_adoption.py::<module>@26",
@@ -859,7 +859,7 @@
         "format": "json",
         "input_metadata_sha256": "cfb299f55f81c10b741ef8cefa598c30104bec180f2765da62865c8f3e0c7ed4",
         "keys": [],
-        "path": "/mnt/shared/tessera-measurements/glm-campaign-takeover-20260913/t4-reuse-20260922/pilot24-results.json"
+        "path": "glm-campaign-takeover-20260913/t4-reuse-20260922/pilot24-results.json"
       },
       "scope": "serialization boundary, not producer rerun",
       "site": "tools/qualify_t4_overlay.py::main@86",
@@ -898,7 +898,7 @@
         "format": "json",
         "input_metadata_sha256": "f179640dea63c585762243507a6c656b34d50f366cf4eecd6c03e09725b18348",
         "keys": [],
-        "path": "/mnt/shared/tessera-measurements/glm-campaign-takeover-20260913/r13-stageb-20260923/meta-045-fae344d/records/layer-040.json"
+        "path": "glm-campaign-takeover-20260913/r13-stageb-20260923/meta-045-fae344d/records/layer-040.json"
       },
       "scope": "serialization boundary, not producer rerun",
       "site": "tools/regenerate_joint_quanta.py::_check_authorized_diff@274",
@@ -926,7 +926,7 @@
         "format": "json",
         "input_metadata_sha256": "f179640dea63c585762243507a6c656b34d50f366cf4eecd6c03e09725b18348",
         "keys": [],
-        "path": "/mnt/shared/tessera-measurements/glm-campaign-takeover-20260913/r13-stageb-20260923/meta-045-fae344d/records/layer-040.json"
+        "path": "glm-campaign-takeover-20260913/r13-stageb-20260923/meta-045-fae344d/records/layer-040.json"
       },
       "scope": "serialization boundary, not producer rerun",
       "site": "tools/regenerate_joint_quanta.py::_check_authorized_diff@274",
@@ -954,7 +954,7 @@
         "format": "json",
         "input_metadata_sha256": "f179640dea63c585762243507a6c656b34d50f366cf4eecd6c03e09725b18348",
         "keys": [],
-        "path": "/mnt/shared/tessera-measurements/glm-campaign-takeover-20260913/r13-stageb-20260923/meta-045-fae344d/records/layer-040.json"
+        "path": "glm-campaign-takeover-20260913/r13-stageb-20260923/meta-045-fae344d/records/layer-040.json"
       },
       "scope": "serialization boundary, not producer rerun",
       "site": "tools/regenerate_joint_quanta.py::_check_authorized_metadata_diff@499",
@@ -982,7 +982,7 @@
         "format": "json",
         "input_metadata_sha256": "f179640dea63c585762243507a6c656b34d50f366cf4eecd6c03e09725b18348",
         "keys": [],
-        "path": "/mnt/shared/tessera-measurements/glm-campaign-takeover-20260913/r13-stageb-20260923/meta-045-fae344d/records/layer-040.json"
+        "path": "glm-campaign-takeover-20260913/r13-stageb-20260923/meta-045-fae344d/records/layer-040.json"
       },
       "scope": "serialization boundary, not producer rerun",
       "site": "tools/regenerate_joint_quanta.py::_check_authorized_metadata_diff@499",
@@ -1010,7 +1010,7 @@
         "format": "json",
         "input_metadata_sha256": "f179640dea63c585762243507a6c656b34d50f366cf4eecd6c03e09725b18348",
         "keys": [],
-        "path": "/mnt/shared/tessera-measurements/glm-campaign-takeover-20260913/r13-stageb-20260923/meta-045-fae344d/records/layer-040.json"
+        "path": "glm-campaign-takeover-20260913/r13-stageb-20260923/meta-045-fae344d/records/layer-040.json"
       },
       "scope": "serialization boundary, not producer rerun",
       "site": "tools/regenerate_joint_quanta.py::_compare_existing_generation@603",
@@ -1038,7 +1038,7 @@
         "format": "json",
         "input_metadata_sha256": "f179640dea63c585762243507a6c656b34d50f366cf4eecd6c03e09725b18348",
         "keys": [],
-        "path": "/mnt/shared/tessera-measurements/glm-campaign-takeover-20260913/r13-stageb-20260923/meta-045-fae344d/records/layer-040.json"
+        "path": "glm-campaign-takeover-20260913/r13-stageb-20260923/meta-045-fae344d/records/layer-040.json"
       },
       "scope": "serialization boundary, not producer rerun",
       "site": "tools/regenerate_joint_quanta.py::_compare_existing_generation@603",
@@ -1066,7 +1066,7 @@
         "format": "json",
         "input_metadata_sha256": "f179640dea63c585762243507a6c656b34d50f366cf4eecd6c03e09725b18348",
         "keys": [],
-        "path": "/mnt/shared/tessera-measurements/glm-campaign-takeover-20260913/r13-stageb-20260923/meta-045-fae344d/records/layer-040.json"
+        "path": "glm-campaign-takeover-20260913/r13-stageb-20260923/meta-045-fae344d/records/layer-040.json"
       },
       "scope": "serialization boundary, not producer rerun",
       "site": "tools/regenerate_joint_quanta.py::main@1058",
@@ -1094,7 +1094,7 @@
         "format": "json",
         "input_metadata_sha256": "f179640dea63c585762243507a6c656b34d50f366cf4eecd6c03e09725b18348",
         "keys": [],
-        "path": "/mnt/shared/tessera-measurements/glm-campaign-takeover-20260913/r13-stageb-20260923/meta-045-fae344d/records/layer-040.json"
+        "path": "glm-campaign-takeover-20260913/r13-stageb-20260923/meta-045-fae344d/records/layer-040.json"
       },
       "scope": "serialization boundary, not producer rerun",
       "site": "tools/regenerate_joint_quanta.py::main@1058",
@@ -1213,7 +1213,7 @@
       "omitted_computation": "no boundary executed",
       "original_commit": "99a578e071b",
       "scope": "serialization boundary, not producer rerun",
-      "site": "tools/seal_tessera_census_identity.py::main@44",
+      "site": "historical seal census_identity::main@44",
       "status": "input not yet held"
     },
     {
@@ -1434,7 +1434,7 @@
     },
     {
       "call": 11,
-      "site": "tools/build_tessera_mtp_cached_units.py::main@93",
+      "site": "historical build mtp_cached_units::main@93",
       "status": "input not yet held"
     },
     {
@@ -1469,7 +1469,7 @@
     },
     {
       "call": 30,
-      "site": "tools/expand_probe_onto_tessera_census.py::main@68",
+      "site": "historical expand_probe_onto census::main@68",
       "status": "input not yet held"
     },
     {
@@ -1504,7 +1504,7 @@
     },
     {
       "call": 52,
-      "site": "tools/seal_tessera_census_identity.py::main@44",
+      "site": "historical seal census_identity::main@44",
       "status": "input not yet held"
     },
     {
@@ -1513,5 +1513,10 @@
       "status": "input not yet held"
     }
   ],
-  "approved": false
+  "approved": false,
+  "extract": {
+    "source_commit": "71aa1559124fafe11ba94c6034b97f45341c0f44",
+    "source_sha256": "d64ebf2a1b5ba252f838b865e3c80126d59ad427d78c091f0ebd747a44b2f64f",
+    "scope": "Historical extract. Execution identities and verdicts refer to the original evidence only."
+  }
 }

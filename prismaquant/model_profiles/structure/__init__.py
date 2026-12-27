@@ -29,37 +29,10 @@ SCHEMA = "prismaquant.model_structure.v1"
 # ---------------------------------------------------------------------------
 # Export lanes (EXPORT_CONTAINER vocabulary)
 # ---------------------------------------------------------------------------
-EXPORT_LANES = ("compressed-tensors", "gguf", "tessera", "pqx")
-# "nvfp4_cb" was a lane until 2026-09-02, when the Gridbook codebook lane was
-# retired (archive/gridbook_lane_2026-09-02/). A spec that still names it now
-# fails to load, loudly, which is the intent: a lane declaration is a promise
-# that a runtime serves those bytes, and none does.
-#
-# "tessera" is the third sanctioned container (Rob, 2026-09-02: the sanctioned
-# lanes are compressed-tensors, GGUF and Tessera). The removal commit left it
-# out on the grounds that this tuple is the EXPORT_CONTAINER vocabulary and
-# `run-pipeline.sh` had no tessera arm; that arm now exists (the
-# `EXPORT_CONTAINER=tessera` block, which drives the pinned Tessera release's
-# own plan translator and exporter rather than vendoring either), so the
-# vocabulary and the driver agree again.
-#
-# Being IN this vocabulary is not permission to build: `require_lane_supported`
-# still refuses an architecture that does not DECLARE the lane, and the tessera
-# arm additionally refuses unless the installed Tessera IS the pinned commit
-# and its packaged contract hashes to the pinned digest (RobTand/tessera#17).
-# What this entry buys is that the refusal is the pin's, spoken where an
-# operator can act on it, instead of "unknown export lane" from a vocabulary
-# check three layers up.
-#: Lanes that WERE in the vocabulary and are not any more, each with the wall
-#: its code went behind.  Named so a retirement is a fact a test can read
-#: rather than a literal re-typed into one: the property is "a retired lane is
-#: refused", and the retired set is the roster it is refused from.  Adding a
-#: lane to :data:`EXPORT_LANES` never touches this, and retiring one moves a
-#: name from there to here in a single edit.
+EXPORT_LANES = ("compressed-tensors", "gguf", "pqx")
+# Each model must declare its supported lanes separately.
 RETIRED_EXPORT_LANES: dict[str, str] = {
-    # Rob, 2026-09-02: the Gridbook codebook lane was retired by decision, not
-    # by defect, and Tessera took its place among the sanctioned three.
-    "nvfp4_cb": "archive/gridbook_lane_2026-09-02/",
+    "nvfp4_cb": "retired_codebook_lane_2026-09-02",
 }
 
 DEFAULT_EXPORT_LANE = "compressed-tensors"
@@ -79,7 +52,7 @@ def canonical_export_lane(name: str) -> str:
     if lane not in EXPORT_LANES:
         wall = RETIRED_EXPORT_LANES.get(lane)
         retired = (
-            f" — {lane!r} was RETIRED and its code is at {wall}"
+            f" — {lane!r} was RETIRED ({wall})"
             if wall else ""
         )
         raise ValueError(

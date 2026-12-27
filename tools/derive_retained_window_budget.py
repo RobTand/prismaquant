@@ -1,28 +1,14 @@
 #!/usr/bin/env python3
-"""Compose a joint plan's retained COST budget from the roster it must admit.
+"""Derive the five retained window caps from the target shapes and prepared file sizes (#743).
 
-Issue #743. The demand-driven caps of
-``execution.retained_operator_windows.budget`` are maxima over bytes the
-campaign already states: the geometry of each target matrix and the size of
-each prepared candidate file. Authoring them by hand produced a
-``candidate_delta_bytes`` of 4 MiB against a smallest demand of 32 MiB, and the
-run spent 137.4 minutes of boundary capture before finding out.
-
-This tool reads the same three declared sources the run reads -- the plan, the
-prepared completion and its ProductionWeightCache, and the campaign census --
-derives the five caps with ``derive_retained_window_budget``, and writes a new
-plan carrying the derived budget plus a top-level
-``retained_window_budget_derivation`` record. It changes nothing else, opens no
-render archive and needs no GPU.
-
-The operator keeps every owner that belongs to the box rather than the roster
-(``DECLARED_BUDGET_FIELDS``); those are copied from the input plan unchanged.
+This step runs before the execution plan is complete. It preserves the hardware
+limits in DECLARED_BUDGET_FIELDS and writes a new plan with the derivation.
+It needs no GPU and reads no render payloads.
 """
 from __future__ import annotations
 
 import argparse
 import json
-import os
 from pathlib import Path
 import pickle
 import sys
@@ -35,11 +21,14 @@ def _sha256(path):
     return file_sha256hex(path)
 
 
-def _bound(path, digest, label):
-    actual = _sha256(path)
+def _bound(path, digest, label, decode=json.loads):
+    from prismaquant.digests import bytes_sha256hex
+
+    raw = path.read_bytes()
+    actual = bytes_sha256hex(raw)
     if digest is not None and actual != digest:
         raise SystemExit(f'{label}: bytes are not the bound {digest}')
-    return actual
+    return decode(raw), actual
 
 
 def main(argv=None):
@@ -75,11 +64,9 @@ def main(argv=None):
 
     if args.out.resolve() == args.plan.resolve():
         raise SystemExit('refusing to overwrite the input plan')
-    plan_sha256 = _bound(args.plan, args.plan_sha256, 'plan')
-    prepared_sha256 = _bound(args.prepared, args.prepared_sha256, 'prepared')
-    plan = json.loads(args.plan.read_text())
-    if plan.get('schema') != 'prismaquant.tessera_joint_aura.plan.v1':
-        raise SystemExit('not a prismaquant.tessera_joint_aura.plan.v1 plan')
+    plan, plan_sha256 = _bound(args.plan, args.plan_sha256, 'plan')
+    if plan.get('schema') != 'prismaquant.joint_aura.plan.v1':
+        raise SystemExit('not a prismaquant.joint_aura.plan.v1 plan')
     execution = plan['execution']
     retained = execution.get('retained_operator_windows')
     if retained is None:
@@ -87,10 +74,10 @@ def main(argv=None):
     sealed = RetainedWindowBudget.from_dict(retained['budget'])
     source_bytes = retained['source_reserve_bytes']
 
-    prepared = json.loads(args.prepared.read_text())
+    prepared, prepared_sha256 = _bound(args.prepared, args.prepared_sha256, 'prepared')
     if prepared.get('status') != 'complete':
         raise SystemExit('prepared completion is not complete')
-    census = json.loads(args.census.read_text())
+    census, census_sha256 = _bound(args.census, None, 'census')
     shapes, maxima = census['unit_shapes'], census['max_abs']
 
     # The measured roster is exactly what the run measures: every prepared
@@ -109,8 +96,7 @@ def main(argv=None):
         names_by_layer.setdefault(int(match.group(1)), []).append(name)
 
     cache_path = Path(prepared['production_cache']['path'])
-    _bound(cache_path, prepared['production_cache']['sha256'], 'production cache')
-    cache = pickle.loads(cache_path.read_bytes())
+    cache, _ = _bound(cache_path, prepared['production_cache']['sha256'], 'production cache', pickle.loads)
 
     sizes, started = {}, time.time()
     for name, measured in formats_by_name.items():
@@ -160,7 +146,7 @@ def main(argv=None):
     record['derived_from'] = {
         'plan': {'path': str(args.plan.resolve()), 'sha256': plan_sha256},
         'prepared': {'path': str(args.prepared.resolve()), 'sha256': prepared_sha256},
-        'census': {'path': str(args.census.resolve()), 'sha256': _sha256(args.census)},
+        'census': {'path': str(args.census.resolve()), 'sha256': census_sha256},
         'production_cache_sha256': prepared['production_cache']['sha256'],
         'candidate_files_measured': len(sizes),
         'candidate_files_stated_now': len(sizes),

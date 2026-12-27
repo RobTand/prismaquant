@@ -1,26 +1,13 @@
 {
   "schema": "pq2317.independent_launch_contracts.v1",
   "scope": {
-    "files": 31,
-    "standard_library_help_modes": 10,
-    "scientific_package_help_modes": 19,
-    "no_parser_batch_modules": 2
+    "files": 23,
+    "standard_library_help_modes": 8,
+    "scientific_package_help_modes": 14,
+    "no_parser_batch_modules": 1
   },
   "source_reference": "99a578e071b; actual original import/argument/caller context, not an invented uniform contract",
   "rows": [
-    {
-      "file": "tools/audit_t4_render_paths.py",
-      "kind": "Standard-library argument/help entry",
-      "supported_probe": [
-        "/usr/bin/python3",
-        "-S",
-        "tools/audit_t4_render_paths.py",
-        "--help"
-      ],
-      "working_directory": "Outside the repository; no coordinator PYTHONPATH",
-      "whole_body_standard_library": true,
-      "limit": "Help does not qualify a scientific producer body. Chain spec and render analyze additionally have actual standard-library output/publication probes."
-    },
     {
       "file": "tools/band_serial_handoff_live_pair.py",
       "kind": "Standard-library argument/help entry",
@@ -70,7 +57,7 @@
         "--help"
       ],
       "working_directory": "Source checkout; coordinator PYTHONPATH cleared",
-      "dependencies": "Original scientific/package dependencies remain real, including Torch/Tessera where imported. No standard-library-only promise.",
+      "dependencies": "Original scientific/package dependencies remain real, including Torch/PQX where imported. No standard-library-only promise.",
       "limit": "Argument/help bootstrap only; actual serialization boundaries and any native operations need their separate evidence."
     },
     {
@@ -83,7 +70,7 @@
         "--help"
       ],
       "working_directory": "Source checkout; coordinator PYTHONPATH cleared",
-      "dependencies": "Original scientific/package dependencies remain real, including Torch/Tessera where imported. No standard-library-only promise.",
+      "dependencies": "Original scientific/package dependencies remain real, including Torch/PQX where imported. No standard-library-only promise.",
       "limit": "Argument/help bootstrap only; actual serialization boundaries and any native operations need their separate evidence."
     },
     {
@@ -96,7 +83,7 @@
         "--help"
       ],
       "working_directory": "Source checkout; coordinator PYTHONPATH cleared",
-      "dependencies": "Original scientific/package dependencies remain real, including Torch/Tessera where imported. No standard-library-only promise.",
+      "dependencies": "Original scientific/package dependencies remain real, including Torch/PQX where imported. No standard-library-only promise.",
       "limit": "Argument/help bootstrap only; actual serialization boundaries and any native operations need their separate evidence.",
       "additional_supported_probe": [
         "Qualified SDK4 interpreter",
@@ -116,7 +103,7 @@
         "--help"
       ],
       "working_directory": "Source checkout; coordinator PYTHONPATH cleared",
-      "dependencies": "Original scientific/package dependencies remain real, including Torch/Tessera where imported. No standard-library-only promise.",
+      "dependencies": "Original scientific/package dependencies remain real, including Torch/PQX where imported. No standard-library-only promise.",
       "limit": "Argument/help bootstrap only; actual serialization boundaries and any native operations need their separate evidence."
     },
     {
@@ -142,7 +129,7 @@
         "--help"
       ],
       "working_directory": "Source checkout; coordinator PYTHONPATH cleared",
-      "dependencies": "Original scientific/package dependencies remain real, including Torch/Tessera where imported. No standard-library-only promise.",
+      "dependencies": "Original scientific/package dependencies remain real, including Torch/PQX where imported. No standard-library-only promise.",
       "limit": "Argument/help bootstrap only; actual serialization boundaries and any native operations need their separate evidence.",
       "additional_required_context": "Real tiny GPU script execution with the retained owner-produced served activation policy; help does not qualify native grouped activation."
     },
@@ -181,7 +168,7 @@
         "--help"
       ],
       "working_directory": "Source checkout; coordinator PYTHONPATH cleared",
-      "dependencies": "Original scientific/package dependencies remain real, including Torch/Tessera where imported. No standard-library-only promise.",
+      "dependencies": "Original scientific/package dependencies remain real, including Torch/PQX where imported. No standard-library-only promise.",
       "limit": "Argument/help bootstrap only; actual serialization boundaries and any native operations need their separate evidence."
     },
     {
@@ -194,7 +181,7 @@
         "--help"
       ],
       "working_directory": "Source checkout; coordinator PYTHONPATH cleared",
-      "dependencies": "Original scientific/package dependencies remain real, including Torch/Tessera where imported. No standard-library-only promise.",
+      "dependencies": "Original scientific/package dependencies remain real, including Torch/PQX where imported. No standard-library-only promise.",
       "limit": "Argument/help bootstrap only; actual serialization boundaries and any native operations need their separate evidence."
     },
     {
@@ -220,7 +207,7 @@
         "--help"
       ],
       "working_directory": "Source checkout; coordinator PYTHONPATH cleared",
-      "dependencies": "Original scientific/package dependencies remain real, including Torch/Tessera where imported. No standard-library-only promise.",
+      "dependencies": "Original scientific/package dependencies remain real, including Torch/PQX where imported. No standard-library-only promise.",
       "limit": "Argument/help bootstrap only; actual serialization boundaries and any native operations need their separate evidence."
     },
     {
@@ -237,19 +224,6 @@
       "limit": "Help does not qualify a scientific producer body. Chain spec and render analyze additionally have actual standard-library output/publication probes."
     },
     {
-      "file": "tools/pwc_window_load_bench.py",
-      "kind": "Standard-library argument/help entry",
-      "supported_probe": [
-        "/usr/bin/python3",
-        "-S",
-        "tools/pwc_window_load_bench.py",
-        "--help"
-      ],
-      "working_directory": "Outside the repository; no coordinator PYTHONPATH",
-      "whole_body_standard_library": false,
-      "limit": "Help does not qualify a scientific producer body. Chain spec and render analyze additionally have actual standard-library output/publication probes."
-    },
-    {
       "file": "tools/regenerate_joint_quanta.py",
       "kind": "Package-dependent argument/help entry",
       "supported_probe": [
@@ -259,7 +233,7 @@
         "--help"
       ],
       "working_directory": "Source checkout; coordinator PYTHONPATH cleared",
-      "dependencies": "Original scientific/package dependencies remain real, including Torch/Tessera where imported. No standard-library-only promise.",
+      "dependencies": "Original scientific/package dependencies remain real, including Torch/PQX where imported. No standard-library-only promise.",
       "limit": "Argument/help bootstrap only; actual serialization boundaries and any native operations need their separate evidence."
     },
     {
@@ -285,7 +259,7 @@
         "--help"
       ],
       "working_directory": "Source checkout; coordinator PYTHONPATH cleared",
-      "dependencies": "Original scientific/package dependencies remain real, including Torch/Tessera where imported. No standard-library-only promise.",
+      "dependencies": "Original scientific/package dependencies remain real, including Torch/PQX where imported. No standard-library-only promise.",
       "limit": "Argument/help bootstrap only; actual serialization boundaries and any native operations need their separate evidence."
     },
     {
@@ -298,7 +272,7 @@
         "--help"
       ],
       "working_directory": "Source checkout; coordinator PYTHONPATH cleared",
-      "dependencies": "Original scientific/package dependencies remain real, including Torch/Tessera where imported. No standard-library-only promise.",
+      "dependencies": "Original scientific/package dependencies remain real, including Torch/PQX where imported. No standard-library-only promise.",
       "limit": "Argument/help bootstrap only; actual serialization boundaries and any native operations need their separate evidence."
     },
     {
@@ -311,7 +285,7 @@
         "--help"
       ],
       "working_directory": "Source checkout; coordinator PYTHONPATH cleared",
-      "dependencies": "Original scientific/package dependencies remain real, including Torch/Tessera where imported. No standard-library-only promise.",
+      "dependencies": "Original scientific/package dependencies remain real, including Torch/PQX where imported. No standard-library-only promise.",
       "limit": "Argument/help bootstrap only; actual serialization boundaries and any native operations need their separate evidence."
     },
     {
@@ -324,7 +298,7 @@
         "--help"
       ],
       "working_directory": "Source checkout; coordinator PYTHONPATH cleared",
-      "dependencies": "Original scientific/package dependencies remain real, including Torch/Tessera where imported. No standard-library-only promise.",
+      "dependencies": "Original scientific/package dependencies remain real, including Torch/PQX where imported. No standard-library-only promise.",
       "limit": "Argument/help bootstrap only; actual serialization boundaries and any native operations need their separate evidence."
     },
     {
@@ -337,7 +311,7 @@
         "--help"
       ],
       "working_directory": "Source checkout; coordinator PYTHONPATH cleared",
-      "dependencies": "Original scientific/package dependencies remain real, including Torch/Tessera where imported. No standard-library-only promise.",
+      "dependencies": "Original scientific/package dependencies remain real, including Torch/PQX where imported. No standard-library-only promise.",
       "limit": "Argument/help bootstrap only; actual serialization boundaries and any native operations need their separate evidence."
     }
   ],

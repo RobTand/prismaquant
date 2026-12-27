@@ -62,11 +62,7 @@ IMPORTANCE_EXECUTION_BINDING_SCHEMA = (
 ACTIVATION_SCOPE_SCHEMA = (
     "prismaquant.sample_parallel_probe.activation_scope.v1"
 )
-# The schema string keeps its original spelling on purpose: it is the wire
-# identifier stamped into every run contract and census already on disk.  The
-# producer that minted it (the Gridbook lane's RTX4090 campaign) retired
-# 2026-09-02 -- see archive/gridbook_lane_2026-09-02/ -- but renaming the
-# identifier would silently invalidate that recorded evidence.
+# Recorded contracts still require the original census schema.
 SOURCE_QNAME_CENSUS_SCHEMA = (
     "prismaquant.sample_parallel_probe.rtx4090_source_qname_census.v2"
 )
@@ -469,28 +465,20 @@ def _build_worker_source_identity(
     source_digest_cache: str | Path | None = None,
     source_digest_cache_sha256: str | None = None,
 ):
-    """Build the worker's streamed-model identity behind the #1374 proof.
-
-    A worker whose digest proof does not cover every source shard refuses
-    before it hashes a byte (PQ #1392): the proof and the refusal come from
-    ``tessera_joint_aura.source_identity_proof_kwargs``, the helper Stage A
-    and Stage B also use. The proof is the CPU-only identity quantum's
-    ``source_digest_cache``; give its sha256 to have it digest-checked.
-    """
+    """Verify the supplied digest and refuse any uncovered source shard."""
+    from prismaquant.stage_inputs import bound
     from prismaquant.streamed_model_identity import build_streamed_model_identity
-    from prismaquant.tessera_joint_aura import source_identity_proof_kwargs
 
     if source_digest_cache is not None and source_digest_cache_sha256 is not None:
-        proof = source_identity_proof_kwargs(str(source), {
-            "path": str(source_digest_cache),
-            "sha256": source_digest_cache_sha256})
-    else:
-        proof = source_identity_proof_kwargs(
-            str(source), digest_cache_path=(
-                Path(source_digest_cache) if source_digest_cache is not None
-                else None))
+        source_digest_cache = bound(
+            {"path": str(source_digest_cache), "sha256": source_digest_cache_sha256},
+            "source digest cache",
+        )
     return build_streamed_model_identity(
-        runner, str(source), identity_cache_path=staged, **proof)
+        runner, str(source), identity_cache_path=staged,
+        digest_cache_path=source_digest_cache,
+        refuse_uncovered="The worker requires a CPU digest for every source shard.",
+    )
 
 
 def prepare_worker_source_cache(
@@ -1757,17 +1745,8 @@ def _manifest_with_digest(
     }
 
 
-# The RTX4090 Qwen3.8 source qname census lived here: it derived the
-# sample-parallel qname universe from an authoritative source layout that
-# only the Gridbook lane's producer shipped.  That lane retired
-# 2026-09-02 (see archive/gridbook_lane_2026-09-02/), taking
-# prismaquant.rtx4090_artifact_census and prismaquant.rtx4090_qwen38_policy
-# with it, so the builder, its two private helpers, the worker-local
-# re-attestation that called it, and the run-contract builder are gone.
-# What survives validates run contracts and censuses already on disk,
-# which is all the merge side needs.
-
-
+# The census producer retired on 2026-09-02. The merger still validates
+# the qname manifests and run contracts on disk.
 def _validate_qname_manifest(
     raw: Mapping[str, object], *, kind: str, source_digest: str,
 ) -> dict[str, object]:
@@ -1842,11 +1821,7 @@ def validate_qname_census(raw: Mapping[str, object]) -> dict[str, object]:
         raise SampleParallelProbeError("source qname census fields differ")
     source_body = dict(source_raw)
     source_digest = source_body.pop("identity_sha256", None)
-    # The producer-profile equality clauses checked this census against the
-    # archived RTX4090 policy identity; that policy retired with the
-    # Gridbook lane on 2026-09-02 (archive/gridbook_lane_2026-09-02/).
-    # The key-set check above still requires the two recorded keys, because
-    # every run contract on disk carries them.
+    # Recorded run contracts carry both profile keys from the retired producer.
     if (
         source_body.get("schema") != SOURCE_QNAME_CENSUS_SCHEMA
         or not str(source_body.get("model", ""))

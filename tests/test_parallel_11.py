@@ -9,7 +9,7 @@ from pathlib import Path
 import pickle
 import random
 import sys
-from tempfile import TemporaryDirectory, mkdtemp
+from tempfile import TemporaryDirectory
 from threading import Event, Lock
 from types import SimpleNamespace
 
@@ -169,11 +169,11 @@ def test_runtime_identity_names_code_image_and_device_type(monkeypatch):
     import importlib.metadata
 
     monkeypatch.setattr(qs.platform, "machine", lambda: "aarch64")
-    versions = {"transformers": "5.16.1", "tessera-quant": "1.89.0", "compressed-tensors": "0.13.0"}
+    versions = {"transformers": "5.16.1", "vllm-pqx": "0.3.1", "compressed-tensors": "0.13.0"}
     monkeypatch.setattr(importlib.metadata, "version", versions.__getitem__)
     here = qs.runtime_identity("cpu", commit="a" * 40)
-    assert (here["cpu_arch"], here["transformers"], here["tessera"], here["compressed_tensors"]) == (
-        "aarch64", "5.16.1", "1.89.0", "0.13.0")
+    assert (here["cpu_arch"], here["transformers"], here["vllm_pqx"], here["compressed_tensors"]) == (
+        "aarch64", "5.16.1", "0.3.1", "0.13.0")
     versions["transformers"] = "4.57.5"
     changed = qs.runtime_identity("cpu", commit="a" * 40)
     with pytest.raises(ValueError, match="different measurement"):
@@ -1426,7 +1426,7 @@ def test_replicas_need_one_serving_contract():
 
     check([server("a", 8000), server("b", 8001)])
     for other in (server("b", 8001, "--kv-cache-dtype", "fp8"), server("b", 8001, gpu_name="other"),
-                  server("b", 8001, package_versions={"vllm": "0"}), server("b", 8001, pq_env={"TESSERA_SERVE_MODE": "x"})):
+                  server("b", 8001, package_versions={"vllm": "0"}), server("b", 8001, pq_env={"PQ_SERVE_IMAGE": "x"})):
         with pytest.raises(ValueError, match="serving contracts"):
             check([server("a", 8000), other])
 
@@ -1780,130 +1780,93 @@ def test_streamed_teacher_windows_from_replicas_equal_the_serial_teacher(tmp_pat
     assert read_pin(root / "joined-3", json.loads(serial["arm.json"])["teacher_logits"])["gate_ids_sha256"] == gate["sha256"]
 
 
-def test_served_arm_shards_pass_one_whole_population_gate(tmp_path, monkeypatch):
-    from prismaquant import pact_campaign_gold as gold
-    from prismaquant.commingling_receipt import ComminglingScope
+@pytest.mark.parametrize("kind", ["uniform", "pact"])
+def test_student_shards_publish_the_same_arm_for_selection(tmp_path, monkeypatch, kind):
+    from prismaquant import pact_campaign_gold as gold, pact_campaign_select as selection
     from prismaquant.pact_campaign_io import read_pin, write
-    from prismaquant.pact_campaign_report import file_ref
-    from prismaquant.pact_campaign_roles import modeled_roles_digest
-    from tests.pact_v2_fixtures import P
-    from tests.dag_fixtures.pact_checkpoint_catalog import FORMATS, _json, _minor9_prices
 
     def put(name, doc):
         return write(tmp_path, name, codec.encoded(doc))
 
-    inputs, modules, census = _minor9_prices(tmp_path, 1)
-    scope, plan = ComminglingScope.parse(read_pin(tmp_path, inputs["scope"])), read_pin(tmp_path, inputs["plan_inputs"])
-    label, prices = FORMATS[2] + "/proj", _json(tmp_path / "prices/prices.json")
-    del prices["stored_frames"]
-    frame = prices["frames"][label]
-    frame.update(reference_operators=[label], launches={label: census["operators"][label]["launches"]},
-                 roles_sha256=modeled_roles_digest(modules["proj"]["roles"]))
-    point = dict(point_id="one", assignment=dict(proj=FORMATS[2]), resident_by_rank=[108], wire_bytes=frame["container_bytes"])
-    frontier = dict(points=[point], scope_digest=scope.digest(), phase_labels=[P], workload=dict(phases=[[2, 1]]),
-                    schedule_sha256=prices["schedule"]["sha256"], caps=dict(resident=[108]))
-    gate, windows = file_ref(tmp_path / "gate"), []
-    for i, row in enumerate(([.92] + [.01] * 8, [.1] * 8 + [.2])):
-        np.save(tmp_path / f"window-{i}.npy", np.log([row]))
-        windows.append(dict(path=f"window-{i}.npy", sha256=file_sha256hex(tmp_path / f"window-{i}.npy"), byte_count=200, dtype="float64", shape=[1, 9]))
-    state = dict(bound=dict(scope_digest=scope.digest(), model_sha256=scope.checkpoint_sha256), identity={}, binding={},
-                 mode="resident_vllm", runtime=census["runtime"], gate_ids_sha256=gate["sha256"])
-    spec = dict(**inputs, kind="pact", arm="body", case="case", point_id="one", checkpoint=str(tmp_path), gate_ids=gate,
-                source_files=file_ref(tmp_path / "source"), prices=put("modeled", prices), export_binding=file_ref(tmp_path / "export_binding.json"),
-                frontier=put("frontier", frontier), proposal=put("proposal", {"__prismaquant__": {"prefill_frontier_replay": point}}))
-    # The teacher publishes each window record before its index exists.
-    records = [gold._publish_shard(tmp_path, f"window-{i}.json", dict(kind="teacher"), state, owner("teacher"), [(i, dict(window=windows[i]))])
-               for i in (0, 1)]
-    monkeypatch.setattr(gold, "cell_attests_launch", lambda *a, **kw: True)
-    monkeypatch.setattr("prismaquant.pact_campaign_control.require_spark_host", lambda: None)
-    generated = SimpleNamespace(token_ids=[0], logprobs=[{0: SimpleNamespace(logprob=-np.log(9))}])
-    ranks = [0]
-
-    def forward(*args, **kwargs):
-        return [dict(rank=0, records=census["launch_records"][P])], [SimpleNamespace(outputs=[generated])]
-
-    def call(method, **kwargs):
-        if method == "logits":
-            logits = torch.zeros(2, 9)
-            logits[0, int(kwargs["tokens"][0] == 5)] = 1
-            probe = SimpleNamespace(rank=ranks[0], hidden=logits, score_logits=lambda x: (x, dict(records={}, fallback_dispatches=0)))
-            return [gold.score_window(probe, **kwargs)]
-        return [dict(extensions=census["native_extensions"], inventory=census)[method]]
-
-    manifest = "tessera_serving_manifest.json"
-
-    def serve(output, **changed):
-        # The producer keeps the manifest in each output and records a relative pin.
-        ref = write(tmp_path, f"{output}/{manifest}", (tmp_path / "manifest").read_bytes())
-        gold.served_arm(spec | changed, tmp_path, tmp_path / output, plan, modules, point["assignment"], census["runtime"], call, forward,
-                        [dict(proj=label)], dict(ref, path=manifest), scope, {}, contract_raw=(tmp_path / "contract").read_bytes())
-        return tmp_path / output
-
-    shards = []
-    for k in (1, 0):  # Each student starts from the record of its own window only.
-        output = serve(f"shard-{k}", shard=dict(index=k, count=2, replica=f"tp{k}"), teacher_windows=[records[k]])
-        assert sorted(p.name for p in output.iterdir()) == ["shard.json", manifest]
-        shards += _pins(output / "shard.json")
-    index = put("teacher", gold._teacher_document(state, gate["sha256"], windows))
-    whole = spec | dict(teacher_logits=index)
-    names = ["arm.json", "served_validation.json", "assignment.json", "resident.json", manifest]
-    serial = _files(serve("serial", teacher_logits=index), names)
-    one = _pins(serve("one", shard=dict(index=0, count=1, replica="tp"), teacher_logits=index) / "shard.json")
-    for name, parts in (("two", shards), ("again", shards[::-1]), ("single", one)):
-        gold.join_arm(whole, tmp_path, tmp_path / name, parts)
-        assert _files(tmp_path / name, names) == serial
-    metrics = json.loads(serial["arm.json"])["metrics"]
-    assert metrics["kl_max"] == max(metrics["kl_per_sample"]) and len(set(metrics["kl_per_sample"])) == 2
-    refused = tmp_path / "refused"
-
-    def refuse(parts, error, **changed):
-        with pytest.raises(ValueError, match=error):
-            gold.join_arm(whole | changed, tmp_path, refused, parts)
-        assert not refused.exists()
-
-    refuse(shards[:1], "omit 1 units")
-    refuse([*shards, *one], "two validation shards")
-    refuse(shards, "different measurement", case="other")
-    refuse([dict(shards[0], sha256="0" * 64), shards[1]], "SHA-256 mismatch")
-    other = gold._teacher_document(state, gate["sha256"], [windows[0], dict(windows[1], sha256="0" * 64)])
-    refuse(shards, "another teacher window", teacher_logits=put("other", other))
-
-    def forge(name, rows=None, **replica):
-        record = qs.read_shard((tmp_path / "shard-1/shard.json").read_bytes())
-        for _, row in record["units"]:
-            row.update(rows or {})
-        write(tmp_path, f"{name}/{manifest}", (tmp_path / "manifest").read_bytes())
-        body = qs.shard_record(record["binding"], dict(record["replica"], **replica), record["units"])
-        return [_pins(tmp_path / name / "s")[0] for _ in [qs.write_shard(tmp_path / name / "s", body)]]
-
-    refuse([*forge("fallback", {"fallback": 5}), shards[1]], "fallback dispatches")
-    refuse([*forge("boolean", {"fallback": False}), shards[1]], "invalid dispatch count")
-    refuse([*forge("no-backings", backings=[]), shards[1]], "different resident backings")
-    refuse([*forge("replay", graph_replay_ms=1.), shards[1]], "CUDA graph replay")
-    empty = qs.read_shard((tmp_path / "shard-1/shard.json").read_bytes())
-    write(tmp_path, "empty", codec.encoded(qs.shard_record(empty["binding"], dict(empty["replica"], id="idle"), [])))
-    refuse([*shards, *_pins(tmp_path / "empty")], "no units")
-    kept = (tmp_path / "shard-0" / manifest).read_bytes()
-    (tmp_path / "shard-0" / manifest).write_bytes(kept + b" ")
-    refuse(shards, "SHA-256 mismatch")
-    (tmp_path / "shard-0" / manifest).write_bytes(kept)
-    foreign = gold._publish_shard(tmp_path, "foreign.json", dict(kind="teacher"), dict(state, gate_ids_sha256="d" * 64), owner("teacher"),
-                                  [(1, dict(window=windows[1]))])
+    gate = put("gate", [[1, 2], [3, 4]])
+    scope = SimpleNamespace(graph_mode="none", checkpoint_sha256="c" * 64, digest=lambda: "d" * 64,
+                            tensor_parallel=1, rank_ownership=["rank0"], contract_sha256="a" * 64, serve_mode="resident")
+    ids = torch.tensor(read_pin(tmp_path, gate))
+    monkeypatch.setattr(gold, "stage4_scope", lambda *args: scope)
+    monkeypatch.setattr(gold, "_stage4_gate", lambda *args: ((ids, None), {}, None, {}, None, scope, scope.checkpoint_sha256))
+    spec = dict(kind=kind, arm="body", gate_ids=gate, plan_inputs=put("plan", dict(tensor_parallel=1)),
+                case="c", point_id="p", proposal=put("proposal", {}),
+                frontier=put("frontier", dict(points=[dict(point_id="p", resident_by_rank=[16])], caps=dict(resident=[16]))))
+    bound = gold._teacher_binding(spec, scope, scope.checkpoint_sha256)
+    windows, rows = [], []
+    for i, tokens in enumerate(ids.tolist()):
+        path = tmp_path / f"window-{i}.npy"
+        np.save(path, np.log([[.92] + [.01] * 8] if i else [[1 / 9] * 9]))
+        windows.append(dict(path=path.name, sha256=file_sha256hex(path), byte_count=path.stat().st_size, dtype="float64", shape=[1, 9]))
+        probe = SimpleNamespace(rank=0, hidden=torch.zeros(2, 9), score_logits=lambda x: (x, {}))
+        value = gold.score_window(probe, tokens, None, dict(windows[-1], path=str(path)))
+        rows.append(dict(value=gold._score_row(value), native=1, fallback=0, head=None, teacher_window=windows[-1]))
+    teacher_state = dict(bound=bound, identity={}, gate_ids_sha256=gate["sha256"])
+    records = [gold._publish_shard(tmp_path, f"record-{i}", dict(kind="teacher"), teacher_state,
+                                   owner("teacher"), [(i, dict(window=window))]) for i, window in enumerate(windows)]
+    early = dict(spec, teacher_windows=records[:1])
+    index, paths = gold._teacher_records(early, tmp_path, [0])
+    assert index["windows"] == windows[:1] and paths == [tmp_path]
+    with pytest.raises(ValueError, match="unknown unit"):
+        gold._teacher_records(early, tmp_path, [1])
     with pytest.raises(ValueError, match="belong to another gate"):
-        serve("foreign", shard=dict(index=1, count=2, replica="tp"), teacher_windows=[foreign])
+        gold._teacher_records(dict(early, gate_ids=dict(sha256="d" * 64)), tmp_path, [0])
+    teacher = gold._teacher_document(teacher_state, gate["sha256"], windows)
+    spec["teacher_logits"] = put("teacher", teacher)
+    assignment = dict(proj="BF16")
+    manifest = write(tmp_path / "serial", "manifest.json", codec.encoded(assignment))
+    artifact = dict(manifest=manifest, assignment_sha256=codec.sha256(assignment), exported_wire_sha256=manifest["sha256"],
+                    payload_bpp=16, quantizable_params=8)
+    state = dict(bound=bound, binding={}, mode="resident_vllm", runtime={}, assignment=assignment, resident=[16],
+                 export=dict(pqx=assignment), workload_dispatches=1, dispatch={}, artifact=artifact)
+    backings = [dict(rank=0, byte_count=16)]
+    gold._finish_student(spec, tmp_path, tmp_path / "serial", scope, None, deepcopy(state), rows, backings)
 
-    # Two ranks of a TP2 collective cannot stand for the TP1 replica of this plan.
-    refuse([*forge("collective", world_size=2, ranks=[0, 1]), shards[1]], "complete TP/EP replica")
-    with pytest.raises(ValueError, match="complete replica"):
-        forge("rank", world_size=2, ranks=[1])
-    ranks[0] = 1
-    with pytest.raises(ValueError):
-        serve("rank1", shard=dict(index=0, count=2, replica="rank1"), teacher_windows=[records[0]])
-    ranks[0] = 0
-    with pytest.raises(ValueError, match="unknown unit"):  # The record of its own window did not arrive.
-        serve("early", shard=dict(index=1, count=2, replica="tp"), teacher_windows=[records[0]])
-    with pytest.raises(ValueError, match="only a gate shard"):
-        serve("whole", teacher_windows=records)
+    def part(name, indices, *, change=None, **updates):
+        root = tmp_path / name
+        write(root, manifest["path"], codec.encoded(assignment))
+        replica = owner(name, **(dict(backings=backings) | updates))
+        gold._publish_shard(root, "shard.json", spec, state, replica, [(i, rows[i] | (change or {})) for i in indices])
+        return _pins(root / "shard.json")[0]
+
+    a, b = part("a", [0]), part("b", [1])
+    names = [manifest["path"], "arm.json", "resident.json", "assignment.json"]
+    if kind == "pact":
+        names.append("served_validation.json")
+    for name, parts in (("two", [b, a]), ("again", [a, b]), ("single", [part("both", [0, 1])])):
+        output = tmp_path / name
+        gold.join_arm(spec, tmp_path, output, parts)
+        assert _files(output, names) == _files(tmp_path / "serial", names)
+        arm, census = selection._read_arm((tmp_path, _pins(output / "arm.json")[0]))
+        assert census["backings"] == backings and arm["native_dispatches"] == 3
+        assert read_pin(output, arm["artifact"]["manifest"]) == assignment
+        metrics = arm["metrics"]
+        assert metrics["kl_per_sample"][0] == pytest.approx(0) and metrics["kl_max"] == metrics["kl_per_sample"][1] > 1
+        selection.held_out_metrics(metrics, [1, 1], None, name)
+
+    def refuse(parts, error, **changes):
+        with pytest.raises(ValueError, match=error):
+            gold.join_arm(spec | changes, tmp_path, tmp_path / "refused", parts)
+        assert not (tmp_path / "refused").exists()
+
+    refuse([a], "omit 1 units")
+    refuse([a, a, b], "two validation shards")
+    refuse([a, b], "different measurement", case="other")
+    refuse([a, dict(b, sha256="0" * 64)], "SHA-256 mismatch")
+    refuse([a, part("fallback", [1], change=dict(fallback=5))], "fallback dispatches")
+    refuse([a, part("boolean", [1], change=dict(fallback=False))], "invalid dispatch count")
+    refuse([a, part("other", [1], change=dict(teacher_window=windows[0]))], "another teacher window")
+    refuse([a, part("no-backings", [1], backings=[])], "different resident backings")
+    refuse([a, part("replay", [1], graph_replay_ms=1.)], "CUDA graph replay")
+    refuse([a, part("collective", [1], world=2)], "complete TP/EP replica")
+    refuse([a, b, part("idle", [])], "no units")
+    (tmp_path / "b" / manifest["path"]).write_bytes(b"{}")
+    refuse([a, b], "SHA-256 mismatch")
 
 
 def test_full_replay_needs_a_graph_replay_of_every_replica(tmp_path, monkeypatch):
@@ -1931,40 +1894,6 @@ def test_full_replay_needs_a_graph_replay_of_every_replica(tmp_path, monkeypatch
     for bad in ((2., None), (2., 0.), (2., -1), (2., True), (None, None)):
         with pytest.raises(ValueError, match="CUDA graph replay"):
             join(*bad)
-
-
-def test_the_selection_reads_a_joined_arm(tmp_path, monkeypatch):
-    """The mixed campaign fixture runs the real selector. Here each student arm comes from two gate shards."""
-    from prismaquant import pact_campaign_gold as gold
-    from prismaquant.pact_campaign_io import read_pin
-    from tests.dag_fixtures import pact_campaign_mixed as mixed
-
-    serve, joined = gold.served_arm, []
-
-    def split(spec, base, output, *args, **kwargs):
-        if spec["kind"] == "teacher":
-            return serve(spec, base, output, *args, **kwargs)
-        # The fixture calls the arm directly. A campaign request also pins the plan and the Stage 2 scope.
-        prices = read_pin(base, spec["prices"])
-        plan, receipt = prices["inputs"]["plan_inputs"], read_pin(base, spec["receipt"])
-        (base / "joined-scope").write_bytes(codec.encoded(receipt["scope"]))
-        spec = spec | dict(plan_inputs=dict(plan, path=str(Path(prices["input_directory"], plan["path"]))), scope=_pins(base / "joined-scope")[0])
-        parts = []
-        for k in (1, 0):
-            part = Path(mkdtemp(dir=base))
-            (part / "manifest.json").write_bytes((output / "manifest.json").read_bytes())
-            serve(dict(spec, shard=dict(index=k, count=2, replica=f"tp{k}")), base, part, *args, **kwargs)
-            parts += _pins(part / "shard.json")
-        fresh = output.with_name(f"{output.name}-joined")
-        gold.join_arm(spec, base, fresh, parts)
-        read_pin(fresh, json.loads((fresh / "arm.json").read_bytes())["artifact"]["manifest"])
-        output.rename(output.with_name(f"{output.name}-export"))  # The selector finds only what the join published.
-        fresh.rename(output)
-        joined.append(output)
-
-    monkeypatch.setattr(gold, "served_arm", split)
-    mixed.run_qwen4_campaign_prices_two_anchor_arms_and_replays(tmp_path, monkeypatch, True)
-    assert [path.name for path in joined] == ["gold-uniform", "gold-pact"]
 
 
 def test_a_teacher_window_is_written_once_and_through_no_symlink(tmp_path):

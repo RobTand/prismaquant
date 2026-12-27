@@ -36,7 +36,7 @@ execution, not GPU numerical fit or speed. The prior second-worker capture
 qualification covered native CUDA/tiny-GLM parity separately (`24e642c1bb11`,
 34 passed; see the capture allocator report).
 
-Evidence root: `/mnt/shared/tessera-measurements/glm-canonical-census-20260908/`.
+Evidence root: `glm-canonical-census-20260908/`.
 `producer-second-box-image-inspection.json` records both complete inspections;
 `producer-portable-image-content-01.json` binds their common seal.
 `producer-portable-image-native-invocation-01.json` records the exact launch.

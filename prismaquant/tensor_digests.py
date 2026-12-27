@@ -9,6 +9,7 @@ byte raises torch's ``RuntimeError``; that refusal is kept, not papered over.
 Profiles:
 
 - ``tensor_identity``: ``{"dtype", "shape", "sha256"}``, in that key order.
+- ``capture_tensor_identity``: include the algorithm and frame the host bytes.
 - ``tensor_value_stamp``: ``{"shape", "dtype", "sha256"}``, in that key order,
   after ``torch.as_tensor``, so a list or a scalar is stamped too.
 - ``tensor_hash_update``: feeds ``str(tuple(shape))``, ``str(dtype)`` and the
@@ -18,18 +19,20 @@ Profiles:
 - ``token_ids_int32_sha256``: caller-ordered int32 batches with no delimiter,
   shape or dtype header (PQ #2638). The cast and per-batch fold stay here.
 
-This module imports only torch, hashlib and ``digests``, so any module can own a call
-to it without widening its import surface. ``digests`` stays stdlib-only.
+This module imports only torch, numpy, hashlib and ``digests`` for hashing.
+``digests`` uses only the standard library.
 """
 from __future__ import annotations
 
 from collections.abc import Sequence
+from functools import lru_cache
 import hashlib
 from typing import Any
 
+import numpy  # noqa: F401  Tensor.numpy() needs it
 import torch
 
-from .digests import bytes_sha256hex
+from .digests import DIRECT_ASCII_SPACED_LAX, bytes_sha256hex
 
 
 def _host(tensor: torch.Tensor) -> torch.Tensor:
@@ -89,3 +92,39 @@ def token_ids_int32_sha256(batches: Sequence[torch.Tensor]) -> str:
     for batch in batches:
         digest.update(batch.to(dtype=torch.int32).cpu().numpy().tobytes())
     return digest.hexdigest()
+
+
+CAPTURE_ALGORITHM = "sha256.dtype_shape_contiguous.v1"
+
+
+def _capture_tensor_hasher(dtype, shape):
+    header = DIRECT_ASCII_SPACED_LAX.encoded({"dtype": dtype, "shape": shape})
+    return hashlib.sha256(header + b"\0")
+
+
+@lru_cache
+def zero_float32_square_digest(columns: int) -> str:
+    """Hash a square FP32 matrix of positive zeros in bounded chunks."""
+    digest = _capture_tensor_hasher("torch.float32", [columns, columns])
+    remaining = 4 * columns**2
+    zeros = memoryview(bytes(min(remaining, 64 * 1024)))
+    while remaining:
+        chunk = zeros[:remaining]
+        digest.update(chunk)
+        remaining -= len(chunk)
+    return digest.hexdigest()
+
+
+def digest_host_tensor(value: torch.Tensor) -> str:
+    """Hash the dtype, shape and contiguous host buffer of a capture."""
+    if value.device.type != "cpu" or not value.is_contiguous():
+        raise ValueError("digest_host_tensor needs a contiguous CPU tensor")
+    digest = _capture_tensor_hasher(str(value.dtype), list(value.shape))
+    digest.update(tensor_payload_buffer(value))
+    return digest.hexdigest()
+
+
+def capture_tensor_identity(tensor: torch.Tensor) -> dict:
+    value = _host(tensor)
+    return {"algorithm": CAPTURE_ALGORITHM, "dtype": str(value.dtype),
+            "shape": list(value.shape), "sha256": digest_host_tensor(value)}

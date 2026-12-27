@@ -3,22 +3,29 @@ import builtins
 import copy
 import json
 from pathlib import Path
-import sys
 
 import pytest
 
-from prismaquant.quality_replay import OFFLINE_WITNESS_LIMITATION, verify_task_result
+from prismaquant.quality_replay import OFFLINE_WITNESS_LIMITATION
 from prismaquant.quality_stage import artifact, evaluate_criteria, verify_result
 from prismaquant.task_suite import measure_tasks, preflight_tasks, task_metrics, validate_config
 from served_task_fixtures import (
     LoopbackCompletionsServer,
     canonical_json_bytes,
     install_lm_eval_task_shim,
-    make_serving_artifact_and_witness,
+    make_serving_artifact_and_witness as _make_artifact,
     make_serving_task_config,
     make_serving_task_result,
     write_witness_files,
 )
+
+
+def make_serving_artifact_and_witness(*args, **kwargs):
+    bundle = _make_artifact(*args, pqx_quant=False, **kwargs)
+    bundle["witness"]["schema"] = "prismaquant.endpoint_runtime_witness.v1"
+    bundle["publication"], bundle["expected_binding"] = write_witness_files(
+        bundle["witness_root"], bundle["witness"], bundle["expected"])
+    return bundle
 
 
 def config():
@@ -36,7 +43,7 @@ def serving_config():
             "name": "local-completions",
             "pretrained": "/model",
             "base_url": "http://127.0.0.1:8158/v1/completions",
-            "served_alias": "tiny-tessera",
+            "served_alias": "tiny-fixture",
             "tokenizer": "/tokenizer",
             "tokenizer_backend": "huggingface",
             "tokenized_requests": False,
@@ -125,7 +132,7 @@ def test_serving_backend_refuses_malformed_base_url(bad_url):
 
 
 @pytest.mark.parametrize("bad_witness", [
-    {"served_alias": "tiny-tessera"},
+    {"served_alias": "tiny-fixture"},
     {"size": 123},
     {"launch_argv": ["vllm", "serve", "/model"]},
     {"input_manifest": {"model.safetensors": "a" * 64}},
@@ -184,14 +191,14 @@ def test_task_population_metadata_is_not_a_metric():
         task_metrics({"results": {"small_cpu_facts": values}})
 
 
-def test_serving_backend_runs_loopback_protocol_on_tessera_without_hf_loader_and_replays_offline(
+def test_serving_backend_runs_loopback_protocol_on_checkpoint_bytes_without_hf_loader_and_replays_offline(
     tmp_path, monkeypatch,
 ):
     from lm_eval.models.openai_completions import LocalCompletionsAPI
     from prismaquant import quality_replay, task_suite
 
     def refuse_hf(*args, **kwargs):
-        raise AssertionError("local-completions backend must never invoke HF reader on Tessera bytes")
+        raise AssertionError("local-completions backend must never invoke HF reader on serving bytes")
 
     monkeypatch.setattr(task_suite, "require_hf_reader", refuse_hf)
     monkeypatch.setattr(quality_replay, "require_hf_reader", refuse_hf)
@@ -204,7 +211,7 @@ def test_serving_backend_runs_loopback_protocol_on_tessera_without_hf_loader_and
 
     with LoopbackCompletionsServer(generated_text="a") as server:
         bundle = make_serving_artifact_and_witness(
-            tmp_path, endpoint=server.origin, served_alias="tessera-alias", tessera_quant=True,
+            tmp_path, endpoint=server.origin, served_alias="fixture-alias",
         )
         cfg = make_serving_task_config(
             bundle,
@@ -233,13 +240,13 @@ def test_serving_backend_runs_loopback_protocol_on_tessera_without_hf_loader_and
         assert len(recorded["local_completions_models"]) == 1
         assert isinstance(recorded["local_completions_models"][0], LocalCompletionsAPI)
         client_kwargs = recorded["local_completions_kwargs"][0]
-        assert client_kwargs["model"] == "tessera-alias"
+        assert client_kwargs["model"] == "fixture-alias"
         assert "pretrained" not in client_kwargs
         assert client_kwargs["base_url"] == server.base_url
         assert client_kwargs["tokenizer"] == str(bundle["tokenizer_dir"])
         assert client_kwargs["tokenizer_backend"] == "huggingface"
         assert any(req["body"].get("echo") is True and req["body"].get("logprobs") == 1 for req in server.requests)
-        assert any(req["body"].get("echo") is None and req["body"].get("model") == "tessera-alias"
+        assert any(req["body"].get("echo") is None and req["body"].get("model") == "fixture-alias"
                    for req in server.requests)
 
         metrics = facts.pop("metrics")
@@ -279,8 +286,7 @@ def test_real_local_completions_api_loglikelihood_generate_until_and_guard_refus
         bundle = make_serving_artifact_and_witness(
             tmp_path / f"ok_{int(tokenized_requests)}",
             endpoint=server.origin,
-            served_alias="tessera-real-api",
-            tessera_quant=True,
+            served_alias="fixture-real-api",
         )
         cfg = make_serving_task_config(
             bundle,
@@ -315,8 +321,8 @@ def test_real_local_completions_api_loglikelihood_generate_until_and_guard_refus
         gen_reqs = [req["body"] for req in server.requests if req["body"].get("echo") is None]
         assert len(echo_reqs) == 3
         assert len(gen_reqs) == 1
-        assert all(req["model"] == "tessera-real-api" and req["logprobs"] == 1 for req in echo_reqs)
-        assert gen_reqs[0]["model"] == "tessera-real-api"
+        assert all(req["model"] == "fixture-real-api" and req["logprobs"] == 1 for req in echo_reqs)
+        assert gen_reqs[0]["model"] == "fixture-real-api"
         assert gen_reqs[0]["max_tokens"] == 4
         if tokenized_requests:
             assert isinstance(echo_reqs[0]["prompt"], list) and isinstance(echo_reqs[0]["prompt"][0], list)
@@ -332,8 +338,7 @@ def test_real_local_completions_api_loglikelihood_generate_until_and_guard_refus
             bundle = make_serving_artifact_and_witness(
                 tmp_path / f"bad_{int(tokenized_requests)}_{idx}",
                 endpoint=bad_server.origin,
-                served_alias="tessera-real-api",
-                tessera_quant=True,
+                served_alias="fixture-real-api",
             )
             cfg = make_serving_task_config(
                 bundle,
@@ -346,94 +351,6 @@ def test_real_local_completions_api_loglikelihood_generate_until_and_guard_refus
                     [Instance("loglikelihood", {}, ("q", " a"), 0)],
                     disable_tqdm=True,
                 )
-
-
-def test_serving_backend_refuses_pin_json_disagreeing_with_constants_without_preloaded_pin_module(
-    tmp_path, monkeypatch,
-):
-    import prismaquant
-
-    bundle = make_serving_artifact_and_witness(tmp_path, tessera_quant=True)
-    cfg = make_serving_task_config(bundle)
-    result, _ = make_serving_task_result(tmp_path, cfg)
-
-    pin_path = (
-        Path(prismaquant.__file__).resolve().parent
-        / "tessera_runtime"
-        / "tessera_serving_runtime_pin.json"
-    )
-    tampered = json.loads(pin_path.read_text(encoding="utf-8"))
-    # Keep contract_sha256 matching the installed Tessera contract while making
-    # the tracked pin JSON disagree with tessera_serving_runtime_pin.py constants.
-    if tampered["schema"].endswith(".v3"):
-        tampered["serving_commit"] = "0" * 40
-    else:
-        tampered["commit"] = "0" * 40
-    tampered["version"] = "9.9.9"
-    tampered_text = json.dumps(tampered)
-    tampered_bytes = tampered_text.encode("utf-8")
-
-    orig_read_text = Path.read_text
-    orig_read_bytes = Path.read_bytes
-
-    def fake_read_text(self, *args, **kwargs):
-        if self.name == "tessera_serving_runtime_pin.json":
-            return tampered_text
-        return orig_read_text(self, *args, **kwargs)
-
-    def fake_read_bytes(self, *args, **kwargs):
-        if self.name == "tessera_serving_runtime_pin.json":
-            return tampered_bytes
-        return orig_read_bytes(self, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "read_text", fake_read_text)
-    monkeypatch.setattr(Path, "read_bytes", fake_read_bytes)
-
-    def _run_without_preloaded_pin(action, *, forbid_lm_eval=False):
-        was_loaded_pin = "prismaquant.tessera_serving_runtime_pin" in sys.modules
-        was_loaded_core = "prismaquant.tessera_serving_pin_core" in sys.modules
-        with monkeypatch.context() as ctx:
-            for mod_name, attr_name in (
-                ("prismaquant.tessera_serving_runtime_pin", "tessera_serving_runtime_pin"),
-                ("prismaquant.tessera_serving_pin_core", "tessera_serving_pin_core"),
-            ):
-                ctx.delitem(sys.modules, mod_name, raising=False)
-                ctx.delattr(prismaquant, attr_name, raising=False)
-            assert "prismaquant.tessera_serving_runtime_pin" not in sys.modules
-            assert "prismaquant.tessera_serving_pin_core" not in sys.modules
-            if forbid_lm_eval:
-                original_import = builtins.__import__
-
-                def refuse_lm_eval(name, *args, **kwargs):
-                    if name == "lm_eval" or name.startswith("lm_eval."):
-                        raise AssertionError("pin mismatch must refuse before importing lm_eval")
-                    return original_import(name, *args, **kwargs)
-
-                ctx.setattr(builtins, "__import__", refuse_lm_eval)
-            try:
-                with pytest.raises(ValueError, match="constants disagree") as exc_info:
-                    action()
-                assert type(exc_info.value).__name__ == "TesseraServingRuntimePinError"
-                assert "prismaquant.tessera_serving_pin_core" in sys.modules
-            finally:
-                for mod_name, attr_name, was_loaded in (
-                    ("prismaquant.tessera_serving_runtime_pin", "tessera_serving_runtime_pin", was_loaded_pin),
-                    ("prismaquant.tessera_serving_pin_core", "tessera_serving_pin_core", was_loaded_core),
-                ):
-                    loaded = sys.modules.get(mod_name)
-                    if loaded is not None and hasattr(loaded, "_load_tracked_pin"):
-                        loaded._load_tracked_pin.cache_clear()
-                    if not was_loaded:
-                        sys.modules.pop(mod_name, None)
-                        if hasattr(prismaquant, attr_name):
-                            delattr(prismaquant, attr_name)
-
-    _run_without_preloaded_pin(lambda: preflight_tasks(cfg), forbid_lm_eval=True)
-    _run_without_preloaded_pin(lambda: measure_tasks(cfg, tmp_path / "out.json"), forbid_lm_eval=True)
-    for dev in ("0", "1"):
-        monkeypatch.setenv("PRISMAQUANT_DEV_MODE", dev)
-        _run_without_preloaded_pin(lambda: verify_task_result(copy.deepcopy(result), cfg))
-        _run_without_preloaded_pin(lambda: verify_result(copy.deepcopy(result), cfg, config_sha256="a" * 64))
 
 
 @pytest.mark.parametrize(("damage", "pattern"), [
@@ -452,7 +369,7 @@ def test_serving_backend_refuses_pin_json_disagreeing_with_constants_without_pre
     ("tokenizer_tamper", "tokenizer file bytes differ from server observations"),
 ])
 def test_serving_backend_refuses_bad_witness_before_lm_eval(tmp_path, monkeypatch, damage, pattern):
-    bundle = make_serving_artifact_and_witness(tmp_path, tessera_quant=True)
+    bundle = make_serving_artifact_and_witness(tmp_path)
     cfg = make_serving_task_config(bundle)
     witness = copy.deepcopy(bundle["witness"])
     expected = copy.deepcopy(bundle["expected"])
@@ -593,7 +510,7 @@ def test_serving_offline_replay_refuses_corrupt_math_and_witness_in_both_modes(
     tmp_path, monkeypatch, dev, damage,
 ):
     monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "0")
-    bundle = make_serving_artifact_and_witness(tmp_path, tessera_quant=True)
+    bundle = make_serving_artifact_and_witness(tmp_path)
     cfg = make_serving_task_config(bundle)
     result, raw_path = make_serving_task_result(tmp_path, cfg)
     monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "1" if dev else "0")
@@ -668,10 +585,10 @@ def test_serving_replay_d32_certified_refuses_and_dev_stamps_without_rehash(
     tmp_path, monkeypatch, capsys, kind,
 ):
     from prismaquant import streamed_model_identity
-    from tessera import endpoint_witness
+    from prismaquant import served_task_witness_core as endpoint_witness
 
     monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "0")
-    bundle = make_serving_artifact_and_witness(tmp_path, tessera_quant=True)
+    bundle = make_serving_artifact_and_witness(tmp_path)
     cfg = make_serving_task_config(bundle)
     result, _ = make_serving_task_result(tmp_path, cfg)
 
@@ -700,7 +617,7 @@ def test_serving_replay_d32_certified_refuses_and_dev_stamps_without_rehash(
     )
     monkeypatch.setattr(
         endpoint_witness,
-        "prove_files",
+        "_stw_prove_files",
         lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("dev replay must not rehash witnessed files")),
     )
     stored = copy.deepcopy(result["measurement"])

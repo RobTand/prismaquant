@@ -1,5 +1,4 @@
 """CPU/meta checks of the actual derived image and original decorated GLM graph."""
-from __future__ import annotations
 
 import argparse
 import json
@@ -19,14 +18,14 @@ def main():
     from accelerate import init_empty_weights
     from transformers import AutoConfig
     from transformers.models.glm5_next import modeling_glm5_next as modeling
-    from prismaquant.glm_source_derivative import SCHEMA, VERSION, bind_source_derivative, sha256
+    from prismaquant import digests, glm_source_derivative as glm
     from prismaquant.joint_aura import source_execution_identity
     from prismaquant.model_profiles.glm5_next import Glm5NextProfile
     from prismaquant.model_profiles.default import DefaultProfile
     torch.set_num_threads(1)
     assert not torch.cuda.is_available() and not torch.cuda.is_initialized(), 'this gate must remain CPU-only'
     path = Path('/mnt/shared/models/GLM-5.3-Flash-BF16/config.json')
-    assert sha256(path) == '33e63ec7fe607658be712bd6dd3c16c6549960d8e7f0483d34b939881b55f943'
+    assert digests.file_sha256hex(path) == '33e63ec7fe607658be712bd6dd3c16c6549960d8e7f0483d34b939881b55f943'
     config = AutoConfig.from_pretrained(str(path.parent), trust_remote_code=False)
     with init_empty_weights():
         model = modeling.Glm5NextForConditionalGeneration._from_config(config, attn_implementation='eager')
@@ -42,10 +41,10 @@ def main():
         else:
             raise AssertionError(label + ' was incorrectly accepted')
     refuses('omitted_explicit_policy', lambda: source_execution_identity(model), 'explicit derivative binding')
-    policy = dict(schema=SCHEMA, version=VERSION,
+    policy = dict(schema=glm.SCHEMA, version=glm.VERSION,
                   image_build=dict(path=str(args.image_build), sha256=args.image_build_sha256))
-    refuses('wrong_profile', lambda: bind_source_derivative(model, DefaultProfile(), policy), 'profile does not declare')
-    derivative = bind_source_derivative(model, Glm5NextProfile(), policy)
+    refuses('wrong_profile', lambda: glm.bind_source_derivative(model, DefaultProfile(), policy), 'profile does not declare')
+    derivative = glm.bind_source_derivative(model, Glm5NextProfile(), policy)
     initial = source_execution_identity(model)
     assert initial['schema'] == 'prismaquant.joint_aura.source_execution.v2'
     assert initial['source_derivative'] == derivative and len(derivative['gates']) == 34
@@ -88,7 +87,7 @@ def main():
             refuses('attention_wrapper_'+key, lambda: source_execution_identity(model), match)
         finally:
             attention_cells[key].cell_contents = prior
-    refuses('remove_binding', lambda: bind_source_derivative(model, Glm5NextProfile(), None), 'cannot remove')
+    refuses('remove_binding', lambda: glm.bind_source_derivative(model, Glm5NextProfile(), None), 'cannot remove')
     image = os.environ['PRISMAQUANT_CONTAINER_CONTENT_SHA256']
     try:
         os.environ['PRISMAQUANT_CONTAINER_CONTENT_SHA256'] = '0'*64

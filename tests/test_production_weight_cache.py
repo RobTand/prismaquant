@@ -374,7 +374,7 @@ def test_cache_fill_refuses_a_retired_codebook_rung(tmp_path):
     model = _TinyL1()
     shard = tmp_path / cache_weight_filename("l1", "NVFP4_CB_K16")
     torch.save(model.l1.weight.detach(), shard)
-    with pytest.raises(fr.RetiredFormatError, match="gridbook_lane"):
+    with pytest.raises(fr.RetiredFormatError, match="retired_codebook_lane_2026-09-02"):
         fill_production_weight_cache(
             model,
             torch.tensor([[0, 1]], dtype=torch.long),
@@ -395,7 +395,7 @@ def test_cache_lookup_refuses_a_retired_codebook_rung():
         metadata={},
     )
 
-    with pytest.raises(fr.RetiredFormatError, match="gridbook_lane"):
+    with pytest.raises(fr.RetiredFormatError, match="retired_codebook_lane_2026-09-02"):
         cache.get("l1", "NVFP4_CB_K16")
 
 
@@ -1795,8 +1795,13 @@ def test_two_term_fill_and_resume_share_the_base_shard(tmp_path, monkeypatch):
     from prismaquant import production_weight_cache as pwc
     from prismaquant.activation_operators import FP8_T2, candidate_format
 
-    base = "TESSERA_E4M3_K1_R1024"
+    from dataclasses import replace
+    from prismaquant import format_registry as fr
+
+    base = "PQ_FP8_R1024"
     t2 = candidate_format(base, FP8_T2)
+    for fmt in (base, t2):
+        monkeypatch.setitem(fr.REGISTRY, fmt, replace(fr.get_format("FP8_E4M3"), name=fmt))
     model = _TinyChain().bfloat16()
     expected = model.l1.weight.detach().clone()
     expected[0, 0] = 0.75

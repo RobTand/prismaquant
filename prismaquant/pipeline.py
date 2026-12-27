@@ -302,14 +302,6 @@ _CB_SERIALIZATION_SETTINGS: tuple[str, ...] = (
     "PRISMAQUANT_CB_ENCODE_TIER",
 )
 
-# Scoped Tessera exports carry explicit runtime input in the plan identity.
-# These fields are absent from legacy unscoped manifests, preserving reuse of
-# existing plans. The endpoint, not this projection, refuses incomplete input.
-_TESSERA_SCOPE_SETTINGS: tuple[str, ...] = (
-    "TESSERA_PLATFORM", "TESSERA_RUNTIME_IMAGE", "TESSERA_EXECUTION_MODE",
-    "TESSERA_RESIDENCY", "TESSERA_TARGET_PROFILE",
-)
-
 
 def _key_pairs(*specs: str) -> tuple[tuple[str, str], ...]:
     """``"NS<-AURA_COST_NSAMPLES"`` -> ``("NS", "AURA_COST_NSAMPLES")``."""
@@ -424,19 +416,6 @@ STAGE_SETTINGS_KEYS: dict[str, tuple[tuple[str, str], ...]] = {
     # --- GGUF lane ---------------------------------------------------------
     # llama.cpp's converter reads only the checkpoint.
     "gguf-skeleton": _key_pairs("MODEL_PATH"),
-    # --- Tessera lane ------------------------------------------------------
-    # The plan is a projection of the allocation onto the exporter's per-tensor
-    # vocabulary, so its identity includes the exact allocation content,
-    # checkpoint, coverage decision and explicitly supplied serving scope.
-    # The allocator can rewrite layer_config.json on every invocation; its
-    # path is not an identity. What is NOT recoverable from that file is the coverage mode, and
-    # it is the one setting that changes the artifact without changing the
-    # allocation: `broadcast-by-role` extrapolates a single-layer allocation to
-    # every depth, `as-allocated` does not. A skip-if-exists plan built under
-    # the other mode is a different artifact.
-    "tessera-plan": _key_pairs("MODEL_PATH", "COVER<-TESSERA_PLAN_COVER", "ASSIGNMENT_DIGEST",
-                               "PLAN_ASSIGNMENT_DIGEST",
-                               *_TESSERA_SCOPE_SETTINGS),
 }
 
 
@@ -782,10 +761,6 @@ def stage_settings_projection(
                 and source == "AURA_COST_PROBE_MICROBATCH"
                 and settings.get("AURA_COST_STREAMING") == "1"):
             continue
-        if (stage == "tessera-plan"
-                and (source in _TESSERA_SCOPE_SETTINGS or source == "PLAN_ASSIGNMENT_DIGEST")
-                and not settings.get(source)):
-            continue
         if source in {"ALLOW_PINNED", "IGNORE"} and source in settings:
             projection[manifest_key] = ",".join(sorted(set(parse_allow_pinned(settings[source]))))
         elif source == "IGNORE":
@@ -888,11 +863,6 @@ def _record_unverified_reuse(
     whose projection was actually compared. A verified record already stored
     for the stage is left untouched. Returns an error string when the
     admission could not be persisted.
-
-    ``tessera-plan`` never reaches this function by construction:
-    ``check_stage_settings`` refuses an unrecorded plan outright, because a
-    translated plan needs an allocation-content binding and an admission is
-    not one.
     """
     try:
         if manifest_path.exists():
@@ -986,8 +956,6 @@ def check_stage_settings(
       they had produced the artifact -- and every later check reaches the same
       conclusion instead of upgrading the unknown to verified. Retiring the
       artifact is the operator's call: delete it (and its .settings.json).
-      Tessera plans are the exception: an old plan cannot be bound to a new
-      allocation by recording today's hash after translation already happened.
     """
     try:
         declared, unresolved = _stage_request_projection(stage, document, overrides=overrides)
@@ -1030,28 +998,6 @@ def check_stage_settings(
                 f"[pipeline] ERROR: {stage}: {artifact_path} has no recorded "
                 "measurement input binding; rebuild this point before reuse."
             ]
-        if stage == "tessera-plan":
-            # Tessera's gate is an allocation-content BINDING, never an
-            # admission. A plan has already been translated, so nothing
-            # recorded after the fact can bind the old plan to a new
-            # allocation. That refuses both an unrecorded stage and one that
-            # carries an unverified-reuse marker -- the marker says the
-            # artifact's identity is unknown, which is not a binding either.
-            if prev is None:
-                return 2, [
-                    f"[pipeline] ERROR: {stage}: {artifact_path} has no recorded "
-                    "allocation content binding"
-                    + ("" if stored is None else " for this stage")
-                    + "; refusing silent reuse. Rebuild the plan from the current "
-                    "allocation.",
-                ]
-            if _unverified_reuse_record(prev) is not None:
-                return 2, [
-                    f"[pipeline] ERROR: {stage}: {artifact_path} carries only an "
-                    "unverified-reuse admission, not an allocation content "
-                    "binding; refusing silent reuse. Rebuild the plan from the "
-                    "current allocation.",
-                ]
         if prev is not None:
             admitted = _unverified_reuse_record(prev)
             if admitted is not None:

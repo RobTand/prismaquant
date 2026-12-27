@@ -20,7 +20,7 @@ candidate completion and counters. Its exact field set is:
 | `snapshot` | Exact `{id: "pbrun.checkout-snapshot", sha256, bytes}` PB input descriptor |
 | `snapshot_selection` | Exact full authenticated `params.checkout_snapshot`: schema, commit, parent, subdirectory, refs and input |
 | `implementation_sha256` | Reviewed relation between that snapshot and the complete durable PrismaQuant package digest |
-| `launcher_argv` | `["python3", "-m", "tools.tessera_campaign_container"]` |
+| `launcher_argv` | `["python3", "-m", "prismaquant.pact_campaign_container"]` |
 | `quantum_argv` | `["python3", "-m", "prismaquant.joint_cost_quantum"]` |
 | `container_spec` | Exact expected inlined container specification, including image and environment |
 | `outer_environment` | Exact expected PB request environment, excluding only PB's execution-specific container owner and marker |

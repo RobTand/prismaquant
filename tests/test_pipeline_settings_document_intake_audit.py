@@ -94,12 +94,9 @@ def test_public_guard_resolves_aliased_late_override(tmp_path):
     assert json.loads(manifest.read_text())["stages"][stage]["NS"] == "8"
 
 
-def test_public_guard_preserves_optional_tessera_plan_scope(tmp_path):
-    document = pipeline.stage_settings_document({
-        "MODEL_PATH": "source", "TESSERA_PLAN_COVER": "as-allocated", "ASSIGNMENT_DIGEST": "a" * 64,
-    })
-    code, _artifact, manifest = _check(tmp_path, document, stage="tessera-plan")
+def test_public_guard_preserves_explicit_output_head_formats(tmp_path):
+    document = _request()
+    document["artifacts"]["probe"]["OUTPUT_HEAD_FORMATS"] = "BF16,FP8_E4M3"
+    code, _artifact, manifest = _check(tmp_path, document)
     assert code == 0
-    assert json.loads(manifest.read_text())["stages"]["tessera-plan"] == {
-        "MODEL_PATH": "source", "COVER": "as-allocated", "ASSIGNMENT_DIGEST": "a" * 64,
-    }
+    assert json.loads(manifest.read_text())["stages"]["probe"] == document["artifacts"]["probe"]

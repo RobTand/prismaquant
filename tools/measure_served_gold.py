@@ -1,16 +1,8 @@
 #!/usr/bin/env python3
 """Gold-lane KL and direct PPL against a **served** artifact, over HTTP.
 
-`tools/measure_vllm_full_kl.py` and `tools/measure_vllm_wikitext_ppl.py` are
-the DSv4-Flash lane's gold tools: they construct an in-process `LLM`.  They
-were written under a closed per-lane runtime contract (the Gridbook lane's,
-retired 2026-09-02 -- archive/gridbook_lane_2026-09-02/), which no other model
-could satisfy, so every other lane measured its gold numbers with ad-hoc
-run-local scripts that emitted a bare metric and none of the identity a ship
-record binds -- no serve fingerprint, no producer commit, no spec-decode
-state, no workload contract.  That is the gap this fills: the same discipline
-for artifacts served the ordinary way, through
-`vllm serve` + `/v1/completions`.
+Measure an artifact through the vLLM completions endpoint. Record its checkpoint
+identity, serve fingerprint, producer commit, speculation status and workload.
 
 Three subcommands, because KL needs two serves and PPL needs one:
 
@@ -77,6 +69,7 @@ from prismaquant_source_bootstrap import activate_prismaquant_source
 
 activate_prismaquant_source()
 
+from prismaquant.checkpoint_identity import CHECKPOINT_IDENTITY_FIELDS
 from prismaquant.digests import DIRECT_ASCII_STRICT, bytes_sha256hex, file_sha256hex, text_sha256hex
 
 try:  # package mode (`python -m tools.measure_served_gold`)
@@ -620,21 +613,10 @@ def _cmd_kl(args: argparse.Namespace) -> int:
         and isinstance(student_manifest.get("checkpoint_identity"), Mapping)
         else {}
     )
-    student_sha = student_payload.get("model_sha") or student_ci.get("model_sha")
-    if isinstance(student_sha, str) and len(student_sha) == 64:
-        student_ckpt_fields["model_sha"] = student_sha
-    student_weight_sha = (
-        student_payload.get("weight_content_sha256")
-        or student_ci.get("weight_content_sha256")
-    )
-    if isinstance(student_weight_sha, str) and len(student_weight_sha) == 64:
-        student_ckpt_fields["weight_content_sha256"] = student_weight_sha
-    student_manifest_sha = (
-        student_payload.get("tessera_serving_manifest_sha256")
-        or student_ci.get("tessera_serving_manifest_sha256")
-    )
-    if isinstance(student_manifest_sha, str) and len(student_manifest_sha) == 64:
-        student_ckpt_fields["tessera_serving_manifest_sha256"] = student_manifest_sha
+    for key in CHECKPOINT_IDENTITY_FIELDS:
+        value = student_payload.get(key) or student_ci.get(key)
+        if isinstance(value, str) and len(value) == 64:
+            student_ckpt_fields[key] = value
     if "serve_session_id" in student_payload:
         student_ckpt_fields["serve_session_id"] = student_payload["serve_session_id"]
     if "models_endpoint_row" in student_payload:
@@ -645,10 +627,6 @@ def _cmd_kl(args: argparse.Namespace) -> int:
         **student_ckpt_fields,
         "mode": "student",
         "score_positions": "all",
-        # The served quantization is whatever the serve was launched with, as
-        # recorded by serve_fingerprint from the server's own argv. It was a
-        # hardcoded "gridbook" until that lane retired 2026-09-02; a hardcoded
-        # lane name is not an attestation (see archive/gridbook_lane_2026-09-02/).
         "quantization": student_payload["serve_manifest"].get("quantization"),
         "prompt_top_k": student_payload["prompt_top_k"],
         "vocab_size": vocab_size,

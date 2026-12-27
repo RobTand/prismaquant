@@ -1,7 +1,6 @@
 """Principle 14's serve-side leg on the compressed-tensors lane (#631).
 
-The Tessera lane closed this leg with the plugin's own ``route.trace``
-telemetry (#575, #630).  Stock vLLM publishes no such counters and no
+Stock vLLM publishes no route counters and no
 ``runtime_contract.json``, so this lane's served side is READ off the running
 engine instead of received from it: ``prismaquant.compressed_route_sweep``
 runs inside the smoke's own vLLM process through ``LLM.apply_model`` and
@@ -65,7 +64,7 @@ What this leg does NOT see
 
 * **The activation representation.** A scheme class is a name, not the
   quantizer rule the kernel applied, so #567's shape (right route, wrong
-  representation) still passes.  Same hole the Tessera trace has.
+  representation) still passes.
 * **Kernel correctness.** The record carries the kernel class each scheme
   selected (``FlashInferCutlassNvFp4LinearKernel``), because the 2026-08-17
   incident was a body riding an older-architecture schedule.  It is RECORDED

@@ -63,7 +63,7 @@ The canonical shipcard verifies 5/5 matching slots for the same model hash:
 
 The serving stack was vanilla vLLM
 `0.26.1rc1.dev693+g7f7a32cfe.d20260812`, FlashInfer `0.6.18`, and
-compressed-tensors `0.17.0`, with no Gridbook or other vLLM plugin loaded.
+compressed-tensors `0.17.0`, with no vLLM plugin loaded.
 Native NVFP4 and FP8 kernels were exercised. A separate eager-plus-graph MTP
 load/generation smoke passed.
 

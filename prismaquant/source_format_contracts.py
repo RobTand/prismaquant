@@ -8,22 +8,8 @@ from .stock_formats import FormatSpec, get_stock_format
 
 
 ROUTE_DELEGATED_NATIVE = "delegated_native"
-# The name of the route that USED to execute a raw-resident block-128 source
-# plane: Gridbook's ``Fp8SourceW8A16LinearMethod``, which consumed BF16
-# activations unchanged.  The lane was retired on 2026-09-02
-# (archive/gridbook_lane_2026-09-02/) and this constant is kept BECAUSE it is
-# retired: it is the ``serving_route`` on the FP8_BLOCK_UE8M0_SOURCE row below,
-# whose ``route_status`` is now BLOCKED, and that row's whole job is to say
-# which route died. Renaming it to something lane-neutral would erase the scope
-# of the measurement the row carries (principle 14's corollary: a recorded
-# capability claim inherits the scope of the artifact it was measured on).
-#
-# ``ROUTE_GRIDBOOK_MXFP8_DENSE = "gridbook_mxfp8_dense"`` sat here until
-# 2026-09-02.  It named ``Mxfp8DenseLinearMethod`` and had no reader anywhere
-# in the tree -- no contract row, no test, no consumer of the string -- so it
-# was a dangling name rather than a record of anything, and it is deleted
-# rather than archived.
-ROUTE_GRIDBOOK_FP8_SOURCE_W8A16 = "gridbook_fp8_source_w8a16"
+# Preserve the identity of the blocked block-128 source route.
+ROUTE_RETIRED_FP8_SOURCE_W8A16 = "retired_fp8_source_w8a16"
 
 # What a MEASUREMENT says about serving a passthrough's bytes. These are
 # verdicts from a real serve attempt on real hardware, not design intent —
@@ -122,47 +108,37 @@ SOURCE_PASSTHROUGH_CONTRACTS: dict[str, SourcePassthroughContract] = {
             source_kind="fp8_ue8m0",
             wire_format_id="fp8_e4m3_ue8m0_block128",
             zero_cost_by_construction=True,
-            serving_route=ROUTE_GRIDBOOK_FP8_SOURCE_W8A16,
-            # BLOCKED since 2026-09-02, and by a measurement rather than by an
-            # opinion: the only route that ever executed these bytes was the
-            # Gridbook plugin's Fp8SourceW8A16LinearMethod, and that lane was
-            # retired (archive/gridbook_lane_2026-09-02/). No sanctioned
-            # runtime -- vanilla vLLM, llama.cpp/vLLM-GGUF, the Tessera plugin
-            # -- reads a block-128 UE8M0 source plane. The rung stays PRICED
-            # (principle 1: an allocator that wants it is reporting a serving
-            # gap, and that signal is the point) and the exporter now refuses
-            # a selection containing it without an explicit override, via
-            # ROUTE_PENDING_PASSTHROUGH_FORMATS. The evidence below is kept
-            # verbatim because it is a real measurement whose SCOPE is the
-            # retired runtime -- it says what was true, not what is.
+            serving_route=ROUTE_RETIRED_FP8_SOURCE_W8A16,
+            # Only the retired codebook runtime read a block-128 UE8M0 source
+            # plane. Keep the price. Export still requires an explicit override.
             route_status=ROUTE_STATUS_BLOCKED,
             route_requirement=(
-                "a Gridbook release attesting "
+                "a retired codebook runtime release attesting "
                 "abi_features.source_fp8_block128_w8a16=1; first released in "
                 "0.8.5 commit e992e5980c96333a48149f96392d6cff56ae9e3f under "
                 "runtime-contract v3, carried unchanged by 0.8.11 under v4, "
-                "and carried unchanged again by the currently pinned 0.9.1 "
+                "and carried unchanged again by the historical 0.9.1 "
                 "commit 227420f9821bab7089632ee914f0ba050f82b817 under v12 "
                 "(the two packaged contracts' abi_features maps are equal; "
                 "v12 changes formats and adds lane_eligibility, not this)"
             ),
             detail=(
                 "block-FP8 with UE8M0 block exponents, consumed by "
-                "Gridbook's dedicated Fp8SourceW8A16LinearMethod. Both "
+                "the retired runtime's dedicated Fp8SourceW8A16LinearMethod. Both "
                 "source planes stay resident and byte-verbatim and BF16 "
                 "activations are unchanged. The numerical terminal is exact "
                 "by construction. Full-artifact served parity remains a "
                 "separate ship gate, not an exporter route override."
             ),
             route_evidence=(
-                "measured on Gridbook 0.8.5 commit "
+                "measured on codebook runtime 0.8.5 commit "
                 "e992e5980c96333a48149f96392d6cff56ae9e3f; "
                 "installed-wheel GPU gate on GB10/sm121: 91 passed, 0 skipped. "
                 "Fp8SourceW8A16LinearMethod keeps raw E4M3/UE8M0 planes "
                 "resident, dispatches decode to native GEMV and prefill to "
                 "the owned grouped BF16 CUTLASS bridge, and attests the exact "
                 "JIT extension identity/capability. Carried forward to the "
-                "pinned 0.9.1 on the packaged contract's unchanged "
+                "historical 0.9.1 on the packaged contract's unchanged "
                 "source_fp8_block128_w8a16 attestation; the GPU gate has not "
                 "been re-run on 0.8.11 or on 0.9.1, so the measurement's scope "
                 "is still 0.8.5 and this row says so rather than inheriting a "
@@ -302,7 +278,7 @@ def source_format_for_kind(source_kind: str) -> FormatSpec | None:
 # A byte-copy contract belongs here only when BOTH its W and A paths are the
 # identity. ``FP8_BLOCK_UE8M0_SOURCE`` qualifies because its contract declares
 # exactly that (resident E4M3 + UE8M0 planes, BF16 activations unchanged);
-# whether any runtime serves it is a separate fact, and since the Gridbook
+# whether any runtime serves it is a separate fact, and since the codebook
 # lane's retirement (2026-09-02) none does -- its row below is
 # ``ROUTE_STATUS_BLOCKED`` and stays fail-closed independently of membership.
 #
@@ -351,7 +327,7 @@ PASSTHROUGH_WIRE_FORMAT_IDS: dict[str, str] = {
 # the registry name is ours to rename, the wire id is not.
 #
 # NOTE FOR ORCHESTRATOR RECONCILIATION: ``mxfp8_e4m3_e8m0_g32`` is the
-# spelling the Gridbook consumer side proposed before the lane's retirement
+# spelling the codebook consumer side proposed before the lane's retirement
 # (2026-09-02; the wire id is kept as the persisted spelling). It diverges from this repo's
 # own convention, which spells the unsigned-E8M0 scale plane ``ue8m0``
 # (``mxfp4_e2m1_ue8m0_g32``, ``fp8_e4m3_ue8m0_block128``). The consumer's

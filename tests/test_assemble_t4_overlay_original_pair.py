@@ -28,7 +28,7 @@ from prismaquant.digests import DIRECT_ASCII_LAX, bytes_sha256hex  # noqa: E402
 from tools import assemble_t4_overlay as assemble  # noqa: E402
 from tools import rebind_t4_qualified_results as rebind  # noqa: E402
 
-FMT = "TESSERA_E2M1_K2_R3"
+FMT = "PQ_FP4_R3"
 QNAMES = ["model.layers.3.mlp.experts.7.down_proj", "model.layers.4.mlp.experts.1.up_proj"]
 PUBLISHED = ["plan.json", "prepare/production.pkl", "prepare/prepared.json", "catalog-pair-inputs.json"]
 
@@ -176,7 +176,7 @@ def test_a_sha_mismatch_refuses_and_publishes_nothing(fx, monkeypatch, capsys, w
 
 # -- several added formats (PQ #1432) -------------------------------------------
 
-FMT2 = "TESSERA_E4M3_K1_R5"
+FMT2 = "PQ_FP8_R5"
 
 
 def _result_bytes(cell, bound_cell):

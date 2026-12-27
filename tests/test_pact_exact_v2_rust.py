@@ -16,9 +16,9 @@ from prismaquant.pact_exact_v2 import (
     Caps, EdgeFactor, FrontierPoint, Limits, PactV2Problem, PlacementRule, PricedBlockOption,
     PricedExecutionPlan, price_assignment, solve_pact_v2, solve_pact_v2_batch,
 )
-from tests.pact_v2_fixtures import BF, D, historical_frontier_inputs, one_block, op_row, price, receipt_fixture, register
+from tests.pact_v2_fixtures import historical_frontier_inputs
 from prismaquant.pact_v2_binder import (
-    BlockOption, OperatorUse, TraceEdge, _verify_witnesses, replay_pareto_v2, solve_and_publish_v2, verify_frontier_v2,
+    _verify_witnesses, replay_pareto_v2, solve_and_publish_v2, verify_frontier_v2,
 )
 from rust.benchmark import compare_receipts, measure, read_frontier
 
@@ -103,6 +103,12 @@ def test_rejects_ambiguous_stdout(tmp_path, monkeypatch, problem, raw):
     with pytest.raises(ValueError):
         solve(problem)
 
+
+def frontier_points(choices):
+    vectors = ([0, 8708, 0, 8704, 8704], [1, 6660, 0, 6656, 6656])
+    return [dict(choices=[i], vector=vectors[i], peaks=[0, 0], phases=[0], identities=[]) for i in choices]
+
+
 def test_publication_runs_one_search_and_replay_refuses_another_frontier(tmp_path, monkeypatch):
     args = historical_frontier_inputs(tmp_path)
     calls = []
@@ -111,8 +117,7 @@ def test_publication_runs_one_search_and_replay_refuses_another_frontier(tmp_pat
         # Both assignments have valid signed prices. The replay solve omits the non-first witness.
         calls.append(request)
         choices = [0, 1] if len(calls) == 1 else [0]
-        points = [dict(choices=[i], vector=[i, 1-i, 0, 0, 0], peaks=[0, 0], phases=[0], identities=[0])
-                  for i in choices]
+        points = frontier_points(choices)
         return dict(schema=adapter.RESULT, status="complete", first_refusal=None, points=points,
                     counters=dict(transitions=2, coverage_transitions=0, tuple_extensions=0,
                                   peak_states=2, dominance_checks=0, pruned_by_bound=0)), "a"*64
@@ -127,8 +132,7 @@ def test_publication_runs_one_search_and_replay_refuses_another_frontier(tmp_pat
 
 
 def install_reply(tmp_path, monkeypatch, choices, transitions=2):
-    points = [dict(choices=[i], vector=[i, 1-i, 0, 0, 0], peaks=[0, 0], phases=[0], identities=[0])
-              for i in choices]
+    points = frontier_points(choices)
     doc = dict(schema=adapter.RESULT, status="complete" if points else "infeasible", first_refusal=None, points=points,
                counters=dict(transitions=transitions, coverage_transitions=0, tuple_extensions=0,
                              peak_states=2, dominance_checks=0, pruned_by_bound=0))
@@ -143,36 +147,21 @@ def install_reply(tmp_path, monkeypatch, choices, transitions=2):
 
 @pytest.mark.parametrize("goal,choices", [("optimum", [1]), ("frontier", [0]), ("frontier", [])])
 def test_independent_witness_check_rejects_consistent_wrong_answers(tmp_path, monkeypatch, goal, choices):
-    inputs = historical_frontier_inputs(tmp_path) | {"goal": goal}
+    inputs = historical_frontier_inputs(tmp_path, goal=goal)
     install_reply(tmp_path, monkeypatch, choices)
     with pytest.raises(ValueError, match="independent Python"):
         solve_and_publish_v2(**inputs, backend="rust")
 
 
 def test_publication_replays_when_cartesian_product_exceeds_transition_limit(tmp_path):
-    wire = receipt_fixture(tmp_path)
-    blocks = []
     names = [f"x{i}" for i in range(10)]
-    for name in names:
-        menu = []
-        for loss, rung in enumerate((1024, 512)):
-            key = f"{name}/{rung}"
-            register(wire, key, op_row(BF, name, ("x",), (rung,)))
-            menu.append(BlockOption({name: f"{BF}_R{rung}"}, loss, 1, {D: 0},
-                                    (OperatorUse(key, name, (name,)),), (0,), (0,), (0,)))
-        blocks.append(tuple(menu))
-    edges = tuple(TraceEdge(f"edge-{i}", i, i + 1) for i in range(len(blocks) - 1))
-    lane = wire["scope"]["operators"]["x0/1024"]["launches"][D]
-    wire["boundary_rows"] = [dict(phase=D, edge=e.edge_id, left=lane, right=lane, price=price(0)) for e in edges]
-    wire["checkpoint_rows"] = [dict(phase=D, active_set=[BF], price=price(0))]
-    case = one_block(tmp_path, wire, blocks[0][0], blocks=tuple(blocks), edges={D: edges})
     limits = Limits(max_transitions=100)
-    inputs = case.inputs(limits=limits)
+    inputs = historical_frontier_inputs(tmp_path, names, rates=(4, 5), goal="optimum") | {"limits": limits}
     doc = solve_and_publish_v2(**inputs)
     assert doc["status"] == "complete", doc["first_refusal"]
     point, = doc["points"]
-    assert point["assignment"] == dict.fromkeys(names, f"{BF}_R1024")
-    assert 20 <= doc["counters"]["transitions"] <= limits.max_transitions < 2**len(blocks)
+    assert point["assignment"] == dict.fromkeys(names, "EXL3_K4")
+    assert 20 <= doc["counters"]["transitions"] <= limits.max_transitions < 2**len(names)
     raw = DIRECT_ASCII_STRICT.encoded(doc)
     assert replay_pareto_v2(doc, raw, bytes_sha256hex(raw), point_id=point["point_id"], **inputs).point_id == point["point_id"]
 
@@ -204,7 +193,7 @@ def test_large_product_checks_minima_and_rejects_dominated_points(problem):
 
 def test_infeasible_publication_checks_witnesses_and_records_exact_binary(tmp_path, monkeypatch):
     inputs = historical_frontier_inputs(tmp_path)
-    inputs["caps"] = replace(inputs["caps"], latency_ms=-1)
+    inputs["caps"] = replace(inputs["caps"], wire=6659)
     calls, pin = install_reply(tmp_path, monkeypatch, [])
     doc = solve_and_publish_v2(**inputs, backend="rust")
     assert calls.read_text().splitlines() == ["called"]

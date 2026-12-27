@@ -377,7 +377,10 @@ def test_unmasked_gate_weights_each_window_once():
 def test_masked_arm_scores_in_chunks_passes_selection_and_parses_as_a_served_validation(tmp_path):
     """End to end on real windows: 20 tokens score in three KL chunks, one window is prompt only, selection accepts
     the teacher and the arm, and the arm's metrics parse in the served-validation receipt that Stage 4 writes."""
-    from prismaquant.pact_v2_promotion import PACT_V2_SERVED_VALIDATION_SCHEMA, PactV2ServedValidation
+    from prismaquant.pact_v2_promotion import (
+        PQX_PAYLOAD_BPP_SCOPE, PQX_SERVED_VALIDATION_SCHEMA, PactV2ServedValidation,
+    )
+    from prismaquant.pqx_runtime import ALLOCATOR_CENSUS_SCOPE, PIN as RUNTIME
 
     tokens, masks = [0, 1] * 10, [[False] * 10 + [True] * 10, [False] * 20, [False, True] * 10]
     assert gold.kl_chunk_rows(len(tokens)) == [16, 3, 1]
@@ -396,16 +399,45 @@ def test_masked_arm_scores_in_chunks_passes_selection_and_parses_as_a_served_val
     scored = [kl * (i + 1) for i, mask in enumerate(masks) for kl, m in zip(levels, mask[1:]) if m]
     assert arm["completion_tokens_per_sample"] == [10, 0, 10] and isclose(arm["kl_mean"], fsum(scored) / 20, rel_tol=1e-12)
     digest = "a" * 64
-    receipt = dict(schema=PACT_V2_SERVED_VALIDATION_SCHEMA, frontier_sha256=digest, point_id=digest, assignment_sha256=digest,
-                   scope_digest=digest, proposal_config_sha256=digest, exported_wire_sha256=digest,
-                   runtime_contract_sha256=digest, serve_mode="resident", tessera_e4m3_decode_once="unset",
-                   teacher_logits_sha256=digest, eval_window_count=len(masks), payload_bpp=4.25,
-                   # The served_arm mapping of an arm's metrics into its receipt.
-                   full_vocab_kl_mean=arm["kl_mean"], full_vocab_kl_stderr=arm["kl_stderr"], ppl=arm["ppl"],
-                   kl_tail={k: arm[k] for k in ("kl_p95", "kl_p99", "kl_max")}, live_resident_bytes=[8],
-                   solver_resident_by_rank=[8], resident_cap_bytes=None, native_dispatches=1, fallback_dispatches=0,
-                   verdict="pass")
+    unit_shapes = {f"model.layers.{i}.mlp.down_proj": [128, 128, False] for i in range(2)}
+    control_assignment = {layer: "URTQ1_KA3_MAAAA" for layer in unit_shapes}
+    upper_assignment = {layer: "URTQ1_KA4_M0000" for layer in unit_shapes}
+    receipt = dict(
+        schema=PQX_SERVED_VALIDATION_SCHEMA,
+        runtime_contract_sha256=RUNTIME["contract_sha256"],
+        frontier_sha256=digest, point_id=digest, assignment_sha256=digest,
+        scope_digest=digest, proposal_config_sha256=digest, exported_wire_sha256="3" * 64,
+        serve_mode="resident",
+        teacher_logits_sha256=digest, eval_window_count=len(masks), payload_bpp=4.25,
+        # The served_arm mapping of an arm's metrics into its receipt.
+        full_vocab_kl_mean=arm["kl_mean"], full_vocab_kl_stderr=arm["kl_stderr"], ppl=arm["ppl"],
+        kl_tail={k: arm[k] for k in ("kl_p95", "kl_p99", "kl_max")}, live_resident_bytes=[8],
+        solver_resident_by_rank=[8], resident_cap_bytes=None, native_dispatches=1, fallback_dispatches=0,
+        verdict="pass",
+        pqx=dict(
+            lane="pqx", byte_population=PQX_PAYLOAD_BPP_SCOPE,
+            runtime=dict((k, RUNTIME[k]) for k in ("package", "commit", "contract_sha256")) | {"wheel_sha256": "6" * 64},
+            fit_draw_sha256="7" * 64, eval_draw_sha256="8" * 64, draws_disjoint=True,
+            gate_scope="bind_time_static_route_census",
+            route_census={"urtq1": dict(native=3, fallback=0, plain=1)},
+            allocator_census=dict(scope=ALLOCATOR_CENSUS_SCOPE, allocated_by_rank=[8],
+                                  reserved_by_rank=[1032], max_reserved_delta_bytes=2 * 1024 * 1024),
+            unit_shapes=unit_shapes,
+            allowed_formats=["URTQ1_KA3_M0000", "URTQ1_KA3_MAAAA", "URTQ1_KA4_M0000"],
+            selected=dict(fitted=True, reloaded=True, payload_bytes=16392, artifact_sha256="3" * 64,
+                          assignment_sha256=digest, nll=2.0, ppl=arm["ppl"],
+                          kl=arm["kl_mean"], kl_max=arm["kl_max"]),
+            control=dict(fitted=True, reloaded=True, payload_bytes=15368, artifact_sha256="9" * 64,
+                         assignment_sha256=codec.sha256(control_assignment), uniform_format="URTQ1_KA3_MAAAA",
+                         assignment=control_assignment, next_rung_format="URTQ1_KA4_M0000",
+                         next_rung_payload_bytes=17416, nll=2.01, ppl=7.6, kl=.032, kl_max=.17),
+            upper_control=dict(fitted=True, reloaded=True, payload_bytes=17416, artifact_sha256="a" * 64,
+                               assignment_sha256=codec.sha256(upper_assignment), uniform_format="URTQ1_KA4_M0000",
+                               assignment=upper_assignment, nll=1.95, ppl=7.3, kl=.025, kl_max=.14),
+        ),
+    )
     parsed = PactV2ServedValidation.parse(codec.encoded(receipt))
+    assert parsed.kl_tail == receipt["kl_tail"]
     assert (parsed.full_vocab_kl_mean, parsed.full_vocab_kl_stderr, parsed.ppl) == (arm["kl_mean"], arm["kl_stderr"], arm["ppl"])
 
 

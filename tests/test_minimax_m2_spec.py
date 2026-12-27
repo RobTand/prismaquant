@@ -244,8 +244,7 @@ def test_deepseek_v4_declares_the_conservative_serving_profile():
 
 
 def test_minimax_lane_declaration_is_native_only():
-    """No gridbook CB loader for MiniMax; declaring otherwise would be the
-    over-declaration R6 exists to prevent."""
+    """MiniMax exposes only the native export lane."""
     assert MiniMaxM2Profile().supported_export_lanes() == ("compressed-tensors",)
 
 

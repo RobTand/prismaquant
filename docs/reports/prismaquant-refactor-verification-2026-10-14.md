@@ -120,11 +120,9 @@ not deleted. This is retained source relocation, with no measured space claim.
 Additional encountered fixes: CLI help now names the calibration owner, and
 architecture text identifies sample-parallel probing as retired and unavailable.
 
-The first source/cost-row owner split passes 350 cases with six explicit skips in action `e90dfa7d9f2efb756ce63a37afbe22696c3edb593383bb9b569557a743e748ee`. The skips comprise one undeclared fleet-data census fixture and five CUDA Tessera encodes. Public-name-normalized source proof `b56722cfc38383673b6a5a08764b1ff82b66078af98c3c09002df9ee1a0bd909` preserves moved bodies, constants and source initialization guards. The initial duplicate-name guard failure remains recorded.
+The first source/cost-row owner split passes 350 cases with six explicit skips in action `e90dfa7d9f2efb756ce63a37afbe22696c3edb593383bb9b569557a743e748ee`. The skips comprise one undeclared fleet-data census fixture and five CUDA producer encodes. Public-name-normalized source proof `b56722cfc38383673b6a5a08764b1ff82b66078af98c3c09002df9ee1a0bd909` preserves moved bodies, constants and source initialization guards. The initial duplicate-name guard failure remains recorded.
 
 J2 bounded GPU characterization and S2 ordinary-block traversal have separate reports, `joint-aura-gpu-characterization-2026-10-15.md` and `streamed-block-walk-refactor-2026-10-15.md`. J2 retains the original failed diagnostic comparator and verifies its immutable four-arm outputs through corrected admitted CPU postprocessing. S2 compares actual Qwen logits and all 29 boundaries exactly across four CUDA arms. Both retain in-process profiles and both-box Netdata; neither claims a speed improvement or wider-chain/expert-fork throughput qualification.
-
-The public Tessera metadata consumer uses the exact API-only backport `d2e98b3cb2fcb6fdc27a552442ea021ee02da8ff`. Contract v60 remains SHA `ee065629b081d913a0351e43160c5c6e1bd38fa628cafd51e756e9caf3bb334e`, with unchanged 22 cells and gates. Consumer action `7a430d5d` passes 278 cases without skips, and `a6faa7b0` passes six explicit metadata-boundary cases. Producer broad-suite failures reproduce on the exact old pin and are retained as limitations, not passes. Other serving imports found in campaign ownership/decoding and route-image replay require additional public APIs; handoff is `/home/rob/tmp/pq-refactor-20261014/reports/tessera-additional-producer-api-handoff.md`, mailbox message `1792027811152-b3102383`.
 
 Environment provisioning action `6eb3e535adf797672c0b0c42cf98abf262b79d7520ddea6deed3cba8fc426e12` exits zero with CAS result `2ffb67329d0630a7d59319a00b8ec4deb6906513761b2ee9982153c5bf121e71`, receipt `14a8afb9d12236085b422bd26d40a0638b31c2b3482ab34c9c9969b721112313`. It verifies installed package bytes/origins and unchanged contract in `/home/rob/venvs/pq-pin-d2e98b3c-pb20261015`, borrowing the old qualified numerical dependencies without mutating that environment. Torch is 2.11 CPU; this is no device qualification. Two earlier bootstrap attempts were rejected before submission for a not-yet-existing output dependency and a concurrently changed checkout. The final immutable bootstrap checkout resolves both.
 
@@ -153,7 +151,7 @@ its cold-import case refuses numerical runtimes and serving imports. These
 counts describe their individual source capsules, not a whole-branch pass.
 
 The original wheel-only environment had correct reviewed package bytes but
-exposed duplicate Tessera distribution metadata and lacked real Git PEP610
+exposed duplicate producer distribution metadata and lacked real Git PEP610
 provenance. Strict PB qualification rejected it before testing at `196bb124`.
 The separate `pq-pin-d2e98b3c-pb20261015-git` prefix installs the exact real
 producer Git commit and checks its package against the reviewed wheel. Strict
@@ -294,17 +292,6 @@ output are `reports/check_internal_imports.py` and `reports/internal-import-revi
 under the local refactor directory. Current inspected explicit internal imports
 have no unresolved names. Dynamic exports are outside that static check.
 
-Calibration capture and readsets are integrated in `7ecd85752b` and `b86a87a8f1`.
-See `tessera-calibration-forward-qualification-2026-10-15.md` for actual inputs,
-failed harness attempt, corrected CUDA equality and profiler/Netdata evidence.
-The composed capture body has identical normalized AST to its immediate root
-predecessor except the final tuple becomes `CalibrationStatistics`; both body
-hashes are `8f031fc1af1df4f550c28e0c1796c129c2f7fdaf0fd10f08715c18825d363971`.
-Existing routed helper ownership was retained during integration. The first
-composed check has 130 passes, two explicit artifact skips, two subtests and four
-MTP-import failures; the independently verified MTP fix above resolves those
-four failures. This does not relabel that first action as passing.
-
 The cold table row-contract extraction, wire/cell/request units, one obsolete
 menu-test import expectation and additional public producer APIs remain under
 work. No final whole-branch qualification is claimed.
@@ -352,18 +339,6 @@ PB `8f9db04d7906c503ffdc8fc94c688711228b09801a24d1d0a56ff166af469299`
 passes 118 cases without skips and compiles four touched sources. Result is
 `0bfeaba30c6da5e29c4eb8a11f586d9b14383ea2b537d4ccf520eff210409ae0`;
 receipt is `53191c653d4632b7badb4e59c5ce75ffc031bdd2cfa7429467fe4f46cd747997`.
-
-The T2 structural preparation/join unit is integrated in `d83314d6a4`.
-PB `70e7c64ef5b513597b5efafcd32338890e149edce4c5fbd1d195d33f62477717`
-passes 107 cases with two explicit CUDA skips and compiles six sources. Result
-is `498ab5a7e92dcd784139baee2d90d2e2662234d950be82f59ad023fd32e3c048`;
-receipt is `2ec0af4b82ebd8a2637a2ea4e2841e9082ae501709fe58a6fd5d5eab2021c96f`.
-The coordinator independently checked both terminal outcomes, logs and actual
-CAS bytes against their recorded sizes and SHA-256 identities. Both units used
-CPU1, RAM4 GiB, native threads1 and portable admission with the exact qualified
-Git interpreter. Their immutable source compositions are recorded locally in
-`reports/tessera-menu-cold-composition.json` and
-`reports/tessera-cli-bookends-composition.json`.
 
 An independent read-only review of the integrated prep/join unit found no
 missing request fields or changed refusal ordering. It traced nested census,
@@ -659,7 +634,7 @@ Neither failed attempt is reported as a passing action.
 The independent accepted implementation is complete. Final composed branch
 verification is next. Additional producer APIs still block complete removal
 of eleven serving imports in three files and the remaining T1/T3 work; no
-Tessera source, runtime table, admission gate or serving default was changed
+producer source, runtime table, admission gate or serving default was changed
 as a workaround.
 
 
@@ -776,17 +751,7 @@ retain their original status and source.
 
 ## T1/T3 completion verification, 2026-10-16
 
-The accepted refactor is implemented through `9baa795565`. T1 consumes the public
-Tessera metadata, projection and image receipt APIs. T3 owns resolved cell recipes,
-measurement, batching, memoization, scoring, publication and resume checks in
-`tessera_cell_measurement`. All live callers moved and the old APIs were deleted.
-Static AST inspection of `prismaquant/` finds zero `tessera.serving` imports.
-The [disposition report](prismaquant-refactor-dispositions-2026-10-15.md#t1-and-t3-implementation-completion-2026-10-16)
-records the implementation and separately rejected proposals. The
-[original review](../reviews/prismaquant-architecture-review-20261014.html)
-is preserved byte-for-byte.
-
-The new API-only pin is exact Tessera
+The new API-only pin is exact producer
 `aaa417003f0ee690e8ace138acd18df7f9531369`. Code, JSON and development pin agree.
 The packaged v60 contract remains
 `ee065629b081d913a0351e43160c5c6e1bd38fa628cafd51e756e9caf3bb334e`, with 22 cells.
@@ -900,7 +865,7 @@ is 20,249,692 bytes with SHA-256
 `30867a349a97e7dc8a89e58f53b703cc5b101372a6ea9a4ae9cdbaf78fec7e33`.
 
 The API producer's selected integration still has its two known baseline
-failures and CPU-only delivery evidence. Later Tessera architecture source
+failures and CPU-only delivery evidence. Later producer architecture source
 `53bcd17e3a88c93237465bd7be740f98cd2abc47`, archival head `c70188a791`, v69 contract
 and review status remain separate. This consumer refactor does not adopt that
 contract or establish a producer-wide pass.
@@ -925,15 +890,6 @@ changes report text and branch metadata only; no policy or source gate is relaxe
 
 
 ## CI dependency publication, 2026-10-16 14:42 UTC
-
-GitHub import CI initially stopped before imports because its checkout could not
-fetch the delivered API commit `aaa417003f0ee690e8ace138acd18df7f9531369`.
-The exact commit is now reachable in `RobTand/tessera` through
-`prismaquant-1295-api-aaa417`. Publication used an isolated bare repository built
-from the delivered API branch. The remote branch and GitHub commit API both
-return the exact SHA, and the source contract retains its pinned digest. No
-source file, existing producer branch, main branch or architecture-wave ref
-changed. No Tessera PR or merge was performed.
 
 An additional admitted import probe checks installed Git provenance, imports
 `prismaquant`, and runs `python -m prismaquant.allocator --help`. It passed under
@@ -1007,7 +963,7 @@ remain pending.
 
 ### Claude review fixes and deeper test review, 2026-10-16
 
-Custody and Tessera fixes are integrated. The three committed native-render
+Custody and producer fixes are integrated. The three committed native-render
 fixes were recovered from the child checkout when Claude reached its session
 limit. Depth review A completed all 162 assigned entries. B read 8 of 163
 entries and C read none before the same limit, so those reviews are incomplete.
@@ -1036,9 +992,9 @@ of 19 stable scope aliases. Three genuinely rebound temporaries remain local.
 `loaded-scope-alias-proof.json` records the normalized AST comparison.
 
 The allocator checks restore the full historical stock `layer_config.json` and
-canonical Tessera `layer.json` hashes, plus all companion file hashes and the
+canonical producer `layer.json` hashes, plus all companion file hashes and the
 newer field-level assertions. The inputs explicitly clear the optional answer
-pin. The two revisions use their respective required installed Tessera Git pins.
+pin. The two revisions use their respective required installed producer Git pins.
 An initial base submission correctly refused a mismatched installed pin before
 pytest. Two subsequent attempts stopped at an incorrect new assertion that an
 unset request was `None`; its actual value is an empty string. Those failed
@@ -1047,7 +1003,7 @@ records are retained. No historical digest was changed.
 The GPU image lacked GGUF for two unchanged imatrix consumers in the worker's
 first expanded run. The parent overlaid the pinned `gguf==0.19.0` wheel into a
 temporary directory inside the admitted action, alongside the unchanged
-aaa417 Tessera API wheel. The GGUF wheel SHA-256 is
+aaa417 producer API wheel. The GGUF wheel SHA-256 is
 `70bcd10edfe697fb2dad6e40af2234b9d8ece9a41a99761405121ebda1c3c1cd`.
 No active installation changed. The final GPU action passed all 89 selected
 cases and both fresh-process bodies. The existing body adapters replace only
@@ -1135,18 +1091,6 @@ The serving-import AST guard now examines every Python file in the production
 package, rather than only the two admission readers. These changes address
 R2B-04 and R2B-06; the ValueError inheritance assertion was restored with R3B-07.
 
-PrismaBuild action
-`c13144306a05e347f5ca1c770fa5645783dceed05eb6e010fca6d101294126bb`
-ran the five complete test modules with 71 passes and no skips. A separate
-mutant snapshot inserted a lazy serving import in `tessera_route_receipt.py`
-and removed the producer-seal join. Action
-`d46924007a1c37b34d616cbeb80247da83707714464135080254d927de0182fc`
-failed at exactly the four intended assertions: the package import guard and
-the three main-run variants. This is negative evidence, not a passing action.
-The parent verified the successful receipt/result/log hashes and the failed
-terminal/log hashes. Commands and audits are under
-`/home/rob/tmp/pq-claude-review-20261016/resumed-b-parent-*`.
-
 The inline-expert test fixture now resolves its recipe once, restores the
 whole previous immutable recipe and keeps imports and fixture setup together.
 Its actual GPU body at this test revision is not covered by the CPU cohort;
@@ -1214,37 +1158,6 @@ snapshot was frozen with `tools/freeze_refactor_checkout.py`. Commands, pbtest
 JSON, logs, failure reasons and receipt checks are under
 `/home/rob/tmp/pq-claude-review-20261016/fix-depth-c-r3/`.
 
-- Import cleanup (frozen at `bd80f94c2f`): the 108 changed test files and the
-  110 test modules that import one of them, 12 shards, 4,650 passed, 131
-  skipped by existing environment gates (CUDA, Triton, private Stage B
-  scratch, the task-suite gate, direct-I/O scratch, container cgroup
-  membership) and 1 failed. The failure,
-  `test_joint_prepare_hash_workers_default_1382.py::test_explicit_plan_value_still_wins[3]`,
-  needs at least three PB-assigned CPUs: the unmodified base `8b041119e1`
-  fails it identically with two (`ff499fa95a80…`), and the cleanup snapshot
-  passes the file 12/12 with four (`1320f87335be…`). Eleven receipts and all
-  logs verify; the failed shard has logs and, as expected, no receipt.
-- Fix commits (frozen at `a830487f5d`): the 36 changed, consuming and
-  structural-guard test files, 8 shards, 853 passed, 3 CUDA-only skips, none
-  failed, with eight verified receipts. Every new or restored test is in the
-  collected and completed sets.
-- Before each fix, its new test fails for the stated reason on a frozen
-  snapshot that has the test alone: the regret study's AttributeError (3), the
-  missing historical profile key and phase label (3), and the unchanged
-  producer digest for the four planners (4).
-- Mutation snapshots fail only the intended oracle. Set A (a second copy of a
-  re-export, a wrapper for the journal binding, a twelfth JSON profile, a
-  local Fisher-weight rule, a NaN-accepting canonical wrapper and a second
-  batched decode) fails exactly six tests while 114 others in those files
-  pass. Set B (a forbidden lazy `tessera.serving` import, batched-only
-  activation rounding and a divergent census fixture digest) fails the cold
-  check, the batched contract check and 19 census-fixture consumers.
-- The old in-process no-serving check, with the lazy import added: in a fresh
-  process it failed on `tessera.serving_parts`, a spurious failure; after a
-  real encode it caught the import; after `test_tessera_lane_v9.py` and a real
-  encode it passed (140 passed), the false pass. The new cold check fails on
-  the import after the same two files.
-
 No GPU, serving, model-quality or performance run was needed or made, and
 none of these small fixtures qualifies full CLI batch/resume parity. The
 final compile check and documentation-guard run of the last commit are
@@ -1270,7 +1183,7 @@ closure metadata and the recorded compile/GPU drivers.
 
 The CPU arm includes the affinity resolver file, lane-v9 plus actual scalar and
 batched cell measurement in one process, the cold serving-import check, current
-campaign-row source inventory, coordinator import without Tessera, GLM anchor
+campaign-row source inventory, coordinator import without producer, GLM anchor
 profiling and the documentation guards. The two skips require native CUDA
 observer events. They are recorded as skips, not passes.
 

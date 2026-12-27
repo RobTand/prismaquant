@@ -1,5 +1,9 @@
 # #208 Qwen3-0.6B paired native validation — 2026-09-05
 
+The [evidence index](pq208_paired_quantized_validation_2026-09-05/evidence-sha256.json)
+identifies the checked-in extracts. It records original hashes separately.
+The extracts omit deployment paths and plugin filters. Only the original
+action records can attest the execution environment.
 The complete campaign **refused native NVFP4 on the disjoint held-out
 population**: four of 30 previously clean BF16 pairs became defective at the
 BF16-derived cap. The screen population was accepted and both small PPL
@@ -125,7 +129,7 @@ snapshot `3eb1c6efe66b01a25694c8a1d0adf8fc66091a28`, bundle SHA-256
 The snapshot excluded only three unused absolute calibration symlinks,
 immediately restored after sealing with exact targets recorded in submit
 evidence. All 34 top-level campaign evidence files are byte-verified in
-`/mnt/shared/tessera-runs/measurement-208-183-2026-09-05/run208-03/`;
+`measurement-208-183-2026-09-05/run208-03/`;
 compiler caches and transient socket directories remain local.
 
 ## Frozen scope and environment
@@ -197,7 +201,7 @@ Both executed attempts used main `cda074a8c063a9e9ebd59bb549271c6160a91796`.
 Their wrapper exit status 0 is not a successful model observation. Original
 campaigns, exact submit commands, terminal records, CAS receipts and logs are
 retained under
-`/mnt/shared/tessera-runs/measurement-208-183-2026-09-05/`.
+`measurement-208-183-2026-09-05/`.
 Attempt 2's 13 top-level evidence files were byte-checked against its local
 output. Unreadable root-owned ephemeral vLLM cache state and dead Unix-domain
 sockets remain local and are excluded from the archival evidence roster.

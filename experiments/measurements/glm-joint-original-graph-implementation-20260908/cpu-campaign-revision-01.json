@@ -43,7 +43,7 @@
       "experiments.glm_original_graph_profile",
       "--cpu-preflight",
       "--out",
-      "/mnt/shared/tessera-measurements/glm-canonical-census-20260908/joint-original-graph-implementation-01/cpu-preflight-revision-01"
+      "glm-canonical-census-20260908/joint-original-graph-implementation-01/cpu-preflight-revision-01"
     ]
   }
 ]

@@ -405,7 +405,7 @@ def test_real_operator_chunk_is_bit_identical():
 # return value: the call returns, ``torch.cuda.synchronize()`` reports nothing,
 # and the next CHECKED launch anywhere in the process raises ``CUDA error:
 # invalid argument``, because the error is sticky in the context.  Measured on
-# the pinned image for the same registered operator (Tessera's binding, 2026-09-17
+# the pinned image for the same registered operator (runtime binding, 2026-09-17
 # ``fp4-red-20260917T041842Z-4a35878a10dd``: M = 0 poisons the process, M = 1 and
 # M = 8 are clean, the FP8 control at M = 0 is clean).
 #

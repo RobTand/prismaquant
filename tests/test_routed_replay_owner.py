@@ -21,9 +21,10 @@ def test_routed_discovery_and_replay_do_not_load_measurement():
         sys.path.insert(0, str(Path.cwd() / 'tests'))
         import torch
         from prismaquant import routed_experts
-        from test_tessera_campaign_packed import _RoutedModel, _routed_tokens
+        from calibration_capture_fixtures import _RoutedModel, _routed_tokens
 
         torch.set_num_threads(1)
+        torch.manual_seed(0)
         model = _RoutedModel().eval()
         members = routed_experts.profile_declared_packed_expert_projections(model)
         assert len(members) == 6
