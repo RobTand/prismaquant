@@ -2301,6 +2301,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/digests",
+        "@pq_pip//numpy",
         "@pq_pip//torch",
     ],
 )

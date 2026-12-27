@@ -19,8 +19,8 @@ Profiles:
 - ``token_ids_int32_sha256``: caller-ordered int32 batches with no delimiter,
   shape or dtype header (PQ #2638). The cast and per-batch fold stay here.
 
-This module imports only torch, hashlib and ``digests``, so any module can own a call
-to it without widening its import surface. ``digests`` stays stdlib-only.
+This module imports only torch, numpy, hashlib and ``digests`` for hashing.
+``digests`` uses only the standard library.
 """
 from __future__ import annotations
 
@@ -29,6 +29,7 @@ from functools import lru_cache
 import hashlib
 from typing import Any
 
+import numpy  # noqa: F401  Tensor.numpy() needs it
 import torch
 
 from .digests import DIRECT_ASCII_SPACED_LAX, bytes_sha256hex
