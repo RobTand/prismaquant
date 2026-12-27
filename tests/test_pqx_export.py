@@ -766,3 +766,457 @@ def test_approved_shard_cannot_reuse_offsets_from_another_layout(tmp_path, monke
     monkeypatch.setattr(pqx_export, "read_checkpoint_headers", restore_after_planning)
     _refused(capsys, tmp_path, "shard header changed since planning", workers=1)
     assert path.read_bytes() == original_bytes
+
+
+# ---- Option B: rotational gating, parallel hashing, contiguous pool reads, fused tables, and multi-arm export-arms ----
+def test_io_engine_rotational_detection_disk_gate_clone_and_hash_group(tmp_path, monkeypatch):
+    import errno as _errno
+    import hashlib
+    from types import SimpleNamespace
+
+    # 1) Block device & ZFS rotational detection via synthetic sysfs and mountinfo (ignoring cache/logs/spares).
+    sys_block = tmp_path / "sys_block"
+    (sys_block / "8:0" / "queue").mkdir(parents=True)
+    (sys_block / "8:0" / "queue" / "rotational").write_text("1\n")
+    (sys_block / "259:0" / "queue").mkdir(parents=True)
+    (sys_block / "259:0" / "queue" / "rotational").write_text("0\n")
+    # Partition symlink whose parent disk holds queue/rotational.
+    part_target = tmp_path / "devices" / "block" / "sdb" / "sdb1"
+    part_target.mkdir(parents=True)
+    (part_target.parent / "queue").mkdir(parents=True)
+    (part_target.parent / "queue" / "rotational").write_text("1\n")
+    (sys_block / "8:17").symlink_to(part_target)
+    assert io_engine._block_device_rotational(8, 0, sys_block) is True
+    assert io_engine._block_device_rotational(259, 0, sys_block) is False
+    assert io_engine._block_device_rotational(8, 17, sys_block) is True
+    assert io_engine._block_device_rotational(99, 99, sys_block) is None
+
+    # ZFS data vdev rotational vs NVMe cache vdev (cache/logs/spares must be ignored).
+    real_stat = os.stat
+    fake_blk = {
+        "/dev/sdb1": SimpleNamespace(st_mode=0o060660, st_rdev=os.makedev(8, 17)),
+        "/dev/nvme0n1p1": SimpleNamespace(st_mode=0o060660, st_rdev=os.makedev(259, 0)),
+    }
+    monkeypatch.setattr(os, "stat", lambda p, *a, **k: fake_blk[p] if p in fake_blk else real_stat(p, *a, **k))
+    zfs_hdd_out = (
+        "storage_pool\t58T\t-\n"
+        "\traidz1-0\t58T\t-\n"
+        "\t/dev/sdb1\t14T\t-\n"
+        "cache\t-\t-\n"
+        "\t/dev/nvme0n1p1\t400G\t-\n"
+    )
+    zfs_nvme_with_hdd_cache = (
+        "fast_pool\t4T\t-\n"
+        "\t/dev/nvme0n1p1\t4T\t-\n"
+        "cache\t-\t-\n"
+        "\t/dev/sdb1\t14T\t-\n"
+    )
+    assert io_engine._zfs_pool_rotational("storage_pool", sys_block, zpool_runner=lambda _: zfs_hdd_out) is True
+    assert io_engine._zfs_pool_rotational("fast_pool", sys_block, zpool_runner=lambda _: zfs_nvme_with_hdd_cache) is False
+    monkeypatch.setattr(os, "stat", real_stat)
+
+    # 2) DiskStreamGate caps rotational device concurrency at rotational_limit using deterministic events.
+    gate = io_engine.DiskStreamGate(rotational_limit=2, is_rotational=lambda _: True)
+    entered, release_gate, active, peak = threading.Barrier(2), threading.Event(), 0, 0
+    lock = threading.Lock()
+    third_entered = threading.Event()
+
+    def hold_slot(idx):
+        nonlocal active, peak
+        with gate.for_path(tmp_path):
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            if idx < 2:
+                entered.wait(10)
+                release_gate.wait(10)
+            else:
+                third_entered.set()
+            with lock:
+                active -= 1
+
+    # Use ordered_thread_map (engine pool) so test stays clean under test_io_site_freeze semantics too.
+    results = []
+    def drive_third():
+        hold_slot(2)
+        return "third"
+
+    # Verify limit=2: acquire 2 slots directly, confirm non-blocking acquire fails, then release.
+    sem = gate.for_path(tmp_path)
+    assert sem is gate.for_path(tmp_path / "nonexistent_child")
+    assert sem.acquire(blocking=False) and sem.acquire(blocking=False)
+    assert not sem.acquire(blocking=False)
+    sem.release()
+    sem.release()
+    # Non-rotational path returns an uncapped nullcontext.
+    nvme_gate = io_engine.DiskStreamGate(rotational_limit=1, is_rotational=lambda _: False)
+    with nvme_gate.for_path(tmp_path), nvme_gate.for_path(tmp_path):
+        pass
+
+    # 3) clone_or_copy_file preserves exact bytes, distinct inode, nlink==1, and EXDEV/ENOSYS fallbacks.
+    payload = os.urandom(3 * (1 << 20) + 17)
+    src = tmp_path / "src.bin"
+    src.write_bytes(payload)
+    for mode in ("native", "exdev_sendfile", "pread_pwrite"):
+        dst = tmp_path / f"dst_{mode}.bin"
+        with pytest.MonkeyPatch.context() as mp:
+            if mode == "exdev_sendfile":
+                mp.setattr(os, "copy_file_range", lambda *_a, **_k: (_ for _ in ()).throw(OSError(_errno.EXDEV, "xdev")))
+            elif mode == "pread_pwrite":
+                mp.setattr(os, "copy_file_range", lambda *_a, **_k: (_ for _ in ()).throw(OSError(_errno.ENOSYS, "nosys")))
+                mp.setattr(os, "sendfile", lambda *_a, **_k: (_ for _ in ()).throw(OSError(_errno.ENOSYS, "nosys")))
+            with open(src, "rb") as sf, open(dst, "xb") as df:
+                used_clone = io_engine.clone_or_copy_file(sf.fileno(), df.fileno(), len(payload), chunk_bytes=1 << 20)
+        assert dst.read_bytes() == payload
+        assert dst.stat().st_ino != src.stat().st_ino and dst.stat().st_nlink == 1
+        if mode != "native":
+            assert used_clone is False
+
+    # 4) HashGroup produces bit-identical digests for 1/2/3 hashers above and below threshold and joins all threads.
+    before_threads = {t.name for t in threading.enumerate() if t.name.startswith("pq-hash")}
+    for workers in (0, 2):
+        with io_engine.HashGroup(max_workers=workers, parallel_threshold=1 << 16) as hg:
+            h1, h2, h3 = hashlib.sha256(), hashlib.sha256(), hashlib.sha256()
+            for part in (payload[:4096], payload[4096:200000], payload[200000:]):
+                hg.update((h1, h2, h3), part)
+            expected = hashlib.sha256(payload).hexdigest()
+            assert h1.hexdigest() == h2.hexdigest() == h3.hexdigest() == expected
+    assert {t.name for t in threading.enumerate() if t.name.startswith("pq-hash")} == before_threads
+
+
+def test_pool_tensor_digests_contiguous_and_non_contiguous_parity(tmp_path):
+    from tests import pqx_dsv41_fixtures as fx
+
+    g = torch.Generator().manual_seed(17)
+    tensors = {
+        "a.ext.trellis": ("I16", [4, 4, 16], torch.randint(-100, 100, (4, 4, 16), dtype=torch.int16, generator=g).numpy().tobytes()),
+        "b.su": ("F16", [64], torch.randn(64, dtype=torch.float16, generator=g).view(torch.uint8).numpy().tobytes()),
+        "c.sv": ("F16", [64], torch.randn(64, dtype=torch.float16, generator=g).view(torch.uint8).numpy().tobytes()),
+        "d.urtq1": ("I32", [1], torch.tensor([12345], dtype=torch.int32).view(torch.uint8).numpy().tobytes()),
+    }
+    marker = fx.tensors_sha256(tensors)
+    contig = tmp_path / "contig.safetensors"
+    non_contig = tmp_path / "non_contig.safetensors"
+    fx.write_shard(contig, tensors, order=["a.ext.trellis", "b.su", "c.sv", "d.urtq1"])
+    fx.write_shard(non_contig, tensors, order=["c.sv", "a.ext.trellis", "d.urtq1", "b.su"])
+    wanted = {"a.ext.trellis", "c.sv"}
+    expected = {k: sha(tensors[k][2]) for k in wanted}
+    assert pqx_export.pool_tensor_digests(str(contig), marker, wanted) == expected
+    assert pqx_export.pool_tensor_digests(str(non_contig), marker, wanted) == expected
+    _flip(non_contig, "b.su")
+    with pytest.raises(ValueError, match="differ from the digest of the marker"):
+        pqx_export.pool_tensor_digests(str(non_contig), marker, wanted)
+
+
+def _write_same_shard_engram_source(root, text, tensors):
+    """Put each layer's engram.embed.{weight,scale} + engram.wkv.{weight,scale} in one dedicated shard (matching DS4.1)."""
+    root.mkdir(parents=True)
+    shard_tensors = {0: [], 1: [], 2: []}
+    for name in tensors:
+        if name.startswith("layers.0.engram."):
+            shard_tensors[1].append(name)
+        elif name.startswith("layers.1.engram."):
+            shard_tensors[2].append(name)
+        else:
+            shard_tensors[0].append(name)
+    # Order weight before scale inside each engram shard to match tiered_tensor_order and DS4.1 model-00047/00048.
+    for idx in (1, 2):
+        shard_tensors[idx].sort(key=lambda n: (0 if n.endswith(".embed.weight") else 1 if n.endswith(".embed.scale") else 2, n))
+    weight_map = {}
+    for s in range(3):
+        file = f"model-{s + 1:05}-of-00003.safetensors"
+        from tests import pqx_dsv41_fixtures as fx
+        fx.write_shard(root / file, {n: tensors[n] for n in shard_tensors[s]}, order=shard_tensors[s])
+        weight_map |= dict.fromkeys(shard_tensors[s], file)
+    (root / "model.safetensors.index.json").write_text(json.dumps(dict(metadata={}, weight_map=weight_map)))
+    (root / "config.json").write_text(json.dumps(dict(
+        model_type="deepseek_v41", architectures=["DeepseekV41ForCausalLM"], dtype="bfloat16", text_config=text,
+        vision_config=dict(hidden_size=16),
+        quantization_config=dict(quant_method="fp8", weight_block_size=[32, 32], scale_fmt="ue8m0", expert_dtype="fp4"),
+    )))
+    (root / "tokenizer.json").write_text("{}")
+    (root / "encoding").mkdir()
+    (root / "encoding/encoding.py").write_text("def encode_messages(messages):\n    return messages\n")
+
+
+def test_fused_single_shard_table_extraction_is_single_read_bit_exact_and_tamper_evident(tmp_path, monkeypatch, capsys):
+    from tests import pqx_dsv41_fixtures as fx
+
+    monkeypatch.setattr(fx, "write_source", lambda root, text, tensors, shards=3: _write_same_shard_engram_source(root, text, tensors))
+    _, docs = campaign(tmp_path, "tp2")
+    solve(tmp_path, docs)
+
+    # Instrument source shard readers to prove each Engram shard is read ONCE via fused pass and 0 times via plain hash.
+    fused_calls, plain_calls = [], []
+    real_fused, real_plain = pqx_export._extract_fused_table_and_hash_shard, pqx_export._source_shard_digests
+
+    def track_fused(source_path, *args, **kwargs):
+        fused_calls.append(Path(source_path).name)
+        return real_fused(source_path, *args, **kwargs)
+
+    def track_plain(source_path, *args, **kwargs):
+        plain_calls.append(Path(source_path).name)
+        return real_plain(source_path, *args, **kwargs)
+
+    monkeypatch.setattr(pqx_export, "_extract_fused_table_and_hash_shard", track_fused)
+    monkeypatch.setattr(pqx_export, "_source_shard_digests", track_plain)
+    release_fused, rec_fused = export(tmp_path, "tier-384", name="fused", shard_size_mb=1, workers=2)
+    assert sorted(fused_calls) == ["model-00002-of-00003.safetensors", "model-00003-of-00003.safetensors"]
+    assert plain_calls == ["model-00001-of-00003.safetensors"]
+
+    # Disable fusion and prove bit-for-bit identical release tree and export.json.
+    monkeypatch.setattr(pqx_export, "_table_fusion_spec", lambda *a, **k: None)
+    release_plain, rec_plain = export(tmp_path, "tier-384", name="unfused", shard_size_mb=1, workers=2)
+    files = lambda d: {p.relative_to(d): p.read_bytes() for p in d.rglob("*") if p.is_file()}
+    assert files(release_fused) == files(release_plain)
+    assert rec_fused == rec_plain
+    monkeypatch.undo()
+
+    # Re-apply host fixture monkeypatch context and test tamper paths on fused extraction.
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("prismaquant.pact_campaign_io.CONTAINER_MARKERS", ())
+        mp.delenv("PACT_IMAGE_DIGEST", raising=False)
+        # 1) Flipping a table tensor or a co-located widened tensor in the fused shard fails closed.
+        shard2 = tmp_path / "source/model-00002-of-00003.safetensors"
+        good = shard2.read_bytes()
+        for key in ("layers.0.engram.embed.scale", "layers.0.engram.wkv.weight"):
+            _flip(shard2, key)
+            _refused(capsys, tmp_path, f"{shard2.name}: sha256 mismatch", arm="tier-384")
+            shard2.write_bytes(good)
+        # 2) Tampering the staged table file on disk right after fused extraction is caught by _verify_written_file.
+        def tamper_table(source_path, *args, **kwargs):
+            digests, written = real_fused(source_path, *args, **kwargs)
+            dst = Path(args[5])
+            if dst.name == "L0.safetensors":
+                dst.chmod(0o644)
+                data = bytearray(dst.read_bytes())
+                data[-1] ^= 1
+                dst.write_bytes(data)
+                dst.chmod(0o444)
+            return digests, written
+
+        mp.setattr(pqx_export, "_extract_fused_table_and_hash_shard", tamper_table)
+        _refused(capsys, tmp_path, "L0.safetensors: sha256 mismatch", arm="tier-384")
+
+
+def _build_multi_topology_campaign(tmp_path):
+    """Build one source + one sealed pool with four independently solved topologies (tp1, tp2, ep2, pp2)."""
+    from prismaquant import pact_campaign_plan as planner
+    from tests import pqx_dsv41_fixtures as fx
+
+    text = fx.text_config()
+    _write_same_shard_engram_source(tmp_path / "source", text, fx.source_tensors(text))
+    (tmp_path / "CAPTURE_MANIFEST.json").write_text(json.dumps(dict(
+        schema="dsv41.capture_manifest.v1", generation_id="g" * 32, identity_sha256=sha(b"identity"),
+    )))
+    mask = torch.zeros((len(fx.ACTIVE), 16), dtype=torch.bool)
+    for row, n in enumerate(fx.ACTIVE):
+        mask[row, 1:1 + n] = True
+    mask[0, 0] = True
+    fx.write_shard(tmp_path / "draw.safetensors", dict(input_ids=fx.raw(torch.arange(mask.numel()).view(mask.shape)), completion_mask=fx.raw(mask)))
+    files = [*sorted((tmp_path / "source").glob("*.safetensors")), tmp_path / "source/tokenizer.json", tmp_path / "source/encoding/encoding.py"]
+    sums = {p.relative_to(tmp_path / "source").as_posix(): sha(p.read_bytes()) for p in files}
+    (tmp_path / "source_sha256.json").write_text(json.dumps(sums))
+    (tmp_path / "source_tensors.json").write_text(json.dumps(dict(schema="dsv41.source_tensors.v1", shards=dict(list(sums.items())[1:3]), tensors={})))
+
+    topos = ("tp1", "tp2", "ep2", "pp2")
+    plans, plan_shas = {}, {}
+    for topo in topos:
+        tables = [f"layers.{i}.engram.embed.weight" for i in text["engram_layer_ids"]] + ["embed.weight"] * (topo == "tp1")
+        pspec = dict(
+            model="../source", lane="pqx", tensor_parallel=2 if topo in ("tp2", "ep2") else 1, release_topology=topo,
+            unified_memory=True, excluded_components=["vision", "mtp"],
+            table_placements=[dict(tensor=t, kind="raw", tier="local_nvme") for t in tables],
+            compat_profile="extended", must_understand=["per_expert_mixed_k"],
+            candidate_formats=dict(dense=[*MENU[-2:], fx.FOUR], routed_moe=MENU, lm_head=[fx.HEAD]),
+        )
+        pdir = tmp_path / f"plan_{topo}"
+        (tmp_path / f"plan_{topo}_base").mkdir()
+        planner.build_campaign_plan(pspec, tmp_path / f"plan_{topo}_base", pdir)
+        plans[topo] = json.loads((pdir / "plan_inputs.json").read_bytes())
+        plan_shas[topo] = sha((pdir / "plan_inputs.json").read_bytes())
+
+    topo0 = json.loads((tmp_path / "plan_tp1/topology.json").read_bytes())
+    bound, manifest, cells = fx.write_pool(tmp_path, plans["tp1"], topo0)
+    plan0 = plans["tp1"]
+    evidence = dict(
+        {k: plan0[k] for k in ("config_sha256", "index_sha256", "roster_sha256")},
+        source_tensors_sha256=sha((tmp_path / "source_tensors.json").read_bytes()),
+        pool_manifest_sha256=manifest, identity_sha256=sha(b"identity"), bound=bound, guard=fx.GUARD,
+        b2=dict(contract="fp32_render_and_delta", writer_sha256=sha(b"writer"),
+                draw_sha256=sha((tmp_path / "draw.safetensors").read_bytes()), mask_sha256=sha(fx.raw(mask)[2]),
+                draw_role="b2_fit", seed=7, probes=2, seq_len=16, probe_distribution="rademacher", temperature=1.0),
+    )
+    (tmp_path / "decision.json").write_bytes(fx.codec.encoded(dict(
+        schema="prismaquant.pqx_release_decision.v1", evidence=evidence, plans=plan_shas,
+    )))
+    from prismaquant.pqx_b2_pool import pool_leaves
+    from prismaquant.urtq_spec import parse_urtq_format_name
+    import random
+    names, rng = {u: leaf for leaf, u in pool_leaves(plan0).items()}, random.Random(5)
+    weights = {u: 10 ** rng.uniform(-1, 1) for u in sorted(plan0["units"])}
+    docs = [dict(schema="prismaquant.pqx_b2_pool.v2", evidence=evidence, rows=list(span),
+                 active_targets=sum(fx.ACTIVE[slice(*span)]), renders={}, contributing={}, b2={}) for span in fx.SPANS]
+    for (unit, fmt), (file, digest) in cells.items():
+        for j, doc in enumerate(docs):
+            doc["contributing"][names[unit]] = 3
+            menu = doc["b2"].setdefault(names[unit], {})
+            doc["renders"][file], menu[fmt] = digest, weights[unit] * 4.0 ** -parse_urtq_format_name(fmt) * (1 + j)
+    receipts = [dict(path=f"b2_{i}.json", sha256=fx.write(tmp_path, f"b2_{i}.json", fx.codec.encoded(doc))["sha256"]) for i, doc in enumerate(docs)]
+
+    pins = lambda name: dict(path=name, sha256=sha((tmp_path / name).read_bytes()))
+    for topo in topos:
+        one = topo == "tp1"
+        spec = dict(
+            lane="pqx", plan_inputs=pins(f"plan_{topo}/plan_inputs.json"), topology=pins(f"plan_{topo}/topology.json"),
+            tier_rungs=list(fx.RUNGS), min_rung_q256=256, target_rungs=[336, 368] if one else [384, 640],
+            b2_pool=dict(root="pool", receipts=receipts, decision=pins("decision.json"), draw=pins("draw.safetensors"),
+                         capture_manifest=pins("CAPTURE_MANIFEST.json"), source_tensors=pins("source_tensors.json"),
+                         source_sha256=pins("source_sha256.json")),
+            uniform_rungs=[384] if one else [384, 640], mem_available_bytes=fx.IDLE, context_tokens=8192,
+            sequences=1, kv_cache_bytes=KV, runtime="vllm-pqx", workers=1, **({} if one else dict(reserve_bytes=RESERVE)),
+        )
+        (tmp_path / f"solve_{topo}.json").write_text(json.dumps(spec))
+        pact_campaign.main(["solve", str(tmp_path / f"solve_{topo}.json"), str(tmp_path / f"solved_{topo}")])
+    return pins
+
+
+def test_export_arms_is_bit_identical_and_single_pass_across_topologies(tmp_path, monkeypatch):
+    pins = _build_multi_topology_campaign(tmp_path)
+    targets = [
+        ("tp1_368", "solved_tp1/tiered_frontier.json", "tier-368"),
+        ("tp2_384", "solved_tp2/tiered_frontier.json", "tier-384"),
+        ("ep2_640", "solved_ep2/tiered_frontier.json", "tier-640"),
+        ("pp2_384", "solved_pp2/tiered_frontier.json", "tier-384"),
+    ]
+    batch_spec = dict(
+        schema=pqx_export.BATCH_SCHEMA,
+        lane="pqx",
+        pool="pool",
+        source_sha256=pins("source_sha256.json"),
+        shard_size_mb=1,
+        workers=2,
+        arms=[dict(output=out_name, solved=(ref := pins(solved_rel)), approved_solve_sha256=ref["sha256"], arm=arm_name)
+              for out_name, solved_rel, arm_name in targets],
+    )
+    (tmp_path / "batch.json").write_text(json.dumps(batch_spec))
+
+    # Positive single-pass instrumentation: every source shard, every pool file, and every widened tensor runs ONCE across all 4 arms.
+    pool_reads, fused_reads, plain_reads, widen_calls = [], [], [], []
+    real_pool, real_fused = pqx_export.pool_tensor_digests, pqx_export._extract_fused_table_and_hash_shard
+    real_plain, real_widen = pqx_export._source_shard_digests, pqx_export.widen_plane
+
+    monkeypatch.setattr(pqx_export, "pool_tensor_digests", lambda p, *a, **k: (pool_reads.append(p), real_pool(p, *a, **k))[1])
+    monkeypatch.setattr(pqx_export, "_extract_fused_table_and_hash_shard", lambda p, *a, **k: (fused_reads.append(Path(p).name), real_fused(p, *a, **k))[1])
+    monkeypatch.setattr(pqx_export, "_source_shard_digests", lambda p, *a, **k: (plain_reads.append(Path(p).name), real_plain(p, *a, **k))[1])
+    monkeypatch.setattr(pqx_export, "widen_plane", lambda *a, **k: (widen_calls.append(a[0].begin), real_widen(*a, **k))[1])
+
+    pact_campaign.main(["export-arms", str(tmp_path / "batch.json"), str(tmp_path / "batch_out")])
+
+    # 1) Every pool file authenticated EXACTLY ONCE across all 4 topologies.
+    assert pool_reads and len(pool_reads) == len(set(pool_reads))
+    # 2) Every source shard authenticated EXACTLY ONCE across all 4 topologies (2 fused engram shards + 1 body shard).
+    assert sorted(fused_reads) == ["model-00002-of-00003.safetensors", "model-00003-of-00003.safetensors"]
+    assert plain_reads == ["model-00001-of-00003.safetensors"]
+    # 3) Widened tensors decoded ONCE across all 4 topologies (2 engram.wkv + 2 indexer.wq_b = 4 unique tensors, not 16).
+    assert len(widen_calls) == 4
+
+    monkeypatch.undo()
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("prismaquant.pact_campaign_io.CONTAINER_MARKERS", ())
+        mp.delenv("PACT_IMAGE_DIGEST", raising=False)
+        # 4) Independent inode check for cloned engram tables across all 4 arms.
+        for table_rel in ("engram/L0.safetensors", "engram/L1.safetensors"):
+            inodes = [os.stat(tmp_path / "batch_out" / out_name / "release" / table_rel) for out_name, _, _ in targets]
+            assert len({st.st_ino for st in inodes}) == len(targets) and all(st.st_nlink == 1 for st in inodes)
+
+        # 5) Bit-for-bit equality against independent single-arm export-arm runs.
+        batch_doc = json.loads((tmp_path / "batch_out/batch_export.json").read_bytes())
+        assert batch_doc["schema"] == pqx_export.BATCH_SCHEMA and set(batch_doc["arms"]) == {t[0] for t in targets}
+        files = lambda d: {p.relative_to(d): p.read_bytes() for p in d.rglob("*") if p.is_file()}
+        for out_name, solved_rel, arm_name in targets:
+            ref = pins(solved_rel)
+            single_spec = dict(
+                lane="pqx", solved=ref, approved_solve_sha256=ref["sha256"], arm=arm_name, pool="pool",
+                source_sha256=pins("source_sha256.json"), shard_size_mb=1, workers=2,
+            )
+            (tmp_path / f"single_{out_name}.json").write_text(json.dumps(single_spec))
+            pact_campaign.main(["export-arm", str(tmp_path / f"single_{out_name}.json"), str(tmp_path / f"single_{out_name}")])
+            assert files(tmp_path / "batch_out" / out_name) == files(tmp_path / f"single_{out_name}")
+            exp_bytes = (tmp_path / "batch_out" / out_name / "export.json").read_bytes()
+            exp_doc = json.loads(exp_bytes)
+            row = batch_doc["arms"][out_name]
+            assert row["export_json"] == dict(path=f"{out_name}/export.json", sha256=sha(exp_bytes))
+            assert row["release_sha256sums_sha256"] == exp_doc["serve"]["env"]["PQX_RELEASE_SHA256"]
+            assert row["stored_bytes"] == exp_doc["stored_bytes"] and row["resident_by_rank"] == exp_doc["resident_by_rank"]
+
+
+def test_export_arms_refuses_bad_specs_tampered_clones_and_mid_pass_pool_flips(tmp_path, monkeypatch, capsys):
+    pins = _build_multi_topology_campaign(tmp_path)
+    ref_tp2, ref_ep2 = pins("solved_tp2/tiered_frontier.json"), pins("solved_ep2/tiered_frontier.json")
+    base_spec = dict(
+        schema=pqx_export.BATCH_SCHEMA, lane="pqx", pool="pool", source_sha256=pins("source_sha256.json"), workers=2,
+        arms=[
+            dict(output="a", solved=ref_tp2, approved_solve_sha256=ref_tp2["sha256"], arm="tier-384"),
+            dict(output="b", solved=ref_ep2, approved_solve_sha256=ref_ep2["sha256"], arm="tier-640"),
+        ],
+    )
+
+    def expect_batch_fail(spec_doc, pattern):
+        (tmp_path / "bad_batch.json").write_text(json.dumps(spec_doc))
+        with pytest.raises(SystemExit):
+            pact_campaign.main(["export-arms", str(tmp_path / "bad_batch.json"), str(tmp_path / "out")])
+        err = capsys.readouterr().err
+        assert re.search(pattern, err), (pattern, err)
+        assert leftovers(tmp_path) == []
+
+    # 1) Reject malformed batch specs and unsafe/overlapping output subdirs.
+    expect_batch_fail(base_spec | dict(arms=[]), "non-empty arms")
+    expect_batch_fail(base_spec | dict(schema="bad"), "unsupported PQX batch export schema")
+    expect_batch_fail(base_spec | dict(extra=1), "PQX batch export fields")
+    for bad_out in ("/abs", "../escape", ".hidden", "batch_export.json", "a//b", "a/"):
+        expect_batch_fail(base_spec | dict(arms=[base_spec["arms"][0] | dict(output=bad_out)]), "invalid batch arm output")
+    expect_batch_fail(
+        base_spec | dict(arms=[base_spec["arms"][0] | dict(output="dup"), base_spec["arms"][1] | dict(output="dup")]),
+        "overlapping batch arm outputs",
+    )
+    expect_batch_fail(
+        base_spec | dict(arms=[base_spec["arms"][0] | dict(output="nested"), base_spec["arms"][1] | dict(output="nested/child")]),
+        "overlapping batch arm outputs",
+    )
+
+    # 2) Corrupted cloned table on arm 2 is caught by arm 2's independent _verify_written_file.
+    real_clone = pqx_export._place_verified_clone
+
+    def corrupt_clone(src, dst, size):
+        real_clone(src, dst, size)
+        if Path(dst).name == "L0.safetensors":
+            Path(dst).chmod(0o644)
+            data = bytearray(Path(dst).read_bytes())
+            data[-1] ^= 1
+            Path(dst).write_bytes(data)
+            Path(dst).chmod(0o444)
+
+    monkeypatch.setattr(pqx_export, "_place_verified_clone", corrupt_clone)
+    expect_batch_fail(base_spec, "L0.safetensors: sha256 mismatch")
+    monkeypatch.setattr(pqx_export, "_place_verified_clone", real_clone)
+
+    # 3) Pool file mutated after Phase 2 pool_tensor_digests is caught during write_aligned_shard pin verification.
+    arm_tp2 = json.loads((tmp_path / "solved_tp2/tiered_frontier.json").read_bytes())["arms"]["tier-384"]
+    tp2_assign = json.loads((tmp_path / "solved_tp2" / next(iter(arm_tp2["points"].values()))["assignment"]["path"]).read_bytes())
+    unit, fmt = next((u, f) for u, f in tp2_assign.items() if ".experts." in u)
+    part, local = pool_unit(unit)
+    path = tmp_path / "pool" / part / f"{local}.safetensors"
+    good, real_pool = path.read_bytes(), pqx_export.pool_tensor_digests
+
+    def flip_after_hash(name, *args):
+        out = real_pool(name, *args)
+        if name == str(path):
+            _flip(path, f"{unit}|{fmt}.sv")
+        return out
+
+    monkeypatch.setattr(pqx_export, "pool_tensor_digests", flip_after_hash)
+    try:
+        expect_batch_fail(base_spec, f"{unit}.sv: written span differs from its selected pin")
+    finally:
+        path.write_bytes(good)

@@ -1,6 +1,7 @@
 """Shared PQX release compiler core: shard writers, owner maps, provenance scans, and plane assembly."""
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 import copy
 from dataclasses import dataclass
 import json
@@ -9,10 +10,11 @@ from pathlib import Path
 import re
 import stat
 from tempfile import TemporaryDirectory
+from threading import Lock
 
 from . import io_rs
-from .digests import DIRECT_ASCII_INDENT2_STRICT as doc_codec, DIRECT_ASCII_STRICT as codec, bytes_sha256hex
-from .io_engine import ordered_thread_map
+from .digests import DIRECT_ASCII_INDENT2_STRICT as doc_codec, DIRECT_ASCII_STRICT as codec, IncrementalSha256, bytes_sha256hex, is_sha256hex
+from .io_engine import DiskStreamGate, HashGroup, clone_or_copy_file, drop_page_cache, ordered_thread_map
 from .pqx_checkpoint import OPEN_FLAGS as _OPEN, fsync_dir as _fsync_dir, read_checkpoint_headers
 from .pqx_pool import hash_safetensors_fd
 from .pqx_spec import (ALIGN_4K, ALIGN_128, CODEBOOK, EXTENDED_FORMAT, MAX_SAFETENSORS_HEADER_BYTES,
@@ -31,6 +33,86 @@ _REGENERATED = frozenset({"config.json", *SIDECAR_CONFIG_NAMES, INDEX, SUMS})
 _STRIPPED_CFG_KEYS = frozenset({"_name_or_path", "original_quantization_config", "quantization_config"})
 _WEIGHT_SUFFIXES = (".safetensors", ".bin", ".ckpt", ".pth", ".pt")
 _PACKED_FP4, _BLOCK_FP8 = ("I8", "U8"), ("F8_E4M3", "F8_E5M2")
+STREAM_BLOCK_BYTES = 16 << 20
+_ACTIVE_DISK_GATE: ContextVar[DiskStreamGate | None] = ContextVar("_ACTIVE_DISK_GATE", default=None)
+_ACTIVE_HASH_GROUP: ContextVar[HashGroup | None] = ContextVar("_ACTIVE_HASH_GROUP", default=None)
+_PREWRITTEN_TABLES: ContextVar["_PrewrittenTables | None"] = ContextVar("_PREWRITTEN_TABLES", default=None)
+
+
+class _PrewrittenTables:
+    """Thread-safe handoff for single-pass fused table files consumed by ``_write_planes``."""
+
+    def __init__(self):
+        self._lock = Lock()
+        self._entries = {}
+
+    def put(self, planes, pins, staged_path, expected_bytes, expected_sha256):
+        key = _prewritten_key(planes, pins)
+        with self._lock:
+            self._entries[key] = (staged_path, expected_bytes, expected_sha256)
+
+    def pop(self, planes, pins):
+        key = _prewritten_key(planes, pins)
+        with self._lock:
+            return self._entries.pop(key, None)
+
+
+def _disk_gate_for(path):
+    gate = _ACTIVE_DISK_GATE.get()
+    return nullcontext() if gate is None else gate.for_path(path)
+
+
+def _hash_update(hashers, buf):
+    group = _ACTIVE_HASH_GROUP.get()
+    if group is not None:
+        group.update(hashers, buf)
+        return
+    for hasher in hashers:
+        if hasher is not None:
+            hasher.update(buf)
+
+
+def _write_all_gated(fd, data, path):
+    view = memoryview(data)
+    written = 0
+    while written < len(view):
+        with _disk_gate_for(path):
+            count = os.write(fd, view[written:])
+        if count <= 0:
+            raise OSError(f"short write while writing {Path(path).name}")
+        written += count
+
+
+@contextmanager
+def _stream_io_context(workers=None, *, prewritten=None):
+    """Bind storage-aware disk gating and a bounded parallel dual-hasher for one export."""
+    hash_workers = 0 if workers == 1 else min(8, max(2, workers or 4))
+    gate = DiskStreamGate(rotational_limit=2)
+    with HashGroup(max_workers=hash_workers) as group:
+        t_gate = _ACTIVE_DISK_GATE.set(gate)
+        t_hash = _ACTIVE_HASH_GROUP.set(group)
+        t_pre = _PREWRITTEN_TABLES.set(prewritten)
+        try:
+            yield gate, group
+        finally:
+            _PREWRITTEN_TABLES.reset(t_pre)
+            _ACTIVE_HASH_GROUP.reset(t_hash)
+            _ACTIVE_DISK_GATE.reset(t_gate)
+
+
+def _build_aligned_header(destination, parts, *, metadata=None, align_bytes=ALIGN_4K):
+    """Return ``(order, payload_bytes, header_dict, padded_header_bytes)`` for an aligned safetensors shard."""
+    order = tiered_tensor_order({name: end - begin for name, (_, (_, begin, end)) in parts.items()})
+    header, offset = {"__metadata__": {"format": "pt"} | (metadata or {})}, 0
+    for name in order:
+        record, (_, begin, end) = parts[name]
+        header[name] = dict(dtype=record["dtype"], shape=record["shape"], data_offsets=[offset, offset + end - begin])
+        offset += end - begin
+    raw = codec.encoded(header)
+    raw += b" " * (-(8 + len(raw)) % align_bytes)
+    if len(raw) > MAX_SAFETENSORS_HEADER_BYTES:
+        raise ValueError(f"{Path(destination).name}: header exceeds {MAX_SAFETENSORS_HEADER_BYTES} bytes")
+    return order, offset, header, raw
 
 
 def tier_sort_key(name, n_bytes):
@@ -61,24 +143,18 @@ def tiered_tensor_order(spans):
     return [name for _, names in items for name in names]
 
 
-def write_aligned_shard(destination, parts, *, metadata=None, align_bytes=ALIGN_4K):
+def write_aligned_shard(destination, parts, *, metadata=None, align_bytes=ALIGN_4K, verify_pins=None):
     """Write ``{name: ({dtype, shape}, (path, begin, end))}`` as one shard whose data starts on ``align_bytes``.
 
     The header is padded with spaces and no pad tensor is written (``pad_tensors: false``). Returns
     ``(payload bytes, header, header length, {"sha256", "bytes"})``; the digest covers the bytes as written.
+    When ``verify_pins`` is provided, each pinned span is hashed in parallel with the whole-file digest during
+    the streaming write pass and any mismatch fails closed before fsync/publish.
     """
-    order = tiered_tensor_order({name: end - begin for name, (_, (_, begin, end)) in parts.items()})
-    header, offset = {"__metadata__": {"format": "pt"} | (metadata or {})}, 0
-    for name in order:
-        record, (_, begin, end) = parts[name]
-        header[name] = dict(dtype=record["dtype"], shape=record["shape"], data_offsets=[offset, offset + end - begin])
-        offset += end - begin
-    raw = codec.encoded(header)
-    raw += b" " * (-(8 + len(raw)) % align_bytes)
-    if len(raw) > MAX_SAFETENSORS_HEADER_BYTES:
-        raise ValueError(f"{Path(destination).name}: header exceeds {MAX_SAFETENSORS_HEADER_BYTES} bytes")
+    order, offset, header, raw = _build_aligned_header(destination, parts, metadata=metadata, align_bytes=align_bytes)
     spans = [parts[name][1] for name in order]
-    io_rs.library()  # Resolve before creating the destination.
+    if verify_pins is None:
+        io_rs.library()  # Resolve before creating the destination.
     fds = {}
     try:
         for path in dict.fromkeys(path for path, _, _ in spans):
@@ -86,17 +162,46 @@ def write_aligned_shard(destination, parts, *, metadata=None, align_bytes=ALIGN_
             fds[path] = fd
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 raise ValueError(f"{path} is not a regular file")
-        with open(destination, "xb") as output:
-            written = io_rs.write_concat(output.fileno(), len(raw).to_bytes(8, "little") + raw,
-                                         [(fds[path], begin, end) for path, begin, end in spans])
-            os.fsync(output.fileno())
+        prefix = len(raw).to_bytes(8, "little") + raw
+        if verify_pins is None:
+            with open(destination, "xb") as output:
+                written = io_rs.write_concat(output.fileno(), prefix,
+                                             [(fds[path], begin, end) for path, begin, end in spans])
+                os.fsync(output.fileno())
+            if written is None:
+                raise RuntimeError(f"short tensor read while writing {Path(destination).name}")
+            digest, total_bytes = written
+        else:
+            whole, found = IncrementalSha256(), {}
+            whole.update(prefix)
+            with open(destination, "xb") as output:
+                out_fd = output.fileno()
+                _write_all_gated(out_fd, prefix, destination)
+                for name in order:
+                    path, begin, end = parts[name][1]
+                    src_fd = fds[path]
+                    span_hash = IncrementalSha256() if name in verify_pins else None
+                    pos = begin
+                    while pos < end:
+                        take = min(STREAM_BLOCK_BYTES, end - pos)
+                        with _disk_gate_for(path):
+                            chunk = os.pread(src_fd, take, pos)
+                        if not chunk:
+                            raise RuntimeError(f"short tensor read while writing {Path(destination).name}")
+                        _hash_update((whole, span_hash), chunk)
+                        _write_all_gated(out_fd, chunk, destination)
+                        pos += len(chunk)
+                    if span_hash is not None:
+                        found[name] = span_hash.hexdigest()
+                if bad := sorted(k for k, pin in verify_pins.items() if not is_sha256hex(pin) or found.get(k) != pin):
+                    raise ValueError(f"{bad[0]}: written span differs from its selected pin")
+                os.fsync(out_fd)
+            digest, total_bytes = whole.hexdigest(), len(prefix) + offset
     finally:
         for fd in fds.values():
             os.close(fd)
-    if written is None:
-        raise RuntimeError(f"short tensor read while writing {Path(destination).name}")
     os.chmod(destination, 0o444)
-    return offset, header, len(raw), dict(sha256=written[0], bytes=written[1])
+    return offset, header, len(raw), dict(sha256=digest, bytes=total_bytes)
 
 
 def _model_records(src_headers):
@@ -243,6 +348,65 @@ def _shard_digests(path, size, start, shard, want, keys=None):
             raise ValueError(f"{path.name} is not a regular file of the expected size")
         return hash_safetensors_fd(fd, size, start, shard["tensors"], expected_sha256=want,
                                    header_sha256=shard.get("header_sha256"), tensor_keys=keys, where=path.name)[1]
+
+
+def _hash_source_shard_stream(path, size, start, shard, want, keys=None, *, block_bytes=STREAM_BLOCK_BYTES):
+    """Single-pass disk-gated sequential source shard authentication with parallel dual hashing.
+
+    Enforces the exact same header, offset, EOF and SHA-256 invariants as ``hash_safetensors_fd`` while
+    streaming contiguous payload spans in ``block_bytes`` reads and overlapping ``file`` + ``tensor``
+    hashing through the active ``HashGroup``.
+    """
+    from .pqx_pool import _check_sha256_pin, _verify_digest
+    from .safetensors_header import _strict_json_object, validate_header_spans
+
+    path = Path(path)
+    _check_sha256_pin(want)
+    header_sha256 = shard.get("header_sha256")
+    file_hasher, digests = IncrementalSha256(), {}
+
+    def consume(prefix, raw):
+        file_hasher.update(prefix)
+        file_hasher.update(raw)
+        if header_sha256 is not None and bytes_sha256hex(raw) != header_sha256:
+            raise ValueError(f"{path.name}: shard header changed since planning")
+
+    fd = os.open(path, _OPEN)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size != size:
+            raise ValueError(f"{path.name} is not a regular file of the expected size")
+        actual, offset, length = read_descriptor_header(
+            fd, consume=consume, loads=lambda raw: _strict_json_object(raw, where=path.name))
+        actual.pop("__metadata__", None)
+        if length != size:
+            raise ValueError(f"{path.name}: file " + ("grew" if length > size else "truncated"))
+        if offset != start or actual != shard["tensors"]:
+            raise ValueError(f"{path.name}: shard header or offsets changed since planning")
+        spans = validate_header_spans(actual, data_bytes=size - offset, where=path.name)
+        buf, view, buf_start, buf_end = b"", memoryview(b""), start, start
+        for begin, end, key in spans:
+            span_hash = IncrementalSha256() if keys is None or key in keys else None
+            pos, span_end = start + begin, start + end
+            while pos < span_end:
+                if pos >= buf_end:
+                    take = min(block_bytes, size - pos)
+                    with _disk_gate_for(path):
+                        buf = os.pread(fd, take, pos)
+                    if not buf:
+                        raise ValueError(f"{path.name}: truncated file")
+                    buf_start, buf_end = pos, pos + len(buf)
+                    view = memoryview(buf)
+                take = min(span_end, buf_end) - pos
+                chunk = view[pos - buf_start:pos - buf_start + take]
+                _hash_update((file_hasher, span_hash), chunk)
+                pos += take
+            if span_hash is not None:
+                digests[key] = span_hash.hexdigest()
+        _verify_digest(fd, size, file_hasher.hexdigest(), want, path.name)
+    finally:
+        os.close(fd)
+    return digests
 
 
 def build_physical_owner_map(plan, src_headers, *, excluded_keys=None, replaced_keys=frozenset(), strip_suffixes=()) -> dict:
@@ -524,16 +688,135 @@ def _stage_planes(path, tensors):
     return planes
 
 
-def _write_planes(destination, planes, pins):
-    """Write one file from its planes. The bytes on disk are read back: the whole file against the digest of the write, and each plane against its pin."""
+def _verify_written_file(destination, expected_bytes, expected_sha256, *, block_bytes=STREAM_BLOCK_BYTES):
+    """Verify a written regular file on disk in one sequential pass against its exact size and SHA-256."""
+    destination = Path(destination)
+    fd = os.open(destination, _OPEN)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size != expected_bytes:
+            raise ValueError(f"{destination.name} is not a regular file of the expected size")
+        whole, pos = IncrementalSha256(), 0
+        while pos < expected_bytes:
+            take = min(block_bytes, expected_bytes - pos)
+            with _disk_gate_for(destination):
+                chunk = os.pread(fd, take, pos)
+            if not chunk:
+                raise ValueError(f"{destination.name}: truncated file")
+            whole.update(chunk)
+            pos += len(chunk)
+        if os.pread(fd, 1, expected_bytes):
+            raise ValueError(f"{destination.name}: file grew during verification")
+        digest = whole.hexdigest()
+        if digest != expected_sha256:
+            raise ValueError(f"{destination.name}: sha256 mismatch (expected {expected_sha256}, got {digest})")
+        drop_page_cache(fd)
+    finally:
+        os.close(fd)
+    return dict(sha256=expected_sha256, bytes=expected_bytes)
+
+
+def _prewritten_key(planes, pins):
+    return (
+        tuple(sorted((k, p.dtype, p.shape, p.path, p.begin, p.end) for k, p in planes.items())),
+        tuple(sorted(pins.items())),
+    )
+
+
+def _place_verified_clone(source_path, destination, expected_bytes):
+    """Clone or copy an already-written regular table file into ``destination`` as an independent inode."""
+    destination = Path(destination)
     destination.parent.mkdir(exist_ok=True)
-    _, header, length, written = write_aligned_shard(
-        destination, {k: (dict(dtype=p.dtype, shape=list(p.shape)), (p.path, p.begin, p.end)) for k, p in planes.items()})
-    del header["__metadata__"]
-    found = _shard_digests(destination, written["bytes"], 8 + length, dict(tensors=header), written["sha256"], pins.keys())
-    if bad := sorted(k for k, pin in pins.items() if found[k] != pin):
-        raise ValueError(f"{bad[0]}: written span differs from its selected pin")
-    return written
+    src_fd = os.open(source_path, _OPEN)
+    try:
+        info = os.fstat(src_fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size != expected_bytes:
+            raise ValueError(f"{Path(source_path).name} is not a regular file of the expected size")
+        with open(destination, "xb") as output:
+            dst_fd = output.fileno()
+            clone_or_copy_file(src_fd, dst_fd, expected_bytes)
+            os.fsync(dst_fd)
+    finally:
+        os.close(src_fd)
+    os.chmod(destination, 0o444)
+
+
+def _write_planes(destination, planes, pins):
+    """Write one file from its planes. Each pin is verified during the write pass, and the written bytes on disk are read back against the whole-file digest."""
+    destination.parent.mkdir(exist_ok=True)
+    prewritten = _PREWRITTEN_TABLES.get()
+    if prewritten is not None:
+        entry = prewritten.pop(planes, pins)
+        if entry is not None:
+            staged_path, expected_bytes, expected_sha256 = entry
+            os.rename(staged_path, destination)
+            return _verify_written_file(destination, expected_bytes, expected_sha256)
+    _, _, _, written = write_aligned_shard(
+        destination,
+        {k: (dict(dtype=p.dtype, shape=list(p.shape)), (p.path, p.begin, p.end)) for k, p in planes.items()},
+        verify_pins=pins,
+    )
+    return _verify_written_file(destination, written["bytes"], written["sha256"])
+
+
+def _finalize_pqx_release(
+    release,
+    output_dir,
+    *,
+    files,
+    names,
+    weight_map,
+    storage,
+    cfg,
+    leaves,
+    payload,
+    tokens,
+    sidecar,
+    sidecar_compression,
+    assets,
+    asset_sha256,
+    private,
+    allow_v11=False,
+):
+    """Emit metadata, verify provenance and assets, publish SHA256SUMS, and atomically rename ``release`` to ``output_dir``."""
+    from .urtq_spec import (PQX_SUMMARY, PQX_V11_SUMMARY, URTQ1_QUARTER_RATES_TOKEN,
+                            derive_pqx_tokens, summary_codebook, validate_pqx_1_0, validate_pqx_1_1)
+
+    shards, markers, _, _ = read_checkpoint_headers(release)
+    storage = compact_leaf_storage(storage)
+    derived, codecs = derive_pqx_tokens(storage, shards, markers, allow_v11=allow_v11)
+    v11 = URTQ1_QUARTER_RATES_TOKEN in derived
+    summary = dict(PQX_V11_SUMMARY if v11 else PQX_SUMMARY, bits=8 * payload / sum(e.params for e in leaves.values()),
+                   codebook=summary_codebook(codecs), must_understand=sorted({*derived, *tokens}))
+    cfg["quantization_config"] = summary
+    qcfg = summary | storage
+    validate = validate_pqx_1_1 if v11 else validate_pqx_1_0
+    if validate(cfg, qcfg, shards, markers) != derived:
+        raise RuntimeError("PQX must_understand is not stable")
+    files["config.json"] = _publish_bytes(release / "config.json", doc_codec.encoded(cfg) + b"\n")
+    body = codec.encoded(qcfg)
+    files[sidecar] = _publish_bytes(release / sidecar, body + b"\n" if sidecar_compression == "none"
+                                    else compress_pqx_sidecar(body, sidecar_compression))
+    if len(names) > 1:
+        index = dict(metadata=dict(total_size=sum(shards[n]["data_size"] for n in names)), weight_map=weight_map)
+        files[INDEX] = _publish_bytes(release / INDEX, doc_codec.encoded(index) + b"\n")
+    for name, source in sorted((assets or {}).items()):
+        if name in files or Path(name).is_absolute() or ".." in Path(name).parts:
+            raise ValueError(f"asset {name} collides with a release file or is not a path below it")
+        (release / name).parent.mkdir(exist_ok=True)
+        files[name] = _publish_copy(source, release / name)
+        if asset_sha256 is not None and files[name]["sha256"] != asset_sha256.get(name):
+            raise ValueError(f"asset {name} differs from its pin")
+    scan_provenance(release, private)
+    sums = "".join(f"{files[name]['sha256']}  {name}\n" for name in sorted(files)).encode()
+    manifest = _publish_bytes(release / SUMS, sums)
+    for folder in {(release / name).parent for name in files}:
+        _fsync_dir(folder)
+    if os.path.lexists(output_dir):
+        raise FileExistsError(f"{output_dir} appeared during the compile")
+    os.rename(release, output_dir)
+    _fsync_dir(output_dir.parent)
+    return dict(output_dir=str(output_dir), summary=summary, files=files, shards=names, sha256sums_sha256=manifest["sha256"])
 
 
 def _check_ring_source(config, source=None):
@@ -544,25 +827,11 @@ def _check_ring_source(config, source=None):
             raise ValueError("mul1_ring requires tie_word_embeddings=false or a separate lm_head.weight")
 
 
-def compile_pqx_release(output_dir, leaves, *, config, private, passthrough=None, sidecar_compression="zstd",
-                        shard_size_mb=4096, assets=None, asset_sha256=None, tokens=(), sections=None, files=None, authenticate=None, late=(),
-                        workers=None, allow_v11=False, _write_planes_fn=None):
-    """Publish PQX 1.0 or, with explicit permission and a quarter-rate leaf, PQX 1.1.
-
-    ``leaves`` maps each selected leaf to a ``PqxLeaf``; ``passthrough`` maps plain tensor names to tensors or planes;
-    ``assets`` maps file names to source paths, and ``asset_sha256`` pins the copy of each one; ``files`` maps other tensor files to their planes, outside the index. Fail-closed rules: a
-    physical name may come from one place only; every selected plane must match its pin in the written shard before the atomic rename; every
-    descriptor uses its public field allowlist; every physical owner gets a descriptor (plain owners an explicit
-    ``bf16``/``fp16`` override); ``must_understand``, the codebook and ``bits`` (payload bytes over logical quantizable
-    parameters, BF16 leaves included) derive from the emitted tensors, and ``tokens`` adds what the model needs; and the metadata scan
-    refuses ``private``.
-
-    The release is a stream. Each of ``workers`` threads takes one shard: it gets the pins that are None from ``authenticate(keys)``, copies the
-    byte ranges and reads the shard back, in bounded blocks. ``late`` names plain tensors that take a pin in this way too. ``sections`` lists the groups of tensor names of consecutive shards: a shard has
-    tensors of one section and never splits a group. By default one section has every owner. The bytes do not depend on ``workers``."""
+def _validate_pqx_release_inputs(output_dir, leaves, *, config, private, passthrough=None,
+                                 sidecar_compression="zstd", tokens=(), files=None, allow_v11=False):
+    """Validate release inputs, strip/refuse provenance, and return normalized ``(sidecar, tokens, planes, pins, storage, cfg)``."""
     import torch
-    from .urtq_spec import (DESCRIPTOR_FIELDS, PQX_SUMMARY, PQX_V11_SUMMARY, QUANT_FORMAT, URTQ1_QUARTER_RATES_TOKEN,
-                            derive_pqx_tokens, summary_codebook, tensor_owner, urtq_rate, validate_pqx_1_0, validate_pqx_1_1)
+    from .urtq_spec import DESCRIPTOR_FIELDS, QUANT_FORMAT, URTQ1_QUARTER_RATES_TOKEN, tensor_owner, urtq_rate
 
     output_dir, passthrough, files = Path(output_dir), dict(passthrough or {}), dict(files or {})
     sidecar = SIDECAR_NAME_BY_COMPRESSION[require_sidecar_compression(sidecar_compression)]
@@ -596,7 +865,6 @@ def compile_pqx_release(output_dir, leaves, *, config, private, passthrough=None
         raise ValueError("a plain owner mixes FP16 and other float planes")
     storage = {leaf: copy.deepcopy(entry.descriptor) for leaf, entry in leaves.items()}
     storage |= {owner: dict(quant_format=formats.pop()) for owner, formats in plain.items()}
-    # Refuse before any write; the scan of the written release below covers every published surface again.
     cfg = _strip_provenance(config)
     if any(meta["quant_format"] == MUL1_RING_FORMAT for meta in storage.values()):
         _check_ring_source(config, planes.keys() | passthrough.keys())
@@ -606,23 +874,55 @@ def compile_pqx_release(output_dir, leaves, *, config, private, passthrough=None
     refuse_provenance({"config": cfg, "descriptors": storage,
                        "tensor names": sorted([*planes, *passthrough, *(k for table in files.values() for k in table)])}, private)
     planes |= passthrough
+    return sidecar, tokens, planes, pins, storage, cfg
+
+
+def _plan_release_shards(planes, leaves, *, sections=None, shard_size_mb=4096):
+    """Return ``(payload_bytes, groups, names, weight_map)`` for ``planes``."""
+    from .urtq_spec import tensor_owner
+
+    sizes = {k: p.end - p.begin for k, p in planes.items()}
+    payload = sum(sizes[f"{leaf}.{s}"] for leaf, e in leaves.items() for s in e.tensors if s not in ("urtq1", "mul1"))
+    if sections is None:
+        owners = {}
+        for k in tiered_tensor_order(sizes):  # Each owner at the tier position of its first tensor, with all of its tensors.
+            owners.setdefault(tensor_owner(k)[0], []).append(k)
+        sections = [owners.values()]
+    groups = [g for section in sections for g in _shard_plan([(names, sum(sizes[k] for k in names)) for names in section], shard_size_mb << 20)]
+    if sorted(k for g in groups for k in g) != sorted(planes):
+        raise ValueError("the sections do not hold each tensor once")
+    names = (["model.safetensors"] if len(groups) == 1
+             else [f"model-{i:05}-of-{len(groups):05}.safetensors" for i in range(1, len(groups) + 1)])
+    weight_map = {k: name for name, group in zip(names, groups) for k in group}
+    return payload, groups, names, weight_map
+
+
+def compile_pqx_release(output_dir, leaves, *, config, private, passthrough=None, sidecar_compression="zstd",
+                        shard_size_mb=4096, assets=None, asset_sha256=None, tokens=(), sections=None, files=None, authenticate=None, late=(),
+                        workers=None, allow_v11=False, _write_planes_fn=None):
+    """Publish PQX 1.0 or, with explicit permission and a quarter-rate leaf, PQX 1.1.
+
+    ``leaves`` maps each selected leaf to a ``PqxLeaf``; ``passthrough`` maps plain tensor names to tensors or planes;
+    ``assets`` maps file names to source paths, and ``asset_sha256`` pins the copy of each one; ``files`` maps other tensor files to their planes, outside the index. Fail-closed rules: a
+    physical name may come from one place only; every selected plane must match its pin in the written shard before the atomic rename; every
+    descriptor uses its public field allowlist; every physical owner gets a descriptor (plain owners an explicit
+    ``bf16``/``fp16`` override); ``must_understand``, the codebook and ``bits`` (payload bytes over logical quantizable
+    parameters, BF16 leaves included) derive from the emitted tensors, and ``tokens`` adds what the model needs; and the metadata scan
+    refuses ``private``.
+
+    The release is a stream. Each of ``workers`` threads takes one shard: it gets the pins that are None from ``authenticate(keys)``, copies the
+    byte ranges and reads the shard back, in bounded blocks. ``late`` names plain tensors that take a pin in this way too. ``sections`` lists the groups of tensor names of consecutive shards: a shard has
+    tensors of one section and never splits a group. By default one section has every owner. The bytes do not depend on ``workers``."""
+    output_dir, files = Path(output_dir), dict(files or {})
+    sidecar, tokens, planes, pins, storage, cfg = _validate_pqx_release_inputs(
+        output_dir, leaves, config=config, private=private, passthrough=passthrough,
+        sidecar_compression=sidecar_compression, tokens=tokens, files=files, allow_v11=allow_v11,
+    )
     with TemporaryDirectory(dir=output_dir.parent, prefix=f".{output_dir.name}-") as tmp:
         release = Path(tmp, "release")
         release.mkdir()
         planes |= _stage_planes(Path(tmp, "tensors"), {k: t for k, t in planes.items() if not isinstance(t, Plane)})
-        sizes = {k: p.end - p.begin for k, p in planes.items()}
-        payload = sum(sizes[f"{leaf}.{s}"] for leaf, e in leaves.items() for s in e.tensors if s not in ("urtq1", "mul1"))
-        if sections is None:
-            owners = {}
-            for k in tiered_tensor_order(sizes):  # Each owner at the tier position of its first tensor, with all of its tensors.
-                owners.setdefault(tensor_owner(k)[0], []).append(k)
-            sections = [owners.values()]
-        groups = [g for section in sections for g in _shard_plan([(names, sum(sizes[k] for k in names)) for names in section], shard_size_mb << 20)]
-        if sorted(k for g in groups for k in g) != sorted(planes):
-            raise ValueError("the sections do not hold each tensor once")
-        names = (["model.safetensors"] if len(groups) == 1
-                 else [f"model-{i:05}-of-{len(groups):05}.safetensors" for i in range(1, len(groups) + 1)])
-
+        payload, groups, names, weight_map = _plan_release_shards(planes, leaves, sections=sections, shard_size_mb=shard_size_mb)
         pins |= dict.fromkeys(late)
 
         def write(item):
@@ -634,42 +934,12 @@ def compile_pqx_release(output_dir, leaves, *, config, private, passthrough=None
 
         jobs = files | {name: {k: planes[k] for k in group} for name, group in zip(names, groups, strict=True)}
         files = dict(zip(jobs, ordered_thread_map(write, jobs.items(), max_workers=workers), strict=True))
-        weight_map = {k: name for name, group in zip(names, groups) for k in group}
-        shards, markers, _, _ = read_checkpoint_headers(release)
-        storage = compact_leaf_storage(storage)
-        derived, codecs = derive_pqx_tokens(storage, shards, markers, allow_v11=allow_v11)
-        v11 = URTQ1_QUARTER_RATES_TOKEN in derived
-        summary = dict(PQX_V11_SUMMARY if v11 else PQX_SUMMARY, bits=8 * payload / sum(e.params for e in leaves.values()),
-                       codebook=summary_codebook(codecs), must_understand=sorted({*derived, *tokens}))
-        cfg["quantization_config"] = summary
-        qcfg = summary | storage
-        validate = validate_pqx_1_1 if v11 else validate_pqx_1_0
-        if validate(cfg, qcfg, shards, markers) != derived:
-            raise RuntimeError("PQX must_understand is not stable")
-        files["config.json"] = _publish_bytes(release / "config.json", doc_codec.encoded(cfg) + b"\n")
-        body = codec.encoded(qcfg)
-        files[sidecar] = _publish_bytes(release / sidecar, body + b"\n" if sidecar_compression == "none"
-                                        else compress_pqx_sidecar(body, sidecar_compression))
-        if len(names) > 1:
-            index = dict(metadata=dict(total_size=sum(shards[n]["data_size"] for n in names)), weight_map=weight_map)
-            files[INDEX] = _publish_bytes(release / INDEX, doc_codec.encoded(index) + b"\n")
-        for name, source in sorted((assets or {}).items()):
-            if name in files or Path(name).is_absolute() or ".." in Path(name).parts:
-                raise ValueError(f"asset {name} collides with a release file or is not a path below it")
-            (release / name).parent.mkdir(exist_ok=True)
-            files[name] = _publish_copy(source, release / name)
-            if asset_sha256 is not None and files[name]["sha256"] != asset_sha256.get(name):
-                raise ValueError(f"asset {name} differs from its pin")
-        scan_provenance(release, private)
-        sums = "".join(f"{files[name]['sha256']}  {name}\n" for name in sorted(files)).encode()
-        manifest = _publish_bytes(release / SUMS, sums)
-        for folder in {(release / name).parent for name in files}:
-            _fsync_dir(folder)
-        if os.path.lexists(output_dir):
-            raise FileExistsError(f"{output_dir} appeared during the compile")
-        os.rename(release, output_dir)
-        _fsync_dir(output_dir.parent)
-    return dict(output_dir=str(output_dir), summary=summary, files=files, shards=names, sha256sums_sha256=manifest["sha256"])
+        return _finalize_pqx_release(
+            release, output_dir, files=files, names=names, weight_map=weight_map, storage=storage,
+            cfg=cfg, leaves=leaves, payload=payload, tokens=tokens, sidecar=sidecar,
+            sidecar_compression=sidecar_compression, assets=assets, asset_sha256=asset_sha256,
+            private=private, allow_v11=allow_v11,
+        )
 
 
 def source_planes(source_dir, headers, starts):
