@@ -16494,6 +16494,9 @@ BF16 leaves. Legacy EXL3 formats serve as comparison controls.
 A PACT plan must list `urtq1_quarter_rates_v1` in `must_understand` and select each candidate explicitly.
 No profile or default menu adds these rates. Use them for selected cold experts or dense projections.
 Output heads, MTP and token embeddings cannot use them.
+Wire checks (`pact_campaign_wire.py`), rendering (`urtq_lane.py`), DSV4.1 encoding and serving checks
+(`pqx_dsv41_workers.py`), promotion (`pact_v2_promotion.py`) and gold validation (`pact_campaign_gold.py`)
+still require `pqx-1.0` and reject quarter rates.
 
 | bpw | k4 | q256 | PACT name | Shift widths |
 | --- | --- | --- | --- | --- |
@@ -16514,6 +16517,8 @@ if and only if an effective URTQ1 leaf has a new rate. Mixed runtime plans use k
 contract SHA-256 `0bf23998b4fc32adcb8609b4a31d81b01c2eba523241a9371b4a5d8b0aa9ae55`
 and source SHA-256 `1b64214ba74be81b398e50a9db10bbd1850dbfb39bfce8ac9f52f585c601bd3c`.
 Only opt-in runtime schedules add the v2 contract digest to the scope.
+For a 1.1 release, pass `rc=contract_v2()` to `census`, `resident_bytes_by_device` and `require_activation_precision_contract`.
+The default `contract()` rejects the 1.1 reader.
 Native parity, live residency, served KL, bpp and work per joule still require target measurements.
 
 `prismaquant/mul1_ring_encode.py` encodes untied input embeddings
@@ -16527,7 +16532,7 @@ warm-up window across the join, fixes both ends to that state for the
 Viterbi search, and supports deterministic chunk parallelism via
 `ordered_thread_map` (`workers`).
 
-`prismaquant/pqx_runtime.py:10` pins the runtime contract. Its activation
+`prismaquant/pqx_runtime.py` pins the runtime contract. Its activation
 rules distinguish prefill and decode. URTQ1 defaults to A16. A leaf can
 declare a different prefill precision only within the pinned capability.
 Decode, routed experts and output heads use A16. Verify the per-leaf
