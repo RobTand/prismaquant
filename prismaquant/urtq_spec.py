@@ -12,6 +12,7 @@ import re
 from .digests import bytes_sha256hex
 from .urtq_names import FAMILY, RATES, urtq_rate, format_urtq_name, is_urtq_format_name, k2_of, parse_urtq_format_name
 from .pqx_rates import TILE, LinearBytes
+from .pqx_spec import EMBED_GROUP_DIM, EMBEDDING_LOOKUP_OWNERS, MUL1_RING_FORMAT, embedding_scopes, ring_embedding_shapes
 
 QUANT_FORMAT, CODEBOOK, NONE_CODEBOOK = "urtq1", "urtq1_cubic", "none"
 URTQ1_MARKER, MARKER_BYTES = 0x31515455, 4
@@ -175,6 +176,8 @@ URTQ1_ACTIVATION_TOKEN = "per_leaf_activation_precision_v2"
 URTQ1_ACTIVATION_FORMAT_BITS = {"bf16": 16, "fp16": 16, "fp8_e4m3": 8, "int8": 8, "nvfp4": 4, "iu4": 4}
 #: Public descriptor fields per leaf format. A publisher writes only these; the validator refuses any other field.
 DESCRIPTOR_FIELDS = {
+    MUL1_RING_FORMAT: frozenset({"quant_format", "ring_kind", "codebook", "bits_per_weight", "logical_shape",
+                                 "stored_tensors", "compute_hint"}),
     QUANT_FORMAT: frozenset({"quant_format", "codebook", "bits_per_weight", "rotation", "tile_words", "logical_shape",
                              "stored_tensors", "compute_hint", "activation_format", "activation_bits"}),
     "rtq1": frozenset({"quant_format", "codebook", "bits_per_weight", "ka", "period16_mask", "tile_words", "rotation",
@@ -227,7 +230,7 @@ def _native_planes(meta, own):
     return {k: dict(dtype=d, shape=list(shape)) for k, (d, shape) in shapes.items()}, in_f, out_f
 
 
-def derive_pqx_tokens(qcfg, shard_headers, markers):
+def derive_pqx_tokens(qcfg, shard_headers, markers, *, cfg=None):
     """Check every physical owner of a ``pqx-1.0`` release; return ``(must_understand, trellis codecs)``.
 
     Each owner dispatches on ``quant_format`` before any tensor check, so the F16/BF16 ``.su``/``.sv`` of an URTQ1
@@ -292,6 +295,21 @@ def derive_pqx_tokens(qcfg, shard_headers, markers):
                 if eff_bits < 16:
                     _check_urtq(not is_urtq1_a16_only_leaf(leaf), f"{leaf} requires A16 activations")
                     required.add(URTQ1_ACTIVATION_TOKEN)
+        elif fmt == MUL1_RING_FORMAT:
+            _check_urtq(leaf in EMBEDDING_LOOKUP_OWNERS, f"{leaf} is not an allowed mul1_ring embedding owner")
+            if cfg is not None:
+                _check_urtq(all(s.get("tie_word_embeddings") is False for s in embedding_scopes(cfg)),
+                            f"{leaf} requires tie_word_embeddings=false")
+            _check_urtq(own.keys() == {"trellis", "signs"}, f"{leaf} mul1_ring tensor set")
+            for suffix, plane in own.items():
+                dims = plane.get("shape")
+                _check_urtq(isinstance(dims, (list, tuple)) and len(dims) == 2
+                            and all(type(d) is int and d > 0 for d in dims), f"{leaf}.{suffix} shape")
+            expected = ring_embedding_shapes(leaf, meta, own["trellis"]["shape"][0], own["signs"]["shape"][0] * EMBED_GROUP_DIM)
+            for suffix, (dtype, shape) in expected.items():
+                plane = own[suffix]
+                _check_urtq(plane.get("dtype") == dtype and list(plane["shape"]) == shape, f"{leaf}.{suffix} layout")
+            continue
         elif fmt in _LEGACY_SUFFIX:
             trellis = "ext.trellis" if "ext.trellis" in own else "trellis"
             _check_urtq(fmt == "mul1" or trellis == "ext.trellis", f"{leaf} rtq1 requires .ext.trellis")
@@ -376,7 +394,7 @@ def validate_pqx_1_0(cfg, qcfg, shard_headers, markers):
     _check_urtq(isinstance(summary, dict) and all(summary.get(k) == v for k, v in PQX_SUMMARY.items())
              and isinstance(qcfg, dict) and {k: v for k, v in qcfg.items() if k not in SIDECAR_ONLY_KEYS} == summary,
              "pqx-1.0 summary or sidecar parity")
-    required, codecs = derive_pqx_tokens(qcfg, shard_headers, markers)
+    required, codecs = derive_pqx_tokens(qcfg, shard_headers, markers, cfg=cfg)
     _check_urtq(summary.get("codebook") == summary_codebook(codecs), "summary codebook")
     raw_tokens = summary["must_understand"] if "must_understand" in summary else ()
     _check_urtq(isinstance(raw_tokens, (list, tuple)) and all(isinstance(t, str) for t in raw_tokens),
