@@ -10,7 +10,7 @@ def check_pqx_header(header, rate, shape=None):
 
 def check_pqx_header_key(header, key, shape=None):
     if key.quant_format == QUANT_FORMAT:
-        check_urtq_tensors(header, key.rate, key.scale_dtype, shape)
+        check_urtq_tensors(header, key.rate, key.scale_dtype, shape, allow_v11=True)
         return
     _check_header(header, key.descriptor, shape)
 

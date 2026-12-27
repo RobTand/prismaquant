@@ -1,6 +1,6 @@
 """Format hooks of the PQX lane and of URTQ1, its trellis format.
 
-``pqx_compile`` writes URTQ1 leaves into a ``pqx-1.0`` release and ``vllm-pqx`` serves them with ``pqx_ext._urtq``.
+``pqx_compile`` writes URTQ1 leaves into a PQX release and ``vllm-pqx`` serves them with ``pqx_ext._urtq``.
 The ``EXL3_*`` names are the legacy formats of ``exl3_lane``. No model profile selects this lane for the export pipeline."""
 import sys
 from dataclasses import dataclass
@@ -50,12 +50,13 @@ def uniform_control_dominance(grid, q256, shape_multiset, *, expected_control_bi
     return None
 
 
-def _urtq_parse_rung(fmt):
-    return FAMILY, 16 * urtq_rate(parse_urtq_format_name(fmt)).words
+def _urtq_parse_rung(fmt, *, allow_v11=False):
+    rate = parse_urtq_format_name(fmt, allow_v11=allow_v11)
+    return FAMILY, 16 * urtq_rate(rate, allow_v11=allow_v11).words
 
 
-def urtq_format_lane(fmt):
-    family, q256 = _urtq_parse_rung(fmt)
+def urtq_format_lane(fmt, *, allow_v11=False):
+    family, q256 = _urtq_parse_rung(fmt, allow_v11=allow_v11)
     return family, ACTIVATION_CONTRACT, q256
 
 

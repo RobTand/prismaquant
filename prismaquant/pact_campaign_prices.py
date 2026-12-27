@@ -7,6 +7,7 @@ from .pact_campaign_io import (
     GATE_ESTIMATOR, wire_health, campaign_experts, cell_attests_launch, read_pin, recorded_wave2c, require, sensitivity_shards_digest, write,
 )
 from .pact_campaign_mixed import pqx_block_options
+from .pqx_runtime import pricing_scope
 from .pact_campaign_roles import EMBEDDING_OWNERS, modeled_roles_digest
 from .pact_checkpoint_files import frame_identity, frame_price_identity
 from .pact_campaign_plan import format_entry
@@ -424,9 +425,10 @@ def _apply_pqx_zero_visit_prior(units, costs, visits, routing_mass, unrouted, sp
     return dict(beta=prior_beta, source=_ZERO_VISIT_PRIOR_SOURCE, units=provenance_units)
 
 
+@pricing_scope()
 def assemble_pqx_prices(spec, base, output, *, gate_estimator=GATE_ESTIMATOR):
     """The PQX lane: URTQ1, native FP8, BF16 and legacy EXL3 (mul1/RTQ1) rows, all priced by measured B2."""
-    from .urtq_spec import is_urtq_format_name, parse_urtq_format_name
+    from .urtq_spec import URTQ1_QUARTER_RATES_TOKEN, is_urtq_format_name, parse_urtq_format_name
     from .pqx_spec import (HOST_BF16_FORMAT, LOOKUP_STRUCTURES, NATIVE_LEAF_FORMATS,
                            pqx_check_partition, pqx_lookup_bytes, parse_exl3_format_name)
     from .pact_continuous_surface import measurement_protocol, require_b2_measurement, require_one_weight_delta
@@ -435,6 +437,7 @@ def assemble_pqx_prices(spec, base, output, *, gate_estimator=GATE_ESTIMATOR):
 
     compat_profile, must_understand, max_buckets, _ = pqx_schedule_policy(spec)
     tokens = frozenset(must_understand)
+    v11 = URTQ1_QUARTER_RATES_TOKEN in tokens
     units, costs, protocol, contracts = spec["units"], {}, None, {}
     fixed = {k: spec[k] for k in ("fixed_wire", "fixed_resident", "embedding", "ngram", "tables", "unified_memory") if k in spec}
     wire, resident = pqx_fixed_bytes(fixed, units=units)
@@ -491,7 +494,7 @@ def assemble_pqx_prices(spec, base, output, *, gate_estimator=GATE_ESTIMATOR):
             for fmt, row in menu.items():
                 if lookup:
                     layout = pqx_lookup_bytes(name, unit, fmt, fixed.get("unified_memory"), require=require)
-                rate = (None if lookup or fmt in NATIVE_LEAF_FORMATS else parse_urtq_format_name(fmt) if is_urtq_format_name(fmt)
+                rate = (None if lookup or fmt in NATIVE_LEAF_FORMATS else parse_urtq_format_name(fmt, allow_v11=v11) if is_urtq_format_name(fmt)
                         else extended_assignment_rate(fmt, compat_profile, tokens).k if fmt.startswith("EXL3_EXT_")
                         else parse_exl3_format_name(fmt))
                 native = is_urtq_format_name(fmt)

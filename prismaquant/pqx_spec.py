@@ -1,4 +1,4 @@
-"""PQX safetensors 1.0: byte counts, sidecars, partitions and the wire grammar of the legacy trellis. ``urtq_spec`` owns URTQ1."""
+"""PQX safetensors: byte counts, sidecars, partitions and the wire grammar of the legacy trellis. ``urtq_spec`` owns URTQ1."""
 import copy
 import gzip
 import json
@@ -11,9 +11,10 @@ from collections import Counter
 from collections.abc import Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
+from decimal import Decimal
 from types import MappingProxyType
 
-from .pqx_rates import (EXTENDED_HALF_RATES, EXTENDED_RATES_Q16, HALF_MASK, MUL1_MARKER_BYTES, STRICT_HALF_RATES,
+from .pqx_rates import (URTQ1_QUARTER_RATES_TOKEN, EXTENDED_HALF_RATES, EXTENDED_RATES_Q16, HALF_MASK, MUL1_MARKER_BYTES, STRICT_HALF_RATES,
                          STRICT_INT_RATES, STRICT_RATES, TILE, LinearBytes, ResolvedRate, _wire_ok, format_exl3_name,
                          parse_exl3_format_name, resolve_extended_rate, validate_exl3_rate)
 
@@ -142,11 +143,19 @@ def compress_pqx_sidecar(payload: bytes, compression: str) -> bytes:
         return zstd.compress(payload) if hasattr(zstd, "compress") else zstd.ZstdCompressor().compress(payload)
     return gzip.compress(payload, mtime=0) if compression == "gzip" else payload
 
+def _json_number(value):
+    if type(value) is list:
+        return [_json_number(v) for v in value]
+    return float(value) if type(value) is Decimal else value
+
+
 def _unique_json_object(pairs):
     data = {}
     for key, value in pairs:
         _wire_ok(key not in data, f"duplicate JSON key {key!r}")
-        data[key] = value
+        if key == "bits_per_weight" and type(value) is Decimal:
+            _wire_ok(value == float(value), "inexact bits_per_weight")
+        data[key] = _json_number(value)
     return data
 
 def _reject_json_constant(value):
@@ -200,7 +209,8 @@ def read_pqx_metadata(path, *, max_bytes=MAX_METADATA_BYTES, _dir_fd=None) -> di
                     _wire_ok(len(buf) <= max_bytes, f"{name} exceeds metadata limit of {max_bytes} bytes")
             if fallback:
                 _check_zstd_frames(raw, zstd)
-        data = json.loads(buf.decode("utf-8"), object_pairs_hook=_unique_json_object, parse_constant=_reject_json_constant)
+        data = json.loads(buf.decode("utf-8"), object_pairs_hook=_unique_json_object, parse_constant=_reject_json_constant,
+                          parse_float=Decimal if name in SIDECAR_CONFIG_NAMES else float)
     except errors as exc:
         raise ValueError(f"invalid PQX metadata {name}: {exc}") from exc
     _wire_ok(isinstance(data, dict), "metadata root")
@@ -237,8 +247,8 @@ def find_pqx_sidecar(directory) -> "Path":
 def read_pqx_sidecar(directory, *, max_bytes=MAX_METADATA_BYTES) -> dict:
     with _pqx_sidecar(directory) as (fd, name):
         data = read_pqx_metadata(name, max_bytes=max_bytes, _dir_fd=fd)
-    _wire_ok(name == SIDECAR_CONFIG_NAMES[0] or data.get("compat_profile") in (COMPAT_EXTENDED, "pqx-1.0"),
-             "compressed sidecar requires extended or pqx-1.0 profile")
+    _wire_ok(name == SIDECAR_CONFIG_NAMES[0] or data.get("compat_profile") in (COMPAT_EXTENDED, "pqx-1.0", "pqx-1.1"),
+             "compressed sidecar requires extended or pqx-1.0 or pqx-1.1 profile")
     return data
 
 def _wire_dims(*dims):
@@ -604,7 +614,7 @@ def resolve_moe_expert_role(leaf: str, spec: Mapping | None = None):
 def resolve_cohort_capabilities(compat_profile, must_understand=(), *,
                                 allow_per_expert_mixed=None, allow_split_gate_up=None) -> tuple[bool, bool]:
     _wire_ok(type(compat_profile) is str and compat_profile in VALID_COMPAT_PROFILES, "compat_profile")
-    validate_must_understand(must_understand, ())
+    validate_must_understand(must_understand, (), supported=RESERVED_MUST_UNDERSTAND_TOKENS | {URTQ1_QUARTER_RATES_TOKEN})
     _wire_ok(compat_profile != COMPAT_STRICT or not must_understand, "strict profile forbids must_understand")
     for token, flag in (("per_expert_mixed_k", allow_per_expert_mixed), ("split_gate_up_k", allow_split_gate_up)):
         _wire_ok(flag is None or type(flag) is bool and flag == (token in must_understand),

@@ -1,11 +1,12 @@
-"""Compile a PQX pool into a released checkpoint: PQX safetensors 1.0.
+"""Compile a PQX pool into a safetensors checkpoint.
 
-``compile_pqx_checkpoint`` and ``compile_pqx_release`` write URTQ1, native FP8, BF16 and mul1_ring embeddings in PQX 1.0.
+``compile_pqx_checkpoint`` and ``compile_pqx_release`` write URTQ1, native FP8, BF16 and mul1_ring embeddings.
+They write PQX 1.0 unless a selected URTQ1 leaf requires opt-in PQX 1.1.
 ``compile_checkpoint`` writes a legacy mul1 release with exllamav3 1.7.4 ``compile_model``. Its ``model_stc=True`` mode has
 no dropped-tensor guard, so each emitted tensor is checked here against the source and pool inventory. Each shard has a
 4096 B aligned header and tiered tensor order from one ``pq-io-rs`` ``write_concat`` pass. The emitted headers give
 ``config.json`` and the sidecar. One rename publishes the release after each tensor matches its input SHA-256.
-No writer of a ``pqx-1.0`` release loads a tensor that a file already holds: it copies byte ranges (``Plane``).
+PQX writers copy byte ranges (``Plane``) for tensors that a file already holds.
 """
 from collections import Counter
 from contextlib import contextmanager
@@ -868,13 +869,13 @@ def _pool_collection(main, reader, keys, sizes=None, hidden_keys=frozenset(), po
 
 
 
-def _key_format(key):
+def _key_format(key, *, allow_v11=False):
     """The PACT format name that a pool key encodes."""
     from .urtq_spec import QUANT_FORMAT, format_urtq_name
     from .pqx_spec import format_exl3_name
 
     if key.quant_format == QUANT_FORMAT:
-        return format_urtq_name(key.rate)
+        return format_urtq_name(key.rate, allow_v11=allow_v11)
     if key.quant_format == EXTENDED_FORMAT:
         r = key.descriptor.resolved
         return f"EXL3_EXT_KA{r.ka}_M{r.mask:04X}"
@@ -882,8 +883,8 @@ def _key_format(key):
 
 
 def compile_pqx_checkpoint(source_dir, pool, allocation, output_dir, *, private, sidecar_compression="zstd",
-                           shard_size_mb=4096, ring_backend=None, workers=1):
-    """Compile a selected PQX allocation over a source checkpoint into a ``pqx-1.0`` release.
+                           shard_size_mb=4096, ring_backend=None, workers=1, allow_v11=False):
+    """Compile a selected PQX allocation over a source checkpoint into a PQX release.
 
     ``allocation`` maps each selected leaf to ``{"format", "cache_key"?, "size"?, "sha256"?}``. A trellis leaf (URTQ1
     or the mul1/RTQ1 comparison control) streams from its winning pool entry, the Stage 1b fold included, and pins each plane
@@ -950,7 +951,7 @@ def compile_pqx_checkpoint(source_dir, pool, allocation, output_dir, *, private,
                 raise ValueError(f"{leaf}: {fmt} needs a pool entry or supported native format")
             key = CacheKey(**entry["cache_key"])
             # Bind the selection before any read: its own owner, its own format and the selected file's digest.
-            if key.unit != leaf or _key_format(key) != entry["format"] or not is_sha256hex(entry.get("sha256")):
+            if key.unit != leaf or _key_format(key, allow_v11=allow_v11) != entry["format"] or not is_sha256hex(entry.get("sha256")):
                 raise ValueError(f"{leaf}: the pool entry is not the selected {entry['format']} of this leaf, "
                                  "or the selection pins no file digest")
             located = reader.locate_header(key, size=entry.get("size"), shape=list(shape))
@@ -963,9 +964,9 @@ def compile_pqx_checkpoint(source_dir, pool, allocation, output_dir, *, private,
             pins = dict(found[1])
             if bias:
                 planes["bias"], pins["bias"] = bias, source_pins[bias_key]
-            leaves[leaf] = pqx_leaf(key, planes, pins, params)
+            leaves[leaf] = pqx_leaf(key, planes, pins, params, allow_v11=allow_v11)
         plain = {k: p for k, p in source.items() if k not in consumed}
         return compile_pqx_release(output_dir, leaves, config=config, private=private, passthrough=plain,
                                    late=plain, authenticate=lambda keys: {k: source_pins[k] for k in keys},
                                    sidecar_compression=sidecar_compression, shard_size_mb=shard_size_mb, assets=source_assets(source_dir),
-                                   _write_planes_fn=_write_planes)
+                                   _write_planes_fn=_write_planes, allow_v11=allow_v11)

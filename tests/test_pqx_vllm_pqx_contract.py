@@ -125,8 +125,11 @@ def test_another_source_with_the_pinned_contract_is_refused(tmp_path, monkeypatc
     shutil.copytree(folder, changed)
     (changed / "config.py").write_bytes((changed / "config.py").read_bytes() + b"\n")
     monkeypatch.setattr(rc, "__file__", str(changed / "runtime_contract.py"))
-    with pytest.raises(ValueError, match="the installed package is not the source of commit"):
-        pqx_runtime.contract()
+    root = torch.nn.Module()
+    for check, args in ((pqx_runtime.contract, ()), (pqx_runtime.census, (root,)),
+                        (pqx_runtime.resident_bytes_by_device, (root,)), (pqx_runtime.require_activation_precision_contract, ())):
+        with pytest.raises(ValueError, match="the installed package is not the source of commit"):
+            check(*args)
 
 
 def test_the_architecture_document_names_the_pin():

@@ -17,6 +17,7 @@ from .pqx_schedule import (
     _classify_moe_expert_bucket, _mixed_native_layers,
 )
 from .urtq_lane import trellis_lane
+from .pqx_runtime import pricing_scope
 from .commingling_receipt import (
     ComminglingReceipt, LaunchPair, rate_of, check as receipt_check, exact_receipt_json, role_names_match,
     verify_coverage,
@@ -545,6 +546,7 @@ pqx_schedule_info = partial(_pqx_sched.pqx_schedule_info, check=coverage, option
 pqx_assignment_payload_bytes = partial(_pqx_sched.pqx_assignment_payload_bytes, check=coverage)
 
 
+@pricing_scope()
 def _bind_pqx(schedule, caps, workload):
     info = pqx_schedule_info(schedule)
     units, gated, roles, fused, menus = info.units, info.gated, info.roles, info.fused, info.menus
@@ -569,7 +571,7 @@ def _bind_pqx(schedule, caps, workload):
     # P1-3: distinguish pure-trellis routed layers (legacy whole-layer URTQ table) from mixed native/trellis layers
     # (exact additive per-expert Bucket A/B marginal + per-layer fixed g2l map first_use tables).
     mixed_native_layers = _mixed_native_layers(menus, roles)
-    tables = urtq1_moe_plan_tables(units, roles, gated, degree, runtime)
+    tables = urtq1_moe_plan_tables(units, roles, gated, degree, runtime, must_understand=must_understand)
     layer_global_e = defaultdict(set)
     layer_ranks = defaultdict(set)
     for n, (layer, expert, _) in roles.items():

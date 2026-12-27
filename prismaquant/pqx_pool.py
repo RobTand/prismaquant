@@ -60,7 +60,7 @@ class CacheKey:
                 or type(self.sigma_reg) is not float or not math.isfinite(self.sigma_reg) or self.sigma_reg < 0):
             raise ValueError(f"invalid PQX cache key {self!r}")
         if urtq:
-            urtq_spec.urtq_rate(self.rate)
+            urtq_spec.urtq_rate(self.rate, allow_v11=True)
             if self.period16_mask is not None or self.rotation not in (None, (), []):
                 raise ValueError("URTQ1 cache key has a mask or rotation")
             object.__setattr__(self, "rotation", None)
@@ -86,7 +86,7 @@ class CacheKey:
     def path(self):
         fit = "" if self.scale_fit == "encoder" else f"-{self.scale_fit}"
         if self.quant_format == urtq_spec.QUANT_FORMAT:
-            return f"{self.unit}/{urtq_spec.format_urtq_name(self.rate)}_{self.scale_dtype}{fit}-{self.precision}.safetensors"
+            return f"{self.unit}/{urtq_spec.format_urtq_name(self.rate, allow_v11=True)}_{self.scale_dtype}{fit}-{self.precision}.safetensors"
         if self.quant_format == EXTENDED_FORMAT:
             d = self.descriptor
             rot = d.rotation_dict

@@ -17,7 +17,8 @@ does not depend on the batch or on ``col_chunk``. The recipe has no variants:
    Gram. They ship only when the stored scales lower the loss.
 7. ``row_collapse_guard`` judges the stored render. Stage 1 keeps a flagged cell out of the allocation.
 
-The search and the packer run in ``pqx_ext.encode`` (frozen ABI v1). All GEMMs run at IEEE FP32 precision.
+The search and packer use ABI 1 for the original rates and ABI 2 for the four new rates.
+All GEMMs run at IEEE FP32 precision.
 """
 from __future__ import annotations
 
@@ -35,7 +36,7 @@ from .pqx_pool import CacheKey
 from .pqx_spec import FP16_MAX, FP16_NORMAL_MIN, balance_fp16_scales
 from .ieee_matmul import ieee_matmul_ctx
 from .trace_disjointness import require_disjoint_rows
-from .urtq_names import k2_of
+from .urtq_names import is_v11_quarter_rate, k2_of, k4_of
 # The DSV4.1 worker checks the loaded encoder against the base guard of the capture.
 from .urtq_spec import (
     COLLAPSE_REL_FROB as COLLAPSE_REL_FROB,
@@ -44,6 +45,7 @@ from .urtq_spec import (
 )
 
 ENCODER_ABI = ("urtq_trellis_search", "urtq_trellis_search_workspace_bytes", "urtq_pack", "urtq_codeword_table")
+ENCODER_ABI_V2 = ("urtq_trellis_search_k4", "urtq_trellis_search_workspace_bytes_k4", "urtq_pack_k4", "urtq_codeword_table")
 SIGMA_REG = 0.025
 EXPERT_BETA = HEAD_MAX_BETA = 0.5
 P_DAMP = 0.1
@@ -320,21 +322,37 @@ def unpack_tiles(x):
 class DeviceEncoderContext:
     """The encoder backend of one device: a verified codebook and one search workspace for each thread and stream."""
 
-    def __init__(self, device, backend=None, max_tiles=2048):
+    def __init__(self, device, backend=None, max_tiles=2048, *, allow_v11=False):
         self.device = torch.empty(0, device=device).device  # "cuda" gets its index here.
         if backend is None:
             import pqx_ext.encode as backend
-        missing = [name for name in ENCODER_ABI if not callable(getattr(backend, name, None))]
-        _check_encode(not missing, f"backend lacks {missing}")
         _check_encode(type(max_tiles) is int and max_tiles > 0, "max_tiles")
         self.backend, self.max_tiles, self._work = backend, max_tiles, local()
+        self._require_abi(ENCODER_ABI_V2 if allow_v11 is True else ENCODER_ABI)
         table = backend.urtq_codeword_table(self.device.index or 0).cpu()  # Refuses an unsupported device.
         if bytes_sha256hex(table.numpy().tobytes()) != urtq_spec.BOOK_SHA256:
             raise RuntimeError("the codeword table of the encoder backend differs from the frozen SHA-256 pin")
         self.book_rms = float(urtq_spec.codeword_values(torch.arange(65536)).double().square().mean().sqrt())
 
-    def _workspace(self, tiles, k2):
-        need = int(self.backend.urtq_trellis_search_workspace_bytes(tiles, k2))
+    def _require_abi(self, symbols):
+        missing = [name for name in symbols if not callable(getattr(self.backend, name, None))]
+        _check_encode(not missing, f"backend lacks {missing}")
+
+    def rate_args(self, rate, allow_v11):
+        if is_v11_quarter_rate(rate):
+            _check_encode(allow_v11 is True, "quarter rates require allow_v11")
+            self._require_abi(ENCODER_ABI_V2)
+            return dict(k4=k4_of(rate))
+        self._require_abi(ENCODER_ABI)
+        return dict(k2=k2_of(rate))
+
+    def workspace_bytes(self, tiles, k2=None, *, k4=None):
+        if k4 is not None:
+            return int(self.backend.urtq_trellis_search_workspace_bytes_k4(tiles, k4=k4))
+        return int(self.backend.urtq_trellis_search_workspace_bytes(tiles, k2))
+
+    def _workspace(self, tiles, k2=None, *, k4=None):
+        need = self.workspace_bytes(tiles, k2, k4=k4)
         stream = torch.cuda.current_stream(self.device).cuda_stream if self.device.type == "cuda" else 0
         streams = self._work.__dict__  # Threads can share a stream (all CPU threads do), but never a workspace.
         if stream not in streams or streams[stream].numel() < need:
@@ -351,21 +369,29 @@ class DeviceEncoderContext:
             raise RuntimeError(f"encoder integrity status 0x{bits:x} (0x1 nonfinite, 0x2 FP16 overflow or unreachable, "
                                "0x4 invalid ring, 0x8 pack overlap)")
 
-    def search(self, x, gain, k2, status):
+    def search(self, x, gain, k2=None, status=None, *, k4=None):
         """FP32 code values and I16 windows of the targets ``x [..., 256]`` under the search weights ``gain``."""
         shape, x, gain = x.shape, x.float().reshape(-1, 256).contiguous(), gain.half().reshape(-1, 256).contiguous()
         codes, values = torch.empty(x.shape, dtype=torch.int16, device=self.device), torch.empty_like(x)
         for s in range(0, len(x), self.max_tiles):
             part = slice(s, s + self.max_tiles)
-            work = self._workspace(len(x[part]), k2)
-            self.backend.urtq_trellis_search(x[part], gain[part], k2, codes[part], values[part], work, status=status)
+            work = self._workspace(len(x[part]), k2, k4=k4)
+            if k4 is None:
+                self.backend.urtq_trellis_search(x[part], gain[part], k2, codes[part], values[part], work, status=status)
+            else:
+                self.backend.urtq_trellis_search_k4(x[part], gain[part], codes[part], values[part], work, k4=k4, status=status)
         return values.view(shape), codes.view(shape)
 
-    def pack(self, codes, k2, status):
-        """The wire words ``[..., 8 k2]`` of the windows ``codes [..., 256]``."""
-        out = torch.empty((codes.shape[:-1].numel(), 8 * k2), dtype=torch.int16, device=self.device)
-        self.backend.urtq_pack(codes.reshape(-1, 256).contiguous(), k2, out, status=status)
-        return out.view(*codes.shape[:-1], 8 * k2)
+    def pack(self, codes, k2=None, status=None, *, k4=None):
+        """Pack the raw 16-bit windows into one circular stream per tile."""
+        words = 8 * k2 if k4 is None else 4 * k4
+        out = torch.empty((codes.shape[:-1].numel(), words), dtype=torch.int16, device=self.device)
+        raw = codes.reshape(-1, 256).contiguous()
+        if k4 is None:
+            self.backend.urtq_pack(raw, k2, out, status=status)
+        else:
+            self.backend.urtq_pack_k4(raw, out, k4=k4, status=status)
+        return out.view(*codes.shape[:-1], words)
 
 
 # ------------------------------------------------------------------------------------------------------ scales
@@ -507,12 +533,12 @@ class UrtqEncoded:
 
 @torch.no_grad()
 def encode_urtq_batch(ctx, weights: Sequence[torch.Tensor], factors: Sequence[GramFactor], rate, *, p_outs=None,
-                     p_floor_ratio=FISHER_FLOOR_RATIO, col_chunk=COL_CHUNK, out_device=None) -> list[UrtqEncoded]:
+                     p_floor_ratio=FISHER_FLOOR_RATIO, col_chunk=COL_CHUNK, out_device=None, allow_v11=False) -> list[UrtqEncoded]:
     """Encode Linears ``[N, K]`` of one shape in lockstep, each with the factor of its input Gram and its output Fisher.
 
     The weights can stay on the host: at most ``col_chunk`` columns of each are on the device. ``out_device`` takes the
     planes. The number of search launches does not depend on the batch size, so batch the experts of one role."""
-    k2, e, dev = k2_of(rate), len(weights), ctx.device
+    abi, e, dev = ctx.rate_args(rate, allow_v11), len(weights), ctx.device
     p_outs = [None] * e if p_outs is None else p_outs
     _check_encode(e > 0 and len(factors) == len(p_outs) == e, "one factor and one output Fisher for each weight")
     _check_encode(all(isinstance(w, torch.Tensor) and w.ndim == 2 and w.is_floating_point() and w.shape == weights[0].shape
@@ -570,7 +596,7 @@ def encode_urtq_batch(ctx, weights: Sequence[torch.Tensor], factors: Sequence[Gr
         grid = torch.tensor(GAINS, device=dev)[:, None, None] / ctx.book_rms
         status = ctx.new_status()
         gain = sampled(a_unit, b_unit).clamp_min(GAIN_FLOOR).expand(-1, len(GAINS), -1, -1)
-        y, _ = ctx.search(target / grid, gain, k2, status)
+        y, _ = ctx.search(target / grid, gain, status=status, **abi)
         cost = (((target - y * grid) * sampled(a, b)).double().square().sum(3) * tile_weight).sum(2)
         u = torch.where(live_in, u * grid.flatten()[cost.argmin(1)][:, None, None], 1.0)
 
@@ -580,7 +606,7 @@ def encode_urtq_batch(ctx, weights: Sequence[torch.Tensor], factors: Sequence[Gr
         lower = torch.stack([f.lower.to(dev) for f in factors])
         beta = torch.tensor([f.beta for f in factors], device=dev)[:, None, None]
         u_p, a_p, live_p = (x.gather(1, rows) for x in (u, a_unit, live_in))
-        trellis = torch.empty((e, nb_m, nb_n, 8 * k2), dtype=torch.int16, device=dev if out_device is None else out_device)
+        trellis = torch.empty((e, nb_m, nb_n, 4 * k4_of(rate)), dtype=torch.int16, device=dev if out_device is None else out_device)
         for c0, c1 in spans:
             w = source(c0, c1).gather(1, rows.expand(-1, -1, c1 - c0))
             vc, bc, live_c = v[:, :, c0:c1], b_unit[:, :, c0:c1], live_out[:, :, c0:c1]
@@ -589,11 +615,11 @@ def encode_urtq_batch(ctx, weights: Sequence[torch.Tensor], factors: Sequence[Gr
                 s, done = slice(i, i + 16), slice(i + 16, m)
                 t = w[:, s] + beta * torch.bmm(lower[:, done, s].mT, err[:, done])
                 t = torch.where(live_p[:, s], t / u_p[:, s] / vc, 0.0)
-                y, code = ctx.search(pack_tiles(t), pack_tiles(a_p[:, s] * bc).clamp_min(GAIN_FLOOR), k2, status)
+                y, code = ctx.search(pack_tiles(t), pack_tiles(a_p[:, s] * bc).clamp_min(GAIN_FLOOR), status=status, **abi)
                 codes[:, i // 16] = code[:, 0]
                 err[:, s] = torch.where(live_p[:, s] & live_c, w[:, s] - unpack_tiles(y) * u_p[:, s] * vc, 0.0)
             codes = codes.gather(1, torch.argsort(order, 1)[:, :, None, None].expand_as(codes))
-            trellis[:, :, c0 // 16:c1 // 16] = ctx.pack(codes, k2, status).to(trellis.device)
+            trellis[:, :, c0 // 16:c1 // 16] = ctx.pack(codes, status=status, **abi).to(trellis.device)
         ctx.check(status)
         del lower, err, codes
 
@@ -622,9 +648,9 @@ def encode_urtq_batch(ctx, weights: Sequence[torch.Tensor], factors: Sequence[Gr
     return out
 
 
-def encode_urtq_linear(ctx, weight, factor, rate, *, p_out=None, **options) -> UrtqEncoded:
+def encode_urtq_linear(ctx, weight, factor, rate, *, p_out=None, allow_v11=False, **options) -> UrtqEncoded:
     """``encode_urtq_batch`` of one Linear."""
-    return encode_urtq_batch(ctx, [weight], [factor], rate, p_outs=[p_out], **options)[0]
+    return encode_urtq_batch(ctx, [weight], [factor], rate, p_outs=[p_out], allow_v11=allow_v11, **options)[0]
 
 
 def encode_urtq_lm_head(ctx, weight, hess, n_samples, rate=6, *, p_out=None, col_chunk=COL_CHUNK) -> UrtqEncoded:
@@ -633,27 +659,27 @@ def encode_urtq_lm_head(ctx, weight, hess, n_samples, rate=6, *, p_out=None, col
     return encode_urtq_linear(ctx, weight, factor, rate, p_out=p_out, col_chunk=col_chunk, out_device="cpu")
 
 
-def encode_urtq_gated_ffn(ctx, gate, up, down, hess_in, hess_down, n_samples, rate, *, p_gate, p_up, p_down=None):
+def encode_urtq_gated_ffn(ctx, gate, up, down, hess_in, hess_down, n_samples, rate, *, p_gate, p_up, p_down=None, allow_v11=False):
     """Encode a dense gated FFN after the anti-clustering permutation of its hidden units: ``(perm, gate, up, down)``.
 
     The three encodings are in the permuted basis, which does not change the function of the FFN. They ship together."""
     perm = ffn_anticluster_permutation(sum(p.float().cpu() / p.float().cpu().mean().clamp_min(1e-30) for p in (p_gate, p_up)))
     gate, up, down = permute_gated_ffn(gate, up, down, perm)
     shared, inner = factor_gram(hess_in, n_samples), factor_gram(permute_gram(hess_down, perm), n_samples)
-    pair = encode_urtq_batch(ctx, [gate, up], [shared, shared], rate, p_outs=[p[perm.to(p.device)] for p in (p_gate, p_up)])
-    return perm, *pair, encode_urtq_linear(ctx, down, inner, rate, p_out=p_down)
+    pair = encode_urtq_batch(ctx, [gate, up], [shared, shared], rate, allow_v11=allow_v11, p_outs=[p[perm.to(p.device)] for p in (p_gate, p_up)])
+    return perm, *pair, encode_urtq_linear(ctx, down, inner, rate, p_out=p_down, allow_v11=allow_v11)
 
 
-def _pool_batches(ctx, weights, rates, batch_bytes):
+def _pool_batches(ctx, weights, rates, batch_bytes, *, allow_v11=False):
     """Units of one shape in pool order, in batches within ``batch_bytes`` by an estimate of the live peak of one batch.
 
     A unit alone over the limit gets its own batch: a Linear does not split. So does a unit without a 2-D shape, which
     ``encode_urtq_batch`` then refuses."""
-    shapes, words = {}, [k2_of(rate) for rate in rates]
+    shapes, words = {}, [k4_of(rate) for rate in rates]
     for unit, w in weights.items():
         shape = tuple(w.shape) if isinstance(w, torch.Tensor) and w.ndim == 2 and w.numel() else (unit,)
         shapes.setdefault(shape, []).append(unit)
-    work = max((int(ctx.backend.urtq_trellis_search_workspace_bytes(ctx.max_tiles, k2)) for k2 in words), default=0)
+    work = max((ctx.workspace_bytes(ctx.max_tiles, **ctx.rate_args(rate, allow_v11)) for rate in rates), default=0)
     for shape, units in shapes.items():
         size = 1
         if len(shape) == 2:
@@ -664,7 +690,7 @@ def _pool_batches(ctx, weights, rates, batch_bytes):
             # Reserve eight FP64 vectors for full prices, references, masks, axis and search temporaries.
             # The axis pass also joins two sets of FP64 sums over 16-column blocks.
             vectors = 64 * n + 4 * (n + k) * len(words)
-            unit = 8 * gram + 4 * chunk + vectors + n * k * sum(words) // 16 + max(
+            unit = 8 * gram + 4 * chunk + vectors + n * k * sum(words) // 32 + max(
                 16 * chunk + n * k, 256 * 24 * len(GAINS) * tiles + n * k // 16, 4 * gram + 12 * chunk + 640 * min(n, COL_CHUNK))
             # Once for each batch: the search workspace, and the factorization or the decode and refit of one unit.
             size = max(1, (batch_bytes - work - max(32 * gram, 16 * gram + 48 * chunk + 32 * n)) // unit)
@@ -672,7 +698,7 @@ def _pool_batches(ctx, weights, rates, batch_bytes):
 
 
 def encode_pool(ctx, weights, grams, rates, *, sample_counts, encode_rows, fit_rows, source_id, encoder_version,
-                fishers=None, moe_units=(), batch_bytes=1 << 30, ordered_map=map):
+                fishers=None, moe_units=(), batch_bytes=1 << 30, ordered_map=map, allow_v11=False):
     """Encode one pool: ``{(unit, format): (CacheKey, UrtqEncoded)}``. One Gram factorization serves all rates of a unit.
 
     The encoder rows must share no sequence with the B2 fit draw (H2), else ``TraceDisjointnessError``. ``cal_id`` is the
@@ -703,11 +729,11 @@ def encode_pool(ctx, weights, grams, rates, *, sample_counts, encode_rows, fit_r
             recipes.append((factor.sigma_reg, f"als{REFIT_PASSES}_b{factor.beta!r}_{price}_{statistics.hexdigest()}"))
         rows = {}
         for rate in rates:
-            batch = encode_urtq_batch(ctx, [weights[u] for u in units], factors, rate, p_outs=p_outs)
+            batch = encode_urtq_batch(ctx, [weights[u] for u in units], factors, rate, p_outs=p_outs, allow_v11=allow_v11)
             for unit, (sigma, recipe), encoded in zip(units, recipes, batch, strict=True):
                 key = CacheKey(unit, rate, urtq_spec.CODEBOOK, source_id, cal_id, encoder_version, sigma, 0, recipe,
                                "ieee_fp32", quant_format=urtq_spec.QUANT_FORMAT, scale_dtype=encoded.scale_dtype)
-                rows[unit, urtq_spec.format_urtq_name(rate)] = key, encoded
+                rows[unit, urtq_spec.format_urtq_name(rate, allow_v11=allow_v11)] = key, encoded
         return rows
 
     def first_failure(units, error):
@@ -742,7 +768,7 @@ def encode_pool(ctx, weights, grams, rates, *, sample_counts, encode_rows, fit_r
     pool = {}
     with ieee_matmul_ctx():
         try:
-            for rows in ordered_map(work, _pool_batches(ctx, weights, rates, batch_bytes)):
+            for rows in ordered_map(work, _pool_batches(ctx, weights, rates, batch_bytes, allow_v11=allow_v11)):
                 pool |= rows
         finally:  # No worker outlives the pool, also if the map itself fails.
             with turn:
@@ -750,6 +776,6 @@ def encode_pool(ctx, weights, grams, rates, *, sample_counts, encode_rows, fit_r
                 turn.wait_for(lambda: not running)
     if failures:
         raise failures[min(failures)]
-    cells = [(unit, urtq_spec.format_urtq_name(rate)) for unit in weights for rate in rates]
+    cells = [(unit, urtq_spec.format_urtq_name(rate, allow_v11=allow_v11)) for unit in weights for rate in rates]
     _check_encode(pool.keys() == set(cells), "the map lost a batch")
     return {cell: pool[cell] for cell in cells}
