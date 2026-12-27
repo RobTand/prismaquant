@@ -234,6 +234,108 @@ def test_live_tp_copies_have_the_same_round_robin_partition(tmp_path, monkeypatc
         runtime_result(codec.sha256(dict(request, rank=0)), _ep_worker(teacher, request, stacks))
 
 
+def test_tp2_ep2_worker_inventory_and_gather(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    import torch
+    import torch.distributed as dist
+    from tools import pact_runtime_measure as measure
+
+    plan = dict(_ep_plan(), tensor_parallel=2)
+    world = SimpleNamespace(world_size=4, cpu_group=object())
+    tp, ep = (SimpleNamespace(world_size=2) for _ in range(2))
+    monkeypatch.setitem(sys.modules, "vllm.distributed", SimpleNamespace(
+        get_world_group=lambda: world, get_tp_group=lambda: tp, get_dp_group=lambda: ep))
+    module = SimpleNamespace(global_num_experts=4)
+    cuda = SimpleNamespace(max_memory_allocated=lambda: 4096)
+    probe = SimpleNamespace(live={"router": module}, torch=SimpleNamespace(cuda=cuda))
+    model = SimpleNamespace(_prismaquant_pact_probe=probe)
+    monkeypatch.setattr(measure, "worker_action", lambda model, action, args: {})
+    request = dict(action="inventory", args={}, sequence=2, campaign_sha256="a"*64)
+    replies = []
+    for r, (t, e, traffic) in enumerate([(0, 0, None), (1, 0, 0), (0, 1, 64), (1, 1, 128)]):
+        world.rank, tp.rank_in_group, ep.rank_in_group = r, t, e
+        module.expert_map = torch.tensor([0, 1, -1, -1] if e == 0 else [-1, -1, 0, 1])
+        model.collective_bytes = traffic
+        replies.append(measure._ep_worker(model, request, plan["runtime_modules"]))
+
+    def gather(out, local, group):
+        out[:] = [local, *replies[1:]]
+
+    monkeypatch.setattr(dist, "all_gather_object", gather)
+    llm = SimpleNamespace(apply_model=lambda fn: replies[:1])
+    rows = measure._worker_replies(llm, plan, request, world)
+    assert [(r["tp_rank"], r["ep_rank"], r["world_rank"]) for r in rows] == [
+        (0, 0, 0), (1, 0, 1), (0, 1, 2), (1, 1, 3)]
+    assert [r["local_expert_ids"]["router"] for r in rows] == [[0, 1], [0, 1], [2, 3], [2, 3]]
+    assert "collective_bytes" not in rows[0] and [r["collective_bytes"] for r in rows[1:]] == [0, 64, 128]
+    measure.require_expert_ranks(plan, rows)
+    with pytest.raises(ValueError, match="incomplete"):
+        measure.require_expert_ranks(plan, rows[:-1])
+
+    def reject_reply(change, error):
+        replies[1]["result"] = rows[1] | change
+        with pytest.raises(ValueError, match=error):
+            measure.require_expert_ranks(plan, [reply["result"] for reply in replies])
+        with pytest.raises(ValueError, match=error):
+            measure._worker_replies(llm, plan, request, world)
+
+    for value in (-1, True, False, 1.5, "64"):
+        model.collective_bytes = value
+        with pytest.raises(ValueError, match="collective_bytes"):
+            measure._ep_worker(model, request, plan["runtime_modules"])
+        reject_reply(dict(collective_bytes=value), "collective_bytes")
+    for change in (dict(tp_rank=0, ep_rank=1), dict(tp_rank=0), dict(ep_rank=2), dict(world_rank=2),
+                   dict(tp_rank=True), dict(ep_rank=False), dict(world_rank=True), dict(world_size=4.0)):
+        reject_reply(change, "coordinates")
+
+    for w, t, e in [(1, 0, 1), (3, 1, 0), (2, 2, 0), (1, -1, 1), (4, 0, 2), (-1, 1, -1),
+                    (True, 1, 0), (1, True, 0), (1, 1, False), (1, 1.0, 0)]:
+        world.rank, tp.rank_in_group, ep.rank_in_group = w, t, e
+        with pytest.raises(ValueError, match="coordinates"):
+            measure._expert_inventory(probe, plan["runtime_modules"])
+    world.rank, tp.rank_in_group, ep.rank_in_group = 1, 1, 0
+    for w, t, e in [(3, 2, 2), (0, 0, 2), (0, 2, 0), (2, True, 2), (2, 2, True), (4.0, 2, 2)]:
+        world.world_size, tp.world_size, ep.world_size = w, t, e
+        with pytest.raises(ValueError, match="positive integers|world_size"):
+            measure._expert_inventory(probe, plan["runtime_modules"])
+
+
+def test_price_census_merges_only_connected_owners_and_replays_each_arm():
+    from types import SimpleNamespace
+    from prismaquant.commingling_receipt import ResidentInventoryRow, TensorOwner
+    from prismaquant.pact_campaign_prices import _census_backings, _check_resident_inventory
+
+    def backing(names, size=8):
+        return dict(rank=0, byte_count=size, owners=[dict(operator=k, module=k, tensor="w") for k in names])
+
+    stock = backing(["stock"], 1)
+    def capture(names, *rows, total=9):
+        return _census_backings(dict(operators=dict.fromkeys(names), resident_cuda_bytes=total,
+                                     backings=[stock, *rows]), 0)
+
+    def inventory(i, names, size):
+        return ResidentInventoryRow(0, f"census-{i:05d}", size, tuple(TensorOwner(k, k, "w") for k in names),
+                                    "resident_tensors")
+
+    receipt = SimpleNamespace(scope=SimpleNamespace(operators=dict.fromkeys(["stock", *"abcd"])),
+                              resident_inventory=[inventory(0, ["stock"], 1), inventory(1, "abcd", 8)])
+    arms = {pair: capture(pair, backing(pair)) for pair in ("ab", "cd", "bc")}
+    _check_resident_inventory(receipt, [arms])
+    with pytest.raises(ValueError, match="inventory"):
+        _check_resident_inventory(receipt, [dict(ab=arms["ab"], cd=arms["cd"])])
+    with pytest.raises(ValueError, match="projection"):
+        _check_resident_inventory(receipt, [dict(arms, split=capture("ad", backing("a"), backing("d"), total=17))])
+    with pytest.raises(ValueError, match="size differs"):
+        _check_resident_inventory(receipt, [dict(arms, resized=capture("a", backing("a", 9), total=10))])
+    for rows in ([backing("")], [backing("aa")], [backing("a"), backing("a")], [backing("b")],
+                 [backing("a", 8.0)], [backing("a", True)], [backing("a", 0)], [backing("a", 7)]):
+        with pytest.raises(ValueError, match="census"):
+            capture("a", *rows)
+    with pytest.raises(ValueError, match="missing Stage 2 census backings"):
+        _census_backings(dict(operators={}, resident_cuda_bytes=1), 0)
+
+
 def test_report_accepts_profile_topology_with_tp_header_estimates(tmp_path, monkeypatch):
     from types import SimpleNamespace
     from prismaquant.digests import DIRECT_ASCII_STRICT as codec

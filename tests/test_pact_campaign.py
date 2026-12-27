@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import struct
 import subprocess
 from collections import Counter
@@ -2444,6 +2445,136 @@ def test_qwen4_v83_wave_admission(tmp_path, monkeypatch, layers):
         assert 33*gib < plans[0][2][0][0] <= plans[0][2][0][1] < 34*gib
     else:
         assert all(physical < budget - 3*gib for _, _, peaks in plans for _, physical in peaks)
+
+
+def _score_row_fixture(source, render, hessians=None):
+    from prismaquant.pact_campaign_wire import _check_renders
+
+    cell = {}
+    _check_renders({"p": source}, {("p", "R256"): render}, hessians, cells={"p": {"R256": cell}}, pqx=True)
+    return cell
+
+
+@pytest.mark.parametrize("bad,reason", [
+    ([float("nan"), 1.], "non-finite"), ([float("inf"), 1.], "non-finite"),
+    ([0., 0.], "row collapse"), ([1e-12, 0.], "row collapse"),
+    ([-1., 0.], "sign-flip"), ([5.5, 0.], "rel_l2 blowup")])
+def test_scored_wire_row_health(monkeypatch, bad, reason):
+    from prismaquant import pact_campaign_wire as wire
+
+    source = torch.eye(2).flip(0)
+    rendered = source.clone()
+    rendered[1] = torch.tensor(bad)
+    monkeypatch.setattr(wire, "HEALTH_TILE_ELEMENTS", 2)
+    cell = _score_row_fixture(source, rendered)
+    assert re.search(rf"p/R256 unweighted .*row=1 {reason}.*cos=.*rel_l2=.*unhealthy=1/2", cell["wire_health"])
+
+
+def test_row_energy_separates_v88_damage_from_v89_low_rate_loss():
+    # L37/E102 ch131 has positive cosine and relative H error below one.
+    source = torch.ones(512, 2)
+    source[131] = torch.tensor([100., 0.])
+    render = source.clone()
+    render[0] *= -.005
+    h = torch.eye(2)
+    assert "wire_health" not in _score_row_fixture(source, render, {"p": h})
+    render[131] = torch.tensor([21., 41.])
+    cell = _score_row_fixture(source, render, {"p": h})
+    assert re.search(r"H-weighted .*row=131 row energy.*cos=0\.4.*rel_l2=0\.8", cell["wire_health"])
+    h[0, 0] = torch.nan
+    with pytest.raises(ValueError, match="non-finite Stage 0 Hessian"):
+        _score_row_fixture(source, render, {"p": h})
+
+
+def test_pqx_unweighted_energy_and_sign_checks():
+    from prismaquant.pact_campaign_wire import _wire_health
+
+    # A unit source row permits squared error 20, including equality.
+    assert _wire_health("p", "low", torch.tensor([[1., 0.]]), torch.tensor([[3., 4.]]), pqx=True) is None
+    source = torch.ones(512, 1)
+    source[0], source[1] = .2, 5.
+    render = source.clone()
+    render[0], render[1] = .67, .7  # A small row with high relative error and a large row with error near 18 means.
+    assert _wire_health("p", "low", source, render, pqx=True) is None
+    render[1] = .1
+    assert "row=1 row energy" in _wire_health("p", "low", source, render, pqx=True)
+    render[1], render[2] = 5., -1.
+    assert "row=2 sign-flip" in _wire_health("p", "low", source, render, pqx=True)
+
+
+def test_scored_wire_psd_null_rows_and_low_rate_noise():
+    source = torch.tensor([[1., 50.], [0., 1.], [0., 0.], [0., 1e-10]])
+    rendered = source.clone()
+    h = torch.diag(torch.tensor([1., 0.]))
+
+    def check(metric=h):
+        return _score_row_fixture(source, rendered, lambda _: metric)
+
+    # The mean row energy is 625.5. The PQX limit is 12,510.
+    rendered[1, 1] = 112.  # Squared error 12,321 in the null space.
+    assert "wire_health" not in check()
+    rendered.copy_(source)
+    rendered[3, 1] = -1e-10
+    assert "wire_health" not in check()
+    rendered[1, 0] = .1
+    assert "wire_health" not in check()
+    for row, col, value, mode, reason in (
+            (0, 0, -1., "H-weighted", "sign-flip"), (0, 0, 4., "H-weighted", "rel_l2"),
+            (1, 0, 4., "H-weighted", "row energy"), (1, 1, -25., "unweighted", "sign-flip"),
+            (1, 1, 113., "unweighted", "rel_l2"),  # Squared error 12,544.
+            (2, 0, .5, "unweighted", "dead-row leak"), (2, 1, .5, "unweighted", "dead-row leak")):
+        rendered.copy_(source)
+        rendered[row, col] = value
+        if row == 0:
+            assert "wire_health" not in check(None)
+        assert re.search(rf"{mode} .*row={row} {reason}", check()["wire_health"])
+    source = torch.randn(32, 256, generator=torch.Generator().manual_seed(6363))
+    for rendered in (source.sign() * .8, source.round().clamp(-1, 1)):
+        assert "wire_health" not in check(None)
+        assert "wire_health" not in check(torch.eye(256))
+
+
+def test_live_row_with_negative_fp32_energy():
+    # FP32 rounds the off-diagonal product up and both diagonal products down.
+    v = 1 + torch.tensor([3., 2.]) / 8192
+    h = torch.outer(v, v)
+    w = torch.tensor([[1., -1.], [1., 1.], [0., 0.]])
+    r = w.clone()
+    r[0, 0] += .01
+    assert (w * (w @ h)).sum(1)[0] < 0 < (r * (r @ h)).sum(1)[0]
+    assert "wire_health" not in _score_row_fixture(w, r, {"p": h})
+    r[0, 0] += 100
+    msg = _score_row_fixture(w, r, {"p": h})["wire_health"]
+    assert "H-weighted" in msg and "cos=undefined, rel_l2=undefined" in msg
+
+
+def test_stage1_checks_all_routed_formats_once_per_gram_and_skips_head(tmp_path, put):
+    from prismaquant.pact_campaign_probe import _stage1_hessians
+    from prismaquant.pact_campaign_wire import _check_renders
+
+    torch.save(dict(hessian=torch.diag(torch.tensor([1., 0.])), count=1), tmp_path / "gram")
+    pin = file_pin(tmp_path / "gram", base=tmp_path)
+    entries = dict(gate=pin, up=pin, lm_head=pin)
+    ref = put("ref", dict(canonical_capture=put("capture", dict(entries=entries))))
+    plan = dict(expert_units={f"{role}.0": dict(tensor=f"{role}.weight") for role in ("gate", "up")},
+                source_keys={"lm_head": "lm_head.weight"})
+    weights = dict.fromkeys(["gate.0", "up.0", "lm_head"], torch.tensor([[1., 10.]]))
+    load, sizes, keys = _stage1_hessians(plan, dict(hessian_reference=ref), tmp_path, "all", weights)
+    assert sizes.keys() == {"gate.0", "up.0"} and load("lm_head") is None
+    renders = {(n, fmt): w.clone() for n, w in weights.items() for fmt in ("low", "high")}
+    renders["lm_head", "low"][0, 0] = -4
+    renders["up.0", "high"][0, 0] = -4
+    calls = Mock(wraps=load)
+    with pytest.raises(ValueError, match=r"up.0/high H-weighted .*sign-flip"):
+        _check_renders(weights, renders, calls, gram_keys=keys, pqx=True)
+    assert sum(call.args[0] in sizes for call in calls.call_args_list) == 1
+    renders["up.0", "alias"] = renders["up.0", "high"]
+    cells = {n: {f: {} for u, f in renders if u == n} for n in weights}
+    _check_renders(weights, renders, load, gram_keys=keys, pqx=True, cells=cells)
+    assert "sign-flip" in cells["up.0"]["high"]["wire_health"]
+    assert cells["up.0"]["alias"] == cells["up.0"]["high"]
+    assert "wire_health" not in cells["up.0"]["low"]
+    assert "wire_health" not in cells["lm_head"]["low"]
 
 
 def test_stage1_packs_the_minimum_number_of_waves():
