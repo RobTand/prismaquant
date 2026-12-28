@@ -87,14 +87,22 @@ writes to its counters (Stage B: ``counters.json``'s ``io_engine`` block).
 from __future__ import annotations
 
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor, wait as wait_futures
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import dataclass
+import errno
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 from functools import partial
 from itertools import islice
+import logging
 import math
 import os
 from pathlib import Path
+import re
 import stat
+import subprocess
 import threading
 import time
 from typing import Any, Callable, Hashable, Iterable, Protocol
@@ -1977,3 +1985,496 @@ class BoundedAsyncWriter:
             with self._cond:
                 self._running -= 1
                 self._settle(nbytes)
+
+
+_LOG = logging.getLogger(__name__)
+_ROTATIONAL_LOCK = threading.Lock()
+_ROTATIONAL_CACHE: dict[tuple[str, str | int], bool] = {}
+_FICLONE = 0x40049409
+_FICLONE_FALLBACK_ERRNOS = frozenset({
+    errno.EXDEV, errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP, errno.EPERM,
+    errno.EBADF, errno.ENOTTY, errno.ETXTBSY, errno.EISDIR, errno.EAGAIN,
+})
+_COPY_CLONE_FALLBACK_ERRNOS = frozenset({
+    errno.EXDEV, errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP, errno.EPERM,
+})
+_SENDFILE_FALLBACK_ERRNOS = frozenset({
+    errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP, errno.EOVERFLOW,
+})
+_PSEUDO_FS_TYPES = frozenset({b"tmpfs", b"ramfs", b"proc", b"sysfs", b"devtmpfs"})
+_ZFS_NON_DATA_SECTIONS = frozenset({"cache", "logs", "spares"})
+_MOUNT_OCTAL_ESCAPE = re.compile(rb"\\([0-3][0-7]{2})")
+
+
+def _decode_mount_point(raw: bytes) -> str:
+    return os.fsdecode(_MOUNT_OCTAL_ESCAPE.sub(lambda match: bytes([int(match[1], 8)]), raw))
+
+
+def _block_device_rotational(maj: int, min_: int, sys_block_root: Path) -> bool | None:
+    node = sys_block_root / f"{maj}:{min_}"
+    for candidate in (node / "queue" / "rotational", node.resolve().parent / "queue" / "rotational"):
+        try:
+            text = candidate.read_text(encoding="ascii").strip()
+        except OSError:
+            continue
+        if text in ("0", "1"):
+            return text == "1"
+    return None
+
+
+def _mountinfo_fs_and_source(path: Path, st_dev: int, mountinfo_path: Path) -> tuple[bytes, bytes] | None:
+    try:
+        raw = mountinfo_path.read_bytes()
+    except OSError:
+        return None
+    dev_field = f"{os.major(st_dev)}:{os.minor(st_dev)}".encode()
+    target = os.path.abspath(path)
+    best_by_point: tuple[int, bytes, bytes] | None = None
+    for row in raw.split(b"\n"):
+        if not row:
+            continue
+        fields = row.split(b" ")
+        if b"-" not in fields:
+            continue
+        sep = fields.index(b"-")
+        if sep < 6 or len(fields) < sep + 3:
+            continue
+        fstype, source = fields[sep + 1], fields[sep + 2]
+        if fields[2] == dev_field:
+            return fstype, source
+        point = _decode_mount_point(fields[4])
+        if target == point or target.startswith(point.rstrip("/") + "/"):
+            if best_by_point is None or len(point) > best_by_point[0]:
+                best_by_point = (len(point), fstype, source)
+    return None if best_by_point is None else (best_by_point[1], best_by_point[2])
+
+
+def _zfs_pool_rotational(pool: str, sys_block_root: Path, zpool_runner=None) -> bool | None:
+    """Return ``True``/``False`` when the pool vdevs were inspected, or ``None`` if probing failed."""
+    try:
+        if zpool_runner is not None:
+            output = zpool_runner(pool)
+        else:
+            proc = subprocess.run(
+                ["zpool", "list", "-v", "-H", "-P", pool],
+                capture_output=True, text=True, timeout=5, check=False,
+            )
+            if proc.returncode != 0:
+                return None
+            output = proc.stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    lines = [line for line in output.splitlines() if line.strip()]
+    if not lines:
+        return None
+    section = "data"
+    saw_vdev = False
+    for line in lines[1:]:
+        if not line[0].isspace():
+            section = line.split()[0]
+            continue
+        if section in _ZFS_NON_DATA_SECTIONS:
+            continue
+        token = line.strip().split()[0]
+        if not token.startswith("/"):
+            continue
+        try:
+            dev_stat = os.stat(token)
+        except OSError:
+            continue
+        if not stat.S_ISBLK(dev_stat.st_mode):
+            continue
+        rot = _block_device_rotational(os.major(dev_stat.st_rdev), os.minor(dev_stat.st_rdev), sys_block_root)
+        if rot is True:
+            return True
+        if rot is False:
+            saw_vdev = True
+    return False if saw_vdev else None
+
+
+def _existing_ancestor(path: str | os.PathLike) -> Path:
+    existing = Path(os.path.abspath(path))
+    while not existing.exists() and existing.parent != existing:
+        existing = existing.parent
+    return existing
+
+
+def _classify_storage(
+    path: str | os.PathLike,
+    *,
+    sys_block_root: str | os.PathLike = "/sys/dev/block",
+    mountinfo_path: str | os.PathLike = "/proc/self/mountinfo",
+    zpool_runner: Callable[[str], str] | None = None,
+) -> tuple[tuple[str, str | int] | None, bool, bool]:
+    """Return ``(device_key, is_rotational, definitive)`` for ``path``.
+
+    ZFS datasets on the same pool share ``("zfs", pool_name)`` so multiple datasets backed by the
+    same spinning vdevs share one concurrency cap. Transient probe failures return
+    ``definitive=False`` so they are not cached as non-rotational for the rest of the process.
+    """
+    existing = _existing_ancestor(path)
+    try:
+        st = os.stat(existing)
+    except OSError:
+        return None, False, False
+    maj, min_ = os.major(st.st_dev), os.minor(st.st_dev)
+    use_cache = (sys_block_root == "/sys/dev/block" and mountinfo_path == "/proc/self/mountinfo"
+                 and zpool_runner is None)
+    mount_entry = None
+    if maj > 0:
+        key: tuple[str, str | int] = ("dev", st.st_dev)
+    else:
+        mount_entry = _mountinfo_fs_and_source(existing, st.st_dev, Path(mountinfo_path))
+        if mount_entry is not None and mount_entry[0] == b"zfs":
+            pool = os.fsdecode(mount_entry[1]).split("/", 1)[0]
+            key = ("zfs", pool)
+        else:
+            key = ("dev", st.st_dev)
+    if use_cache:
+        with _ROTATIONAL_LOCK:
+            cached = _ROTATIONAL_CACHE.get(key)
+        if cached is not None:
+            return key, cached, True
+    sys_block = Path(sys_block_root)
+    result: bool | None
+    if maj > 0:
+        result = _block_device_rotational(maj, min_, sys_block)
+    elif mount_entry is None:
+        result = None
+    elif mount_entry[0] in _PSEUDO_FS_TYPES:
+        result = False
+    elif mount_entry[0] == b"zfs":
+        result = _zfs_pool_rotational(str(key[1]), sys_block, zpool_runner=zpool_runner)
+    else:
+        result = False
+    if result is None:
+        _LOG.warning("rotational storage probe inconclusive for %s (key=%s); leaving uncached", existing, key)
+        return key, False, False
+    if use_cache:
+        with _ROTATIONAL_LOCK:
+            _ROTATIONAL_CACHE[key] = result
+        _LOG.debug("storage classification %s -> rotational=%s", key, result)
+    return key, result, True
+
+
+def storage_device_key(
+    path: str | os.PathLike,
+    *,
+    _mountinfo_path: str | os.PathLike = "/proc/self/mountinfo",
+) -> tuple[str, str | int] | None:
+    """Return the physical concurrency-domain key for ``path`` (ZFS pool name or ``st_dev``)."""
+    existing = _existing_ancestor(path)
+    try:
+        st = os.stat(existing)
+    except OSError:
+        return None
+    if os.major(st.st_dev) > 0:
+        return ("dev", st.st_dev)
+    entry = _mountinfo_fs_and_source(existing, st.st_dev, Path(_mountinfo_path))
+    if entry is not None and entry[0] == b"zfs":
+        return ("zfs", os.fsdecode(entry[1]).split("/", 1)[0])
+    return ("dev", st.st_dev)
+
+
+def is_rotational_storage(
+    path: str | os.PathLike,
+    *,
+    _sys_block_root: str | os.PathLike = "/sys/dev/block",
+    _mountinfo_path: str | os.PathLike = "/proc/self/mountinfo",
+    _zpool_runner: Callable[[str], str] | None = None,
+) -> bool:
+    """Detect whether ``path`` is backed by rotational storage (block device or ZFS data vdev).
+
+    Fails safe to ``False`` on pseudo-filesystems, NVMe/SSD, remote mounts, or platforms without sysfs,
+    without permanently caching failed/timed-out probes.
+    """
+    _, rotational, _ = _classify_storage(
+        path,
+        sys_block_root=_sys_block_root,
+        mountinfo_path=_mountinfo_path,
+        zpool_runner=_zpool_runner,
+    )
+    return rotational
+
+
+class DiskStreamGate:
+    """Per-storage-domain concurrency cap for bulk sequential streams on rotational storage.
+
+    Non-rotational devices (NVMe, SSD, tmpfs, RDMA) return ``nullcontext()``. All ZFS datasets on
+    the same rotational pool share one ``BoundedSemaphore(rotational_limit)`` keyed by pool name,
+    so callers hold one slot per sequential file stream without 8-way disk seek thrashing.
+    """
+
+    def __init__(
+        self,
+        *,
+        rotational_limit: int = 2,
+        is_rotational: Callable[[str | os.PathLike], bool] | None = None,
+        device_key: Callable[[str | os.PathLike], tuple[str, str | int] | None] = storage_device_key,
+    ):
+        self._limit = _positive_io_int("rotational_limit", rotational_limit)
+        self._is_rotational = is_rotational
+        self._device_key = device_key
+        self._lock = threading.Lock()
+        self._gates: dict[tuple[str, str | int], threading.BoundedSemaphore | None] = {}
+
+    def _semaphore_for(self, path: str | os.PathLike) -> tuple[tuple[str, str | int], threading.BoundedSemaphore] | None:
+        if self._is_rotational is None and self._device_key is storage_device_key:
+            key, rotational, definitive = _classify_storage(path)
+            if key is None:
+                return None
+            with self._lock:
+                if key not in self._gates:
+                    if not definitive:
+                        return None
+                    self._gates[key] = threading.BoundedSemaphore(self._limit) if rotational else None
+                sem = self._gates[key]
+            return None if sem is None else (key, sem)
+        existing = _existing_ancestor(path)
+        key = self._device_key(existing)
+        if key is None:
+            return None
+        with self._lock:
+            if key not in self._gates:
+                rot = self._is_rotational(existing) if self._is_rotational is not None else is_rotational_storage(existing)
+                self._gates[key] = threading.BoundedSemaphore(self._limit) if rot else None
+            sem = self._gates[key]
+        return None if sem is None else (key, sem)
+
+    def for_path(self, path: str | os.PathLike):
+        resolved = self._semaphore_for(path)
+        return nullcontext() if resolved is None else resolved[1]
+
+    @contextmanager
+    def for_paths(self, *paths: str | os.PathLike):
+        """Acquire each distinct rotational gate once in canonical key order (deadlock-free)."""
+        needed: dict[tuple[str, str | int], threading.BoundedSemaphore] = {}
+        for path in paths:
+            resolved = self._semaphore_for(path)
+            if resolved is not None:
+                needed[resolved[0]] = resolved[1]
+        if not needed:
+            yield
+            return
+        with ExitStack() as stack:
+            for key in sorted(needed, key=lambda item: (item[0], str(item[1]))):
+                stack.enter_context(needed[key])
+            yield
+
+
+def advise_dontneed_fd(fd: int, offset: int = 0, length: int = 0) -> None:
+    """Advise the kernel that pages in ``[offset, offset + length)`` will not be needed again.
+
+    On Linux page-cache filesystems (ext4, XFS, tmpfs) this prevents cold sequential scans from
+    polluting the page cache; OpenZFS uses ARC rather than the Linux page cache and ignores it.
+    """
+    fadvise = getattr(os, "posix_fadvise", None)
+    dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
+    if fadvise is None or dontneed is None:
+        return
+    with suppress(OSError):
+        fadvise(fd, offset, length, dontneed)
+
+
+def _pwrite_all(fd: int, data: bytes | memoryview, offset: int) -> None:
+    view = memoryview(data)
+    written = 0
+    while written < len(view):
+        count = os.pwrite(fd, view[written:], offset + written)
+        if count <= 0:
+            raise OSError("short file write")
+        written += count
+
+
+def clone_or_copy_file(
+    src_fd: int,
+    dst_fd: int,
+    size: int,
+    *,
+    chunk_bytes: int = 16 << 20,
+) -> str:
+    """Copy ``size`` bytes from ``src_fd`` to ``dst_fd`` as an independent inode.
+
+    Returns ``"clone"`` ONLY after a successful explicit ``FICLONE`` ioctl, which guarantees
+    zero-copy block sharing. All remaining transfers (``copy_file_range``, ``sendfile``, or
+    chunked ``pread``/``pwrite``) conservatively return ``"copy"`` because ``copy_file_range``
+    can silently fall back to physical byte copying inside the filesystem (including OpenZFS).
+    """
+    if size < 0:
+        raise ValueError(f"size must be non-negative, got {size}")
+    if size == 0:
+        return "copy"
+    if fcntl is not None:
+        try:
+            src_stat, dst_stat = os.fstat(src_fd), os.fstat(dst_fd)
+            if stat.S_ISREG(src_stat.st_mode) and src_stat.st_size == size and dst_stat.st_size == 0:
+                fcntl.ioctl(dst_fd, _FICLONE, src_fd)
+                return "clone"
+        except OSError as exc:
+            if exc.errno not in _FICLONE_FALLBACK_ERRNOS:
+                raise
+    copy_range = getattr(os, "copy_file_range", None)
+    sendfile = getattr(os, "sendfile", None)
+    done = 0
+    max_step = 1 << 30
+    while done < size:
+        remaining = size - done
+        if copy_range is not None:
+            try:
+                count = copy_range(src_fd, dst_fd, min(max_step, remaining), done, done)
+            except OSError as exc:
+                if exc.errno not in _COPY_CLONE_FALLBACK_ERRNOS:
+                    raise
+                copy_range = None
+                os.lseek(dst_fd, done, os.SEEK_SET)
+                continue
+            if count <= 0:
+                raise ValueError("short file copy")
+            done += count
+            continue
+        if sendfile is not None:
+            try:
+                count = sendfile(dst_fd, src_fd, done, min(max_step, remaining))
+            except OSError as exc:
+                if exc.errno not in _SENDFILE_FALLBACK_ERRNOS:
+                    raise
+                sendfile = None
+                continue
+            if count <= 0:
+                raise ValueError("short file copy")
+            done += count
+            continue
+        chunk = os.pread(src_fd, min(chunk_bytes, remaining), done)
+        if not chunk:
+            raise ValueError("short file copy")
+        _pwrite_all(dst_fd, chunk, done)
+        done += len(chunk)
+    return "copy"
+
+
+class _PendingHashUpdate:
+    """In-flight handle returned by :meth:`HashGroup.start_update`; always joins every accepted future."""
+
+    def __init__(self, futures: list[Future]):
+        self._futures = futures
+
+    def wait(self) -> None:
+        if not self._futures:
+            return
+        futures, self._futures = self._futures, []
+        first_err: BaseException | None = None
+        for future in futures:
+            try:
+                future.result()
+            except BaseException as exc:
+                if first_err is None:
+                    first_err = exc
+        if first_err is not None:
+            raise first_err
+
+
+class HashGroup:
+    """Bounded worker pool that runs independent SHA-256 updates over one buffer in parallel.
+
+    Supports both synchronous ``update(hashers, buf)`` (first hasher on calling thread, rest on
+    pool threads) and 1-chunk pipelined ``start_update(hashers, buf)`` (all hashers on pool threads
+    so the calling stream can issue its next sequential ``pread`` while the previous chunk hashes).
+    Every accepted future is joined on every normal or exceptional exit.
+    """
+
+    def __init__(self, *, max_workers: int = 2, parallel_threshold: int = 1 << 20):
+        if type(max_workers) is not int or max_workers < 0:
+            raise ValueError(f"max_workers must be a non-negative integer, got {max_workers!r}")
+        self._threshold = _positive_io_int("parallel_threshold", parallel_threshold)
+        self._pool = ThreadPoolExecutor(max_workers, thread_name_prefix="pq-hash") if max_workers > 0 else None
+
+    def __enter__(self) -> HashGroup:
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self._pool is not None:
+            self._pool.shutdown(wait=True)
+            self._pool = None
+
+    def _submit_all(self, hashers: list[Any], buf: bytes | memoryview) -> list[Future]:
+        assert self._pool is not None
+        futures: list[Future] = []
+        try:
+            for hasher in hashers:
+                futures.append(submit_tracked(self._pool, hasher.update, buf))
+        except BaseException as exc:
+            for future in futures:
+                with suppress(BaseException):
+                    future.result()
+            raise exc
+        return futures
+
+    def start_update(self, hashers: Iterable[Any], buf: bytes | memoryview) -> _PendingHashUpdate:
+        """Start updating ``hashers`` with immutable ``buf``, returning a handle that must be awaited before touching those hashers again."""
+        active = [h for h in hashers if h is not None]
+        if not active:
+            return _PendingHashUpdate([])
+        if self._pool is None or len(buf) < self._threshold:
+            for hasher in active:
+                hasher.update(buf)
+            return _PendingHashUpdate([])
+        return _PendingHashUpdate(self._submit_all(active, buf))
+
+    def update(self, hashers: Iterable[Any], buf: bytes | memoryview) -> None:
+        active = [h for h in hashers if h is not None]
+        if not active:
+            return
+        if len(active) == 1 or self._pool is None or len(buf) < self._threshold:
+            for hasher in active:
+                hasher.update(buf)
+            return
+        futures = self._submit_all(active[1:], buf)
+        first_err: BaseException | None = None
+        try:
+            active[0].update(buf)
+        except BaseException as exc:
+            first_err = exc
+        finally:
+            for future in futures:
+                try:
+                    future.result()
+                except BaseException as exc:
+                    if first_err is None:
+                        first_err = exc
+        if first_err is not None:
+            raise first_err
+
+
+class HashPipeline:
+    """One-chunk double-buffered hasher helper enforcing strict per-hasher ordering and clean exit joins."""
+
+    def __init__(self, group: HashGroup | None):
+        self._group = group
+        self._pending: _PendingHashUpdate | None = None
+
+    def __enter__(self) -> HashPipeline:
+        return self
+
+    def __exit__(self, exc_type, _exc_val, _exc_tb) -> None:
+        if exc_type is None:
+            self.sync()
+        else:
+            with suppress(BaseException):
+                self.sync()
+
+    def sync(self) -> None:
+        if self._pending is not None:
+            pending, self._pending = self._pending, None
+            pending.wait()
+
+    def submit(self, hashers: Iterable[Any], buf: bytes | memoryview) -> None:
+        self.sync()
+        if self._group is not None:
+            self._pending = self._group.start_update(hashers, buf)
+            return
+        for hasher in hashers:
+            if hasher is not None:
+                hasher.update(buf)

@@ -8048,7 +8048,7 @@ pq_py_library(
         ":prismaquant/io_engine",
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pqx_dsv41_contract",
-        ":prismaquant/pqx_pool",
+        ":prismaquant/pqx_release_compiler",
         ":prismaquant/pqx_spec",
         ":prismaquant/safetensors_header",
         ":prismaquant/urtq_names",
@@ -8998,12 +8998,14 @@ pq_py_library(
         ":prismaquant/dag_federated_contracts",
         ":prismaquant/digests",
         ":prismaquant/fp8_block_decode",
+        ":prismaquant/io_buffers",
         ":prismaquant/io_engine",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/registry",
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pqx_b2_pool",
         ":prismaquant/pqx_dsv41_mode_a",
+        ":prismaquant/pqx_pool",
         ":prismaquant/pqx_release_compiler",
         ":prismaquant/pqx_runtime",
         ":prismaquant/pqx_schedule",
@@ -9516,6 +9518,9 @@ pq_py_library(
     name = "prismaquant/io_engine",
     srcs = [
         "prismaquant/io_engine.py",
+    ],
+    data = [
+        ":files/prismaquant/data",
     ],
     deps = [
         ":prismaquant/__init__",
