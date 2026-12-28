@@ -161,7 +161,7 @@ def test_default_llm_options_preserve_single_node_behavior(monkeypatch, runner):
         module._load_llm(args, max_model_len=513)
     else:
         module._load_llm(args)
-    assert seen == {"model": "artifact", "trust_remote_code": True, "dtype": "bfloat16",
+    assert seen == {"model": "artifact", "trust_remote_code": False, "dtype": "bfloat16",
                     "tensor_parallel_size": 1, "gpu_memory_utilization": 0.5,
                     "max_model_len": 513, "max_num_seqs": 1,
                     "enforce_eager": True, "disable_log_stats": True,
@@ -282,9 +282,9 @@ def test_wikitext_corpus_base_bytes(monkeypatch, tmp_path, runner, source):
         digests = sys.modules["prismaquant.digests"]
         encoded = digests.DIRECT_UTF8_STRICT.encoded(contract)
         expected_sha256 = (
-            "ec1acc371b0bc28db93f30f901840f6255ac266499b61a61642862c7552af841"
+            "3cd30f30d5381594120e05f3d5fa7c9c9ce51f707f4c26509db531097a17092e"
             if source == "text_file"
-            else "60aa63b7d8fbb4ca83df98cada4af1e468486202daddcd625e81ae65410f74e4"
+            else "cfb90a9d673d335b340ef906756f95a2ecf49a241fa6d18b1cd7e100face63c0"
         )
         assert digests.bytes_sha256hex(encoded) == expected_sha256
         assert module._canonical_sha256(contract) == expected_sha256
@@ -424,13 +424,15 @@ def test_peer_argv_is_derived_from_the_coordinators_own_engine_kwargs():
         {"model": "/models/stub", "tensor_parallel_size": 2, "nnodes": 2,
          "master_addr": "10.100.96.1", "master_port": 29531,
          "distributed_executor_backend": "mp", "data_parallel_backend": "mp",
-         "trust_remote_code": True, "enforce_eager": True,
+         "trust_remote_code": False, "enforce_eager": True,
          "max_model_len": 513, "node_rank": 0},
         node_rank=1)
     assert argv[:5] == ["serve", "/models/stub", "--node-rank", "1", "--headless"]
     assert "--tensor-parallel-size" in argv and "2" in argv
     assert "--master-addr" in argv and "10.100.96.1" in argv
-    assert "--enforce-eager" in argv and "--trust-remote-code" in argv
+    assert "--enforce-eager" in argv and "--trust-remote-code" not in argv
+    with pytest.raises(ValueError, match="trust_remote_code"):
+        headless_peer_argv({"model": "/models/stub", "trust_remote_code": True}, node_rank=1)
     # rank 0's own rank is never forwarded, and the model is the positional.
     assert "--node-rank" == argv[2] and argv.count("--node-rank") == 1
     assert "--model" not in argv
@@ -535,7 +537,7 @@ def test_a_multi_node_receipt_states_the_peer_argv_its_own_engine_implies(
 
 def _glm_tr3_scorer_kwargs():
     """The engine kwargs the GLM TR3 scorer builds for a TP2 NoPE run (#1473)."""
-    return {"model": "/models/glm", "trust_remote_code": True, "dtype": "bfloat16",
+    return {"model": "/models/glm", "trust_remote_code": False, "dtype": "bfloat16",
             "language_model_only": True, "kv_cache_dtype": "fp8_ds_mla",
             "enforce_eager": True, "enable_prefix_caching": False, "enable_chunked_prefill": False,
             "max_model_len": 2049, "max_num_batched_tokens": 2049, "max_num_seqs": 1,
@@ -635,6 +637,7 @@ def test_kernel_config_must_be_a_json_object():
 
 
 @pytest.mark.parametrize("argv", [
+    ["serve", "/m", "--node-rank", "1", "--headless", "--trust-remote-code"],
     ["serve", "/m", "--node-rank", "1", "--headless", "--invented-flag", "1"],
     ["serve", "/m", "--node-rank", "1", "--headless", "--dtype", "bf16", "--dtype", "bf16"],
     ["serve", "/m", "--node-rank", "1", "--headless", "--dtype"],

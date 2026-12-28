@@ -706,7 +706,7 @@ def _observe_arm(args, model_dir, view, spec, checkpoint_identity, *, backend, e
         llm = LLM(
             model=str(view.path),
             quantization=NATIVE_QUANTIZATION,
-            trust_remote_code=not bool(getattr(args, "no_trust_remote_code", False)),
+            trust_remote_code=False,
             enforce_eager=enforce_eager,
             gpu_memory_utilization=args.gpu_memory_utilization,
             max_model_len=args.max_model_len,
@@ -998,7 +998,7 @@ def main():
     ap.add_argument("--language-model-only", action="store_true",
                     help="Pass language_model_only=True to vLLM.")
     ap.add_argument("--no-trust-remote-code", action="store_true",
-                    help="Pass trust_remote_code=False to vLLM instead of True.")
+                    help="Record the explicit remote code denial in the engine overrides.")
     ap.add_argument("--tokenizer", default=None,
                     help="Optional explicit local compatibility tokenizer directory.")
     ap.add_argument("--compilation-config", default=None,

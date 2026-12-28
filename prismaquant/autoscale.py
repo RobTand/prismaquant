@@ -207,7 +207,7 @@ def streamed_calibration_resources(model_path, *, unit_shapes, counts,
     from transformers import AutoConfig
     from transformers.core_model_loading import build_glob_alternation
     from .streaming_skeleton import _resolve_declared_model_cls
-    declared_config = AutoConfig.from_pretrained(str(model_path), trust_remote_code=True)
+    declared_config = AutoConfig.from_pretrained(str(model_path), trust_remote_code=False)
     declared_class = _resolve_declared_model_cls(declared_config, None)
     get_dtype_plan = getattr(declared_class, '_get_dtype_plan', None)
     dtype_plan = get_dtype_plan(declared_class, torch.bfloat16) if callable(get_dtype_plan) else {}

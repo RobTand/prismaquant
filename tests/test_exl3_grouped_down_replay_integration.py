@@ -272,6 +272,7 @@ def _report_args(driver, monkeypatch, tmp_path, varying=False):
     runtime = json.loads((ROOT / "tests/fixtures/glm_tr3_runtime/qualified-runtime.json").read_text())["runtime_binding"]
     monkeypatch.setattr(served, "producer_identity", _native_producer)
     runtime["producer_identity"] = driver.producer_identity()
+    runtime["engine_kwargs"]["trust_remote_code"] = False
     digest = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 
     def routes(count):

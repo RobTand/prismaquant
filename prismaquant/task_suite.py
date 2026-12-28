@@ -124,7 +124,7 @@ def _build_local_completions_lm(config):
         "tokenizer_backend": backend.get("tokenizer_backend", "huggingface"),
         "batch_size": backend["batch_size"],
         "max_length": backend["max_length"],
-        "trust_remote_code": backend["trust_remote_code"],
+        "trust_remote_code": False,
         "seed": backend.get("seed", config["sampling"]["random_seed"]),
     }
     if backend.get("tokenizer_revision") is not None:
@@ -146,7 +146,7 @@ def preflight_tasks(config):
         from lm_eval.tasks import TaskManager, get_task_dict
         tokenizer = AutoTokenizer.from_pretrained(
             backend["tokenizer"], revision=backend.get("tokenizer_revision"),
-            trust_remote_code=backend["trust_remote_code"],
+            trust_remote_code=False,
         )
         tasks = get_task_dict(config["tasks"], task_manager=TaskManager())
         output_types = _resolved_task_output_types(tasks)
@@ -178,7 +178,7 @@ def preflight_tasks(config):
     from transformers import AutoTokenizer
     from lm_eval.tasks import TaskManager, get_task_dict
     tokenizer = AutoTokenizer.from_pretrained(backend["tokenizer"], revision=backend.get("tokenizer_revision"),
-                                             trust_remote_code=backend["trust_remote_code"])
+                                             trust_remote_code=False)
     tasks = get_task_dict(config["tasks"], task_manager=TaskManager())
     return {"identity": {"backend": _versions(), "backend_name": HF_BACKEND_NAME,
                          "model_type": model_config.model_type,
@@ -260,7 +260,7 @@ def measure_tasks(config, output):
     if tokenizer_revision is not None:
         from transformers import AutoTokenizer
         backend["tokenizer"] = AutoTokenizer.from_pretrained(backend["tokenizer"], revision=tokenizer_revision,
-                                                            trust_remote_code=backend["trust_remote_code"])
+                                                            trust_remote_code=False)
     if backend["device"].startswith("cuda") and not torch.cuda.is_available():
         raise ValueError("task backend requested CUDA without a visible device")
     lm = HFLM(**backend)

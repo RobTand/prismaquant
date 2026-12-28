@@ -265,8 +265,6 @@ def _validate_serving_backend(backend):
     for name in ("batch_size", "max_length"):
         if type(backend[name]) is not int or backend[name] <= 0:
             raise ValueError(f"task backend {name} must be a positive integer")
-    if type(backend["trust_remote_code"]) is not bool:
-        raise ValueError("trust_remote_code must be explicit Boolean")
     capabilities = backend["capabilities"]
     if (not isinstance(capabilities, dict) or set(capabilities) != set(SERVING_CAPABILITY_KEYS)
             or any(type(capabilities[key]) is not bool for key in SERVING_CAPABILITY_KEYS)):
@@ -316,12 +314,14 @@ def validate_config(config):
         for name in ("batch_size", "max_length"):
             if type(backend[name]) is not int or backend[name] <= 0:
                 raise ValueError(f"task backend {name} must be a positive integer")
-        if type(backend["trust_remote_code"]) is not bool:
-            raise ValueError("trust_remote_code must be explicit Boolean")
     elif backend_name == SERVING_BACKEND_NAME:
         _validate_serving_backend(backend)
     else:
         raise ValueError(f"unsupported task backend: {backend_name!r}")
+    if type(backend["trust_remote_code"]) is not bool:
+        raise ValueError("trust_remote_code must be explicit Boolean")
+    if backend["trust_remote_code"]:
+        raise ValueError("task backends require trust_remote_code=False")
     fields = {"limit", "num_fewshot", "random_seed", "numpy_seed", "torch_seed", "fewshot_seed"}
     if not isinstance(sampling, dict) or set(sampling) != fields:
         raise ValueError("task sampling requires limit, few-shot count and all four seeds")
@@ -491,7 +491,7 @@ def _task_model_artifact(backend, *, model_config=None):
         initialize_model_runtime()
         from transformers import AutoConfig
         model_config = AutoConfig.from_pretrained(backend["pretrained"], revision=backend.get("revision"),
-                                                  trust_remote_code=backend["trust_remote_code"])
+                                                  trust_remote_code=False)
     return {"repository": str(path), "resolved_commit": getattr(model_config, "_commit_hash", None)}
 
 
@@ -598,7 +598,7 @@ def verify_task_result(result, config):
         if not is_serving and not Path(backend["tokenizer"]).is_dir():
             from transformers import AutoTokenizer
             current = AutoTokenizer.from_pretrained(backend["tokenizer"],
-                revision=backend.get("tokenizer_revision"), trust_remote_code=backend["trust_remote_code"])
+                revision=backend.get("tokenizer_revision"), trust_remote_code=False)
             commit = current.init_kwargs.get("_commit_hash")
         current_tokenizer = {"path": backend["tokenizer"], "files": _task_tokenizer_files(backend["tokenizer"]),
                              "commit": commit}
@@ -620,7 +620,7 @@ def require_hf_reader(backend):
     from transformers import AutoConfig
     from transformers.quantizers.auto import AutoHfQuantizer
     model_config = AutoConfig.from_pretrained(backend["pretrained"], revision=backend.get("revision"),
-                                             trust_remote_code=backend["trust_remote_code"])
+                                             trust_remote_code=False)
     quantization = getattr(model_config, "quantization_config", None) or getattr(
         model_config.get_text_config(decoder=True), "quantization_config", None)
     if quantization is not None and not AutoHfQuantizer.supports_quant_method(quantization):

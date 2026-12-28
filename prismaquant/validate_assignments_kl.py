@@ -1693,7 +1693,7 @@ def _run_kl_validation(argv, resources) -> int:
             source_fence.update(checkpoint_read_fence(staged, weight_map=weight_map))
         require_checkpoint_read_fence(source_fence)
         tokenizer_kwargs = {
-            "trust_remote_code": True,
+            "trust_remote_code": False,
             "local_files_only": bool(args.local_files_only or Path(staged).exists()),
         }
         load_kwargs = {

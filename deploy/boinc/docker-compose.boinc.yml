@@ -1,0 +1,45 @@
+# Gate 0-D (G5), after DSV4.1. Use a separate BOINC host outside the keyless DMZ VM.
+# Run the pilot and client 8.2.13 only in a time-limited Flux allocation that owns the GPU.
+# Stop before trusted B2 or re-encode. No host daemon or shared mounts. All output is PUBLIC_VOLUNTEER.
+# Upstream boinc/server_apache:4.1.0-defaultargs (2019) digest for reference only:
+# sha256:c4fc131ae6abc53b331904801d736d9bc254e685adf5259775308f5eb12e3432
+# Pin the qualified BOINC 1.6.3 runtime by digest. Provision the project and database offline.
+# Render project_config.xml as config.xml in the project volume with project-local credentials.
+# Supply upload_private, upload_public and code_sign_public in the key volume. Keep code_sign_private offline.
+name: pq-boinc
+services:
+  server:
+    image: ${BOINC_SERVER_REPOSITORY:?Set the qualified BOINC image repository}@sha256:${BOINC_SERVER_SHA256:?Set its SHA-256 hex digest}
+    hostname: pqboinc
+    restart: "no"
+    depends_on:
+      mysql:
+        condition: service_healthy
+    networks: [boinc_ingress, boinc_internal]
+    ports: ["127.0.0.1:18080:80"]
+    volumes:
+      - project:/home/boincadm/project
+      - upload_private:/run/boinc/keys:ro
+      - ./pq_routed_encode_wu_template.xml:/home/boincadm/project/templates/pq_routed_encode_in:ro
+      - ./pq_routed_encode_result_template.xml:/home/boincadm/project/templates/pq_routed_encode_out:ro
+  mysql:
+    image: mariadb:11.4@sha256:a106fece95d9c406df814614fb6c7922df0687a04b38810c794223e12758eca0
+    restart: "no"
+    networks: [boinc_internal]
+    volumes: [database:/var/lib/mysql]
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+networks:
+  boinc_ingress: {}
+  boinc_internal:
+    internal: true
+volumes:
+  project:
+    external: true
+    name: pq_boinc_project
+  database:
+    external: true
+    name: pq_boinc_database
+  upload_private:
+    external: true
+    name: pq_boinc_upload_private

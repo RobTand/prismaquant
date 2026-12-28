@@ -693,7 +693,7 @@ def check_paired_execution_dumps(first, second):
 def scorer_engine_kwargs(args, *, model, topology):
     """Build the recorded native-engine request before model construction."""
     compilation = declared_compilation(args)
-    kwargs = {"model": str(model), "trust_remote_code": True, "dtype": "bfloat16",
+    kwargs = {"model": str(model), "trust_remote_code": False, "dtype": "bfloat16",
               "language_model_only": True, "kv_cache_dtype": args.kv_cache_dtype,
               "enforce_eager": compilation is None, "enable_prefix_caching": False, "enable_chunked_prefill": False,
               "max_model_len": CONTEXT_LENGTH + 1, "max_num_batched_tokens": CONTEXT_LENGTH + 1,

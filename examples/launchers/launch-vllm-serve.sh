@@ -50,7 +50,6 @@ docker run -d --gpus all --ipc=host --shm-size=8g \
     vllm serve /model \
       --served-model-name minimax-m2.7-prismaquant \
       --quantization compressed-tensors \
-      --trust-remote-code \
       --host 0.0.0.0 --port 8000 \
       --max-model-len 32768 \
       --max-num-seqs 4 \

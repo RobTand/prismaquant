@@ -145,12 +145,12 @@ def _refuse_dead_vendored_override(model_type: str) -> None:
         )
 
 
-def detect_profile(model_path: str, *, config: dict | None = None) -> ModelProfile:
+def detect_profile(model_path: str, *, config: dict | None = None,
+                   allow_default_fallback: bool = True) -> ModelProfile:
     """Pick the right ModelProfile for a checkpoint directory.
 
     Reads `config.json`, walks registered profiles, returns the first
-    whose `.matches()` returns True. Falls back to `DefaultProfile` if
-    nothing matches.
+    whose `.matches()` returns True. Public intake disables the default fallback.
 
     `config` is the checkpoint's parsed `config.json` when the caller has
     already read it, for example off the stage under strict reads (PQ
@@ -194,7 +194,7 @@ def detect_profile(model_path: str, *, config: dict | None = None) -> ModelProfi
             document = cfg if isinstance(cfg, dict) else None
         except (json.JSONDecodeError, OSError):
             pass
-    profile = _resolve(model_type, archs)
+    profile = resolve_profile(model_type, archs, allow_default_fallback=allow_default_fallback)
     profile._declare_config_document(document)
     # Config-only resolution chooses the architecture family and serving
     # entrypoint. Keep the concrete checkpoint root as separate private intake
@@ -251,11 +251,11 @@ def detect_profile_with_warning(
     return profile
 
 
-def profile_from_config(cfg) -> ModelProfile:
+def profile_from_config(cfg, *, allow_default_fallback: bool = True) -> ModelProfile:
     """Pick a ModelProfile from a (possibly already-loaded) HF config
     object or dict. Useful for consumers that already hold the model
     (e.g. `_init_rotary_inplace`) and don't have `model_path`."""
-    if cfg is None:
+    if cfg is None and allow_default_fallback:
         return DefaultProfile(architectures=[])
     if isinstance(cfg, dict):
         model_type = cfg.get("model_type") or ""
@@ -263,7 +263,7 @@ def profile_from_config(cfg) -> ModelProfile:
     else:
         model_type = getattr(cfg, "model_type", "") or ""
         archs = list(getattr(cfg, "architectures", []) or [])
-    profile = _resolve(model_type, archs)
+    profile = resolve_profile(model_type, archs, allow_default_fallback=allow_default_fallback)
     # Only a parsed config.json is declared; a live HF config object is not
     # the document a profile reads layer counts from.
     profile._declare_config_document(cfg if isinstance(cfg, dict) else None)
@@ -337,7 +337,7 @@ def _new_instance(candidate) -> ModelProfile:
     return type(candidate)(candidate.spec)
 
 
-def _resolve(model_type: str, archs: list[str]) -> ModelProfile:
+def resolve_profile(model_type: str, archs: list[str], *, allow_default_fallback: bool = True) -> ModelProfile:
     """Walk detection candidates in priority order, build the first match.
 
     The candidate walk is deliberately tolerant: a candidate that cannot be
@@ -389,6 +389,8 @@ def _resolve(model_type: str, archs: list[str]) -> ModelProfile:
             for alias in inst.spec.match.model_type:
                 _refuse_dead_vendored_override(alias)
         return inst
+    if not allow_default_fallback:
+        raise ValueError(f"unregistered model profile for {model_type!r}, {archs!r}")
     fallback = DefaultProfile(architectures=archs)
     fallback.declare_config(model_type, archs)
     return fallback

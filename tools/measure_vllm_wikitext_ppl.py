@@ -306,7 +306,7 @@ def _ppl_calibration_contract(
         "corpus_construction": dict(_CORPUS_CONSTRUCTION),
         "tokenizer": {
             "identity_sha256": tokenizer_identity_sha256,
-            "trust_remote_code": True,
+            "trust_remote_code": False,
             "add_special_tokens": False,
         },
         "token_selection": {
@@ -432,7 +432,7 @@ def main() -> int:
         from transformers import AutoTokenizer
 
         tokenizer = AutoTokenizer.from_pretrained(
-            args.model, trust_remote_code=True
+            args.model, trust_remote_code=False
         )
     ids, dataset_evidence = _load_measurement_ids(
         args,

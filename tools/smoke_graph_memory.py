@@ -103,7 +103,7 @@ def _load_local_model():
         try:
             tokenizer = AutoTokenizer.from_pretrained(
                 model_id,
-                trust_remote_code=True,
+                trust_remote_code=False,
                 local_files_only=True,
             )
             if tokenizer.pad_token_id is None and tokenizer.eos_token_id is not None:
@@ -111,7 +111,7 @@ def _load_local_model():
             model = AutoModelForCausalLM.from_pretrained(
                 model_id,
                 torch_dtype=torch.bfloat16,
-                trust_remote_code=True,
+                trust_remote_code=False,
                 local_files_only=True,
                 low_cpu_mem_usage=True,
             ).eval()

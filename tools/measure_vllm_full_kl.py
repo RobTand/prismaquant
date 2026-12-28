@@ -355,7 +355,7 @@ def _teacher(args) -> int:
     started = time.monotonic()
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
-    tokenizer = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
+    tokenizer = AutoTokenizer.from_pretrained(args.model, trust_remote_code=False)
     prompts, starts, total_tokens, corpus = _load_wikitext_calibration(
         tokenizer,
         cache_dir=args.dataset_cache_dir,

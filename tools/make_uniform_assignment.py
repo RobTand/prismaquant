@@ -359,10 +359,10 @@ def _meta_skeleton(model_path: str):
     from prismaquant.streaming_model import _mask_cuda_queries_during_meta_init
 
     staged = stage_text_only(model_path)
-    config = AutoConfig.from_pretrained(staged, trust_remote_code=True)
+    config = AutoConfig.from_pretrained(staged, trust_remote_code=False)
     with _mask_cuda_queries_during_meta_init("[uniform]"):
         with init_empty_weights():
-            model = AutoModelForCausalLM.from_config(config, trust_remote_code=True)
+            model = AutoModelForCausalLM.from_config(config, trust_remote_code=False)
     model.eval()
     return model
 

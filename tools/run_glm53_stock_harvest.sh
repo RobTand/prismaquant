@@ -170,7 +170,7 @@ from prismaquant.build_rtn_cache import stage_multimodal as _stage
 from prismaquant.streaming_model import _skeleton_config_and_class
 
 _staged, _ = _stage('${MODEL}')
-_cfg = AutoConfig.from_pretrained(_staged, trust_remote_code=True)
+_cfg = AutoConfig.from_pretrained(_staged, trust_remote_code=False)
 _c, _cls = _skeleton_config_and_class(_cfg, multimodal=True)
 print(f\"  staged path            {'RAW (passed through)' if _staged == '${MODEL}' else _staged}\")
 print(f\"  skeleton model_cls     {getattr(_cls, '__name__', _cls)}\")

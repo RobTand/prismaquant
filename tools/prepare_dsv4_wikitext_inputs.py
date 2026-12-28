@@ -85,6 +85,7 @@ def _build_payload(*, model: Path, cache_dir: str, input_schema: str = "dsv4-v1"
     constructor = AutoTokenizer if input_schema == "model-v2" else PreTrainedTokenizerFast
     tokenizer = constructor.from_pretrained(
         model,
+        trust_remote_code=False,
         local_files_only=True,
     )
     if len(tokenizer) <= 0:

@@ -301,7 +301,7 @@ def test_launcher_refuses_load_overrides(tmp_path, override):
 
 
 @pytest.mark.parametrize("override", [
-    "--tokenizer=local", "--revision=local", "--config-format=hf",
+    "--trust-remote-code", "--tokenizer=local", "--revision=local", "--config-format=hf",
     "--download-dir=local", "--enable_lora", "--model-loader-extra-config.x=1",
     "--lora-modules+=fixture", "--spec-model=fixture", "-sc={}", "--model-impl=fixture",
     "--override-generation-config={}", "--chat-template=fixture", "--quantization-param-path=fixture",
@@ -681,7 +681,7 @@ def test_launcher_uses_private_view_and_cleans_up(protected_tmp, monkeypatch, si
         "--served-model-name", "fixture", "--quantization", "compressed-tensors",
         "--max-model-len", "128", "--max-num-seqs", "2", "--gpu-memory-utilization", "0.3",
         "--tensor-parallel-size", "1", "--host", "127.0.0.1", "--port", "8000", "--enforce-eager",
-        "--compilation-config", "{}", "--trust-remote-code",
+        "--compilation-config", "{}", "--disable-log-stats",
     ]
 
     class Process:

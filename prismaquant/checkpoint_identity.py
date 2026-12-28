@@ -34,7 +34,7 @@ _SERVE_VALUE_FLAGS = frozenset("""
     --attention-backend --block-size --api-key --max-logprobs --limit-mm-per-prompt
 """.split())
 ALLOWED_SERVE_FLAGS = _SERVE_VALUE_FLAGS | frozenset("""
-    --enforce-eager --trust-remote-code --enable-expert-parallel --disable-log-requests
+    --enforce-eager --enable-expert-parallel --disable-log-requests
     --disable-log-stats --enable-prefix-caching --no-enable-prefix-caching
     --enable-chunked-prefill --no-enable-chunked-prefill --language-model-only
 """.split())

@@ -375,9 +375,11 @@ def _skeleton_config_and_class(config, *, multimodal: bool,
 
 
 def load_streaming_auto_config(source_model: str, staged_model: str, *,
-                               local_files_only: bool = False, trust_remote_code: bool = True,
+                               local_files_only: bool = False, trust_remote_code: bool = False,
                                source_authentication=None):
     """Keep stock HF config loading behind one streaming input boundary."""
+    if trust_remote_code is not False:
+        raise ValueError("streaming requires trust_remote_code=False")
     from .checkpoint_read_scope import bound_checkpoint_for
     from prismaquant.model_runtime import initialize_model_runtime
     initialize_model_runtime()
@@ -422,7 +424,7 @@ def load_streaming_config_from_bytes(source_model, raw, *, reserve_bytes=None, t
     config_dict = json.loads(raw)
     require_single_checkpoint_config(config_dict)
     auto_map = config_dict.get("auto_map", {})
-    if not trust_remote_code and isinstance(auto_map, dict) and auto_map.get("AutoConfig"):
+    if trust_remote_code is not False or isinstance(auto_map, dict) and auto_map.get("AutoConfig"):
         raise RuntimeError("undeclared dynamic AutoConfig execution is unsupported")
 
     if reserve_bytes is not None:
@@ -441,11 +443,6 @@ def load_streaming_config_from_bytes(source_model, raw, *, reserve_bytes=None, t
 
 def _streaming_auto_model_options(config):
     """The input execution policy for the stock streaming auto-class route."""
-    from .staged_tier_policy import active_policy
-
-    if active_policy() is None:
-        from .model_profiles import profile_from_config
-        return {"trust_remote_code": profile_from_config(config).trust_remote_code}
     auto_map = getattr(config, "auto_map", None) or {}
     if "AutoModelForCausalLM" in auto_map:
         raise RuntimeError(

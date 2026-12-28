@@ -45,7 +45,7 @@ def test_active_auto_model_route_refuses_before_dynamic_pool_open(
     assert calls == []
 
 
-def test_inactive_dynamic_model_route_retains_legacy_dispatch(tmp_path, monkeypatch):
+def test_unstaged_model_also_refuses_dynamic_dispatch(tmp_path, monkeypatch):
     from transformers import LlamaConfig
     from transformers.models.auto import auto_factory
 
@@ -60,9 +60,9 @@ def test_inactive_dynamic_model_route_retains_legacy_dispatch(tmp_path, monkeypa
         raise RuntimeError("legacy dynamic boundary")
 
     monkeypatch.setattr(auto_factory, "get_class_from_dynamic_module", dynamic)
-    with pytest.raises(RuntimeError, match="legacy dynamic boundary"):
+    with pytest.raises(RuntimeError, match="undeclared dynamic AutoModelForCausalLM"):
         streaming_model.build_streaming_skeleton(config, multimodal=False)
-    assert calls == [(config.auto_map["AutoModelForCausalLM"], str(tmp_path))]
+    assert calls == []
 
 
 @pytest.mark.parametrize("auto_map", [None, {}, {"AutoModel": "unused.Module"}])
