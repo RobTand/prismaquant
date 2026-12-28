@@ -15,7 +15,6 @@ from .dag_federated_contracts import (
 )
 from .digests import bytes_sha256hex
 from .file_identity import durable_package_path
-from .staged_manifest import open_regular
 
 _CHECK = Contract(prefix="prompt_encoder: ")
 _FIELDS = frozenset({
@@ -58,7 +57,13 @@ def _member(root, name):
 
 
 def _read_member(root, name):
-    with os.fdopen(open_regular(_member(root, name)), "rb") as stream:
+    fd = os.open(_member(root, name), os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        _CHECK.require(stat.S_ISREG(os.fstat(fd).st_mode), f"expected a regular file at {name}")
+    except BaseException:
+        os.close(fd)
+        raise
+    with os.fdopen(fd, "rb") as stream:
         return stream.read()
 
 
@@ -150,12 +155,12 @@ class ModuleTokenizePromptEncoder:
         module = validate_vendored_prompt_encoder_pin(
             pin, policy=CampaignTrustPolicy.audited_profile(profile["id"]),
             upstream_relpath=spec["module_path"], upstream_source=_read_member(root, spec["module_path"]),
-            vendored_source=Path(__file__).with_name("vendored").joinpath("deepseek_v41_encoding.py").read_bytes(),
+            vendored_source=Path(__file__).with_name("deepseek_v41_prompt_encoding.py").read_bytes(),
             source_on_import_path=False)
-        _CHECK.require(module == "prismaquant.vendored.deepseek_v41_encoding"
+        _CHECK.require(module == "prismaquant.deepseek_v41_prompt_encoding"
                        and spec["encode_function"] == "encode_messages" and spec["tokenize_function"] == "tokenize_prompt",
                        "unapproved prompt encoder")
-        from .vendored.deepseek_v41_encoding import encode_messages, tokenize_prompt
+        from .deepseek_v41_prompt_encoding import encode_messages, tokenize_prompt
 
         self.spec = dict(spec)
         self.require_completions_backend = spec["require_completions_backend"]

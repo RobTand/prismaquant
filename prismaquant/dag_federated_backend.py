@@ -16,8 +16,8 @@ import time
 
 from . import artifact_store, dag_federated_protocol as wire
 from .dag_federated_contracts import (
-    CandidateCellRecord, VolunteerCellState, VolunteerEventKind as Event, VolunteerRoute,
-    commit_logical_cell_winner, handle_volunteer_event, release_logical_cell_winner_on_failure,
+    CampaignStatus, CandidateCellRecord, VolunteerCellState, VolunteerEventKind as Event, VolunteerRoute,
+    commit_logical_cell_winner, fed_parse_urtq_name, handle_volunteer_event, release_logical_cell_winner_on_failure,
 )
 from .dag_federated_enrollment import EnrollmentRequest
 from .dag_federated_protocol import (
@@ -36,7 +36,6 @@ from .dag_graph import Node
 from .digests import bytes_sha256hex
 from .mount_facts import descriptor_mount_id, find_mount
 from .staged_manifest import read_document
-from .urtq_names import parse_urtq_format_name
 
 SCHEMA = "prismaquant.federated_batch.v1"
 V2_SCHEMA = "prismaquant.federated_collection.v2"
@@ -395,8 +394,6 @@ class FederatedControllerV2:
 
     @transaction
     def ingest_enrollment(self, record, *, from_relay=False):
-        from .campaign_registry import CampaignStatus
-
         queue = wire.TrustClass.PUBLIC_VOLUNTEER
         check.require(self.allow_public_enrollment and queue in self.keys, "public enrollment disabled")
         check.require(type(record) in (EnrollmentRequest, wire.VolunteerCampaignConsent), "invalid enrollment record")
@@ -725,7 +722,7 @@ class FederatedControllerV2:
             if str(exc) in ("artifact exceeds declared size", "artifact differs from declared size or SHA-256"):
                 self._reject_upload(lease, claim)
             raise
-        records = [CandidateCellRecord(r.leaf_id, parse_urtq_format_name(upload.rate_label), lease.worker_key_id,
+        records = [CandidateCellRecord(r.leaf_id, fed_parse_urtq_name(upload.rate_label), lease.worker_key_id,
                     r.wire_sha256, r.byte_size, str(root / upload.wire_sha256), r.guard_rejected) for r in upload.roles]
         data = codec.encoded(dict(claim=asdict(claim), lease=asdict(lease), cells=list(map(asdict, records)),
                                   worker_public_key=self.workers[lease.worker_key_id][1].hex()))

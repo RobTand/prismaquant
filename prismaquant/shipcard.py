@@ -60,7 +60,7 @@ from typing import Any, Callable, Iterable, Mapping
 
 from .checkpoint_identity import check_checkpoint_load_config
 from .contract_checks import Contract
-from .dag_federated_protocol import ServerVerifiedReceipt, loads as load_federated_json, shipcard_eligible
+from .dag_federated_protocol_v2 import ServerVerifiedReceipt, loads as load_federated_json, shipcard_eligible
 from .digests import (
     DIRECT_ASCII_STRICT, DIRECT_UTF8_LAX, IncrementalSha256, bytes_sha256hex, canonical_json_sha256, file_sha256hex,
 )

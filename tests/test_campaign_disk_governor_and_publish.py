@@ -649,11 +649,13 @@ def test_federated_package_checks_every_native_revision(tmp_path, fault):
         reuse["catalog_unique_packaged_bytes"] += 1
     (output / catalog.UPLOAD_PLAN).write_bytes(codec.encoded(dict(
         schema=f"{catalog.SCHEMA}.upload.v1", revisions=revisions, reuse=reuse)))
+    from prismaquant import federated_catalog_verify
+
     if fault:
         with pytest.raises(ValueError):
-            catalog.verify_revision_trees(output, spec=spec, publisher=TEAM)
+            federated_catalog_verify.verify_federated_revision_trees(output, spec=spec, publisher=TEAM)
     else:
-        assert catalog.verify_revision_trees(output, spec=spec, publisher=TEAM) == revisions
+        assert federated_catalog_verify.verify_federated_revision_trees(output, spec=spec, publisher=TEAM) == revisions
 
 
 PLAN = tuple(("team/model", name) for name in ("small", "large", "main", "catalog"))

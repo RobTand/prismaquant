@@ -11,7 +11,7 @@ import re
 from typing import Any
 
 from .contract_checks import Contract, _optional_str
-from .dag_federated_contracts import VendoredPromptEncoderPin
+from .vendored_pin_contract import VendoredPromptEncoderPin
 
 _SPEC_DIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), "model_profiles/specs")
 _DEFAULT_SPEC_DIR = _SPEC_DIR

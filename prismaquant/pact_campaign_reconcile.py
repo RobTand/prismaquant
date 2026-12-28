@@ -1029,7 +1029,7 @@ class FederatedPilot:
 def verify_collected_expert(verifier, collection, queue):
     """Call from a scheduled verification job. Return a verdict even for an invalid volunteer wire."""
     from .dag_federated_protocol import LeaseTransitionRecord
-    from .dag_federated_verify import WireRejected, verify_expert_wire_v2
+    from .dag_federated_verify_v2 import WireRejected, verify_expert_wire_v2
 
     manifest = verifier.manifest
     require(collection["manifest_sha256"] == manifest.sha256, "wrong collection manifest")
@@ -1064,7 +1064,7 @@ def _verify_job(spec):
     """Use the trusted preparation job's three weights and two Grams. Keep the signing seed local to the verifier."""
     from .artifact_store import regular_file
     from .dag_federated_protocol import SoftwareProvenanceRef, ed25519_public_key
-    from .dag_federated_verify import ExpertVerifier, ScheduledVerifyQueue
+    from .dag_federated_verify_v2 import ExpertVerifier, ScheduledVerifyQueue
     from .pact_campaign_io import read_tensors
 
     collection = _doc(spec["collection"])
@@ -1136,7 +1136,9 @@ def _accept_assembly(pins, request, public, dsv):
             require(unit.get("schema") == "dsv41.encode_unit.v1"
                     and not {"verified", "federated", "federated_candidate"} & unit.keys(),
                     "volunteer marker on trusted fallback")
-            observed = pqx_dsv41_dag.unit_wire_digests(Path(pins["unit"]["path"]).parent, unit)
+            from .pqx_dsv41_federated_unit import unit_wire_digests
+
+            observed = unit_wire_digests(Path(pins["unit"]["path"]).parent, unit)
             require(observed == {f"{r.leaf_id}|{r.rate_label}": r.wire_sha256 for r in receipts},
                     "fallback wire differs from signed receipt")
         else:

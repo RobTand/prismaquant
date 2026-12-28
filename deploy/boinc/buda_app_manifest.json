@@ -16,7 +16,7 @@
     "runtime": "Install the verified Python runtime and supervisor in /opt/prismaquant outside the slot."
   },
   "build_inputs_sha256": {
-    "pq_routed_encode_main.c": "7ef22acb07386c91dd37ed53b252121a270ee9fb6b793bc84e85bc19806afc40",
+    "pq_routed_encode_main.c": "75e553a17b31440cfafca74a03fabb5c69c20363f9a65d0a1a229f90b4997dc6",
     "build_static_launcher.sh": "716e1d414b8d4e2da0072d50ec7d40607146342b5caba54b39cddcc7832c3f6d",
     "pq_routed_encode_wu_template.xml": "5fd14605818488aefc66e6124893bb8e51714f490df43983fd03e856fb5f99b9",
     "pq_routed_encode_result_template.xml": "e6f5c763a4821d03a83ef29847e6c7c05c0fe319864c36aa7a6a8dbba1e14215"

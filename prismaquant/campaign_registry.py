@@ -2,11 +2,11 @@
 from collections.abc import Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
-from enum import StrEnum
 import sqlite3
 import threading
 
 from .contract_checks import Contract
+from .dag_federated_contracts import CampaignStatus
 from .trust_policy import CampaignTrustPolicy, verify_campaign_manifest_rce_safety
 from .dag_federated_protocol import (
     CampaignPublisherSpec, ComputationIdentity, PublicCampaignBinding, ReleaseIdentity,
@@ -16,12 +16,6 @@ from .digests import DIRECT_ASCII_STRICT as codec
 from .model_profiles.registry import profile_from_config
 
 _check = Contract(prefix="campaign registry: ")
-
-
-class CampaignStatus(StrEnum):
-    PENDING_APPROVAL = "PENDING_APPROVAL"
-    APPROVED = "APPROVED"
-    ALREADY_PUBLISHED = "ALREADY_PUBLISHED"
 
 
 @dataclass(frozen=True)

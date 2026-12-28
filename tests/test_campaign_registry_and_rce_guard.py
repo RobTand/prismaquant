@@ -18,7 +18,7 @@ from prismaquant.model_profiles.registry import profile_from_config
 from prismaquant.pact_campaign_io import pinned_bytes
 from prismaquant.prompt_encoder import read_inert_source_py, resolve_prompt_encoder
 from prismaquant.trust_policy import apply_offline_hf_env, resolve_trust_remote_code, verify_campaign_manifest_rce_safety
-from prismaquant.vendored import deepseek_v41_encoding
+from prismaquant import deepseek_v41_prompt_encoding as deepseek_v41_encoding
 
 ROOT = Path(__file__).resolve().parents[1]
 PIN = "b" * 64

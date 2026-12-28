@@ -20,7 +20,9 @@ from .checkpoint_identity import (
     CHECKPOINT_IDENTITY_FIELDS, parse_checkpoint_identity, snapshot_content_digests as _snapshot_digests,
 )
 from .digests import is_sha256hex
-from .federated_release_contracts import SHIPCARD_FEDERATED_SLOT_NAME, ShipcardFederatedEvidenceSlot
+from .federated_release_contracts import (
+    SHIPCARD_FEDERATED_SLOT_NAME, ShipcardFederatedEvidenceSlot, federated_evidence_slot,
+)
 from .shipcard_evidence import CHECKPOINT_SNAPSHOT_ATTR
 
 BOUNDARY_ENDPOINT = "/v1/chat/completions"
@@ -3383,26 +3385,6 @@ def _native_replay(slot, record, *, card=None, model_dir=None, checkpoint_snapsh
 
 def _ship_gate_replay(slot, record, **context):
     return _verify_ship_gate_record(slot, record, checkpoint_snapshot=context.get("checkpoint_snapshot"))
-
-
-def federated_evidence_slot(record, *, card=None) -> ShipcardFederatedEvidenceSlot:
-    """Read the closed v1 payload. The card owns the surrounding record."""
-    if not isinstance(record, Mapping) or record.get("slot") != SHIPCARD_FEDERATED_SLOT_NAME:
-        raise ValueError("missing federated_provenance record")
-    if record.get("passed") is not True:
-        raise ValueError("federated evidence failed")
-    try:
-        evidence = ShipcardFederatedEvidenceSlot(**record.get("metrics"))
-    except TypeError as exc:
-        raise ValueError("invalid federated_provenance fields") from exc
-    if card is not None:
-        if not card.get("model_sha") or record.get("model_sha") != card["model_sha"]:
-            raise ValueError("federated evidence belongs to another build")
-        build = card.get("build")
-        if (not isinstance(build, Mapping)
-                or build.get("trusted_pool_manifest_sha256") != evidence.trusted_pool_manifest_sha256):
-            raise ValueError("missing or inconsistent trusted pool manifest in the build")
-    return evidence
 
 
 def _federated_replay(slot, record, *, card=None, model_dir=None):

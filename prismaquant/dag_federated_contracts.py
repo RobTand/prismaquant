@@ -10,9 +10,48 @@ from types import MappingProxyType
 
 from .contract_checks import Contract, strict_json_loads
 from .digests import DIRECT_UTF8_STRICT, bytes_sha256hex
-from .urtq_names import parse_urtq_format_name, urtq_rate
+from .trust_policy_env import required_offline_env
+from .vendored_pin_contract import VendoredPromptEncoderPin, _repo_member
 
 _check = Contract(prefix="federated: ")
+
+_FED_TILE = 16
+_FED_HALF_MASK = 0xAAAA
+_FED_MARKER_BYTES = 4
+FEDERATED_URTQ_RATES = (1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5, 5.5, 6, 6.5, 7, 8)
+_FED_RATE_WORDS = {r: _FED_TILE * int(r) + (8 if type(r) is float else 0) for r in FEDERATED_URTQ_RATES}
+_FED_RATE_NAMES = {r: f"URTQ1_KA{int(r)}_M{(_FED_HALF_MASK if type(r) is float else 0):04X}"
+                   for r in FEDERATED_URTQ_RATES}
+_FED_NAME_RATES = {name: r for r, name in _FED_RATE_NAMES.items()}
+
+
+def fed_urtq_rate(rate):
+    if type(rate) not in (int, float) or rate not in _FED_RATE_WORDS or (type(rate) is float and rate.is_integer()):
+        raise ValueError(f"invalid URTQ1 rate {rate!r}")
+    return rate
+
+
+def fed_format_urtq_name(rate) -> str:
+    return _FED_RATE_NAMES[fed_urtq_rate(rate)]
+
+
+def fed_parse_urtq_name(fmt):
+    if not (isinstance(fmt, str) and fmt in _FED_NAME_RATES):
+        raise ValueError(f"invalid URTQ1 format {fmt!r}")
+    return _FED_NAME_RATES[fmt]
+
+
+def fed_urtq_linear_disk_bytes(k: int, n: int, rate) -> int:
+    if not all(type(d) is int and d > 0 and d % _FED_TILE == 0 for d in (k, n)):
+        raise ValueError(f"urtq1_unaligned_shard: K={k} N={n}")
+    words = _FED_RATE_WORDS[fed_urtq_rate(rate)]
+    return 2 * (k // _FED_TILE) * (n // _FED_TILE) * words + 2 * (k + n) + _FED_MARKER_BYTES
+
+
+class CampaignStatus(StrEnum):
+    PENDING_APPROVAL = "PENDING_APPROVAL"
+    APPROVED = "APPROVED"
+    ALREADY_PUBLISHED = "ALREADY_PUBLISHED"
 
 
 class AcceptanceMode(StrEnum):
@@ -86,7 +125,7 @@ def compute_dsv41_cell_wire_sha256(planes: Sequence[Dsv41CellPlane]) -> str:
     leaf, _, tail = planes[0].name.partition("|")
     fmt = tail.partition(".")[0]
     _check.string(leaf, where="leaf")
-    parse_urtq_format_name(fmt)
+    fed_parse_urtq_name(fmt)
     expected = {f"{leaf}|{fmt}.{suffix}" for suffix in ("ext.trellis", "urtq1", "su", "sv")}
     _check.require({p.name for p in planes} == expected, "expected four distinct planes of one DSV4.1 cell")
     records = [(p.name, p.dtype, p.shape, len(p.data), bytes_sha256hex(p.data))
@@ -232,7 +271,7 @@ class CandidateCellRecord:
     def __post_init__(self) -> None:
         _check.require(self.state == "CANDIDATE_COLLECTED", "a worker cannot assert acceptance")
         _check.string(self.leaf, where="leaf")
-        urtq_rate(self.rate)
+        fed_urtq_rate(self.rate)
         _check.string(self.worker_key_id, where="worker_key_id")
         _check.sha256(self.wire_sha256, where="wire_sha256")
         _check.integer(self.byte_size, where="byte_size", minimum=1)
@@ -447,17 +486,6 @@ class CampaignTrustPolicy:
         return cls(profile_id=profile_id, allow_repo_py_files=family is DagModelFamily.DSV41_UNIT_JSON)
 
 
-def required_offline_env() -> dict[str, str]:
-    return {"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"}
-
-
-def _repo_member(name: object) -> str:
-    path = _check.string(name, where="repository path")
-    _check.require("\\" not in path and ":" not in path and all(
-        part not in ("", ".", "..") for part in path.split("/")), "invalid repository path")
-    return path
-
-
 def verify_inert_source_py_bytes(
     policy: CampaignTrustPolicy, source: bytes, *, expected_sha256: str, source_on_import_path: bool,
 ) -> None:
@@ -466,22 +494,6 @@ def verify_inert_source_py_bytes(
                    "checkpoint Python must remain inert and outside the import path")
     _check.sha256(expected_sha256, where="source pin")
     _check.require(bytes_sha256hex(source) == expected_sha256, "checkpoint source digest SHA-256 mismatch")
-
-
-@dataclass(frozen=True)
-class VendoredPromptEncoderPin:
-    profile_id: str
-    upstream_relpath: str
-    upstream_sha256: str
-    vendored_module_path: str
-
-    def __post_init__(self) -> None:
-        _check.string(self.profile_id, where="profile_id")
-        _check.require(_repo_member(self.upstream_relpath).endswith(".py"), "invalid upstream Python path")
-        _check.sha256(self.upstream_sha256, where="upstream_sha256")
-        module = _check.string(self.vendored_module_path, where="vendored_module_path")
-        _check.require(re.fullmatch(r"prismaquant\.vendored(?:\.[A-Za-z_]\w*)+", module, re.ASCII)
-                       and not module.endswith(".py"), "expected a prismaquant.vendored module")
 
 
 def validate_vendored_prompt_encoder_pin(

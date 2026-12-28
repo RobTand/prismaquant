@@ -71,7 +71,7 @@ from prismaquant.shipcard import (  # noqa: E402
     verify_shipcard_federated_evidence,
     update_shipcard,
 )
-from prismaquant.campaign_disk_governor import (  # noqa: E402
+from prismaquant.federated_publish_receipts import (  # noqa: E402
     PublishedArtifactReceipt, hub_chunks as _hub_chunks, parse_published_artifact_receipt,
     publication_receipt_json, stream_identity as _stream_identity, verify_published_revisions_remote,
 )
@@ -1406,7 +1406,7 @@ def _publish_snapshot(
 
 
 def _bind_campaign(args, card, catalog=None):
-    from prismaquant.pact_checkpoint_catalog import catalog_pool_attribution, shipcard_pool_attribution
+    from prismaquant.federated_release_contracts import catalog_pool_attribution, shipcard_pool_attribution
 
     attr = shipcard_pool_attribution(card, catalog_pool_attribution(catalog or {}))
     if attr is not None:
@@ -1463,7 +1463,7 @@ def _verify_frozen_model(snapshot: _FrozenSnapshot, repo_id: str, forced_overrid
             file=sys.stderr,
         )
         return 2
-    from prismaquant.pact_checkpoint_catalog import shipcard_pool_attribution
+    from prismaquant.federated_release_contracts import shipcard_pool_attribution
 
     try:
         if shipcard_pool_attribution(frozen_card, attribution) != attribution:
@@ -1522,8 +1522,11 @@ def _verify_frozen_model(snapshot: _FrozenSnapshot, repo_id: str, forced_overrid
 
 
 def _publish_package(args, output, stack):
-    from prismaquant import pact_checkpoint_catalog as pact, shipcard
+    from pkgutil import resolve_name
+    from prismaquant import shipcard
 
+    # Only the package command needs the PACT campaign runtime.
+    pact = resolve_name("prismaquant.federated_catalog_verify")
     snapshots, shared = {}, {}
 
     def freeze(root, files):
@@ -1533,8 +1536,8 @@ def _publish_package(args, output, stack):
         records = {e.relative_path: dict(bytes=e.size, sha256=e.sha256) for e in snapshot.entries}
         return snapshot.root, records, _frozen_file_views(snapshot)
 
-    revisions = pact.verify_revision_trees(output, spec=args.spec, shipcard=shipcard, freeze_revision=freeze,
-                                          publisher=args.publisher)
+    revisions = pact.verify_federated_revision_trees(output, spec=args.spec, shipcard=shipcard, freeze_revision=freeze,
+                                                     publisher=args.publisher)
     index = next(e for e in snapshots["catalog"].entries if e.relative_path == pact.INDEX)
     catalog = json.loads(_read_frozen_entry_bytes(index))
     if (catalog.get("catalog_revision") != "catalog" or "common_engine_args" not in catalog

@@ -21,8 +21,8 @@ from prismaquant import campaign_disk_governor as disk, dag_boinc_adapter as boi
 from prismaquant import dag_federated_backend as fed, dag_federated_compute_entry as child
 from prismaquant import dag_federated_enrollment as enroll, dag_federated_prep as prep, dag_federated_protocol as wire
 from prismaquant import dag_federated_r2_meter as r2, dag_federated_relay as relay
-from prismaquant import dag_federated_verify as verify, federated_release_contracts as release
-from prismaquant import pact_campaign_reconcile as campaign, pq_worker_daemon as daemon
+from prismaquant import dag_federated_verify_v2 as verify, federated_release_contracts as release
+from prismaquant import pact_campaign_reconcile as campaign, pq_worker_daemon_v2 as daemon
 from prismaquant import pq_worker_sandbox as sandbox, shipcard, shipcard_slots
 from prismaquant.artifact_store import publish_atomic
 from prismaquant.campaign_registry import CampaignRegistry, CampaignStatus, campaign_source_weight_identity

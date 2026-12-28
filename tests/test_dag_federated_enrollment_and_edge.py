@@ -545,7 +545,7 @@ def stage_grams(meter, manifest, data):
 
 
 def test_relay_start_supplies_supervisor_gram_reads_and_rate_uploads(registry, golden, tmp_path, expert):
-    from prismaquant.pq_worker_daemon import GpuSample, VolunteerSupervisorV2
+    from prismaquant.pq_worker_daemon_v2 import GpuSample, VolunteerSupervisorV2
     from prismaquant.pq_worker_sandbox import SandboxLauncher
 
     manifest, inputs, numeric, data, run_child = expert
@@ -620,7 +620,7 @@ def worker_network(app, meter=None):
 
 
 def test_supervisor_anonymous_enrollment(registry, golden, tmp_path):
-    from prismaquant.pq_worker_daemon import VolunteerSupervisorV2
+    from prismaquant.pq_worker_daemon_v2 import VolunteerSupervisorV2
 
     binding = wire.PublicCampaignBinding.parse(golden["manifest"]["binding"])
     launcher = SimpleNamespace(worker_key=PUBLIC, worker_id=WORKER_ID)
@@ -658,7 +658,7 @@ def approved_campaign(tmp_path, golden, expert):
 
 def test_enrolled_supervisor_collects_metered_rates_across_restart(
         approved_campaign, expert, golden, tmp_path, clock, monkeypatch):
-    from prismaquant import dag_federated_backend as fed, pq_worker_daemon as daemon
+    from prismaquant import dag_federated_backend as fed, pq_worker_daemon_v2 as daemon
     from prismaquant.pq_worker_sandbox import SandboxLauncher
 
     campaigns, manifest = approved_campaign

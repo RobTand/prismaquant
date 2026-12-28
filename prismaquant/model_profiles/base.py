@@ -33,7 +33,7 @@ import torch.nn as nn
 from .source_scope import SourceScope
 from ..incremental_shards import build_layer_shard_regexes
 from ..recipe_names import recipe_owner_name, strip_weight_leaf
-from ..trust_policy import resolve_trust_remote_code
+from ..trust_policy_env import resolve_trust_remote_code
 
 
 def _read_config_value(config, name):

@@ -10,7 +10,7 @@
 #define PQ_PYTHON_BIN "/opt/prismaquant/bin/python3"
 #endif
 #ifndef PQ_WORKER_MODULE
-#define PQ_WORKER_MODULE "prismaquant.pq_worker_daemon"
+#define PQ_WORKER_MODULE "prismaquant.pq_worker_daemon_v2"
 #endif
 #define OFFER "offer_bundle.json"
 

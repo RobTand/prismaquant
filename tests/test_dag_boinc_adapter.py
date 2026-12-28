@@ -344,7 +344,7 @@ __attribute__((constructor)) static void loaded(void) {
         (slot / name).unlink()
     run(accepted=True)
     argv, env = report.read_text().split("\n\n")
-    assert argv.splitlines() == [str(probe), "-I", "-m", "prismaquant.pq_worker_daemon",
+    assert argv.splitlines() == [str(probe), "-I", "-m", "prismaquant.pq_worker_daemon_v2",
                                  "--boinc-offer", "offer_bundle.json"]
     assert sorted(env.splitlines()) == sorted(["PATH=/usr/bin:/bin", "HF_HUB_OFFLINE=1", "TRANSFORMERS_OFFLINE=1",
                                                 "PYTHONDONTWRITEBYTECODE=1", "HOME=/nonexistent", "LC_ALL=C"])

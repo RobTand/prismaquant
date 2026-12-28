@@ -20,7 +20,7 @@ _log = logging.getLogger(__name__)
 _INPUT = "offer_bundle.json"
 _MAX_INPUT = 1 << 20
 _PLAN = "buda_app_manifest.json"
-_PLAN_SHA256 = "8d82d9fed41ea8b642a0cec5e5aef4ff8f5197b092b028a2839fc288e92731fd"
+_PLAN_SHA256 = "4fc11ed0b14cc0604830012d9bc4d62420b9f9856e19ac0acd30aadba7c1f5a1"
 _OFFER_ID = re.compile("[0-9a-f]{32}")
 _BOINC_ACTIONS = ("offer", "offer_publish", "offer_replace", "offer_cancel")
 

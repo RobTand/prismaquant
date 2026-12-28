@@ -9,9 +9,9 @@ import numpy as np
 import pytest
 import torch
 
-from prismaquant import dag_federated_protocol as p, dag_federated_verify as verification, urtq_spec as spec
+from prismaquant import dag_federated_protocol as p, dag_federated_verify_v2 as verification, urtq_spec as spec
 from prismaquant.dag_federated_contracts import Dsv41CellPlane, ModeACellState as State, compute_dsv41_cell_wire_sha256
-from prismaquant.dag_federated_verify import (
+from prismaquant.dag_federated_verify_v2 import (
     B2CachePin, BlindCanaryEvaluator, BlindCanarySpec, ExpertVerifier, ModeAReencodeOrchestrator, ModeASelection,
     ScheduledVerifyQueue, WireRejected, full_gram_distortion, verify_expert_wire_v2,
 )

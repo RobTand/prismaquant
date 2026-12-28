@@ -306,6 +306,64 @@ def validate_model_card_pool_attribution(readme_text: str, expected: VolunteerPo
              "missing or inconsistent volunteer attribution")
 
 
+def federated_evidence_slot(record, *, card=None) -> ShipcardFederatedEvidenceSlot:
+    """Read the closed v1 payload. The card owns the surrounding record."""
+    if not isinstance(record, Mapping) or record.get("slot") != SHIPCARD_FEDERATED_SLOT_NAME:
+        raise ValueError("missing federated_provenance record")
+    if record.get("passed") is not True:
+        raise ValueError("federated evidence failed")
+    try:
+        evidence = ShipcardFederatedEvidenceSlot(**record.get("metrics"))
+    except TypeError as exc:
+        raise ValueError("invalid federated_provenance fields") from exc
+    if card is not None:
+        if not card.get("model_sha") or record.get("model_sha") != card["model_sha"]:
+            raise ValueError("federated evidence belongs to another build")
+        build = card.get("build")
+        if (not isinstance(build, Mapping)
+                or build.get("trusted_pool_manifest_sha256") != evidence.trusted_pool_manifest_sha256):
+            raise ValueError("missing or inconsistent trusted pool manifest in the build")
+    return evidence
+
+
+def pool_attribution(attribution=None, *, evidence=None, total_unit_count=None):
+    """Bind the public summary to the evidence and the declared population."""
+    if isinstance(attribution, ShipcardFederatedEvidenceSlot):
+        _require(evidence is None, "duplicate pool evidence")
+        evidence, attribution = attribution, None
+    if isinstance(attribution, Mapping):
+        attribution = VolunteerPoolAttribution(**attribution)
+    _require(attribution is None or isinstance(attribution, VolunteerPoolAttribution), "invalid pool attribution")
+    if evidence is not None:
+        if isinstance(evidence, Mapping):
+            evidence = ShipcardFederatedEvidenceSlot(**evidence)
+        _require(isinstance(evidence, ShipcardFederatedEvidenceSlot), "invalid pool evidence")
+        _check.integer(total_unit_count, where="total_unit_count", minimum=evidence.verified_leaf_count)
+        expected = VolunteerPoolAttribution.from_shipcard_slot(evidence, total_unit_count=total_unit_count)
+        _require(attribution in (None, expected), "pool attribution differs from shipcard")
+        return expected
+    return attribution
+
+
+def catalog_pool_attribution(document):
+    return pool_attribution(document.get("volunteer_pool_attribution"),
+                            evidence=document.get(SHIPCARD_FEDERATED_SLOT_NAME),
+                            total_unit_count=document.get("total_unit_count"))
+
+
+def shipcard_pool_attribution(card, expected=None):
+    """Compare the release plan, build and shipcard evidence before checking the model card."""
+    build = card["build"]
+    declared = pool_attribution(build.get("volunteer_pool_attribution"))
+    _require(expected is None or declared in (None, expected), "pool attribution differs from build")
+    slots = card["slots"]
+    if expected or declared or "trusted_pool_manifest_sha256" in build:
+        _require(SHIPCARD_FEDERATED_SLOT_NAME in slots, "missing federated evidence")
+    evidence = (federated_evidence_slot(slots[SHIPCARD_FEDERATED_SLOT_NAME], card=card)
+                if SHIPCARD_FEDERATED_SLOT_NAME in slots else None)
+    return pool_attribution(expected or declared, evidence=evidence, total_unit_count=build.get("total_unit_count"))
+
+
 def _relative_path(path: str) -> None:
     _check.string(path, where="path")
     _require("\\" not in path and not {"", ".", ".."}.intersection(path.split("/")),

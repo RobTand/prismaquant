@@ -20,6 +20,26 @@ from .wire_producer_contract import ReleaseSigningPolicy
 LAUNCHER = "pq_routed_encode-x86_64-linux-static"
 
 
+def verify_software_provenance(ref: SoftwareProvenanceRef, *, trusted_policy: ReleaseSigningPolicy,
+                               observed_image_digest: str, client_version: str) -> None:
+    """Compare the v2 claim to verified Cosign and TUF pins and the local artifact."""
+    from packaging.version import Version
+
+    policy = trusted_policy
+    check.require(type(ref) is SoftwareProvenanceRef and type(policy) is ReleaseSigningPolicy,
+                  "expected release policy and provenance")
+    check.require((ref.cosign_oidc_issuer, ref.cosign_oidc_identity)
+                  == (policy.cosign_oidc_issuer, policy.cosign_oidc_identity), "Cosign OIDC identity mismatch")
+    check.require(ref.slsa_v1_1_dsse_sha256 == policy.slsa_v1_1_dsse_sha256, "SLSA DSSE digest mismatch")
+    observed = check.string(observed_image_digest, where="observed digest").removeprefix("sha256:")
+    check.require(observed == ref.image_or_wheel_sha256 == policy.image_or_wheel_sha256, "artifact digest mismatch")
+    check.integer(policy.min_tuf_metadata_version, where="minimum TUF version", minimum=1)
+    check.require(ref.tuf_metadata_version >= policy.min_tuf_metadata_version, "TUF rollback")
+    minimum = Version(check.string(policy.min_client_version, where="minimum client version"))
+    client = Version(check.string(client_version, where="client version"))
+    check.require(client >= Version(ref.min_client_version) >= minimum, "minimum client version")
+
+
 @dataclass(frozen=True)
 class TufSignature(wire._V2):
     public_key: str

@@ -496,7 +496,7 @@ def test_flux_passes_only_the_verifier_file_path_to_verify_queue(tmp_path, monke
 
 
 def test_signed_receipts_must_name_the_exact_collected_claim(ctx, tmp_path, monkeypatch):
-    from prismaquant import dag_federated_verify as verify
+    from prismaquant import dag_federated_verify_v2 as verify
 
     backend = ctx.backend()
     c, manifest = backend.v2, ctx.manifest
@@ -797,15 +797,17 @@ def test_dsv_unit_retains_all_rejected_tensors_without_native_receipts(ctx, tmp_
                 ctx.manifest.software).signed(VERIFIER))
         dsv.write_dsv41_json(file.with_suffix(".json"), dict(files={file.name: meta}, rows=rows,
                              bind=spec["bind"], digests={}, guard=guard))
+    from prismaquant import pqx_dsv41_federated_unit as dsv_fed
+
     public = wire.ed25519_public_key(VERIFIER)
-    dsv.write_federated_unit(out, spec, receipts, verifier_key=public)
+    dsv_fed.write_federated_unit(out, spec, receipts, verifier_key=public)
     doc = wire.loads((out / "unit.json").read_bytes())
     assert len(doc["verified"]) == 6 and sum(not ok for _, _, ok in doc["cells"]) == 3
     assert doc["verified"] == {k: wire.ServerVerifiedReceipt.parse(v).sha256 for k, v in doc["candidate_receipts"].items()}
     assert not {"host", "job", "wall_s", "peak_bytes", "memory"} & doc.keys()
     receipts[0] = replace(receipts[0], wire_sha256="0" * 64).signed(VERIFIER)
     with pytest.raises(ValueError, match="wire or verdict"):
-        dsv.write_federated_unit(out, spec, receipts, verifier_key=public)
+        dsv_fed.write_federated_unit(out, spec, receipts, verifier_key=public)
 
 
 def test_read_pool_accepts_flagged_candidate_pool_and_refuses_unflagged_volunteer_units(ctx, tmp_path):

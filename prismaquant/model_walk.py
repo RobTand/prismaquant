@@ -1826,7 +1826,7 @@ def main(argv: list[str] | None = None) -> int:
     except Exception:  # pragma: no cover - transformers always ships it
         have_causal_lm = False
 
-    from prismaquant.trust_policy import resolve_trust_remote_code
+    from prismaquant.trust_policy_env import resolve_trust_remote_code
 
     trust = resolve_trust_remote_code(allow_legacy_operator_override=args.trust_remote_code)
     cfg = AutoConfig.from_pretrained(args.model, trust_remote_code=trust)

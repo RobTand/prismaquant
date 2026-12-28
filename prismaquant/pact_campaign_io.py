@@ -1068,7 +1068,7 @@ def measured_environment(plan, spec, lane, *, capture_only=False, launcher=True,
     """
     import os
     from importlib.metadata import version
-    from .trust_policy import apply_offline_hf_env
+    from .trust_policy_env import apply_offline_hf_env
 
     apply_offline_hf_env()
     images = wire_producer_images(plan.get("environment"), spec.get("environment"))

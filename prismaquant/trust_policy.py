@@ -1,13 +1,13 @@
 """Remote code policy for model loaders and staged campaign jobs."""
 from collections.abc import Mapping
 import json
-import os
 
 from .contract_checks import Contract
 from .dag_federated_contracts import (
     CampaignTrustPolicy, required_offline_env, scan_repo_manifest_for_rce_risks as _scan,
     verify_inert_source_py_bytes,
 )
+from .trust_policy_env import apply_offline_hf_env, resolve_trust_remote_code
 
 _check = Contract(prefix="campaign trust: ")
 
@@ -55,19 +55,3 @@ def verify_campaign_manifest_rce_safety(file_inventory, json_contents_by_path, p
             _check.require(name in pins, f"undeclared Python source {name}")
             verify_inert_source_py_bytes(policy, sources[name], expected_sha256=pins[name], source_on_import_path=False)
     return inert
-
-
-def resolve_trust_remote_code(policy: CampaignTrustPolicy | None = None, *,
-                              allow_legacy_operator_override: bool = False) -> bool:
-    if policy is not None:
-        return policy.allow_trust_remote_code
-    return (allow_legacy_operator_override is True
-            and os.environ.get("PQ_TRUST_REMOTE_CODE_OVERRIDE") == "1")
-
-
-def apply_offline_hf_env(env: dict[str, str] | None = None) -> dict[str, str]:
-    """Set the child environment, or the current job environment before HF imports."""
-    target = os.environ if env is None else env
-    target.pop("PQ_TRUST_REMOTE_CODE_OVERRIDE", None)
-    target.update(required_offline_env())
-    return dict(target)

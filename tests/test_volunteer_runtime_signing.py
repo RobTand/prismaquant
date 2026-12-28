@@ -75,7 +75,7 @@ def test_volunteer_isa_does_not_expand_wire_plan():
 
 
 def verify_ref(ref=REF, client="2.10.0", digest=IMAGE):
-    producer.verify_software_provenance(ref, trusted_policy=POLICY, observed_image_digest=digest, client_version=client)
+    app.verify_software_provenance(ref, trusted_policy=POLICY, observed_image_digest=digest, client_version=client)
 
 
 def test_numeric_versions_and_exact_release_pins():
@@ -362,6 +362,8 @@ def test_nonroot_offline_worker_images(path):
     for token in ("HF_HUB_OFFLINE=1", "TRANSFORMERS_OFFLINE=1", "PYTHONDONTWRITEBYTECODE=1",
                   "PQ_REQUIRE_HOST_PID=1", "bubblewrap", "bwrap --unshare-all --proc /proc", "PQ_WORKER_IMAGE_DIGEST",
                   "/etc/pq-worker-image-digest", "systempaths=unconfined", "pq_worker_sandbox.py", "pq_worker_daemon.py",
+                  "pq_worker_daemon_v2.py", "dag_federated_protocol_v2.py", "trust_policy_env.py",
+                  "vendored_pin_contract.py",
                   "dag_boinc_adapter.py", "dag_federated_compute_entry.py", "dag_federated_contracts.py",
                   "dag_federated_enrollment.py", "mount_facts.py", "staged_launch.py",
                   "federated_release_contracts.py", "trust_policy.py", "site-packages/prismaquant/"):

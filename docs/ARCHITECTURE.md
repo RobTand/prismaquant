@@ -20467,7 +20467,7 @@ It runs only in a time-limited Flux allocation and stops before trusted
 B2 or re-encoding. See `deploy/boinc/docker-compose.boinc.yml:1`.
 `deploy/boinc/pq_routed_encode_main.c` is a static launcher with no
 `PT_INTERP`, WrapperApp, `job.xml` or shell. It uses fixed arguments and
-six environment entries. Without the BOINC API, `pq_worker_daemon.py`
+six environment entries. Without the BOINC API, `pq_worker_daemon_v2.py`
 writes `boinc_temporary_exit` for a retry. On success it writes
 `result.json` (at most 128 bytes) before `boinc_finish_called`.
 BOINC results are `ADVISORY_ONLY`. Host yields do not count toward the
@@ -20482,7 +20482,7 @@ runs under `bwrap --unshare-net` with `HF_HUB_OFFLINE=1` and
 `trust_policy.py` rejects remote code execution and `auto_map` in campaign
 inputs. The audited DeepSeek profile permits digest checks on inert
 `.py` bytes outside the import path. `prompt_encoder.py` imports the
-reviewed `vendored/deepseek_v41_encoding.py` module. Campaign loaders
+reviewed `deepseek_v41_prompt_encoding.py` module. Campaign loaders
 cannot enable `trust_remote_code=True`.
 
 **Transport and cost.** `KeylessRelayV2` in `dag_federated_relay.py`

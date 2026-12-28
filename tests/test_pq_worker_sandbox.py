@@ -15,11 +15,11 @@ import pytest
 import urllib3
 
 from prismaquant import dag_federated_protocol as wire
-from prismaquant import pq_worker_daemon as daemon
+from prismaquant import pq_worker_daemon_v2 as daemon
 from prismaquant import pq_worker_sandbox as sandbox
 from prismaquant.dag_federated_prep import expert_numeric_contract
 from prismaquant.digests import bytes_sha256hex as digest
-from prismaquant.pq_worker_daemon import GpuSample, VolunteerSupervisorV2
+from prismaquant.pq_worker_daemon_v2 import GpuSample, VolunteerSupervisorV2
 from prismaquant.urtq_names import format_urtq_name
 
 

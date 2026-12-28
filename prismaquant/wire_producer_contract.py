@@ -1,10 +1,6 @@
 """Image and source pins shared by the wire launcher, encoder and reader."""
 from dataclasses import dataclass
 import re
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from .dag_federated_protocol import SoftwareProvenanceRef
 
 
 WIRE_GPU_ARCH = {"aarch64-cuda": "sm_121", "x86_64-rocm": "gfx1201", "x86_64-cuda": "sm_86"}
@@ -86,26 +82,3 @@ class ReleaseSigningPolicy:
     image_or_wheel_sha256: str
     min_tuf_metadata_version: int
     min_client_version: str
-
-
-def verify_software_provenance(ref: "SoftwareProvenanceRef", *, trusted_policy: ReleaseSigningPolicy,
-                               observed_image_digest: str, client_version: str) -> None:
-    """Compare the v2 claim to verified Cosign and TUF pins and the local artifact."""
-    # Host launchers also load this file with runpy and only the standard library.
-    from packaging.version import Version
-
-    from .dag_federated_protocol import SoftwareProvenanceRef, check
-
-    policy = trusted_policy
-    check.require(type(ref) is SoftwareProvenanceRef and type(policy) is ReleaseSigningPolicy,
-                  "expected release policy and provenance")
-    check.require((ref.cosign_oidc_issuer, ref.cosign_oidc_identity)
-                  == (policy.cosign_oidc_issuer, policy.cosign_oidc_identity), "Cosign OIDC identity mismatch")
-    check.require(ref.slsa_v1_1_dsse_sha256 == policy.slsa_v1_1_dsse_sha256, "SLSA DSSE digest mismatch")
-    observed = check.string(observed_image_digest, where="observed digest").removeprefix("sha256:")
-    check.require(observed == ref.image_or_wheel_sha256 == policy.image_or_wheel_sha256, "artifact digest mismatch")
-    check.integer(policy.min_tuf_metadata_version, where="minimum TUF version", minimum=1)
-    check.require(ref.tuf_metadata_version >= policy.min_tuf_metadata_version, "TUF rollback")
-    minimum = Version(check.string(policy.min_client_version, where="minimum client version"))
-    client = Version(check.string(client_version, where="client version"))
-    check.require(client >= Version(ref.min_client_version) >= minimum, "minimum client version")

@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from prismaquant.vendored import deepseek_v41_encoding
+from prismaquant import deepseek_v41_prompt_encoding as deepseek_v41_encoding
 from prismaquant.on_policy_prompts import prompt_bank
 from prismaquant.on_policy_sampling import HfTokenizer
 from prismaquant.prompt_encoder import ModuleTokenizePromptEncoder, read_inert_source_py, resolve_prompt_encoder

@@ -201,7 +201,7 @@ FEDERATED_DAG_FAMILY = DagModelFamily.QWEN4_WIRE_CATALOG
 
 def cache_wire_sha256(pool, leaf, fmt, record):
     """Bind the whole B2 file to the four planes in the signed receipt."""
-    from .dag_federated_verify import B2CachePin
+    from .federated_b2_pin import B2CachePin
 
     path = Path(pool) / _pqx_wire_key(leaf, fmt, record).path
     require(path.stat().st_size == record["size"], "wrong B2 cache size")
@@ -230,7 +230,7 @@ def record_federated_wire(catalog, cell, record, receipt, *, verifier_key, manif
 def rebind_mode_a_catalog(candidate, trusted, selected, *, seal: TrustedPoolSealContract, pool_id, manifest_sha256,
                           verifier_key=None):
     """Check the actual scored row and cache pins before the export reads the new catalog."""
-    from .dag_federated_protocol import ServerVerifiedReceipt, shipcard_eligible
+    from .dag_federated_protocol_v2 import ServerVerifiedReceipt, shipcard_eligible
 
     seal.verify_release_input(pool_id, manifest_sha256)
     routed = {leaf for group in candidate.values() for leaf, entry in group.items() if "federated" in entry}

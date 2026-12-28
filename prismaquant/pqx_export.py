@@ -24,7 +24,7 @@ from .model_profiles import detect_profile
 from .pact_campaign_io import pin, read_pin, require, write
 from .prompt_encoder import read_inert_source_py
 from .pqx_b2_pool import PLANES, pool_file_header, pool_tensor_digests, read_decision, read_pool
-from .pqx_dsv41_dag import verify_mode_a_pool
+from .pqx_dsv41_mode_a import verify_mode_a_pool
 from .pqx_release_compiler import (PqxLeaf, Plane, _read_regular, _regular_handle, _shard_digests, build_physical_owner_map, compile_pqx_release, read_checkpoint_headers,
                           source_assets, source_planes)
 from .pqx_schedule import PQX_RUNTIME

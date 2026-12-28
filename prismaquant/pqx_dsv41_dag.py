@@ -19,7 +19,7 @@ GPU workers are in ``pqx_dsv41_workers.py``.
   refuses any other bytes. See ``pqx_dsv41_workers.py``.
 * ``b2`` settings enter only the B2 requests, so a new cut or host changes no node key of the encode.
 """
-from dataclasses import asdict, replace
+from dataclasses import replace
 from fractions import Fraction
 from functools import partial
 import math
@@ -650,44 +650,6 @@ def depth_gate(spec, output):
 FEDERATED_DAG_FAMILY = DagModelFamily.DSV41_UNIT_JSON
 
 
-def unit_wire_digests(output, unit):
-    from .pqx_b2_pool import pool_tensor_digests
-
-    digests = {}
-    for file, meta in unit["files"].items():
-        path = _pool_file(output / file)
-        need(path.is_relative_to(output.resolve()), "wire outside the unit")
-        pool_tensor_digests(path, meta["tensors_sha256"], set(), observed_cells=digests)
-    return digests
-
-
-def write_federated_unit(output, spec, receipts, *, verifier_key):
-    """Check every assembled tensor against the verifier. The result has no native job or memory sample."""
-    unit = spec["unit"]
-    need(unit["kind"] == "experts", "only routed experts can use volunteer wires")
-    groups, verified = {}, {}
-    got = check_unit_files(output, unit, spec["plan_doc"], spec["guard"], spec["digests"], spec["bind"], rows=groups)
-    for r in receipts:
-        key = f"{r.leaf_id}|{r.rate_label}"
-        need(r.verification_mode == "CANDIDATE" and r.authentic(verifier_key)
-             and r.manifest_sha256 == spec["manifests"][r.leaf_id] and key not in verified,
-             f"{key}: invalid verifier receipt")
-        verified[key] = r
-    digests = unit_wire_digests(output, got)
-    for rows in groups.values():
-        for row in rows:
-            key = f"{row['leaf']}|{row['format']}"
-            r = verified[key]
-            need(r.wire_sha256 == digests[key] and r.full_gram_distortion == row["proxy_error"]
-                 and r.fp64_row_collapse_guard_passed is row["admitted"],
-                 f"{key}: wire or verdict differs")
-    need(verified.keys() == digests.keys() and len(verified) == len(got["cells"]), "unexpected federated cells")
-    write_dsv41_json(output / "unit.json", dict(got, schema="dsv41.federated_unit.v2", unit=unit,
-        bind=spec["bind"], capture=spec["capture"], code_sha256=spec["code_sha256"],
-        verified={key: r.sha256 for key, r in verified.items()},
-        candidate_receipts={key: asdict(r) for key, r in verified.items()}))
-
-
 def seal_pool(spec, output):
     """Link the files of each accepted unit into one pool directory, and bind each marker to the whole campaign. No payload byte is copied.
 
@@ -740,64 +702,7 @@ def _pool_file(path):
     return canonical
 
 
-def verify_mode_a_pool(manifest, seal, verifier_public_key, *, selection=None, experts=None):
-    """Bind each selected expert to a sealed candidate receipt and a signed trusted wire."""
-    from .dag_federated_contracts import resolve_mode_a_cell
-    from .dag_federated_protocol import EXPERT_ROLE_ORDER, ServerVerifiedReceipt, shipcard_eligible
-    from .io_engine import ordered_thread_map
-
-    mode = manifest["mode_a"]
-    need(not manifest.get("federated_candidate") and (mode["candidate_pool_id"], mode["candidate_manifest_sha256"]) ==
-         (seal.candidate_pool_id, seal.candidate_manifest_sha256), "different Stage 8 candidate")
-    candidate, _ = load_dsv41_json(_pool_file(Path(seal.candidate_pool_id) / "POOL_MANIFEST.json"),
-                                    seal.candidate_manifest_sha256)
-    trusted = mode.get("trusted_receipts")
-    need(isinstance(trusted, dict) and trusted, "missing trusted receipts")
-    decisions = {cell: resolve_mode_a_cell(**facts) for cell, facts in mode["cells"].items()}
-
-    def read_stage8_unit(item):
-        root, name, sha = item
-        need(Path(name).name == name and name not in ("", ".", "..") and is_digest(sha), "invalid unit pin")
-        return load_dsv41_json(_pool_file(Path(root) / name / "COMPLETE.json"), sha)[0]
-
-    def records(root, doc):
-        units = ((root, name, sha) for name, sha in doc["units"].items())
-        return ordered_thread_map(read_stage8_unit, units, max_workers=8)
-
-    sources, routed, admitted = {}, set(), set()
-    for unit in records(seal.trusted_pool_id, manifest):
-        need("verified" not in unit, "volunteer candidate in a release unit")
-        admitted.update(f"{leaf}|{format_urtq_name(rate)}" for leaf, rate, ok in unit["cells"] if ok is True)
-    for unit in records(seal.candidate_pool_id, candidate):
-        receipts = unit.get("candidate_receipts", {})
-        if "verified" in unit:
-            need(unit["verified"] == {k: digest(v) for k, v in receipts.items()}, "wrong candidate receipt pins")
-        for cell, doc in receipts.items():
-            routed.add(cell.partition("|")[0])
-            if cell in trusted:
-                need(cell not in sources, "duplicate candidate receipt pin")
-                sources[cell] = doc, "CANDIDATE" if "verified" in unit else "TRUSTED_FALLBACK_ENCODE"
-    need(sources.keys() == trusted.keys(), "unbound trusted receipts")
-    leaves, roles = set(), set()
-    for cell, (doc, kind) in sources.items():
-        source, result = ServerVerifiedReceipt.parse(doc), ServerVerifiedReceipt.parse(trusted[cell])
-        leaf, label = source.leaf_id, source.rate_label
-        need(cell == f"{leaf}|{label}" and leaf not in leaves and cell in admitted and cell in decisions
-             and source.verification_mode == kind and source.authentic(verifier_public_key)
-             and source.fp64_row_collapse_guard_passed is True and source.role == leaf.rsplit(".", 1)[-1]
-             and source.wire_sha256 == mode["cells"][cell]["candidate_wire_sha256"]
-             and (selection is None or selection.get(leaf) == label), "wrong selected candidate receipt")
-        need((result.worker_claim_sha256 is None or result.worker_claim_sha256 == source.worker_claim_sha256)
-             and shipcard_eligible(result, verifier_public_key, manifest_sha256=source.manifest_sha256,
-                 cell_id=source.cell_id, leaf_id=leaf, role=source.role, rate_label=label,
-                 wire_sha256=decisions[cell].bound_wire_sha256), "wrong trusted leaf receipt")
-        leaves.add(leaf)
-        roles.add((source.manifest_sha256, source.cell_id, source.role))
-    need(leaves == routed and len(leaves) == len(roles), "incomplete selected expert receipts")
-    if experts is not None:
-        need(roles == {(m.sha256, m.cell_id, role) for m in experts for role in EXPERT_ROLE_ORDER},
-             "different expert manifest roster")
-    return decisions
+from .pqx_dsv41_mode_a import verify_mode_a_pool
 
 
 class Pool:

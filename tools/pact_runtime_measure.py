@@ -14,7 +14,7 @@ from prismaquant.pact_campaign_plan import (
 from prismaquant.pact_campaign_io import captured_trace, plan_serving_image, readonly_files, require_export_image
 from prismaquant.pact_campaign_io import require_spark_host, runtime_result, serve_runtime_request
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec
-from prismaquant.trust_policy import apply_offline_hf_env
+from prismaquant.trust_policy_env import apply_offline_hf_env
 from prismaquant.pact_campaign_io import measured_environment, read_pin, require, source_model_config, write
 from prismaquant.pact_campaign_roles import validate_serving_targets
 from prismaquant.pact_campaign_ranks import campaign_rank_count, require_collective_bytes, require_expert_ranks
