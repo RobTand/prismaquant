@@ -559,10 +559,10 @@ def memory(tmp_path_factory):
 PLANS = {t: dict(release_topology=t, kv=dict(bytes_per_context_token=[1790] * n, window_bytes_per_sequence=[2990080] * n)) for t, n in (("tp1", 1), ("tp2", 2))}
 
 
-@pytest.mark.parametrize("context,cap,top", [(8192, 107_394_655_744, 371), (131072, 105_208_623_104, 371), (1048576, 101_427_117_141, 346)])
+@pytest.mark.parametrize("context,cap,top", [(8192, 107_394_538_816, 371), (131072, 105_208_506_176, 371), (1048576, 101_427_000_213, 346)])
 def test_the_one_spark_budget_takes_each_measured_term_once(memory, context, cap, top):
-    """The caps are those of the R1 audit, from the lowest idle host. The two measured mixes give weights below them only where the receipt says that they fit."""
-    kv = {8192: 123_943_680, 131072: 348_445_440, 1048576: 2_024_725_248}[context]  # One request, from the planner of vLLM.
+    """The caps are those of the R1 audit adjusted for vLLM V1's mandatory 1-null-block KV reservation (+116,928 B; #6612). The two measured mixes give weights below them only where the receipt says that they fit."""
+    kv = {8192: 124_060_608, 131072: 348_562_368, 1048576: 2_024_842_176}[context]  # Exact vLLM V1 minimum: 116,928 * (933 + tokens // 64), including 1 null block (#6612).
     budget = dict(mem_available_bytes=IDLE, context_tokens=context, sequences=1, kv_cache_bytes=kv)
     (got,), (outside,), row = rank_budget(budget, PLANS["tp1"], memory)
     assert (got, row["max_routed_q256"]) == (cap, top) and got + outside + FLOOR == IDLE
@@ -571,6 +571,18 @@ def test_the_one_spark_budget_takes_each_measured_term_once(memory, context, cap
     assert (q346 <= got, q371 <= got) == (True, context < 1048576)
     assert rank_budget(budget | dict(admission_limit_bytes=108 << 30), PLANS["tp1"], memory)[0][0] == (108 << 30) - outside
     assert rank_budget(budget | dict(context_tokens=context - 1), PLANS["tp1"], memory) == ((got,), [outside], row)
+
+
+def test_dsv41_one_spark_kv_bytes_includes_vllm_v1_null_block(memory):
+    """Regression for #6612: each DeepSeek-V4.1 TP1 context kv_bytes covers full-attention blocks plus vLLM V1's 1 mandatory null block."""
+    # DeepSeek-V4.1 hybrid KV layout on vLLM V1 (block_size=64, 116,928 B/block):
+    # 932 fixed sliding-window/indexer blocks + ceil(tokens / 64) context blocks + 1 mandatory vLLM V1 null block = 933 + ceil(tokens / 64).
+    block_bytes = 116_928
+    base_blocks_incl_null = 933
+    rows = {r["tokens"]: r for r in memory["envelopes"]["tp1"]["contexts"]}
+    for tokens in (8192, 131072, 1048576):
+        need_blocks = base_blocks_incl_null + ((tokens + 63) // 64)
+        assert rows[tokens]["kv_bytes"] == block_bytes * need_blocks, (tokens, rows[tokens]["kv_bytes"])
 
 
 @pytest.mark.parametrize("topology,change,pattern", [
