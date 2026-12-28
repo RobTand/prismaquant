@@ -1379,32 +1379,7 @@ def b2_decision(spec, output):
     need(roster == spec["b2"]["roster_sha256"], f"the pool has the roster {roster}, not the pinned {spec['b2']['roster_sha256']}")
     decided(decision["evidence"], b2_facts(spec, plan, pool, g["identity_sha256"], roster))
     filter_set, pilot_set = _check_incremental_b2_config(spec["b2"], pool.allow_v11)
-    expected = {}
-    full_menu_all, full_renders_all, base_renders_all = {}, {}, {}
-    for layer, (rows, at, files) in zip(range(-1, plan["layers"]), layers):
-        full_menu = {x: sorted(f for f, r in by.items() if r["admitted"]) for x, by in rows.items()}
-        need(all(full_menu.values()), f"layer {layer}: a leaf without an admitted rate")
-        full_renders = {at[x, f]: files[at[x, f]] for x, good in full_menu.items() for f in good}
-        full_menu_all |= full_menu
-        full_renders_all |= full_renders
-        if filter_set is None:
-            expected[str(layer)] = dict(menu=full_menu, renders=full_renders)
-        else:
-            delta_menu = {x: [f for f in fs if ".experts." in x and f in filter_set] for x, fs in full_menu.items()}
-            delta_renders = {at[x, f]: files[at[x, f]] for x, good in delta_menu.items() for f in good}
-            base_renders = {at[x, f]: files[at[x, f]] for x, good in full_menu.items()
-                            for f in good if not (".experts." in x and f in filter_set)}
-            need(set(base_renders).isdisjoint(delta_renders) and (base_renders | delta_renders) == full_renders,
-                 f"layer {layer}: base and delta render files overlap or omit full_renders")
-            base_renders_all |= base_renders
-            entry = dict(menu=delta_menu, renders=delta_renders, base_renders=base_renders,
-                         full_menu=full_menu, full_renders=full_renders)
-            if pilot_set:
-                pilot_menu = {x: sorted(set(delta_menu[x]) | {f for f in fs if ".experts." in x and f in pilot_set})
-                              for x, fs in full_menu.items()}
-                pilot_renders = {at[x, f]: files[at[x, f]] for x, good in pilot_menu.items() for f in good}
-                entry.update(pilot_menu=pilot_menu, pilot_renders=pilot_renders)
-            expected[str(layer)] = entry
+    delta_unit_ids = set()
     if filter_set is not None:
         need(decision["schema"] == DECISION_SCHEMA_V2, "incremental B2 requires a prismaquant.pqx_release_decision.v2 decision")
         need(pool.base_pool is not None and is_delta_plan(plan), "incremental B2 requires a merged delta pool and dsv41.dag.v5 delta plan")
@@ -1435,6 +1410,34 @@ def b2_decision(spec, output):
              f"pilot_check_formats {sorted(pilot_set)} not in sealed base routed formats {sorted(sealed_base_routed_fmts)}")
         want_shards = {"{:03d}_{:03d}".format(*map(int, key.split(":"))) for key in spec["b2"]["active"]}
         need(set(spec["b2"]["base_receipts"]) == want_shards, "base_receipts shards differ from B2 active shards")
+    expected = {}
+    full_menu_all, base_renders_all = {}, {}
+    for layer, (rows, at, files) in zip(range(-1, plan["layers"]), layers):
+        full_menu = {x: sorted(f for f, r in by.items() if r["admitted"]) for x, by in rows.items()}
+        need(all(full_menu.values()), f"layer {layer}: a leaf without an admitted rate")
+        full_renders = {at[x, f]: files[at[x, f]] for x, good in full_menu.items() for f in good}
+        full_menu_all |= full_menu
+        if filter_set is None:
+            expected[str(layer)] = dict(menu=full_menu, renders=full_renders)
+        else:
+            delta_menu = {x: [f for f in fs if ".experts." in x and f in filter_set] for x, fs in full_menu.items()}
+            delta_renders = {at[x, f]: files[at[x, f]] for x, good in delta_menu.items() for f in good}
+            base_renders = {at[x, f]: files[at[x, f]] for x, good in full_menu.items()
+                            for f in good if not (".experts." in x and f in filter_set)}
+            need(set(base_renders).isdisjoint(delta_renders) and (base_renders | delta_renders) == full_renders
+                 and all(f.partition("/")[0] not in delta_unit_ids for f in base_renders)
+                 and all(f.partition("/")[0] in delta_unit_ids for f in delta_renders),
+                 f"layer {layer}: base and delta render files overlap or omit full_renders")
+            base_renders_all |= base_renders
+            entry = dict(menu=delta_menu, renders=delta_renders, base_renders=base_renders,
+                         full_menu=full_menu, full_renders=full_renders)
+            if pilot_set:
+                pilot_menu = {x: sorted(set(delta_menu[x]) | {f for f in fs if ".experts." in x and f in pilot_set})
+                              for x, fs in full_menu.items()}
+                pilot_renders = {at[x, f]: files[at[x, f]] for x, good in pilot_menu.items() for f in good}
+                entry.update(pilot_menu=pilot_menu, pilot_renders=pilot_renders)
+            expected[str(layer)] = entry
+    if filter_set is not None:
         for shard, ref in sorted(spec["b2"]["base_receipts"].items()):
             base_r, _ = load_dsv41_json(ref["path"], ref["sha256"])
             rows_span = [int(x) for x in shard.split("_")]
