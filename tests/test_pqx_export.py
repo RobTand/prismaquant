@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import threading
 
 import pytest
@@ -1360,6 +1361,7 @@ def test_export_arms_is_bit_identical_and_single_pass_across_topologies(tmp_path
             )
             (tmp_path / f"single_{out_name}.json").write_text(json.dumps(single_spec))
             pact_campaign.main(["export-arm", str(tmp_path / f"single_{out_name}.json"), str(tmp_path / f"single_{out_name}")])
+            assert stat.S_IMODE((tmp_path / "batch_out").stat().st_mode) == stat.S_IMODE((tmp_path / f"single_{out_name}").stat().st_mode)
             assert files(tmp_path / "batch_out" / out_name) == files(tmp_path / f"single_{out_name}")
             exp_bytes = (tmp_path / "batch_out" / out_name / "export.json").read_bytes()
             exp_doc = json.loads(exp_bytes)
@@ -1449,6 +1451,7 @@ def test_export_arms_refuses_bad_specs_symlinks_partial_publish_and_tampering(tm
         pqx_export.export_pqx_arms(base_spec, tmp_path, swap_parent / "published")
     assert list(outside.iterdir()) == []
     assert (moved_parent / "published" / "batch_export.json").is_file()
+    assert stat.S_IMODE((moved_parent / "published").stat().st_mode) == stat.S_IMODE((moved_parent / "published" / "a").stat().st_mode)
     assert leftovers(moved_parent) == []
 
     # Concurrent empty directory created at absent destination BEFORE publish -> rename_new_at refuses with FileExistsError.

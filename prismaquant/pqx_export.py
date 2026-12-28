@@ -734,6 +734,7 @@ class _BatchOutputTarget:
         self.parent_fd = None
         self.existing_fd = None
         self.existing_id = None
+        self.existing_mode = None
         self.batch_name = None
         self.scratch_name = None
         self.staged_fd = None
@@ -766,6 +767,7 @@ class _BatchOutputTarget:
                 require(not os.listdir(self.existing_fd), f"batch output directory {self.output} must be empty")
                 info = os.fstat(self.existing_fd)
                 self.existing_id = (info.st_dev, info.st_ino)
+                self.existing_mode = stat.S_IMODE(info.st_mode)
         except BaseException:
             self.close()
             raise
@@ -791,6 +793,10 @@ class _BatchOutputTarget:
                 with suppress(OSError):
                     os.rmdir(batch_name, dir_fd=self.parent_fd)
                 continue
+            except BaseException:
+                with suppress(OSError):
+                    os.rmdir(batch_name, dir_fd=self.parent_fd)
+                raise
             self.batch_name, self.scratch_name = batch_name, scratch_name
             self.staged_fd = os.open(
                 batch_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=self.parent_fd,
@@ -803,7 +809,10 @@ class _BatchOutputTarget:
             return self.staged_root, self.scratch_root
         raise RuntimeError(f"could not allocate private staging directories in {self.output.parent}")
 
-    def publish(self):
+    def publish(self, mode=None):
+        publish_mode = self.existing_mode if self.existing_mode is not None else mode
+        if publish_mode is not None:
+            os.fchmod(self.staged_fd, publish_mode)
         os.fsync(self.staged_fd)
         if self.existing_id is None:
             rename_new_at(self.parent_fd, self.batch_name, self.output_name)
@@ -839,17 +848,19 @@ class _BatchOutputTarget:
                 with suppress(OSError):
                     os.close(fd)
         if self.parent_fd is not None:
-            if self.scratch_name is not None:
-                with suppress(FileNotFoundError):
-                    shutil.rmtree(self.scratch_name, dir_fd=self.parent_fd)
-                self.scratch_name = None
-            if self.batch_name is not None and not self.published:
-                with suppress(FileNotFoundError):
-                    shutil.rmtree(self.batch_name, dir_fd=self.parent_fd)
-                self.batch_name = None
             parent_fd, self.parent_fd = self.parent_fd, None
-            with suppress(OSError):
-                os.close(parent_fd)
+            try:
+                if self.scratch_name is not None:
+                    with suppress(OSError):
+                        shutil.rmtree(self.scratch_name, dir_fd=parent_fd)
+                    self.scratch_name = None
+                if self.batch_name is not None and not self.published:
+                    with suppress(OSError):
+                        shutil.rmtree(self.batch_name, dir_fd=parent_fd)
+                    self.batch_name = None
+            finally:
+                with suppress(OSError):
+                    os.close(parent_fd)
 
     def __exit__(self, *_exc):
         self.close()
@@ -1171,7 +1182,7 @@ def export_pqx_arms(spec, base, output):
 
             # Phase 3: Finalize every arm and write batch_export.json inside staged_root, then publish atomically via parent_fd.
             batch_arms = {}
-            synced_dirs = set()
+            dirs_to_sync = set()
             for i, st in enumerate(arm_states):
                 prep = st["prep"]
                 arm_staged = staged_root / st["out_rel"]
@@ -1185,9 +1196,8 @@ def export_pqx_arms(spec, base, output):
                 export_rec = _finalize_arm_export(prep, result, arm_staged)
                 _fsync_file(arm_staged / "export.json")
                 cur = arm_staged
-                while cur != staged_root and cur not in synced_dirs:
-                    _fsync_dir(cur)
-                    synced_dirs.add(cur)
+                while cur != staged_root:
+                    dirs_to_sync.add(cur)
                     cur = cur.parent
                 batch_arms[st["out_rel"]] = dict(
                     arm=prep.spec["arm"],
@@ -1197,11 +1207,13 @@ def export_pqx_arms(spec, base, output):
                     stored_bytes=prep.arm["wire_bytes"],
                     resident_by_rank=prep.arm["resident_by_rank"],
                 )
+            for d in sorted(dirs_to_sync, key=lambda p: len(p.parts), reverse=True):
+                _fsync_dir(d)
             batch_rec = write(
                 staged_root,
                 "batch_export.json",
                 codec.encoded(dict(schema=BATCH_SCHEMA, arms=batch_arms, table_transfers=table_transfers)),
             )
             _fsync_file(staged_root / "batch_export.json")
-            target.publish()
+            target.publish(mode=stat.S_IMODE(os.stat(tmp_work).st_mode))
     return batch_rec
