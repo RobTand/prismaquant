@@ -416,7 +416,7 @@ def check_inputs(spec, plan, memory):
         beta = spec["zero_visit_prior_beta"]
         require(type(beta) in (int, float) and math.isfinite(beta) and 0.0 < beta < 1.0,
                 "zero_visit_prior_beta must lie in (0, 1)")
-    config = TieredDPConfig(tuple(spec["tier_rungs"]), min_rung_q256=spec["min_rung_q256"], prior_beta=0)
+    config = TieredDPConfig(tuple(spec["tier_rungs"]), min_rung_q256=spec["min_rung_q256"])
     for rung in config.tier_rungs:
         _format(rung, plan)
     targets = spec.get("target_rungs", [])

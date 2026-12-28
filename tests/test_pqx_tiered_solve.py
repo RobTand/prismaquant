@@ -12,7 +12,7 @@ from prismaquant import pact_campaign, pqx_b2_pool, pqx_runtime
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
 from prismaquant.model_profiles import detect_profile
 from prismaquant.pact_campaign_io import read_pin, write
-from prismaquant.pact_routed_tiered_dp import TieredDPConfig, solve_owner_tiers, solve_tiered_frontier, solve_tiered_per_expert_dp, tier_table
+from prismaquant.pact_routed_tiered_dp import TieredDPConfig, solve_owner_tiers, tier_table
 from prismaquant.pqx_b2_pool import pool_leaves, pool_prices, read_pool
 from prismaquant.pqx_schedule import pqx_cohorts, pqx_schedule_info, validate_pqx_assignment
 from prismaquant.pqx_spec import unit_allows_half_bits
@@ -20,7 +20,7 @@ from prismaquant.pqx_tiered_solve import arm_use, check_rungs, deployment, rank_
 from prismaquant.urtq_spec import parse_urtq_format_name
 from tests.pqx_dsv41_fixtures import FLOOR, FOUR, HEAD, IDLE, KV, MENU, RESERVE, RUNGS, assignment_of, campaign, recommit, solve, solve_spec
 
-CONFIG = TieredDPConfig(RUNGS, min_rung_q256=256, prior_beta=0)
+CONFIG = TieredDPConfig(RUNGS, min_rung_q256=256)
 ROLES, ALL = (("gate", "up"), ("down",)), ("gate", "up", "down")
 
 
@@ -65,16 +65,13 @@ def test_the_cheapest_loss_of_an_escaped_cell_is_never_taken():
     """The escaped cell has loss zero in the matrix. Without the mask the DP would take it for each expert."""
     losses = np.array([[0.0, 5, 4, 3, 2, 1]] * 4)
     available = np.ones((4, 6), dtype=bool)
-    assert solve_tiered_per_expert_dp([1] * 4, losses, 256, CONFIG).expert_rungs == (256,) * 4
+    owners = [(0,)] * 4
+    assert solve_owner_tiers(losses, available, owners, (256,), CONFIG)[0][0] == (256,) * 4
     available[2, 0] = False
     with pytest.raises(ValueError, match="not reachable"):
-        solve_tiered_per_expert_dp([1] * 4, losses, 256, CONFIG, available)
-    result = solve_tiered_per_expert_dp([1] * 4, losses, 384, CONFIG, available)
-    assert result.expert_rungs[2] != 256 and sum(result.expert_rungs) == 4 * 384
-    with pytest.raises(ValueError, match="explicit target_rungs"):
-        solve_tiered_frontier([1] * 4, losses, None, CONFIG, available)
-    with pytest.raises(ValueError, match="reference cells of the cold half"):
-        solve_tiered_per_expert_dp([4, 3, 1, 2], losses, 320, TieredDPConfig(RUNGS, min_rung_q256=256, max_cold_p95_mult=9), available)
+        solve_owner_tiers(losses, available, owners, (256,), CONFIG)
+    ((picks, _),) = solve_owner_tiers(losses, available, owners, (384,), CONFIG)
+    assert picks[2] != 256 and sum(picks) == 4 * 384
 
 
 def test_the_campaign_targets_are_exact_and_owners_share_nothing():
@@ -117,7 +114,7 @@ def test_the_tier_objective_is_exact():
     tiny = Fraction(1, 2 ** 61)
     losses = np.full((8, 2), 3 * tiny, dtype=object)
     losses[0], losses[7, 0] = Fraction(3), 6 * tiny
-    config = TieredDPConfig((256, 384), min_rung_q256=256, prior_beta=0)
+    config = TieredDPConfig((256, 384), min_rung_q256=256)
     ((rungs, loss),) = solve_owner_tiers(losses, np.ones((8, 2), dtype=bool), [(0,)] * 8, [272], config)
     assert rungs == (256,) * 7 + (384,) and loss == 3 + 21 * tiny
     ((rungs, _),) = solve_owner_tiers(np.array([[1e16, 1e16], [1.0, 0.0]]), np.ones((2, 2), dtype=bool), [(0,)] * 2, [320], config)
@@ -864,7 +861,7 @@ def test_joint_pact_covers_escaped_cells_and_multirank_fallback_paths(tmp_path):
         tables = urtq1_moe_plan_tables(info.units, info.roles, info.gated, info.degree, info.runtime, must_understand=info.must_understand)
         fixed = [info.fixed_resident[r] + sum(v[1][r] for t in tables.values() for v in t.values()) for r in range(2)]
         rungs = tuple(out_topo["inputs"]["tier_rungs"])
-        config = TieredDPConfig(rungs, min_rung_q256=rungs[0], prior_beta=0)
+        config = TieredDPConfig(rungs, min_rung_q256=rungs[0])
         experts, owners, menus, cells = routed_menus(sched, info, config.tier_rungs)
         losses, available = tier_table(cells, len(experts), config.tier_rungs, ("gate", "up", "down"))
         # Pick an asymmetric tight cap between min and max resident totals (including MoE plan tables).
@@ -900,7 +897,7 @@ def test_owner_tier_tables_curve_matches_brute_enumeration():
     rng = random.Random(20261228)
     rungs = (256, 384, 512, 768)
     _, costs = _tier_slots(rungs)
-    config = TieredDPConfig(rungs, min_rung_q256=256, prior_beta=0)
+    config = TieredDPConfig(rungs, min_rung_q256=256)
     E = 5
     owners = [(0,)] * E
     for _ in range(15):
