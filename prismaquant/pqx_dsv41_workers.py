@@ -33,16 +33,28 @@ from types import SimpleNamespace
 import zipfile
 
 CHECKOUT_MODULES = ("dag_graph", "dag_identity", "dag_protocol", "dag_telemetry", "dag_worker_telemetry", "io_engine", "pqx_dsv41_contract", "pqx_dsv41_dag", "pqx_dsv41_workers")
+V11_B2_MODULES = ("pqx_rates", "pqx_spec", "urtq_names", "urtq_spec")
+V11_CODEC_MODULES = (*V11_B2_MODULES, "urtq_encode_fast")
+
+
+def _checkout_modules():
+    extra = os.environ.get("PQ_DSV41_CHECKOUT_EXTRA", "")
+    if not extra:
+        return CHECKOUT_MODULES
+    wanted = tuple(m for m in extra.split(",") if m)
+    if wanted not in (V11_B2_MODULES, V11_CODEC_MODULES):
+        raise ValueError(f"unsupported PQ_DSV41_CHECKOUT_EXTRA: {extra!r}")
+    return (*CHECKOUT_MODULES, *wanted)
 
 
 class _Checkout:
-    """Import ``CHECKOUT_MODULES`` from the directory of this file, and leave every other module to the pinned package."""
+    """Import ``CHECKOUT_MODULES`` (plus pinned v1.1 modules when requested) from the directory of this file, leaving every other module to the pinned package."""
 
     @staticmethod
     def find_spec(name, _path=None, _target=None):
         from importlib.util import spec_from_file_location
         package, _, module = name.rpartition(".")
-        if package == "prismaquant" and module in CHECKOUT_MODULES:
+        if package == "prismaquant" and module in _checkout_modules():
             return spec_from_file_location(name, Path(__file__).with_name(module + ".py"))
 
 
@@ -154,6 +166,8 @@ def _container(spec, output, scratch, name, image, state):
     env = dict(HOME="/scratch/home", TMPDIR="/scratch/tmp", OUT="/scratch/out", PYTHONPATH=f"/scratch/site:{runtime['src']}:{runtime['numerics']}", PYTHONDONTWRITEBYTECODE=1, HF_HUB_OFFLINE=1, TRANSFORMERS_OFFLINE=1,
                OMP_NUM_THREADS=1, MKL_NUM_THREADS=1, OPENBLAS_NUM_THREADS=1, PYTORCH_ALLOC_CONF=f"expandable_segments:{host['kind'] != 'celestia'}", WSC_BASE=runtime["harness"], WSC_MODEL_DIR=model,
                WSC_KIND=host["kind"], WSC_HOST=host["name"], WSC_JOB=os.environ["FLUX_JOB_ID"], WSC_IMAGE_ID=image, WSC_WHEEL_SHA=D.file_sha(host["wheel"]), PQ_TELEMETRY_DIR=native)
+    if D.spec_allows_v11(spec):
+        env["PQ_DSV41_CHECKOUT_EXTRA"] = ",".join(V11_B2_MODULES if spec["op"] == "b2" else V11_CODEC_MODULES)
     library = Path(runtime["io_rs_root"]) / runtime["io_rs"][host["kind"]]
     env |= dict(PQ_IO_RS=library, PQ_IO_RS_SHA256=D.file_sha(library))
     return ["podman", "run", "--rm", "--name", name, "--pull=never", "--network=none", "--cgroups=disabled", f"--cpuset-cpus={cpus}", *gpu, "--shm-size=2g", "--entrypoint=", "--workdir=/scratch",
@@ -334,7 +348,7 @@ def _open_source(spec, common, layer):
     cfg, rows, digests = common.open_checkpoint(model, lambda t: [max(layer, 0)])
     need(digests == spec["digests"], "another checkpoint")
     if production:
-        SweepGate.verify_libraries(spec["harness"], spec["host"]["pins"], Path(common.Q.__file__).parent, common.C.__file__, common.C.SIZING_PIN)
+        SweepGate.verify_libraries(spec["harness"], spec["host"]["pins"], Path(spec["runtime"]["src"]) / "prismaquant", common.C.__file__, common.C.SIZING_PIN)
         if spec["host"]["model"] == "shared":
             check_shared(spec["shared_source"], model)
     return cfg["text_config"], _source_reader(common, model, rows, spec), digests, production
@@ -672,6 +686,7 @@ def encode(spec, output, telemetry, device="cuda:0"):
     t_start = time.perf_counter()
     common, sweep = _attach(spec)
     C, Q, unit, host, guard, plan = common.C, common.Q, spec["unit"], spec["host"], spec["guard"], spec["plan_doc"]
+    allow_v11 = bool(spec.get("allow_v11"))
     need([guard["base"][k] for k in ("rel_frob", "row_rel_frob", "row_min_rel_frob")] == [Q.COLLAPSE_REL_FROB, Q.COLLAPSE_ROW_REL_FROB, Q.COLLAPSE_ROW_MIN_REL_FROB], "the encoder has another base guard")
     D.admits(spec["policy"], os.environ["WSC_HOST"], "encode", unit["kind"], unit["experts"])
     budget, peak = spec["budget"], 0
@@ -686,7 +701,8 @@ def encode(spec, output, telemetry, device="cuda:0"):
     with C.strict_ieee_fp32_matmul():  # The read-ahead thread builds Grams, so the precision is fixed for the whole process.
         t, reader, digests, production = _open_source(spec, common, unit["layer"])
         ph, store = common.Phases(device), common.Store(output, workers=2, limit=2 << 30)
-        ctx, inputs = Q.DeviceEncoderContext(device, max_tiles=host["max_tiles"]), Inputs(spec, common, sweep, t, reader, digests, production, device, telemetry)
+        ctx_kwargs = dict(allow_v11=True) if allow_v11 else {}
+        ctx, inputs = Q.DeviceEncoderContext(device, max_tiles=host["max_tiles"], **ctx_kwargs), Inputs(spec, common, sweep, t, reader, digests, production, device, telemetry)
         work, bind = _steps(common, unit, t, host["batch"]), dict(unit=unit["id"], claim=f"{output.parent.parent.name}.{output.parent.name}")
         records, files, cells, waited, col_chunk, turn = [], [], 0, 0.0, 8192 if unit["kind"] == "experts" else 32768, threading.Lock()
         if unit["kind"] == "experts":
@@ -710,15 +726,16 @@ def encode(spec, output, telemetry, device="cuda:0"):
                     with ph("factor"):
                         factor = {o: Q.factor_gram(b["gram"][o][0], b["gram"][o][1], is_moe_expert=unit["kind"] == "experts", prior=b["gram"][o][2],
                                                    max_beta=Q.HEAD_MAX_BETA if unit["kind"] == "head" else 1.0) for o in {s[3]: 0 for s in group.values()}}
-                    rates = D.menu_of(names[0], plan["menus"])
+                    v11_kw = dict(allow_v11=True) if allow_v11 else {}
+                    rates = D.unit_rates(names[0], unit, plan["menus"])
                     for rate in rates:
-                        name = format_urtq_name(rate)
+                        name = format_urtq_name(rate, **v11_kw)
                         with ph("encode"):
                             enc = Q.encode_urtq_batch(ctx, [b["w"][k] for k in names], [factor[group[k][3]] for k in names], rate, p_outs=[b["price"][k][0] for k in names],
-                                                      col_chunk=col_chunk, out_device="cpu" if unit["kind"] == "head" else None)
+                                                      col_chunk=col_chunk, out_device="cpu" if unit["kind"] == "head" else None, **v11_kw)
                         cells += len(enc)
                         for leaf, r in zip(names, enc):
-                            layout, (_, n, prior), g = urtq_linear_bytes(shape[1], shape[0], rate), b["gram"][group[leaf][3]], r.guard.record()
+                            layout, (_, n, prior), g = urtq_linear_bytes(shape[1], shape[0], rate, **v11_kw), b["gram"][group[leaf][3]], r.guard.record()
                             held = sum(v.numel() * v.element_size() for v in r.tensors.values())
                             need(held == layout.disk_bytes, f"wire bytes {leaf} {name}: {held} != {layout.disk_bytes}")
                             why = D.rejections(r.proxy_error, g, guard["max_row_rel_frob"])
@@ -743,7 +760,7 @@ def encode(spec, output, telemetry, device="cuda:0"):
     with telemetry.span("verify"):
         read_back = store.read_back()
         groups = {}
-        got = D.check_unit_files(output, unit, plan, guard, digests, bind, rows=groups)
+        got = D.check_unit_files(output, unit, plan, guard, digests, bind, rows=groups, allow_v11=allow_v11)
     rows = [r for group in groups.values() for r in group]
     key = lambda r: (r["leaf"], r["rate"])
     need(sorted(rows, key=key) == json.loads(json.dumps(sorted(records, key=key))), "the markers on disk are not the records of this job")
@@ -753,7 +770,7 @@ def encode(spec, output, telemetry, device="cuda:0"):
     timings = dict(setup_s=setup_s, io_read_s=reader_seconds(telemetry), io_wait_s=waited, compute_s=loop - waited, write_s=tail_s + stats["wait_s"], cells=cells, units=1,
                    peak_vram_bytes=sample["gpu_envelope_bytes"])
     D.write_dsv41_json(output / "unit.json", dict(got, schema="dsv41.encode_unit.v1", unit=unit, bind=bind, host=os.environ["WSC_HOST"], job=dict(exit=0, job=os.environ["WSC_JOB"]), read_back=read_back, capture=spec["capture"], env=_dsv41_environment(),
-                                            code_sha256=D.digest([D.tree_sha(Path(__file__).parent, ("pqx_dsv41_workers.py", "pqx_dsv41_contract.py")), spec["numerics_sha256"], spec["harness"]]), peak_bytes=process, wall_s=time.perf_counter() - t_start,
+                                            code_sha256=D.encode_code_sha256(spec["numerics_sha256"], spec["harness"], allow_v11=allow_v11), peak_bytes=process, wall_s=time.perf_counter() - t_start,
                                             phases_s=ph.s, store=stats, timings=timings, **sample))
 
 
@@ -766,30 +783,37 @@ def reader_seconds(telemetry):
 # ---- live parity ---------------------------------------------------------------------------------------------------------
 
 
-def bundle(common, picks, out):
-    """``picks`` = ``{leaf: (rate, tensors, scale_dtype)}``. Write them as a strict ``pqx-1.0`` release, and read it again."""
+def bundle(common, picks, out, *, allow_v11=False):
+    """``picks`` = ``{leaf: (rate, tensors, scale_dtype)}``. Write them as a strict ``pqx-1.0`` (or ``pqx-1.1`` when a quarter-rate leaf is present) release, and read it again."""
     import torch
     from safetensors import safe_open
     from safetensors.torch import save_file
     from . import urtq_spec as U
 
+    v11_kw = dict(allow_v11=True) if allow_v11 else {}
     out.mkdir(parents=True, exist_ok=True)
-    tensors, override, want = {}, {}, 0
+    tensors, override, want, payload, params = {}, {}, 0, 0, 0
     for leaf, (rate, v, scale) in picks.items():
         leaf, k, n = common.artifact_name(leaf), len(v["su"]), len(v["sv"])
         tensors |= {f"{leaf}.{key}": x.contiguous().cpu() for key, x in v.items()}
-        override[leaf] = U.leaf_descriptor(rate, scale) | dict(logical_shape=[k, n], tile_words=v["ext.trellis"].shape[2])
-        want += U.urtq_linear_bytes(k, n, rate).disk_bytes
+        override[leaf] = U.leaf_descriptor(rate, scale, **v11_kw) | dict(logical_shape=[k, n], tile_words=v["ext.trellis"].shape[2])
+        layout = U.urtq_linear_bytes(k, n, rate, **v11_kw)
+        want += layout.disk_bytes
+        payload += layout.resident_bytes
+        params += k * n
     need(sum(x.numel() * x.element_size() for x in tensors.values()) == want, "bundle bytes differ from the wire formula")
     save_file(tensors, out / "model.safetensors")
     head = D.dsv41_header(out / "model.safetensors")
     with safe_open(out / "model.safetensors", "pt") as f:
         markers = {k: f.get_tensor(k).view(1).view(torch.uint8).numpy().tobytes() for k in head if k.endswith(".urtq1")}
     shards = {"model.safetensors": dict(tensors=head)}
-    tokens, codecs = U.derive_pqx_tokens(dict(tensor_storage=override), shards, markers)
-    summary = U.PQX_SUMMARY | dict(codebook=U.summary_codebook(codecs), must_understand=tokens)
+    tokens, codecs = U.derive_pqx_tokens(dict(tensor_storage=override), shards, markers, **v11_kw)
+    v11 = allow_v11 and U.URTQ1_QUARTER_RATES_TOKEN in tokens
+    base_summary = U.PQX_V11_SUMMARY | dict(bits=8 * payload / params) if v11 else U.PQX_SUMMARY
+    summary = base_summary | dict(codebook=U.summary_codebook(codecs), must_understand=tokens)
     D.write_dsv41_json(out / "config.json", dict(quantization_config=summary)), D.write_dsv41_json(out / "quantization_config.json", summary | dict(tensor_storage=override))
-    return dict(must_understand=U.validate_pqx_1_0(D.read(out / "config.json"), D.read(out / "quantization_config.json"), shards, markers), leaves=len(override), wire_bytes=want)
+    validate = U.validate_pqx_1_1 if v11 else U.validate_pqx_1_0
+    return dict(must_understand=validate(D.read(out / "config.json"), D.read(out / "quantization_config.json"), shards, markers), leaves=len(override), wire_bytes=want)
 
 
 def _rel(a, b):
@@ -828,7 +852,35 @@ def _render_urtq1_chunked(trellis, su, sv, rate, dev, tile_chunk=PARITY_N_TILE_C
 
 
 _TRITON_RENDER_SUB_KERNEL = None
-_TRITON_URTQ_TABLES = {}
+_TRITON_URTQ_BOOKS = {}
+_TRITON_URTQ_SCHEDULES = {}
+
+
+def _triton_rate_schedule(rate, dev, *, allow_v11=False):
+    """Per-`(dev, rate)` 256-entry ring-ordered `(end_by_offs, rep_by_offs)` for all 18 URTQ1 rates (0.5..8 bpw)."""
+    key = (dev, rate)
+    if key in _TRITON_URTQ_SCHEDULES:
+        return _TRITON_URTQ_SCHEDULES[key]
+    import torch
+    from . import urtq_spec as U
+
+    v11_kw = dict(allow_v11=True) if allow_v11 else {}
+    tile = U.urtq_rate(rate, **v11_kw)
+    p = torch.arange(256, dtype=torch.int64)
+    if allow_v11 and U.is_v11_quarter_rate(rate):
+        end_p = (tile.ka + ((tile.mask >> (p % 4)) & 1)).cumsum(0)
+    else:
+        end_p = (p + 1) * U.k2_of(rate) // 2
+    if rate == 0.5:
+        rep_p = (p % 2) == 1
+    elif rate == 0.75:
+        rep_p = (p % 4) == 3
+    else:
+        rep_p = torch.zeros(256, dtype=torch.bool)
+    slots = U.ring_slots().reshape(256).to(dtype=torch.int64)
+    sched = end_p[slots].to(device=dev, dtype=torch.int32), rep_p[slots].to(device=dev, dtype=torch.int32)
+    _TRITON_URTQ_SCHEDULES[key] = sched
+    return sched
 
 
 def _triton_render_sub_kernel():
@@ -850,11 +902,12 @@ def _triton_render_sub_kernel():
         src_ptr,
         out_ptr,
         book_ptr,
-        slot_ptr,
+        end_ptr,
+        rep_ptr,
         M,
         N,
         W32: tl.constexpr,
-        K2: tl.constexpr,
+        HAS_REPEAT: tl.constexpr,
         HASH_MULT: tl.constexpr,
     ):
         pid = tl.program_id(0).to(tl.int64)
@@ -862,8 +915,7 @@ def _triton_render_sub_kernel():
         m, n = pid // n64, pid % n64
         offs = tl.arange(0, 256)
         r, c = (offs >> 4).to(tl.int64), (offs & 15).to(tl.int64)
-        p = tl.load(slot_ptr + offs).to(tl.int64)
-        end = ((p + 1) * K2) // 2
+        end = tl.load(end_ptr + offs).to(tl.int64)
         w_idx = (end - 1) // 32
         prev_idx = (w_idx + W32 - 1) % W32
         shift = (32 - (end & 31)) & 31
@@ -872,6 +924,10 @@ def _triton_render_sub_kernel():
         w_prev = tl.load(words_ptr + base + prev_idx).to(tl.uint32, bitcast=True).to(tl.uint64)
         pair = ((w_prev & tl.full([], 0xFFFF, tl.uint64)) << tl.full([], 32, tl.uint64)) | w_cur
         state = (pair >> shift.to(tl.uint64)) & tl.full([], 0xFFFF, tl.uint64)
+        if HAS_REPEAT:
+            rep = tl.load(rep_ptr + offs) != 0
+            rot = (((state << tl.full([], 5, tl.uint64)) | (state >> tl.full([], 11, tl.uint64))) & tl.full([], 0xFFFF, tl.uint64)) ^ tl.full([], 0xA5C3, tl.uint64)
+            state = tl.where(rep, rot, state)
         h = (state * tl.full([], HASH_MULT, tl.uint64)) & tl.full([], 0xFFFFFFFF, tl.uint64)
         z = (h & 255) + ((h >> 8) & 255) + ((h >> 16) & 255) + (h >> 24)
         code = tl.load(book_ptr + z.to(tl.int32)).to(tl.float32)
@@ -888,7 +944,7 @@ def _triton_render_sub_kernel():
     return _urtq1_render_sub_kernel
 
 
-def _render_urtq1_delta(trellis, su, sv, rate, source, dev):
+def _render_urtq1_delta(trellis, su, sv, rate, source, dev, *, allow_v11=False):
     """Bit-identical ``U.render_urtq1(trellis, su, sv, rate) - source`` on ``dev`` with zero large intermediates, and with its strides ``(1, N)``."""
     import torch
     from . import urtq_spec as U
@@ -896,28 +952,33 @@ def _render_urtq1_delta(trellis, su, sv, rate, source, dev):
     dev = torch.device(dev)
     k_tiles, n_tiles, w16 = trellis.shape
     k, n = k_tiles * U.TILE, n_tiles * U.TILE
-    need(trellis.dtype == torch.int16 and trellis.ndim == 3 and w16 == U.urtq_rate(rate).words and w16 % 8 == 0, "trellis tensor")
+    v11_kw = dict(allow_v11=True) if allow_v11 else {}
+    tile = U.urtq_rate(rate, **v11_kw)
+    need(trellis.dtype == torch.int16 and trellis.ndim == 3 and w16 == tile.words and w16 % 2 == 0, "trellis tensor")
     need(su.shape == (k,) and sv.shape == (n,) and su.dtype == sv.dtype and su.dtype in (torch.float16, torch.bfloat16), "scale tensors")
     need(tuple(source.shape) == (n, k), "render_urtq1_delta shape mismatch")
     fused = dev.type == "cuda" and torch.cuda.is_available() and getattr(torch.version, "hip", None) is None and source.dtype == torch.float32
     kernel = _triton_render_sub_kernel() if fused else None
     if kernel is None:
         return _render_urtq1_chunked(trellis, su, sv, rate, dev).sub_(source)
-    return _fused_delta(kernel, trellis, su, sv, rate, source, dev)
+    return _fused_delta(kernel, trellis, su, sv, rate, source, dev, **v11_kw)
 
 
-def _fused_delta(kernel, trellis, su, sv, rate, source, dev):
+def _fused_delta(kernel, trellis, su, sv, rate, source, dev, *, allow_v11=False):
     """One launch of ``kernel`` for each tile. It writes the ``[K, N]`` matrix, and the result is its transpose."""
     import torch
     from . import urtq_spec as U
 
+    v11_kw = dict(allow_v11=True) if allow_v11 else {}
     k_tiles, n_tiles, w16 = trellis.shape
     with torch.no_grad():
-        if dev not in _TRITON_URTQ_TABLES:
-            _TRITON_URTQ_TABLES[dev] = torch.from_numpy(U.codeword_table()).to(dev), U.ring_slots().reshape(256).to(device=dev, dtype=torch.int32)
+        if dev not in _TRITON_URTQ_BOOKS:
+            _TRITON_URTQ_BOOKS[dev] = torch.from_numpy(U.codeword_table()).to(dev)
+        end_tbl, rep_tbl = _triton_rate_schedule(rate, dev, **v11_kw)
         planes = trellis.to(dev).contiguous().view(torch.int32), su.to(dev).contiguous(), sv.to(dev).contiguous(), source.to(dev).contiguous()
         out = torch.empty((k_tiles * U.TILE, n_tiles * U.TILE), dtype=torch.float32, device=dev)
-        kernel[(k_tiles * n_tiles,)](*planes, out, *_TRITON_URTQ_TABLES[dev], k_tiles, n_tiles, W32=w16 // 2, K2=w16 // 8, HASH_MULT=U.HASH_MULTIPLIER, num_warps=4)
+        kernel[(k_tiles * n_tiles,)](*planes, out, _TRITON_URTQ_BOOKS[dev], end_tbl, rep_tbl, k_tiles, n_tiles,
+                                     W32=w16 // 2, HAS_REPEAT=bool(rate < 1), HASH_MULT=U.HASH_MULTIPLIER, num_warps=4)
         return out.T
 
 
@@ -998,15 +1059,16 @@ def _live_linear_chunked(trellis, su, sv, rate, ref, xs_ys, dev, tile_chunk=PARI
         return row
 
 
-def live(sweep, picks, source, dev, limit, topk, ext=None):
-    """Each dense leaf through ``Urtq1LinearPlan`` and the experts through ``Urtq1MoePlan``: the error against the FP32 render, and the
-    resident delta. ``pqx_dsv41_dag.check_live`` judges the result."""
+def live(sweep, picks, source, dev, limit, topk, ext=None, *, allow_v11=False):
+    """Each dense leaf through ``Urtq1LinearPlan`` (or ``Urtq1LinearPlanV2`` for v1.1) and the experts through ``Urtq1MoePlan`` (or ``Urtq1MoePlanV2``):
+    the error against the FP32 render, and the resident delta. ``pqx_dsv41_dag.check_live`` judges the result."""
     import torch
     from torch.nn import functional as F
     from . import urtq_spec as U
     if ext is None:
         import pqx_ext as ext
 
+    v11_kw = dict(allow_v11=True) if allow_v11 else {}
     with torch.no_grad():
         gen, out = torch.Generator(dev).manual_seed(20261225), dict(linear={}, moe=None)
         render = lambda leaf: _render_urtq1_chunked(*(picks[leaf][1][k] for k in ("ext.trellis", "su", "sv")), picks[leaf][0], dev)
@@ -1015,8 +1077,13 @@ def live(sweep, picks, source, dev, limit, topk, ext=None):
         for leaf in [x for x in picks if ".experts." not in x]:
             rate, v, _ = picks[leaf]
             planes = [v[k].to(dev).contiguous() for k in ("ext.trellis", "su", "sv")]
-            plan, k, n = ext.Urtq1LinearPlan(*([p] for p in planes), [U.k2_of(rate)]), len(planes[1]), len(planes[2])
-            row = dict(rate=rate, resident_delta=_unique_bytes(plan.resident_tensors()) - U.urtq_linear_bytes(k, n, rate).resident_bytes)
+            use_v2 = allow_v11
+            if use_v2:
+                plan = ext.Urtq1LinearPlanV2(*([p] for p in planes), ["bf16"], k4=[U.k4_of(rate)])
+            else:
+                plan = ext.Urtq1LinearPlan(*([p] for p in planes), [U.k2_of(rate)])
+            k, n = len(planes[1]), len(planes[2])
+            row = dict(rate=rate, resident_delta=_unique_bytes(plan.resident_tensors()) - U.urtq_linear_bytes(k, n, rate, **v11_kw).resident_bytes)
             xs_ys = []
             for m in (1, 32):
                 x, y = torch.randn(m, k, device=dev, generator=gen).bfloat16(), torch.empty(m, n, dtype=torch.bfloat16, device=dev)
@@ -1033,9 +1100,14 @@ def live(sweep, picks, source, dev, limit, topk, ext=None):
             p = next(x for x in picks if ".experts." in x).split(".experts.")[0] + ".experts."
             names = [f"{p}{e}.{r}" for e in experts for r in ("w1", "w3", "w2")]
             planes = [[picks[n][1][k].to(dev).contiguous() for n in names] for k in ("ext.trellis", "su", "sv")]
-            k2, H, I, E = [U.k2_of(picks[n][0]) for n in names], len(planes[1][0]), len(planes[2][0]), len(experts)
-            plan = ext.Urtq1MoePlan(*planes, [1] * len(names), k2, [0] * len(names), torch.arange(E, device=dev), H, I, topk, "silu", limit)
-            leaf_bytes = sum(U.urtq_linear_bytes(len(s), len(v), picks[n][0]).resident_bytes for n, s, v in zip(names, *planes[1:]))
+            H, I, E = len(planes[1][0]), len(planes[2][0]), len(experts)
+            if allow_v11:
+                plan = ext.Urtq1MoePlanV2(*planes, [1] * len(names), [0] * len(names), torch.arange(E, device=dev), H, I, topk, "silu", limit,
+                                          k4=[U.k4_of(picks[n][0]) for n in names])
+            else:
+                k2 = [U.k2_of(picks[n][0]) for n in names]
+                plan = ext.Urtq1MoePlan(*planes, [1] * len(names), k2, [0] * len(names), torch.arange(E, device=dev), H, I, topk, "silu", limit)
+            leaf_bytes = sum(U.urtq_linear_bytes(len(s), len(v), picks[n][0], **v11_kw).resident_bytes for n, s, v in zip(names, *planes[1:]))
             w = {n: render(n) for n in names}
             out["moe"] = dict(experts=E, rates=sorted({picks[n][0] for n in names}), limit=limit, resident_delta=_unique_bytes(plan.resident_tensors()) - leaf_bytes - U.moe_plan_table_bytes(E, 3, E))
             for m in (6, 64):  # Both sides of the staged-decode and matrix-unit boundary of a 16-expert plan.
@@ -1097,9 +1169,11 @@ def parity(spec, output, telemetry, device="cuda:0", ext=None):
         if str(device).startswith("cuda") and torch.cuda.is_available():
             torch.cuda.empty_cache()
         experts = {x.split(".")[4] for x in picks if ".experts." in x}
-        result = live(sweep, picks, source, device, t["swiglu_limit"], min(t["num_experts_per_tok"], len(experts) or 1), ext)
+        allow_v11 = bool(spec.get("allow_v11"))
+        v11_kw = dict(allow_v11=True) if allow_v11 else {}
+        result = live(sweep, picks, source, device, t["swiglu_limit"], min(t["num_experts_per_tok"], len(experts) or 1), ext, **v11_kw)
     doc = dict(schema="dsv41.parity.v6", layer=spec["layer"], guard=spec["guard"], units={n: D.digest(u) for n, u in units.items()}, cell_list=listed, stored_guard_checked=judged, native_fallback=[], rates={k: v[0] for k, v in picks.items()},
-               bundle=bundle(common, picks, Path(os.environ["TMPDIR"]) / "bundle"), live=result, env=_dsv41_environment(), timings=dict(setup_s=setup_s, compute_s=time.perf_counter() - start - setup_s, cells=judged, units=1))
+               bundle=bundle(common, picks, Path(os.environ["TMPDIR"]) / "bundle", **v11_kw), live=result, env=_dsv41_environment(), timings=dict(setup_s=setup_s, compute_s=time.perf_counter() - start - setup_s, cells=judged, units=1))
     doc["resident_delta_bytes"] = [v["resident_delta"] for v in (*result["linear"].values(), *filter(None, [result["moe"]]))]
     doc.update(gpu_memory(spec, common))
     doc["timings"]["peak_vram_bytes"] = doc["gpu_envelope_bytes"]
@@ -1188,9 +1262,13 @@ class _LayerFiles:
         expert = lambda x: int(x.split(".")[4]) if ".experts." in x else None
         self.last = {f: max((expert(x) for x in names), default=None) if all(expert(x) is not None for x in names) else None for f, names in self.waiting.items()}
         routed = sorted((f for f, e in self.last.items() if e is not None), key=lambda f: (min(expert(x) for x in self.waiting[f]), any(x.endswith("w2") for x in self.waiting[f]), f))
-        load = lambda f: f and (f, read(f, self.sha[f], sorted(self.waiting[f])))
-        self.reads = ordered_thread_map(load, [None, *routed, *sorted(set(self.sha) - set(routed))], max_workers=READERS, max_in_flight_bytes=window, size_fn=lambda f: self.size[f] if f else 0)
-        next(self.reads)  # A map starts at its first ``next``. The empty item starts the reads of the window and waits for none.
+        order = [*routed, *sorted(set(self.sha) - set(routed))]
+        if not order:
+            self.reads = iter(())
+        else:
+            load = lambda f: f and (f, read(f, self.sha[f], sorted(self.waiting[f])))
+            self.reads = ordered_thread_map(load, [None, *order], max_workers=READERS, max_in_flight_bytes=window, size_fn=lambda f: self.size[f] if f else 0)
+            next(self.reads)  # A map starts at its first ``next``. The empty item starts the reads of the window and waits for none.
 
     def take(self, file, leaf):
         """The tensors of ``file`` for ``leaf``."""
@@ -1226,7 +1304,9 @@ class _LayerFiles:
 
     def close(self):
         """End the readers without the files that are left."""
-        self.held.clear(), self.reads.close()
+        self.held.clear()
+        if hasattr(self.reads, "close"):
+            self.reads.close()
 
 
 class PoolDeltas:
@@ -1244,6 +1324,16 @@ class PoolDeltas:
         spec = D.read(request)
         self.common, self.t, self.device, self.span, self.experts, self.upload = sys.modules["dsv41_common"], t, device, span, experts, _b2_upload_bytes(spec)
         self.plan, self.pool = D.open_pool(spec)
+        self.allow_v11 = bool(self.plan and self.plan.get("allow_v11")) or bool(getattr(self.pool, "allow_v11", False))
+        b2_cfg = spec.get("b2", {})
+        routed_filter = b2_cfg.get("routed_formats_filter")
+        if routed_filter is not None:
+            allowed = set(routed_filter)
+            if spec.get("part", {}).get("pilot_check") and b2_cfg.get("pilot_check_formats"):
+                allowed |= set(b2_cfg["pilot_check_formats"])
+            self.routed_formats_filter = frozenset(allowed)
+        else:
+            self.routed_formats_filter = None
         self.source = _source_reader(self.common, reader.model, reader.rows, spec)
         self.copies = torch.cuda.Stream(device=device) if torch.device(device).type == "cuda" else None
         self.indexes, self.known = ordered_thread_map(lambda l: (l, self.sized(*self.pool.layer(l))), span, max_workers=2, max_in_flight=2), {}
@@ -1255,8 +1345,18 @@ class PoolDeltas:
     def __exit__(self, *_):
         self.close()
 
+    def _keep_cell(self, leaf, fmt):
+        if self.routed_formats_filter is None:
+            return True
+        return ".experts." in leaf and fmt in self.routed_formats_filter
+
     def sized(self, rows, at, sha):
         """The index of one layer with the bytes that each file takes on the device: its pool tensors and its source tensors."""
+        if self.routed_formats_filter is not None:
+            rows = {leaf: {fmt: row for fmt, row in by.items() if self._keep_cell(leaf, fmt)} for leaf, by in rows.items()}
+            at = {(leaf, fmt): f for (leaf, fmt), f in at.items() if self._keep_cell(leaf, fmt)}
+            used = set(at.values())
+            sha = {f: d for f, d in sha.items() if f in used}
         names = {}
         for (leaf, _), f in at.items():
             names.setdefault(f, set()).add(leaf)
@@ -1302,7 +1402,7 @@ class PoolDeltas:
         needs, and later for the one expert file in use that the window does not count. A file above the budget, as that of the head, is alone."""
         if layer not in self.layers:
             index = self.index(layer)
-            largest = max(index[3].values())
+            largest = max(index[3].values(), default=0)
             self.layers[layer] = _LayerFiles(index, self.read, max(largest, self.upload - max(largest, sum(x.left() for x in self.layers.values()))))
         return self.layers[layer]
 
@@ -1330,12 +1430,13 @@ class PoolDeltas:
     def render(self, leaf):
         """The deltas of one leaf. The end of this frame frees its FP32 source and the tensors of its files, before the next layer starts."""
         out = {}
+        v11_kw = dict(allow_v11=True) if getattr(self, "allow_v11", False) else {}
         for name, row in self.files.rows[leaf].items():
             if row["admitted"]:
                 got, raw = self.files.take(self.files.file[leaf, name], leaf)
                 if not out:
                     source = self.original(leaf, raw)
-                out[name] = _render_urtq1_delta(*(got[f"{leaf}|{name}.{k}"] for k in ("ext.trellis", "su", "sv")), row["rate"], source, self.device)
+                out[name] = _render_urtq1_delta(*(got[f"{leaf}|{name}.{k}"] for k in ("ext.trellis", "su", "sv")), row["rate"], source, self.device, **v11_kw)
         return out
 
     def __call__(self, leaf):

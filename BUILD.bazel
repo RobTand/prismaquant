@@ -9358,7 +9358,6 @@ pq_py_library(
         "prismaquant/pqx_dsv41_workers.py",
     ],
     data = [
-        "prismaquant/pqx_dsv41_contract.py",
         "prismaquant/pqx_dsv41_workers.py",
     ],
     deps = [
@@ -13236,6 +13235,11 @@ pq_py_library(
         "prismaquant/pqx_dsv41_contract.py",
         "prismaquant/pqx_dsv41_dag.py",
         "prismaquant/pqx_dsv41_workers.py",
+        "prismaquant/pqx_rates.py",
+        "prismaquant/pqx_spec.py",
+        "prismaquant/urtq_encode_fast.py",
+        "prismaquant/urtq_names.py",
+        "prismaquant/urtq_spec.py",
     ],
     deps = [
         ":prismaquant/__init__",
