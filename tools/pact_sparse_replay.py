@@ -23,6 +23,7 @@ import json
 import math
 from pathlib import Path
 import re
+import subprocess
 import sys
 from typing import Mapping, Sequence
 
@@ -32,7 +33,12 @@ if __package__ in ("", None):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from prismaquant.contract_checks import Contract
-from prismaquant.digests import DIRECT_ASCII_INDENT2_LAX, DIRECT_ASCII_STRICT
+from prismaquant.digests import (
+    DIRECT_ASCII_INDENT2_LAX,
+    DIRECT_ASCII_LAX,
+    DIRECT_ASCII_STRICT,
+    bytes_sha256hex,
+)
 from prismaquant.pact_routed_tiered_dp import (
     DEFAULT_ROUTING_PRIOR_BETA,
     TieredDPConfig,
@@ -63,13 +69,14 @@ from prismaquant.pact_sparse_select import (
     plan_wave1_winners,
     select_wave0_panel,
 )
-from prismaquant.pqx_schedule import pqx_schedule_info, urtq1_moe_plan_tables
+from prismaquant.pqx_schedule import _mixed_native_layers, pqx_schedule_info, urtq1_moe_plan_tables, validate_pqx_assignment
 from prismaquant.pqx_spec import pqx_owner_ranks
-from prismaquant.pqx_tiered_solve import _solve_joint_subproblem
-from prismaquant.urtq_names import allows_v11
+from prismaquant.pqx_tiered_solve import check_owner_slot_affine, solve_joint_from_curves
+from prismaquant.urtq_names import allows_v11, format_urtq_name
 from prismaquant.urtq_spec import quantized_format_q256
 
 REPORT_SCHEMA = "prismaquant.pact_sparse_replay.v1"
+ORACLE_REFERENCE_BASIS = "full_grid_prior_schedule"
 SOLVERS = ("lagrangian", "exact")
 check = Contract(ValueError, "sparse replay: ")
 
@@ -117,7 +124,7 @@ def _resolve_proj_unit_map(per_unit: Mapping[str, Mapping], stack: str, experts:
 
 @dataclass(frozen=True)
 class ReplayTarget:
-    """One discrete target operating point (schedule geometry + ground-truth losses + per-rank caps)."""
+    """One discrete target operating point (schedule geometry + full-grid prior losses + per-rank caps)."""
 
     name: str
     n_ranks: int
@@ -126,15 +133,19 @@ class ReplayTarget:
     layers: tuple[int, ...]
     experts_by_layer: dict[int, tuple[int, ...]]
     tier_rungs: tuple[int, ...]
-    routed_truth_loss: dict[int, np.ndarray]  # layer -> (E, K) float64 ground-truth loss
+    routed_truth_loss: dict[int, np.ndarray]  # layer -> (E, K) float64 schedule loss
+    routed_truth_loss_exact: dict[int, np.ndarray]  # layer -> (E, K) object[Fraction] exact schedule loss
     routed_resident_bytes: dict[int, np.ndarray]  # layer -> (E, K, R) int64
     routed_owners: dict[int, tuple[tuple[int, ...], ...]]  # layer -> tuple of owner rank tuples per expert
     routed_admitted_truth: dict[int, np.ndarray]  # layer -> (E, K) bool
     dense_blocks: tuple[tuple[np.ndarray, np.ndarray], ...]  # each (bytes[O, R] int64, loss[O] float64)
+    dense_loss_exact: tuple[tuple[Fraction, ...], ...]  # exact Fraction loss per dense option
     dense_raw_blocks: tuple[list[dict], ...]  # preserved for exact Rust joint solver
     scope_digest: str
     allow_v11: bool
     routing_prior_beta: float | None
+    schedule_sha256: str | None = None
+    stacks_by_layer: dict[int, str] | None = None
 
 
 def load_replay_target(
@@ -143,9 +154,11 @@ def load_replay_target(
     caps: Sequence[int],
     *,
     tier_rungs: Sequence[int] | None = None,
+    schedule_sha256: str | None = None,
 ) -> ReplayTarget:
-    """Parse one PQX schedule into a structured ``ReplayTarget``."""
+    """Parse one PQX schedule into a structured ``ReplayTarget`` with exact Fraction losses & geometry bytes."""
     info = pqx_schedule_info(schedule, verify_options=True)
+    check.require(not _mixed_native_layers(info.menus, info.roles), f"target {name}: mixed native/trellis MoE not supported")
     n_ranks = info.degree
     check.require(len(caps) == n_ranks and all(type(c) is int and c > 0 for c in caps),
                   f"target {name}: caps must have {n_ranks} positive integer rank limits")
@@ -153,7 +166,7 @@ def load_replay_target(
     v11 = allows_v11(schedule)
 
     # Discover routed formats -> q256 rungs from schedule blocks.
-    routed_blocks_by_key: dict[tuple[int, int], list[list[dict]]] = {}
+    routed_blocks_by_key: dict[tuple[int, int], list[tuple[str, list[str], list[dict]]]] = {}
     dense_raw: list[list[dict]] = []
     seen_rungs: set[int] = set()
     escapes = schedule.get("row_collapse_escapes", {})
@@ -183,10 +196,16 @@ def load_replay_target(
     rungs = tuple(sorted(tier_rungs)) if tier_rungs is not None else tuple(sorted(seen_rungs))
     check.require(len(rungs) >= 2, f"target {name}: need at least 2 tier rungs (got {rungs})")
     rung_idx = {q: i for i, q in enumerate(rungs)}
+    fmt_by_q = {
+        q: format_urtq_name(q // 256 if q % 256 == 0 else q / 256, allow_v11=v11)
+        for q in rungs
+    }
 
     layers = tuple(sorted({layer for layer, _ in routed_blocks_by_key}))
     experts_by_layer: dict[int, tuple[int, ...]] = {}
+    stacks_by_layer: dict[int, str] = {}
     truth_loss: dict[int, np.ndarray] = {}
+    truth_loss_exact: dict[int, np.ndarray] = {}
     res_bytes: dict[int, np.ndarray] = {}
     admitted: dict[int, np.ndarray] = {}
     owners_by_layer: dict[int, tuple[tuple[int, ...], ...]] = {}
@@ -194,58 +213,87 @@ def load_replay_target(
     for layer in layers:
         ex_ids = tuple(sorted(ex for ly, ex in routed_blocks_by_key if ly == layer))
         experts_by_layer[layer] = ex_ids
+        layer_stacks = {routed_blocks_by_key[(layer, ex)][0][0] for ex in ex_ids}
+        check.require(len(layer_stacks) == 1, f"target {name} layer {layer}: multiple routed stacks {sorted(layer_stacks)}")
+        stacks_by_layer[layer] = layer_stacks.pop()
         n_e, n_k = len(ex_ids), len(rungs)
         l_arr = np.zeros((n_e, n_k), dtype=np.float64)
+        l_exact = np.empty((n_e, n_k), dtype=object)
+        l_exact[:] = Fraction(0)
         b_arr = np.zeros((n_e, n_k, n_ranks), dtype=np.int64)
         a_arr = np.ones((n_e, n_k), dtype=bool)
         ex_owners: list[tuple[int, ...]] = []
 
         for ei, ex_id in enumerate(ex_ids):
             blks = routed_blocks_by_key[(layer, ex_id)]
-            present_rungs: set[int] | None = None
             stack0, members0, _ = blks[0]
             owner_ranks = pqx_owner_ranks(info.units[members0[0]], n_ranks, (stack0, ex_id)) or tuple(range(n_ranks))
-            for _, _, blk in blks:
-                blk_seen: set[int] = set()
+            present_rungs: set[int] | None = None
+            blk_by_rung: list[tuple[list[str], dict[int, dict]]] = []
+            for _, members, blk in blks:
+                opt_map: dict[int, dict] = {}
                 for opt in blk:
                     fmt = next(iter(opt["assignment"].values()))
                     q = quantized_format_q256(fmt, allow_v11=v11)
                     if q is None or q not in rung_idx:
                         continue
-                    ri = rung_idx[q]
-                    blk_seen.add(ri)
-                    l_arr[ei, ri] += float(_parse_loss(opt["loss"]))
-                    rb = opt["resident_bytes"]
-                    for rk in range(n_ranks):
-                        b_arr[ei, ri, rk] += int(rb[rk])
+                    opt_map[rung_idx[q]] = opt
+                blk_by_rung.append((members, opt_map))
+                blk_seen = set(opt_map)
                 present_rungs = blk_seen if present_rungs is None else (present_rungs & blk_seen)
-            for ri in range(n_k):
-                if present_rungs is None or ri not in present_rungs:
+
+            for ri, q in enumerate(rungs):
+                if present_rungs is not None and ri in present_rungs:
+                    cell_loss = Fraction(0)
+                    for _, opt_map in blk_by_rung:
+                        opt = opt_map[ri]
+                        cell_loss += _parse_loss(opt["loss"])
+                        rb = opt["resident_bytes"]
+                        for rk in range(n_ranks):
+                            b_arr[ei, ri, rk] += int(rb[rk])
+                    l_exact[ei, ri] = cell_loss
+                    l_arr[ei, ri] = float(cell_loss)
+                else:
+                    # Escaped or omitted rung: derive resident bytes independently from geometry (never sibling backfill!).
                     a_arr[ei, ri] = False
+                    l_exact[ei, ri] = Fraction(0)
                     l_arr[ei, ri] = 0.0
+                    fmt_name = fmt_by_q[q]
+                    for members, opt_map in blk_by_rung:
+                        if ri in opt_map:
+                            rb = opt_map[ri]["resident_bytes"]
+                        else:
+                            _, rb = validate_pqx_assignment(
+                                {m: fmt_name for m in members},
+                                info.units,
+                                info.roles,
+                                info.gated,
+                                n_ranks,
+                                compat_profile=info.compat_profile,
+                                must_understand=info.must_understand,
+                                max_buckets_per_layer=info.max_buckets_per_layer,
+                                runtime=info.runtime,
+                                fused=info.fused,
+                                unified_memory=info.unified_memory,
+                            )
+                        for rk in range(n_ranks):
+                            b_arr[ei, ri, rk] += int(rb[rk])
             ex_owners.append(owner_ranks)
 
-        # Backfill resident bytes for escaped rungs from sibling experts on same owner (needed for Wave-1 planning
-        # before knowing whether an unobserved cell escapes!).
-        for ri in range(n_k):
-            by_owner_bytes: dict[tuple[int, ...], np.ndarray] = {}
-            for ei in range(n_e):
-                if a_arr[ei, ri]:
-                    by_owner_bytes.setdefault(ex_owners[ei], b_arr[ei, ri].copy())
-            for ei in range(n_e):
-                if not a_arr[ei, ri] and ex_owners[ei] in by_owner_bytes:
-                    b_arr[ei, ri] = by_owner_bytes[ex_owners[ei]]
-
         truth_loss[layer] = l_arr
+        truth_loss_exact[layer] = l_exact
         res_bytes[layer] = b_arr
         admitted[layer] = a_arr
         owners_by_layer[layer] = tuple(ex_owners)
 
     dense_blocks: list[tuple[np.ndarray, np.ndarray]] = []
+    dense_loss_exact: list[tuple[Fraction, ...]] = []
     for blk in dense_raw:
         b_mat = np.array([[int(x) for x in opt["resident_bytes"]] for opt in blk], dtype=np.int64)
-        l_vec = np.array([float(_parse_loss(opt["loss"])) for opt in blk], dtype=np.float64)
+        l_fracs = tuple(_parse_loss(opt["loss"]) for opt in blk)
+        l_vec = np.array([float(lf) for lf in l_fracs], dtype=np.float64)
         dense_blocks.append((b_mat, l_vec))
+        dense_loss_exact.append(l_fracs)
 
     # Match pqx_tiered_solve._plan_joint_arms fixed resident accounting (fixed_resident + MoE metadata tables).
     tables = urtq1_moe_plan_tables(info.units, info.roles, info.gated, n_ranks, info.runtime, must_understand=info.must_understand)
@@ -264,14 +312,18 @@ def load_replay_target(
         experts_by_layer=experts_by_layer,
         tier_rungs=rungs,
         routed_truth_loss=truth_loss,
+        routed_truth_loss_exact=truth_loss_exact,
         routed_resident_bytes=res_bytes,
         routed_owners=owners_by_layer,
         routed_admitted_truth=admitted,
         dense_blocks=tuple(dense_blocks),
+        dense_loss_exact=tuple(dense_loss_exact),
         dense_raw_blocks=tuple(dense_raw),
         scope_digest=info.scope_digest,
         allow_v11=v11,
         routing_prior_beta=sched_beta,
+        schedule_sha256=schedule_sha256,
+        stacks_by_layer=stacks_by_layer,
     )
 
 
@@ -295,18 +347,29 @@ class MaskedReplayOracle:
         span_cell_b2_by_layer: dict[int, dict[tuple[int, int], np.ndarray]],
         raw_b2_by_layer: dict[int, np.ndarray],
         admitted_proj_by_layer: dict[int, np.ndarray],
+        b2_probes: int | None = None,
+        sensitivity_sha256: str | None = None,
+        stacks_by_layer: dict[int, str] | None = None,
     ) -> None:
         self.layers = layers
         self.projections = projections
         self.experts_by_layer = experts_by_layer
         self.tier_rungs = tier_rungs
         self.beta = float(beta)
+        self.b2_probes = b2_probes
+        self.sensitivity_sha256 = sensitivity_sha256
+        self.stacks_by_layer = dict(stacks_by_layer) if stacks_by_layer is not None else None
         self._span_weights = span_weights_by_layer
         self._span_exposure = span_exposure_by_layer
         self._span_cell_b2 = span_cell_b2_by_layer
         self._raw_b2 = raw_b2_by_layer
         self._admitted_proj = admitted_proj_by_layer
         self._exposure = {layer: span_exposure_by_layer[layer].sum(axis=1) for layer in layers}
+        self._expert_pos = {
+            layer: {e: i for i, e in enumerate(experts_by_layer[layer])}
+            for layer in layers
+        }
+        self._rung_idx = {q: i for i, q in enumerate(tier_rungs)}
 
     @classmethod
     def from_sensitivity_doc(
@@ -316,6 +379,7 @@ class MaskedReplayOracle:
         *,
         allow_v11: bool = False,
         beta_override: float | None = None,
+        sensitivity_sha256: str | None = None,
     ) -> MaskedReplayOracle:
         """Build a leak-free oracle directly from a PQX ``sensitivity.json`` document."""
         check.require("routing_evidence" in sensitivity and "per_unit" in sensitivity,
@@ -325,6 +389,19 @@ class MaskedReplayOracle:
         uexp = rev["unit_exposure"]
         per_unit = sensitivity["per_unit"]
         beta = float(beta_override if beta_override is not None else rev.get("beta", DEFAULT_ROUTING_PRIOR_BETA))
+
+        sens_probes: int | None = None
+        if "k_probes" in sensitivity:
+            kp = sensitivity["k_probes"]
+            check.require(type(kp) is int and kp > 0, f"sensitivity k_probes must be positive int (got {kp!r})")
+            sens_probes = kp
+        ev_b2 = sensitivity.get("evidence", {}).get("b2") if isinstance(sensitivity.get("evidence"), Mapping) else None
+        if isinstance(ev_b2, Mapping) and "probes" in ev_b2:
+            ep = ev_b2["probes"]
+            check.require(type(ep) is int and ep > 0, f"sensitivity evidence.b2.probes must be positive int (got {ep!r})")
+            if sens_probes is not None:
+                check.require(sens_probes == ep, f"sensitivity k_probes ({sens_probes}) != evidence.b2.probes ({ep})")
+            sens_probes = ep
 
         rungs = tuple(sorted(tier_rungs))
         rung_idx = {q: i for i, q in enumerate(rungs)}
@@ -402,6 +479,9 @@ class MaskedReplayOracle:
             span_cell_b2_by_layer=span_cell_b2,
             raw_b2_by_layer=raw_b2,
             admitted_proj_by_layer=admitted_proj,
+            b2_probes=sens_probes,
+            sensitivity_sha256=sensitivity_sha256,
+            stacks_by_layer={layer: stack_by_layer[layer][0] for layer in layers},
         )
 
     def layer_exposures(self) -> dict[int, np.ndarray]:
@@ -462,9 +542,39 @@ class MaskedReplayOracle:
             adm_out[layer] = adm_masked
         return obs_out, adm_out
 
-    def guard_admitted_by_expert(self) -> dict[int, np.ndarray]:
-        """Expert-level guard admission ``(E, K)`` used strictly by ``apply_guard_fallback`` for stuck experts."""
-        return {layer: self._admitted_proj[layer].all(axis=0).copy() for layer in self.layers}
+    def probe_guard_cell(self, layer: int, expert_id: int, rung_q256: int) -> bool:
+        """Single-cell guard probe invoked only after acquiring and charging a fallback candidate cell."""
+        check.require(layer in self._expert_pos, f"unknown layer {layer}")
+        check.require(expert_id in self._expert_pos[layer], f"layer {layer}: unknown expert {expert_id}")
+        check.require(rung_q256 in self._rung_idx, f"unknown rung R{rung_q256}")
+        ei = self._expert_pos[layer][expert_id]
+        ri = self._rung_idx[rung_q256]
+        return bool(self._admitted_proj[layer][:, ei, ri].all())
+
+    def check_target_consistency(self, target: ReplayTarget) -> None:
+        """Verify target schedule identity, stacks, experts, beta, and guard-admission parity against sensitivity."""
+        check.require(target.layers == self.layers, f"target {target.name}: layers differ from oracle")
+        check.require(
+            target.experts_by_layer == self.experts_by_layer,
+            f"target {target.name}: experts_by_layer differs from oracle",
+        )
+        check.require(target.tier_rungs == self.tier_rungs, f"target {target.name}: tier_rungs differ from oracle")
+        if self.stacks_by_layer is not None and target.stacks_by_layer is not None:
+            check.require(
+                target.stacks_by_layer == self.stacks_by_layer,
+                f"target {target.name}: routed stack names differ from sensitivity",
+            )
+        if target.routing_prior_beta is not None:
+            check.require(
+                math.isclose(target.routing_prior_beta, self.beta, rel_tol=0.0, abs_tol=1e-12),
+                f"target {target.name}: routing_prior.beta ({target.routing_prior_beta}) != oracle.beta ({self.beta})",
+            )
+        for layer in self.layers:
+            oracle_adm = self._admitted_proj[layer].all(axis=0)
+            check.require(
+                bool(np.array_equal(target.routed_admitted_truth[layer], oracle_adm)),
+                f"target {target.name} layer {layer}: schedule guard-admission mask differs from sensitivity",
+            )
 
 
 @dataclass(frozen=True)
@@ -686,12 +796,18 @@ def _solve_lagrangian(
     )
 
 
+def _to_exact_fraction(value) -> Fraction:
+    if isinstance(value, Fraction):
+        return value
+    return Fraction(float(value))
+
+
 def _solve_exact(
     target: ReplayTarget,
     routed_losses: Mapping[int, np.ndarray],
     routed_avail: Mapping[int, np.ndarray],
 ) -> DiscreteAssignment:
-    """Exact joint dense+routed solver via ``build_owner_tier_tables`` + ``_solve_joint_subproblem``."""
+    """Exact joint dense+routed solver reusing production ``check_owner_slot_affine`` + ``solve_joint_from_curves``."""
     rungs = target.tier_rungs
     n_ranks = target.n_ranks
     config = TieredDPConfig(tier_rungs=rungs, min_rung_q256=rungs[0])
@@ -705,10 +821,14 @@ def _solve_exact(
     cursor = 0
     for layer in target.layers:
         n_e = len(target.experts_by_layer[layer])
-        l_mat = np.asarray(routed_losses[layer], dtype=np.float64)
+        l_mat = routed_losses[layer]
         a_mat = np.asarray(routed_avail[layer], dtype=bool)
+        check.require(l_mat.shape == (n_e, len(rungs)) and a_mat.shape == (n_e, len(rungs)), f"layer {layer}: shape mismatch")
+        check.require(bool(a_mat.any(axis=1).all()), f"layer {layer}: expert has no available rung")
         for ei in range(n_e):
-            flat_losses.append([Fraction(float(l_mat[ei, k])) if a_mat[ei, k] else Fraction(0) for k in range(len(rungs))])
+            flat_losses.append(
+                [_to_exact_fraction(l_mat[ei, k]) if a_mat[ei, k] else Fraction(0) for k in range(len(rungs))]
+            )
             flat_avail.append(a_mat[ei].tolist())
             flat_bytes.append(target.routed_resident_bytes[layer][ei])
         flat_owners.extend(target.routed_owners[layer])
@@ -737,14 +857,7 @@ def _solve_exact(
                     check.require(by_slot[slot] == res, f"exact solver: non-uniform expert bytes at slot {slot}")
                 else:
                     by_slot[slot] = res
-        slots = sorted(by_slot)
-        if len(slots) == 1:
-            base_res, step_res = by_slot[slots[0]], (0,) * n_ranks
-        else:
-            c0, c1 = slots[0], slots[1]
-            dc = c1 - c0
-            step_res = tuple((by_slot[c1][r] - by_slot[c0][r]) // dc for r in range(n_ranks))
-            base_res = tuple(by_slot[c0][r] - c0 * step_res[r] for r in range(n_ranks))
+        base_res, step_res = check_owner_slot_affine(o, by_slot, n_ranks)
         min_u = sum(min(costs[k] for k in range(len(costs)) if avail_arr[e, k]) for e in rows)
         max_u = sum(max(costs[k] for k in range(len(costs)) if avail_arr[e, k]) for e in rows)
         base_total = tuple(len(rows) * base_res[r] for r in range(n_ranks))
@@ -778,12 +891,6 @@ def _solve_exact(
         max_dp_slots[o] = u_hi
 
     dp_tables = build_owner_tier_tables(losses_obj, avail_arr, flat_owners, max_dp_slots, config)
-    disjoint_owners = len({r for o in owner_list for r in o}) == sum(len(o) for o in owner_list)
-    symmetric_dense = all(len(set(o["resident_bytes"])) == 1 for m in target.dense_raw_blocks for o in m)
-
-    def _project_1d(blocks, r):
-        return [[dict(assignment=o["assignment"], loss=o["loss"], resident_bytes=[o["resident_bytes"][r]]) for o in m] for m in blocks]
-
     curves = {}
     for o in owner_list:
         meta = owner_meta[o]
@@ -795,70 +902,12 @@ def _solve_exact(
         ]
     check.require(all(curves.values()), f"target {target.name}: empty routed Pareto curve within feasible slot bounds")
 
-    chosen_u = None
-    if len(owner_list) == 1:
-        o = owner_list[0]
-        if symmetric_dense and all(len(set(res)) == 1 for _, _, res in curves[o]) and len(set(target.fixed_resident)) == 1:
-            opts = [(str(u), loss_f, (res[0],)) for u, loss_f, res in curves[o]]
-            sol = _solve_joint_subproblem(
-                _project_1d(target.dense_raw_blocks, 0),
-                [("__routed__", opts)],
-                (target.fixed_resident[0],),
-                (min(target.caps),),
-                target.scope_digest,
-            )
-        else:
-            opts = [(str(u), loss_f, res) for u, loss_f, res in curves[o]]
-            sol = _solve_joint_subproblem(
-                list(target.dense_raw_blocks),
-                [("__routed__", opts)],
-                target.fixed_resident,
-                target.caps,
-                target.scope_digest,
-            )
-        check.require(sol is not None, f"target {target.name}: exact joint subproblem infeasible")
-        chosen_u = {o: int(sol["__routed__"])}
-    elif disjoint_owners and symmetric_dense:
-        rank_d_cap = min(target.caps[r] - target.fixed_resident[r] for r in range(n_ranks))
-        allow_by_owner = {
-            o: [(u, loss_f, min(rank_d_cap, *(target.caps[r] - target.fixed_resident[r] - res[r] for r in o))) for u, loss_f, res in curves[o]]
-            for o in owner_list
-        }
-        d_breaks = sorted({d for rows_o in allow_by_owner.values() for _, _, d in rows_o if d >= dense_min[0]})
-        check.require(bool(d_breaks), f"target {target.name}: no feasible symmetric-dense breakpoint")
-        max_d = d_breaks[-1]
-        seen_tags, combined = set(), []
-        for d_cap in d_breaks:
-            picks_o = []
-            for o in owner_list:
-                ok = [entry for entry in allow_by_owner[o] if entry[2] >= d_cap]
-                if not ok:
-                    picks_o = None
-                    break
-                picks_o.append(ok[-1])
-            if picks_o is None:
-                continue
-            tag = ",".join(str(p[0]) for p in picks_o)
-            if tag in seen_tags:
-                continue
-            seen_tags.add(tag)
-            tightest_d = min(p[2] for p in picks_o)
-            combined.append((tag, sum((p[1] for p in picks_o), Fraction(0)), (max_d - tightest_d,)))
-        check.require(bool(combined), f"target {target.name}: empty combined symmetric-dense curve")
-        sol = _solve_joint_subproblem(
-            _project_1d(target.dense_raw_blocks, 0),
-            [("__routed__", combined)],
-            (0,),
-            (max_d,),
-            target.scope_digest,
-        )
-        check.require(sol is not None, f"target {target.name}: exact joint subproblem infeasible")
-        chosen_u = {o: int(tok) for o, tok in zip(owner_list, sol["__routed__"].split(","), strict=True)}
-    else:
-        routed_blocks = [(f"__routed_{i}__", [(str(u), loss_f, res) for u, loss_f, res in curves[o]]) for i, o in enumerate(owner_list)]
-        sol = _solve_joint_subproblem(list(target.dense_raw_blocks), routed_blocks, target.fixed_resident, target.caps, target.scope_digest)
-        check.require(sol is not None, f"target {target.name}: exact joint subproblem infeasible")
-        chosen_u = {o: int(sol[f"__routed_{i}__"]) for i, o in enumerate(owner_list)}
+    solved = solve_joint_from_curves(
+        owner_list, curves, list(target.dense_raw_blocks), target.fixed_resident,
+        target.caps, target.scope_digest, dense_min, n_ranks,
+    )
+    check.require(solved is not None, f"target {target.name}: exact joint subproblem infeasible")
+    chosen_u, dense_asgn = solved
 
     picks_flat, routed_loss_f = dp_tables.backtrack(chosen_u)
 
@@ -868,7 +917,7 @@ def _solve_exact(
     for blk in target.dense_raw_blocks:
         matched_j = None
         for j, opt in enumerate(blk):
-            if all(sol[u] == f for u, f in opt["assignment"].items()):
+            if all(dense_asgn[u] == f for u, f in opt["assignment"].items()):
                 matched_j = j
                 dense_loss_f += _parse_loss(opt["loss"])
                 for r in range(n_ranks):
@@ -909,23 +958,23 @@ def solve_target(
     return _solve_lagrangian(target, routed_losses, routed_avail)
 
 
-def evaluate_assignment_truth(target: ReplayTarget, assignment: DiscreteAssignment) -> tuple[float, tuple[int, ...]]:
-    """Evaluate an actual discrete assignment against the unmasked ground-truth schedule."""
+def evaluate_assignment_truth_exact(target: ReplayTarget, assignment: DiscreteAssignment) -> tuple[Fraction, tuple[int, ...]]:
+    """Evaluate an actual discrete assignment against the unmasked schedule in exact ``Fraction`` arithmetic."""
     rung_idx = {q: i for i, q in enumerate(target.tier_rungs)}
     rb = np.array(target.fixed_resident, dtype=np.int64)
-    total_loss = 0.0
+    total_loss = Fraction(0)
     for layer in target.layers:
         picks = assignment.routed_rungs_by_layer[layer]
-        l_truth = target.routed_truth_loss[layer]
+        l_truth = target.routed_truth_loss_exact[layer]
         a_truth = target.routed_admitted_truth[layer]
         b_truth = target.routed_resident_bytes[layer]
         for ei, q in enumerate(picks):
             ri = rung_idx[q]
             check.require(bool(a_truth[ei, ri]), f"target {target.name} layer {layer} expert {ei}: picked escaped rung R{q}")
-            total_loss += float(l_truth[ei, ri])
+            total_loss += l_truth[ei, ri]
             rb += b_truth[ei, ri]
-    for (b_mat, l_vec), j in zip(target.dense_blocks, assignment.dense_indices, strict=True):
-        total_loss += float(l_vec[j])
+    for (b_mat, _), l_fracs, j in zip(target.dense_blocks, target.dense_loss_exact, assignment.dense_indices, strict=True):
+        total_loss += l_fracs[j]
         rb += b_mat[j]
     rb_t = tuple(int(x) for x in rb)
     check.require(
@@ -933,6 +982,40 @@ def evaluate_assignment_truth(target: ReplayTarget, assignment: DiscreteAssignme
         f"target {target.name}: assignment resident_by_rank {rb_t} exceeds caps {target.caps}",
     )
     return total_loss, rb_t
+
+
+def evaluate_assignment_truth(target: ReplayTarget, assignment: DiscreteAssignment) -> tuple[float, tuple[int, ...]]:
+    """Evaluate an actual discrete assignment against the unmasked schedule."""
+    total_loss, rb_t = evaluate_assignment_truth_exact(target, assignment)
+    return float(total_loss), rb_t
+
+
+def _regret_pct(truth_loss_f: Fraction, base_loss_f: Fraction) -> float:
+    if base_loss_f > 0:
+        return float((truth_loss_f / base_loss_f - 1) * 100)
+    if truth_loss_f == 0:
+        return 0.0
+    return float("inf")
+
+
+def _git_code_provenance() -> tuple[str | None, bool | None]:
+    repo_root = Path(__file__).resolve().parents[1]
+    try:
+        head = subprocess.check_output(
+            ["git", "-C", str(repo_root), "rev-parse", "HEAD"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+        dirty = bool(
+            subprocess.check_output(
+                ["git", "-C", str(repo_root), "status", "--porcelain", "--untracked-files=no"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+            ).strip()
+        )
+        return head, dirty
+    except (OSError, subprocess.SubprocessError):
+        return None, None
 
 
 def run_masked_replay(
@@ -946,6 +1029,7 @@ def run_masked_replay(
     price_modes: Sequence[str] = (PRICE_MODE_POST_THETA,),
     use_depth_eb: bool = True,
     solver: str = "lagrangian",
+    oracle_solver: str | None = None,
     packer: PackerConfig | None = None,
     b2_probes: int = DEFAULT_B2_PROBES,
     max_charged_fraction: float | None = None,
@@ -956,30 +1040,45 @@ def run_masked_replay(
     check.require(bool(seeds), "at least one seed is required")
     check.require(bool(price_modes) and all(m in (PRICE_MODE_POST_THETA, PRICE_MODE_FROZEN_RANK1) for m in price_modes),
                   "invalid price_modes")
+    check.require(solver in SOLVERS, f"solver must be one of {SOLVERS}")
+    resolved_oracle_solver = oracle_solver if oracle_solver is not None else ("exact" if max_regret_pct is not None else solver)
+    check.require(resolved_oracle_solver in SOLVERS, f"oracle_solver must be one of {SOLVERS}")
+    check.require(
+        not (max_regret_pct is not None and resolved_oracle_solver != "exact"),
+        "max_regret_pct acceptance gate requires oracle_solver='exact'",
+    )
+    if oracle.b2_probes is not None:
+        check.require(
+            b2_probes == oracle.b2_probes,
+            f"b2_probes ({b2_probes}) disagrees with sensitivity metadata ({oracle.b2_probes})",
+        )
+
     packer_cfg = packer if packer is not None else PackerConfig()
     tier_rungs = oracle.tier_rungs
     n_proj = len(oracle.projections)
 
+    seen_names: set[str] = set()
     for t in targets:
-        check.require(t.layers == oracle.layers, f"target {t.name}: layers differ from oracle")
-        check.require(t.tier_rungs == tier_rungs, f"target {t.name}: tier_rungs differ from oracle")
+        check.require(t.name not in seen_names, f"duplicate target name {t.name!r}")
+        seen_names.add(t.name)
+        oracle.check_target_consistency(t)
 
-    # Full-grid oracle baseline per target (truth-priced, unmasked admitted grid).
+    # Full-grid prior schedule baseline per target (exact Fraction losses under resolved_oracle_solver).
     oracle_baselines: dict[str, dict] = {}
+    oracle_loss_exact: dict[str, Fraction] = {}
     for t in targets:
-        assign_o = solve_target(t, t.routed_truth_loss, t.routed_admitted_truth, solver=solver)
-        loss_o, rb_o = evaluate_assignment_truth(t, assign_o)
+        o_losses = t.routed_truth_loss_exact if resolved_oracle_solver == "exact" else t.routed_truth_loss
+        assign_o = solve_target(t, o_losses, t.routed_admitted_truth, solver=resolved_oracle_solver)
+        loss_o_f, rb_o = evaluate_assignment_truth_exact(t, assign_o)
+        oracle_loss_exact[t.name] = loss_o_f
         oracle_baselines[t.name] = dict(
-            truth_loss=loss_o,
+            truth_loss=float(loss_o_f),
             resident_by_rank=list(rb_o),
             caps=list(t.caps),
+            solver=resolved_oracle_solver,
         )
 
     exposures = oracle.layer_exposures()
-    full_avail_for_planning = {
-        layer: np.ones((len(oracle.experts_by_layer[layer]), len(tier_rungs)), dtype=bool)
-        for layer in oracle.layers
-    }
 
     seed_rows = []
     for sd in seeds:
@@ -1005,38 +1104,44 @@ def run_masked_replay(
             price_mode=price_modes[0],
             b2_probes=b2_probes,
         )
+        w0_fill = extract_fill_mask_by_layer(w0_manifest, panel)
         w0_ev = oracle.reveal_wave0(panel)
         surface = fit_wave0_surface(w0_ev, tier_rungs, cfg)
 
-        # Wave 1: winners-only planning on frozen Wave-0 predictions (zero EI!).
+        # Wave 1: winners-only planning on frozen Wave-0 predictions (zero EI!), excluding known Wave-0 escapes
+        # while keeping unobserved cells available (True).
+        ev_by_layer = {ev.layer: ev for ev in w0_ev}
+        wave1_plan_avail = {
+            layer: np.where(ev_by_layer[layer].observed_mask, ev_by_layer[layer].admitted_mask.all(axis=0), True)
+            for layer in panel.layers
+        }
         target_winners = []
         for t in targets:
-            plan_assign = solve_target(t, surface.frozen_planned_b2, full_avail_for_planning, solver=solver)
+            plan_assign = solve_target(t, surface.frozen_planned_b2, wave1_plan_avail, solver=solver)
             target_winners.append(plan_assign.routed_rungs_by_layer)
         acq_mask, cell_kinds = plan_wave1_winners(panel, target_winners)
 
-        # Reveal Wave-1 cells; apply deterministic guard fallback only if any expert has 0 admitted cells.
+        # Reveal Wave-1 cells; apply iterative acquire-and-charge guard fallback only if any expert has 0 admitted cells.
         obs_acq, adm_acq = oracle.reveal_acquired(acq_mask)
-        need_fallback = any(
-            not bool((acq_mask[layer] & adm_acq[layer].all(axis=0)).any(axis=1).all())
-            for layer in panel.layers
-        )
+        adm_acq_e = {layer: acq_mask[layer] & adm_acq[layer].all(axis=0) for layer in panel.layers}
+        need_fallback = any(not bool(adm_acq_e[layer].any(axis=1).all()) for layer in panel.layers)
         fallback_added: list[tuple[int, int, int]] = []
         if need_fallback:
             acq_mask, cell_kinds, fallback_added = apply_guard_fallback(
-                panel, acq_mask, cell_kinds, oracle.guard_admitted_by_expert(),
+                panel, acq_mask, cell_kinds, adm_acq_e, oracle.probe_guard_cell,
             )
             obs_acq, adm_acq = oracle.reveal_acquired(acq_mask)
 
-        # Build Wave-1 delta manifest (cells newly acquired after Wave 0).
-        w1_delta_req = {
-            layer: {
+        # Build Wave-1 delta manifest (cells newly acquired after Wave 0, excluding any Wave-0 fill cells).
+        rung_idx = {q: i for i, q in enumerate(tier_rungs)}
+        w1_delta_req: dict[int, dict[tuple[int, int], str]] = {}
+        for layer in panel.layers:
+            e_pos = {e: i for i, e in enumerate(panel.experts_by_layer[layer])}
+            w1_delta_req[layer] = {
                 cell: kind
                 for cell, kind in cell_kinds[layer].items()
-                if cell not in w0_req[layer]
+                if cell not in w0_req[layer] and not bool(w0_fill[layer][e_pos[cell[0]], rung_idx[cell[1]]])
             }
-            for layer in panel.layers
-        }
         w1_manifest = build_selective_encode_manifest(
             wave=1,
             panel=panel,
@@ -1046,7 +1151,8 @@ def run_masked_replay(
             price_mode=price_modes[0],
             b2_probes=b2_probes,
         )
-        fill_masks = extract_fill_mask_by_layer(w1_manifest, panel)
+        w1_fill = extract_fill_mask_by_layer(w1_manifest, panel)
+        fill_masks = {layer: w0_fill[layer] | w1_fill[layer] for layer in panel.layers}
 
         # Account for fill cells in acquired pool for menu evaluation, while excluding fill from theta_e fit!
         acq_with_fill = {layer: acq_mask[layer] | fill_masks[layer] for layer in panel.layers}
@@ -1057,12 +1163,12 @@ def run_masked_replay(
         # Evaluate menu regret (best truth-priced discrete assignment on acquired & admitted cells).
         menu_regret: dict[str, dict] = {}
         for t in targets:
-            m_assign = solve_target(t, t.routed_truth_loss, avail_e, solver=solver)
-            m_loss, m_rb = evaluate_assignment_truth(t, m_assign)
-            o_loss = oracle_baselines[t.name]["truth_loss"]
-            reg_pct = ((m_loss / o_loss) - 1.0) * 100.0 if o_loss > 0.0 else 0.0
+            m_losses = t.routed_truth_loss_exact if solver == "exact" else t.routed_truth_loss
+            m_assign = solve_target(t, m_losses, avail_e, solver=solver)
+            m_loss_f, m_rb = evaluate_assignment_truth_exact(t, m_assign)
+            reg_pct = _regret_pct(m_loss_f, oracle_loss_exact[t.name])
             menu_regret[t.name] = dict(
-                truth_loss=m_loss,
+                truth_loss=float(m_loss_f),
                 regret_pct=reg_pct,
                 resident_by_rank=list(m_rb),
             )
@@ -1082,17 +1188,16 @@ def run_masked_replay(
             exec_regret[mode] = {}
             for t in targets:
                 s_assign = solve_target(t, planned_sparse, avail_sparse, solver=solver)
-                s_loss, s_rb = evaluate_assignment_truth(t, s_assign)
-                o_loss = oracle_baselines[t.name]["truth_loss"]
-                reg_pct = ((s_loss / o_loss) - 1.0) * 100.0 if o_loss > 0.0 else 0.0
+                s_loss_f, s_rb = evaluate_assignment_truth_exact(t, s_assign)
+                reg_pct = _regret_pct(s_loss_f, oracle_loss_exact[t.name])
                 exec_regret[mode][t.name] = dict(
-                    truth_loss=s_loss,
+                    truth_loss=float(s_loss_f),
                     predicted_loss=s_assign.predicted_loss,
                     regret_pct=reg_pct,
                     resident_by_rank=list(s_rb),
                 )
 
-        # Combined Section 8 cost accounting (Wave 0 + Wave 1, including fill!).
+        # Combined Section 8 cost accounting (Wave 0 + Wave 1, including fill and failed guard fallbacks!).
         cs0 = w0_manifest["cost_summary"]
         cs1 = w1_manifest["cost_summary"]
         total_grid_er = cs0["total_grid_expert_rungs"]
@@ -1137,6 +1242,13 @@ def run_masked_replay(
         )
 
     def _agg(vals: Sequence[float]) -> dict[str, float]:
+        if any(not math.isfinite(v) for v in vals):
+            return dict(
+                mean=float("inf"),
+                std=0.0 if all(math.isinf(v) for v in vals) else float("inf"),
+                max=float("inf"),
+                min=float(min(vals)),
+            )
         arr = np.asarray(vals, dtype=np.float64)
         return dict(mean=float(arr.mean()), std=float(arr.std()), max=float(arr.max()), min=float(arr.min()))
 
@@ -1179,8 +1291,30 @@ def run_masked_replay(
             if worst > max_regret_pct:
                 gate_failures.append(f"{primary_mode} {t.name} max regret={worst:.3f}% > {max_regret_pct:.3f}%")
 
+    thresholds_set = (max_charged_fraction is not None) or (max_regret_pct is not None)
+    gate_status = "FAIL" if gate_failures else ("PASS" if thresholds_set else "thresholds_unset")
+    code_commit, code_dirty = _git_code_provenance()
+    serialized_rate_sec: float | dict[str, float] = (
+        {str(q): float(packer_cfg.rung_seconds(q)) for q in tier_rungs}
+        if isinstance(packer_cfg.seconds_per_expert_rung, Mapping)
+        else float(packer_cfg.seconds_per_expert_rung)
+    )
+
     return dict(
         schema=REPORT_SCHEMA,
+        provenance=dict(
+            code_commit=code_commit,
+            code_dirty=code_dirty,
+            oracle_reference_basis=ORACLE_REFERENCE_BASIS,
+            sensitivity_sha256=oracle.sensitivity_sha256,
+            targets={
+                t.name: dict(
+                    schedule_sha256=t.schedule_sha256,
+                    scope_digest=t.scope_digest,
+                )
+                for t in targets
+            },
+        ),
         config=dict(
             tier_rungs=list(tier_rungs),
             anchor_rungs=list(sorted(anchor_rungs)),
@@ -1191,10 +1325,12 @@ def run_masked_replay(
             use_depth_eb=use_depth_eb,
             routing_prior_beta=oracle.beta,
             solver=solver,
+            oracle_solver=resolved_oracle_solver,
             b2_probes=b2_probes,
             packer=dict(
                 max_unit_seconds=packer_cfg.max_unit_seconds,
                 base_overhead_seconds=packer_cfg.base_overhead_seconds,
+                seconds_per_expert_rung=serialized_rate_sec,
                 max_experts_per_unit=packer_cfg.max_experts_per_unit,
                 preferred_expert_multiple=packer_cfg.preferred_expert_multiple,
                 allow_fill=packer_cfg.allow_fill,
@@ -1207,6 +1343,7 @@ def run_masked_replay(
             cost=agg_cost,
         ),
         cost_gate=dict(
+            status=gate_status,
             passed=not gate_failures,
             failures=gate_failures,
             thresholds=dict(
@@ -1233,16 +1370,77 @@ def _parse_target_spec(spec: str) -> tuple[str, Path, list[int]]:
     return name.strip(), Path(path_str), caps
 
 
-def _load_target_from_summary(spec: str, tier_rungs: Sequence[int] | None) -> ReplayTarget:
+def _read_verified_json(path: Path, expected_sha256: str | None, label: str) -> tuple[dict, str]:
+    raw = path.read_bytes()
+    actual = bytes_sha256hex(raw)
+    if expected_sha256 is not None:
+        check.require(
+            actual == expected_sha256,
+            f"{label} ({path}) sha256 mismatch: actual {actual} != pinned {expected_sha256}",
+        )
+    return json.loads(raw.decode("utf-8")), actual
+
+
+def _sensitivity_payload_matches(doc_a: Mapping, doc_b: Mapping) -> bool:
+    """Compare two sensitivity documents ignoring only topology-specific ``plan_inputs_sha256``."""
+    keys = (set(doc_a.keys()) | set(doc_b.keys())) - {"plan_inputs_sha256"}
+    return all(doc_a.get(k) == doc_b.get(k) for k in keys)
+
+
+def _load_target_from_summary(
+    spec: str,
+    tier_rungs: Sequence[int] | None,
+    *,
+    expected_sensitivity_sha256: str | None = None,
+    expected_sensitivity_doc: Mapping | None = None,
+) -> ReplayTarget:
     check.require("=" in spec, f"invalid --target-from-summary {spec!r}; expected NAME=TIERED_FRONTIER_JSON")
     name, path_str = spec.split("=", 1)
     summary_path = Path(path_str)
     root = summary_path.parent
     summary = json.loads(summary_path.read_text(encoding="utf-8"))
     caps = [int(c) for c in summary["resident_caps"]]
-    prices_doc = json.loads((root / summary["prices"]["path"]).read_text(encoding="utf-8"))
-    schedule = json.loads((root / prices_doc["schedule"]["path"]).read_text(encoding="utf-8"))
-    return load_replay_target(name.strip(), schedule, caps, tier_rungs=tier_rungs)
+
+    prices_ref = summary["prices"]
+    check.require(
+        isinstance(prices_ref, Mapping) and "path" in prices_ref and isinstance(prices_ref.get("sha256"), str),
+        f"summary {summary_path}: prices reference must include path and sha256",
+    )
+    prices_doc, _ = _read_verified_json(root / prices_ref["path"], prices_ref["sha256"], f"{name}.prices")
+
+    if expected_sensitivity_sha256 is not None:
+        sens_refs = prices_doc.get("inputs", {}).get("sensitivity")
+        check.require(bool(sens_refs), f"{name}.prices: missing inputs.sensitivity digest pin")
+        if isinstance(sens_refs, Mapping):
+            sens_list = [sens_refs]
+        else:
+            check.require(isinstance(sens_refs, list), f"{name}.prices: invalid inputs.sensitivity")
+            sens_list = sens_refs
+        matched_sens = False
+        for s_ref in sens_list:
+            check.require(
+                isinstance(s_ref, Mapping) and "path" in s_ref and isinstance(s_ref.get("sha256"), str),
+                f"{name}.prices: sensitivity reference must include path and sha256",
+            )
+            if s_ref["sha256"] == expected_sensitivity_sha256:
+                matched_sens = True
+                break
+            other_sens, _ = _read_verified_json(root / s_ref["path"], s_ref["sha256"], f"{name}.sensitivity")
+            if expected_sensitivity_doc is not None and _sensitivity_payload_matches(other_sens, expected_sensitivity_doc):
+                matched_sens = True
+                break
+        check.require(
+            matched_sens,
+            f"{name}.prices: pinned inputs.sensitivity does not match --sensitivity ({expected_sensitivity_sha256})",
+        )
+
+    sched_ref = prices_doc["schedule"]
+    check.require(
+        isinstance(sched_ref, Mapping) and "path" in sched_ref and isinstance(sched_ref.get("sha256"), str),
+        f"{name}.prices: schedule reference must include path and sha256",
+    )
+    schedule, sched_sha = _read_verified_json(root / sched_ref["path"], sched_ref["sha256"], f"{name}.schedule")
+    return load_replay_target(name.strip(), schedule, caps, tier_rungs=tier_rungs, schedule_sha256=sched_sha)
 
 
 def _format_summary_text(report: Mapping) -> str:
@@ -1250,7 +1448,8 @@ def _format_summary_text(report: Mapping) -> str:
     agg = report["aggregate"]
     cost = agg["cost"]
     lines = [
-        f"Sparse PACT Masked Replay ({cfg['solver']}, anchors={cfg['anchor_rungs']}, "
+        f"Sparse PACT Masked Replay ({cfg['solver']}, oracle={cfg['oracle_solver']}, "
+        f"basis={report['provenance']['oracle_reference_basis']}, anchors={cfg['anchor_rungs']}, "
         f"panel={cfg['panel_certainty']}+{cfg['panel_random']}, depth_eb={cfg['use_depth_eb']}, "
         f"seeds={len(cfg['seeds'])})",
         f"  Cost: {cost['charged_fraction']['mean']*100:.2f}% (±{cost['charged_fraction']['std']*100:.2f}%) | "
@@ -1273,7 +1472,13 @@ def _format_summary_text(report: Mapping) -> str:
         ]
         lines.append(f"  Exec {mode:12s}: " + " | ".join(parts))
     gate = report["cost_gate"]
-    lines.append(f"  Cost gate        : {'PASS' if gate['passed'] else 'FAIL (' + '; '.join(gate['failures']) + ')'}")
+    if gate["status"] == "FAIL":
+        gate_label = "FAIL (" + "; ".join(gate["failures"]) + ")"
+    elif gate["status"] == "PASS":
+        gate_label = "PASS"
+    else:
+        gate_label = "THRESHOLDS_UNSET (packer cap only)"
+    lines.append(f"  Cost gate        : {gate_label}")
     return "\n".join(lines)
 
 
@@ -1295,6 +1500,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--no-depth-eb", action="store_true")
     parser.add_argument("--beta", type=float, default=None, help="Override routing_prior_beta (default: from sensitivity).")
     parser.add_argument("--solver", choices=SOLVERS, default="lagrangian")
+    parser.add_argument("--oracle-solver", choices=SOLVERS, default=None,
+                        help="Solver for full-grid oracle baseline (default: 'exact' when --max-regret-pct is set, else --solver).")
     parser.add_argument("--max-unit-seconds", type=float, default=DEFAULT_MAX_UNIT_SECONDS)
     parser.add_argument("--base-overhead-seconds", type=float, default=DEFAULT_BASE_OVERHEAD_SECONDS)
     parser.add_argument("--seconds-per-expert-rung", type=float, default=DEFAULT_SECONDS_PER_EXPERT_RUNG)
@@ -1311,16 +1518,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     anchors = _parse_int_csv(args.anchors)
     seeds = _parse_int_csv(args.seeds)
 
+    sens, sens_sha256 = _read_verified_json(args.sensitivity, None, "sensitivity")
+
     targets: list[ReplayTarget] = []
     for raw_t in args.target:
         name, sched_path, caps = _parse_target_spec(raw_t)
-        sched = json.loads(sched_path.read_text(encoding="utf-8"))
+        sched, sched_sha = _read_verified_json(sched_path, None, f"{name}.schedule")
         n_ranks = len(sched["fixed_resident"])
         if len(caps) == 1 and n_ranks > 1:
             caps = caps * n_ranks
-        targets.append(load_replay_target(name, sched, caps, tier_rungs=explicit_rungs))
+        targets.append(load_replay_target(name, sched, caps, tier_rungs=explicit_rungs, schedule_sha256=sched_sha))
     for raw_s in args.target_from_summary:
-        targets.append(_load_target_from_summary(raw_s, explicit_rungs))
+        targets.append(
+            _load_target_from_summary(
+                raw_s,
+                explicit_rungs,
+                expected_sensitivity_sha256=sens_sha256,
+                expected_sensitivity_doc=sens,
+            )
+        )
     check.require(bool(targets), "must provide at least one --target or --target-from-summary")
 
     allow_v11_flag = any(t.allow_v11 for t in targets)
@@ -1329,9 +1545,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     resolved_beta = args.beta if args.beta is not None else (next(iter(sched_betas)) if sched_betas else None)
 
     tier_rungs = targets[0].tier_rungs
-    sens = json.loads(args.sensitivity.read_text(encoding="utf-8"))
     oracle = MaskedReplayOracle.from_sensitivity_doc(
-        sens, tier_rungs, allow_v11=allow_v11_flag, beta_override=resolved_beta,
+        sens,
+        tier_rungs,
+        allow_v11=allow_v11_flag,
+        beta_override=resolved_beta,
+        sensitivity_sha256=sens_sha256,
     )
     modes = (PRICE_MODE_POST_THETA, PRICE_MODE_FROZEN_RANK1) if args.price_mode == "both" else (args.price_mode,)
     packer = PackerConfig(
@@ -1352,6 +1571,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         price_modes=modes,
         use_depth_eb=not args.no_depth_eb,
         solver=args.solver,
+        oracle_solver=args.oracle_solver,
         packer=packer,
         b2_probes=args.b2_probes,
         max_charged_fraction=args.max_charged_fraction,
@@ -1361,7 +1581,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.output is not None:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(DIRECT_ASCII_INDENT2_LAX.text(report) + "\n", encoding="utf-8")
-        print(f"Wrote report ({DIRECT_ASCII_STRICT.sha256(report)[:12]}): {args.output}")
+        print(f"Wrote report ({DIRECT_ASCII_LAX.sha256(report)[:12]}): {args.output}")
     return 0 if report["cost_gate"]["passed"] else 2
 
 

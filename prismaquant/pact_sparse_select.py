@@ -1,18 +1,22 @@
 """Target-driven sparse interpolated PACT selection for routed URTQ1 campaigns (#6635).
 
 Extends the two-level rate-shape Bühlmann–Straub hierarchical prior (``pact_routed_tiered_dp``) with:
-1. Deterministic stratified Wave-0 panel selection (certainty top-K + uniform-without-replacement random stratum)
-   paired with frozen full-layer anchor rung(s) ``C_0``.
-2. Exact Wave-0 surface fitting: span-level Bühlmann–Straub moments strictly on ``C_0``, guard-unbiased
-   Horvitz–Thompson ratio rate shapes ``s_hat[L, p, r] = T_y / T_x`` with exact random-stratum finite-population
-   variance, and leave-one-layer-out cross-fitted depth Empirical Bayes (quadratic for ``>= 4`` layers, linear
-   for ``3``, constant for ``2``).
-3. Strictly separated Wave-1 winners-only acquisition (zero expected improvement) plus deterministic guard
-   fallback, and executable sparse-only pricing (``post_theta`` default: frozen Wave-0 ``(s_tilde, k_L)`` with
-   updated per-expert scalar ``theta_e`` over non-fill acquired admitted cells; or ``frozen_rank1``).
+1. Deterministic stratified Wave-0 panel selection (certainty top-K + seeded uniform-without-replacement random
+   stratum strictly over active experts with positive exposure) paired with frozen full-layer anchor rung(s) ``C_0``.
+2. Exact Wave-0 surface fitting: span-level Bühlmann–Straub moments strictly on ``C_0``, Horvitz–Thompson ratio
+   rate shapes ``s_hat[L, p, r] = T_y / T_x`` (design-unbiased totals ``T_y, T_x``) with Taylor-linearized
+   log-ratio variance under exact finite-population correction (and unestimated-variance guard when usable random
+   draws vanish), and leave-one-layer-out cross-fitted depth Empirical Bayes (quadratic for ``>= 4`` layers,
+   linear for ``3``, constant for ``2``).
+3. Strictly separated Wave-1 winners-only acquisition (zero expected improvement) plus iterative acquire-and-charge
+   deterministic guard fallback, and executable sparse-only pricing (``post_theta`` default: frozen Wave-0
+   ``(s_tilde, k_L)`` with updated per-expert scalar ``theta_e`` over non-fill acquired admitted cells; or
+   ``frozen_rank1``).
 4. Predicted-seconds work-unit packing and fail-closed ``prismaquant.selective_encode_manifest.v1`` construction
-   and validation, accounting for both expert-rungs (``1x``) and leaf-cells (``P x``), and explicitly labeling,
-   charging, and excluding ``fill`` padding cells from population and ``theta_e`` fits.
+   and validation enforcing hard ceilings (``<= 555s``, ``<= 16`` experts), recomputed per-unit timing from the
+   recorded rate model, per-cell provenance ``cells_by_kind``, exact Wave-0 coverage, both expert-rung (``1x``)
+   and leaf-cell (``P x``) cost accounting, and explicit labeling, charging, and exclusion of ``fill`` padding cells
+   from population and ``theta_e`` fits.
 """
 from __future__ import annotations
 
@@ -20,7 +24,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from fractions import Fraction
 import math
-from typing import Mapping, Sequence
+from typing import Callable, Mapping, Sequence
 
 import numpy as np
 
@@ -38,13 +42,18 @@ PRICE_MODE_POST_THETA = "post_theta"
 PRICE_MODE_FROZEN_RANK1 = "frozen_rank1"
 PRICE_MODES = (PRICE_MODE_POST_THETA, PRICE_MODE_FROZEN_RANK1)
 CELL_KINDS = ("anchor", "panel_certainty", "panel_random", "winner", "guard_fallback", "fill")
+WAVE0_NON_FILL_KINDS = frozenset({"anchor", "panel_certainty", "panel_random"})
+WAVE1_NON_FILL_KINDS = frozenset({"winner", "guard_fallback"})
+
+MAX_UNIT_SECONDS_CEILING = 555.0
+MAX_EXPERTS_PER_UNIT_CEILING = 16
 
 DEFAULT_PANEL_CERTAINTY = 16
 DEFAULT_PANEL_RANDOM = 16
-DEFAULT_MAX_UNIT_SECONDS = 555.0
+DEFAULT_MAX_UNIT_SECONDS = MAX_UNIT_SECONDS_CEILING
 DEFAULT_BASE_OVERHEAD_SECONDS = 12.0
 DEFAULT_SECONDS_PER_EXPERT_RUNG = 8.0
-DEFAULT_HOST_MAX_EXPERTS = 16
+DEFAULT_HOST_MAX_EXPERTS = MAX_EXPERTS_PER_UNIT_CEILING
 DEFAULT_PREFERRED_EXPERT_MULTIPLE = 8
 DEFAULT_B2_PROBES = 1
 DEFAULT_MIN_DEPTH_EB_LAYERS = 4
@@ -262,6 +271,10 @@ class PackerConfig:
 
     def __post_init__(self) -> None:
         _check_finite_number(self.max_unit_seconds, "max_unit_seconds", strictly_positive=True)
+        check.require(
+            self.max_unit_seconds <= MAX_UNIT_SECONDS_CEILING,
+            f"max_unit_seconds {self.max_unit_seconds} exceeds hard ceiling {MAX_UNIT_SECONDS_CEILING}",
+        )
         _check_finite_number(self.base_overhead_seconds, "base_overhead_seconds", strictly_positive=False)
         check.require(
             self.base_overhead_seconds < self.max_unit_seconds,
@@ -275,6 +288,10 @@ class PackerConfig:
         else:
             _check_finite_number(self.seconds_per_expert_rung, "seconds_per_expert_rung", strictly_positive=True)
         _check_pos_int(self.max_experts_per_unit, "max_experts_per_unit")
+        check.require(
+            self.max_experts_per_unit <= MAX_EXPERTS_PER_UNIT_CEILING,
+            f"max_experts_per_unit {self.max_experts_per_unit} exceeds hard ceiling {MAX_EXPERTS_PER_UNIT_CEILING}",
+        )
         _check_pos_int(self.preferred_expert_multiple, "preferred_expert_multiple")
         check.require(type(self.allow_fill) is bool, "allow_fill must be a bool")
 
@@ -335,11 +352,19 @@ def select_wave0_panel(
             ex_ids = tuple(range(n_experts))
         resolved_experts[layer] = ex_ids
 
-        # Stable descending exposure sort with deterministic expert-ID tiebreak.
-        order = sorted(range(n_experts), key=lambda i: (-float(v_tot[i]), ex_ids[i]))
-        k_cert = min(config.panel_certainty, n_experts)
+        # Partition strictly over active experts (positive exposure); zero-exposure experts never enter panel strata.
+        active_pos = [i for i in range(n_experts) if float(v_tot[i]) > 0.0]
+        check.require(bool(active_pos), f"layer {layer}: no active expert with positive exposure")
+        order = sorted(active_pos, key=lambda i: (-float(v_tot[i]), ex_ids[i]))
+        k_cert = min(config.panel_certainty, len(order))
         cert_pos = order[:k_cert]
         rem_pos = order[k_cert:]
+        if rem_pos:
+            check.require(
+                config.panel_random >= 1,
+                f"layer {layer}: {len(rem_pos)} non-certainty active experts require panel_random >= 1 "
+                "for positive inclusion probability",
+            )
         k_rand = min(config.panel_random, len(rem_pos))
         if k_rand > 0:
             # Normalize signed integer seed into non-negative words for SeedSequence.
@@ -600,12 +625,28 @@ def fit_wave0_surface(
                         f"layer {layer}.{projections[pi]}/R{rungs[ri]}: zero-exposure expert has nonzero observed B2",
                     )
 
-        # 3. Guard-unbiased Horvitz–Thompson ratio s_hat[L, p, r] = T_y / T_x + exact random-stratum variance.
+        # 3. Horvitz–Thompson ratio s_hat[L, p, r] = T_y / T_x + linearized log-ratio variance with exact FPC.
+        # Population strata are defined strictly over active experts (positive exposure) so unseen experts neither
+        # inflate random-stratum weights nor consume panel slots, and every non-certainty active expert has
+        # positive inclusion probability.
+        active_set = {experts[i] for i in range(n_experts) if bool(any_active[i])}
+        check.require(bool(active_set), f"layer {layer}: no active expert with positive exposure")
+        check.require(
+            (cert_set | rand_set) <= active_set,
+            f"layer {layer}: zero-exposure experts cannot belong to Wave-0 certainty or random panel",
+        )
         cert_idx = np.array([e_pos[e] for e in ev.panel_certainty], dtype=np.int64)
         rand_idx = np.array([e_pos[e] for e in ev.panel_random], dtype=np.int64)
-        n_rand_pop = n_experts - len(cert_idx)
+        n_active = len(active_set)
+        n_rand_pop = n_active - len(cert_idx)
         m_rand = len(rand_idx)
-        exact_census = (len(cert_idx) + m_rand) == n_experts
+        if n_rand_pop > 0:
+            check.require(
+                m_rand >= 1,
+                f"layer {layer}: {n_rand_pop} non-certainty active experts have zero random draws "
+                "(zero inclusion probability)",
+            )
+        exact_census = (n_rand_pop == m_rand)
         exact_census_by_layer[layer] = exact_census
         w_rand = (float(n_rand_pop) / float(m_rand)) if m_rand > 0 else 0.0
 
@@ -629,21 +670,25 @@ def fit_wave0_surface(
                 else:
                     if len(cert_idx) > 0:
                         adm_c = adm_mask[pi, cert_idx, ri] & (v_p[cert_idx] > 0.0)
+                        n_usable_c = int(adm_c.sum())
                         y_c = np.where(adm_c, obs_b2[pi, cert_idx, ri], 0.0)
                         x_c = np.where(adm_c, v_p[cert_idx] * theta_l[cert_idx], 0.0)
                         t_yc = float(y_c.sum())
                         t_xc = float(x_c.sum())
                     else:
+                        n_usable_c = 0
                         t_yc = 0.0
                         t_xc = 0.0
 
                     if m_rand > 0:
                         adm_r = adm_mask[pi, rand_idx, ri] & (v_p[rand_idx] > 0.0)
+                        n_usable_r = int(adm_r.sum())
                         y_r = np.where(adm_r, obs_b2[pi, rand_idx, ri], 0.0)
                         x_r = np.where(adm_r, v_p[rand_idx] * theta_l[rand_idx], 0.0)
                         t_yr = float(y_r.sum())
                         t_xr = float(x_r.sum())
                     else:
+                        n_usable_r = 0
                         y_r = np.empty(0, dtype=np.float64)
                         x_r = np.empty(0, dtype=np.float64)
                         t_yr = 0.0
@@ -654,16 +699,17 @@ def fit_wave0_surface(
                     if t_x > 0.0 and t_y > 0.0 and math.isfinite(t_y) and math.isfinite(t_x):
                         sh = t_y / t_x
                         s_hat[pi, ri] = sh
-                        if m_rand > 1 and n_rand_pop > m_rand:
+                        if exact_census:
+                            var_log[pi, ri] = 0.0
+                        elif m_rand > 1 and n_rand_pop > m_rand and n_usable_r >= 1 and not (n_usable_r == 1 and n_usable_c == 0):
                             u_r = y_r - sh * x_r
                             s2_u = float(np.var(u_r, ddof=1))
                             fpc = 1.0 - float(m_rand) / float(n_rand_pop)
                             var_ty = (float(n_rand_pop) ** 2) * fpc * s2_u / float(m_rand)
                             var_log[pi, ri] = max(0.0, var_ty / (t_y * t_y))
-                        elif exact_census:
-                            var_log[pi, ri] = 0.0
                         else:
-                            # Single random sample or certainty-only non-census: variance cannot be estimated via ddof=1.
+                            # Unestimated variance: single random draw, zero usable random draws (all escaped or
+                            # zero exposure), or single usable draw overall where linearized residuals vanish.
                             var_log[pi, ri] = 1.0
                         s_ok[pi, ri] = True
                     else:
@@ -827,15 +873,16 @@ def apply_guard_fallback(
     panel: Wave0Panel,
     acquired_mask_by_layer: Mapping[int, np.ndarray],
     cell_kinds_by_layer: Mapping[int, Mapping[tuple[int, int], str]],
-    admitted_probe: Mapping[int, np.ndarray],
+    admitted_acquired_by_layer: Mapping[int, np.ndarray],
+    probe_admitted: Callable[[int, int, int], bool],
 ) -> tuple[dict[int, np.ndarray], dict[int, dict[tuple[int, int], str]], list[tuple[int, int, int]]]:
-    """Deterministic guard fallback for any expert with zero admitted acquired cells.
+    """Iterative, leak-free deterministic guard fallback for experts with zero admitted acquired cells.
 
-    ``admitted_probe[L]`` is a boolean ``(E, K)`` array indicating whether all projections of expert ``e`` at rung
-    ``k`` pass the row-collapse guard (called only for experts that actually failed every acquired cell!).
-    For any stuck expert, picks the lowest admitted rung above its highest acquired rung, or the lowest admitted
-    rung overall if none above exists, and labels it ``guard_fallback``. Fails closed if an expert has no admitted
-    rung on the entire grid.
+    ``admitted_acquired_by_layer[L]`` is a boolean ``(E, K)`` array restricted strictly to already-acquired cells
+    (must be ``False`` outside ``acquired_mask_by_layer[L]``). For any stuck expert, iterates unacquired candidate
+    rungs in deterministic order (ascending above the highest acquired rung, then ascending below it), acquires and
+    charges EVERY attempted rung (labeled ``guard_fallback``) before invoking ``probe_admitted(layer, expert_id, q)``,
+    and stops at the first admitted rung. Fails closed if every candidate rung escapes.
     """
     rungs = panel.tier_rungs
     out_masks: dict[int, np.ndarray] = {}
@@ -846,25 +893,37 @@ def apply_guard_fallback(
         experts = panel.experts_by_layer[layer]
         n_e, n_k = len(experts), len(rungs)
         acq = _bool_array(acquired_mask_by_layer[layer], (n_e, n_k), f"layer {layer} acquired_mask").copy()
-        adm = _bool_array(admitted_probe[layer], (n_e, n_k), f"layer {layer} admitted_probe")
+        adm_acq = _bool_array(admitted_acquired_by_layer[layer], (n_e, n_k), f"layer {layer} admitted_acquired")
+        check.require(
+            not bool(np.any(adm_acq & (~acq))),
+            f"layer {layer}: admitted_acquired_by_layer cannot be True on unacquired cells",
+        )
         kinds = dict(cell_kinds_by_layer[layer])
 
         for ei, ex_id in enumerate(experts):
-            if bool((acq[ei] & adm[ei]).any()):
+            if bool((acq[ei] & adm_acq[ei]).any()):
                 continue
-            # Expert is stuck: every acquired cell escaped the guard. Pick deterministic fallback rung.
+            # Expert is stuck: iteratively acquire, charge, and probe unacquired candidates in deterministic order.
             acq_cols = np.flatnonzero(acq[ei])
             hi_acq = int(acq_cols.max()) if acq_cols.size else -1
-            higher = [k for k in range(hi_acq + 1, n_k) if adm[ei, k]]
-            any_ok = [k for k in range(n_k) if adm[ei, k]]
-            chosen_k = higher[0] if higher else (any_ok[0] if any_ok else None)
+            candidates = [k for k in range(hi_acq + 1, n_k) if not acq[ei, k]] + [
+                k for k in range(0, hi_acq) if not acq[ei, k]
+            ]
+            found = False
+            for k in candidates:
+                q = rungs[k]
+                acq[ei, k] = True
+                kinds[(ex_id, q)] = "guard_fallback"
+                added.append((layer, ex_id, q))
+                ok = probe_admitted(layer, ex_id, q)
+                check.require(type(ok) is bool, f"layer {layer} expert {ex_id} R{q}: probe_admitted must return bool")
+                if ok:
+                    found = True
+                    break
             check.require(
-                chosen_k is not None,
+                found,
                 f"layer {layer} expert {ex_id}: no admitted rung exists for guard fallback",
             )
-            acq[ei, chosen_k] = True
-            kinds[(ex_id, rungs[chosen_k])] = "guard_fallback"
-            added.append((layer, ex_id, rungs[chosen_k]))
 
         out_masks[layer] = acq
         out_kinds[layer] = kinds
@@ -891,6 +950,9 @@ def build_executable_sparse_prices(
 
     Contract guarantees (P0-1):
     - Population parameters ``(surface.s_tilde, surface.k_by_layer)`` are NEVER modified by Wave-1 observations.
+      ``s_tilde`` retains the `#6631` scale convention ``s_hat = sum(B) / sum(v * theta_wave0)`` while ``post_theta``
+      shrinks updated per-expert ``theta_e = (mean(B / s_tilde) + k_L) / (mean(v) + k_L)`` toward ``1.0`` (note that
+      on ``C_0`` with finite ``k_L``, ``sum(v * theta_wave0) == sum(v)`` holds up to floating-point tolerance).
     - Acquired Wave-1 cells are NEVER priced at raw ``k=1`` B2.
     - Cells outside ``acquired_mask`` are NEVER read (may hold ``NaN``).
     - ``fill`` padding cells (when supplied in ``fill_mask_by_layer``) are excluded from ``theta_e`` updates so
@@ -1143,15 +1205,18 @@ def build_selective_encode_manifest(
                     unit_id = f"L{layer:02d}-w{wave}-r{rate_tag}-b{b_idx:03d}"
 
                     fill_cells: list[list[int]] = []
+                    unit_cells_by_kind: dict[str, list[list[int]]] = defaultdict(list)
                     unit_kind_counts: dict[str, int] = defaultdict(int)
                     for ex_id in ex_chunk:
                         for q in r_chunk:
                             kind = by_expert[ex_id].get(q)
                             if kind is None:
                                 fill_cells.append([ex_id, q])
+                                unit_cells_by_kind["fill"].append([ex_id, q])
                                 unit_kind_counts["fill"] += 1
                                 counts_by_kind_er["fill"] += 1
                             else:
+                                unit_cells_by_kind[kind].append([ex_id, q])
                                 unit_kind_counts[kind] += 1
                                 counts_by_kind_er[kind] += 1
 
@@ -1170,6 +1235,11 @@ def build_selective_encode_manifest(
                             fill_cells=fill_cells,
                             fill_expert_rungs=fill_er,
                             fill_leaf_cells=fill_er * projections_per_expert,
+                            cells_by_kind={
+                                k: sorted(unit_cells_by_kind[k])
+                                for k in CELL_KINDS
+                                if unit_cells_by_kind[k]
+                            },
                             cell_counts_by_kind={k: unit_kind_counts[k] for k in CELL_KINDS if unit_kind_counts[k] > 0},
                             predicted_seconds=pred_sec,
                         )
@@ -1181,6 +1251,11 @@ def build_selective_encode_manifest(
     charged_total_er = selected_total_er + fill_total_er
     total_pred_sec = round(sum(u["predicted_seconds"] for u in units), 6)
     max_pred_sec = max((u["predicted_seconds"] for u in units), default=0.0)
+    serialized_rate_sec: float | dict[str, float] = (
+        {str(q): float(packer.rung_seconds(q)) for q in panel.tier_rungs}
+        if isinstance(packer.seconds_per_expert_rung, Mapping)
+        else float(packer.seconds_per_expert_rung)
+    )
 
     manifest = dict(
         schema=MANIFEST_SCHEMA,
@@ -1194,6 +1269,7 @@ def build_selective_encode_manifest(
         packer=dict(
             max_unit_seconds=packer.max_unit_seconds,
             base_overhead_seconds=packer.base_overhead_seconds,
+            seconds_per_expert_rung=serialized_rate_sec,
             max_experts_per_unit=packer.max_experts_per_unit,
             preferred_expert_multiple=packer.preferred_expert_multiple,
             allow_fill=packer.allow_fill,
@@ -1201,6 +1277,7 @@ def build_selective_encode_manifest(
         panel={
             str(layer): dict(
                 experts=len(panel.experts_by_layer[layer]),
+                expert_ids=list(panel.experts_by_layer[layer]),
                 certainty=list(panel.certainty_experts[layer]),
                 random=list(panel.random_experts[layer]),
             )
@@ -1233,12 +1310,12 @@ _MANIFEST_TOP_KEYS = frozenset({
     "b2_probes", "panel_seed", "price_mode", "packer", "panel", "cost_summary", "units",
 })
 _PACKER_KEYS = frozenset({
-    "max_unit_seconds", "base_overhead_seconds", "max_experts_per_unit",
-    "preferred_expert_multiple", "allow_fill",
+    "max_unit_seconds", "base_overhead_seconds", "seconds_per_expert_rung",
+    "max_experts_per_unit", "preferred_expert_multiple", "allow_fill",
 })
 _UNIT_KEYS = frozenset({
     "unit_id", "wave", "layer", "experts", "rates_q256", "expert_rungs", "leaf_cells",
-    "fill_cells", "fill_expert_rungs", "fill_leaf_cells", "cell_counts_by_kind", "predicted_seconds",
+    "fill_cells", "fill_expert_rungs", "fill_leaf_cells", "cells_by_kind", "cell_counts_by_kind", "predicted_seconds",
 })
 _COST_SUMMARY_KEYS = frozenset({
     "total_grid_expert_rungs", "total_grid_leaf_cells",
@@ -1248,6 +1325,22 @@ _COST_SUMMARY_KEYS = frozenset({
     "charged_fraction", "cell_counts_expert_rungs", "cell_counts_leaf_cells",
     "unit_count", "total_predicted_seconds", "max_unit_predicted_seconds",
 })
+
+
+def _parse_manifest_rung_seconds(raw, tier_rungs: tuple[int, ...]) -> Callable[[int], float]:
+    if isinstance(raw, Mapping):
+        want_keys = {str(q) for q in tier_rungs}
+        check.require(
+            set(raw.keys()) == want_keys,
+            "packer.seconds_per_expert_rung mapping must specify every tier rung exactly once",
+        )
+        per_q = {
+            q: _check_finite_number(raw[str(q)], f"packer.seconds_per_expert_rung[{q}]", strictly_positive=True)
+            for q in tier_rungs
+        }
+        return lambda q: per_q[q]
+    scalar = _check_finite_number(raw, "packer.seconds_per_expert_rung", strictly_positive=True)
+    return lambda _q: scalar
 
 
 def validate_selective_encode_manifest(manifest: Mapping) -> None:
@@ -1269,26 +1362,40 @@ def validate_selective_encode_manifest(manifest: Mapping) -> None:
     packer = manifest["packer"]
     check.require(isinstance(packer, Mapping) and set(packer.keys()) == _PACKER_KEYS, "invalid manifest.packer keys")
     max_sec = _check_finite_number(packer["max_unit_seconds"], "packer.max_unit_seconds", strictly_positive=True)
+    check.require(
+        max_sec <= MAX_UNIT_SECONDS_CEILING,
+        f"packer.max_unit_seconds {max_sec} exceeds hard ceiling {MAX_UNIT_SECONDS_CEILING}",
+    )
     base_sec = _check_finite_number(packer["base_overhead_seconds"], "packer.base_overhead_seconds")
     check.require(base_sec < max_sec, "packer.base_overhead_seconds must be < max_unit_seconds")
+    rung_sec = _parse_manifest_rung_seconds(packer["seconds_per_expert_rung"], tier_rungs)
     max_exp = _check_pos_int(packer["max_experts_per_unit"], "packer.max_experts_per_unit")
+    check.require(
+        max_exp <= MAX_EXPERTS_PER_UNIT_CEILING,
+        f"packer.max_experts_per_unit {max_exp} exceeds hard ceiling {MAX_EXPERTS_PER_UNIT_CEILING}",
+    )
     _check_pos_int(packer["preferred_expert_multiple"], "packer.preferred_expert_multiple")
     allow_fill = packer["allow_fill"]
     check.require(type(allow_fill) is bool, "packer.allow_fill must be a bool")
 
     panel_doc = manifest["panel"]
     check.require(isinstance(panel_doc, Mapping) and bool(panel_doc), "manifest.panel must be a non-empty dict")
-    panel_layers: dict[int, tuple[int, set[int]]] = {}
+    panel_layers: dict[int, tuple[set[int], set[int], set[int]]] = {}
+    expected_w0_kinds: dict[tuple[int, int, int], str] = {}
     total_grid_er = 0
+    anchor_set = set(anchor_rungs)
     for l_str, prec in panel_doc.items():
         check.require(isinstance(l_str, str) and l_str.isdigit(), f"invalid manifest.panel layer key {l_str!r}")
         layer = int(l_str)
         check.require(
-            isinstance(prec, Mapping) and set(prec.keys()) == {"experts", "certainty", "random"},
+            isinstance(prec, Mapping) and set(prec.keys()) == {"experts", "expert_ids", "certainty", "random"},
             f"layer {layer}: invalid panel record",
         )
         n_e = _check_pos_int(prec["experts"], f"panel[{layer}].experts")
         check.require(n_e >= 2, f"panel[{layer}].experts must be >= 2")
+        expert_ids = _check_nonneg_strictly_increasing_ints(prec["expert_ids"], f"panel[{layer}].expert_ids", min_len=2)
+        check.require(len(expert_ids) == n_e, f"panel[{layer}].expert_ids length differs from experts")
+        expert_id_set = set(expert_ids)
         cert = prec["certainty"]
         rand = prec["random"]
         check.require(
@@ -1298,21 +1405,31 @@ def validate_selective_encode_manifest(manifest: Mapping) -> None:
             and cert == sorted(set(cert))
             and rand == sorted(set(rand))
             and set(cert).isdisjoint(set(rand))
+            and (set(cert) | set(rand)) <= expert_id_set
             and bool(cert or rand),
             f"panel[{layer}]: invalid certainty/random expert lists",
         )
-        panel_layers[layer] = (n_e, set(cert) | set(rand))
+        cert_set, rand_set = set(cert), set(rand)
+        panel_layers[layer] = (expert_id_set, cert_set, rand_set)
         total_grid_er += n_e * len(tier_rungs)
+        for ex_id in expert_ids:
+            for q in tier_rungs:
+                if q in anchor_set:
+                    expected_w0_kinds[(layer, ex_id, q)] = "anchor"
+                elif ex_id in cert_set:
+                    expected_w0_kinds[(layer, ex_id, q)] = "panel_certainty"
+                elif ex_id in rand_set:
+                    expected_w0_kinds[(layer, ex_id, q)] = "panel_random"
 
     units = manifest["units"]
     check.require(isinstance(units, list), "manifest.units must be a list")
     seen_ids: set[str] = set()
     seen_cells: set[tuple[int, int, int]] = set()
+    seen_w0_non_fill: dict[tuple[int, int, int], str] = {}
     agg_kinds = {k: 0 for k in CELL_KINDS}
     sum_pred_sec = 0.0
     max_pred_sec = 0.0
     rung_set = set(tier_rungs)
-    anchor_set = set(anchor_rungs)
 
     for u in units:
         check.require(isinstance(u, Mapping) and set(u.keys()) == _UNIT_KEYS, "invalid manifest unit keys")
@@ -1322,7 +1439,10 @@ def validate_selective_encode_manifest(manifest: Mapping) -> None:
         check.require(u["wave"] == wave, f"{uid}: unit wave disagrees with manifest wave")
         layer = u["layer"]
         check.require(type(layer) is int and layer in panel_layers, f"{uid}: unknown layer {layer!r}")
+        expert_id_set, cert_set, rand_set = panel_layers[layer]
+        panel_set = cert_set | rand_set
         experts = _check_nonneg_strictly_increasing_ints(u["experts"], f"{uid}.experts", min_len=1)
+        check.require(set(experts) <= expert_id_set, f"{uid}: experts outside panel[{layer}].expert_ids")
         check.require(len(experts) <= max_exp, f"{uid}: experts count {len(experts)} exceeds max_experts_per_unit={max_exp}")
         rates = _check_positive_strictly_increasing_ints(u["rates_q256"], f"{uid}.rates_q256", min_len=1)
         check.require(set(rates) <= rung_set, f"{uid}: rates_q256 outside tier_rungs")
@@ -1336,7 +1456,6 @@ def validate_selective_encode_manifest(manifest: Mapping) -> None:
         check.require(isinstance(fill_cells, list), f"{uid}: fill_cells must be a list")
         if not allow_fill:
             check.require(not fill_cells, f"{uid}: fill_cells present while packer.allow_fill is False")
-        _, panel_set = panel_layers[layer]
         seen_fill: set[tuple[int, int]] = set()
         ex_set, rt_set = set(experts), set(rates)
         for pair in fill_cells:
@@ -1362,25 +1481,77 @@ def validate_selective_encode_manifest(manifest: Mapping) -> None:
                 check.require(key not in seen_cells, f"{uid}: duplicate cell {key} across manifest units")
                 seen_cells.add(key)
 
-        ukinds = u["cell_counts_by_kind"]
+        cbk = u["cells_by_kind"]
         check.require(
-            isinstance(ukinds, Mapping)
-            and set(ukinds.keys()) <= set(CELL_KINDS)
-            and all(type(v) is int and v > 0 for v in ukinds.values())
-            and sum(ukinds.values()) == er
-            and ukinds.get("fill", 0) == len(fill_cells),
-            f"{uid}: invalid or mismatched cell_counts_by_kind",
+            isinstance(cbk, Mapping) and set(cbk.keys()) <= set(CELL_KINDS) and bool(cbk),
+            f"{uid}: invalid cells_by_kind mapping",
+        )
+        box_cells = {(ex_id, q) for ex_id in experts for q in rates}
+        partition_cells: set[tuple[int, int]] = set()
+        for kind, pairs in cbk.items():
+            check.require(isinstance(pairs, list) and bool(pairs), f"{uid}: cells_by_kind[{kind!r}] must be non-empty list")
+            kind_seen: set[tuple[int, int]] = set()
+            for pair in pairs:
+                check.require(
+                    isinstance(pair, list) and len(pair) == 2 and type(pair[0]) is int and type(pair[1]) is int,
+                    f"{uid}: invalid cells_by_kind[{kind!r}] entry {pair!r}",
+                )
+                c_ex, c_q = pair[0], pair[1]
+                check.require((c_ex, c_q) in box_cells, f"{uid}: cells_by_kind[{kind!r}] cell {pair} outside unit box")
+                check.require((c_ex, c_q) not in partition_cells, f"{uid}: cell {pair} assigned to multiple kinds")
+                kind_seen.add((c_ex, c_q))
+                partition_cells.add((c_ex, c_q))
+                g_key = (layer, c_ex, c_q)
+                if wave == 0:
+                    if kind == "fill":
+                        check.require(g_key not in expected_w0_kinds, f"{uid}: Wave-0 fill cell overlaps required Wave-0 cell")
+                    else:
+                        check.require(kind in WAVE0_NON_FILL_KINDS, f"{uid}: invalid Wave-0 cell kind {kind!r}")
+                        check.require(
+                            expected_w0_kinds.get(g_key) == kind,
+                            f"{uid}: Wave-0 cell {g_key} labeled {kind!r}, expected {expected_w0_kinds.get(g_key)!r}",
+                        )
+                        seen_w0_non_fill[g_key] = kind
+                else:
+                    check.require(
+                        kind == "fill" or kind in WAVE1_NON_FILL_KINDS,
+                        f"{uid}: Wave-{wave} manifest cannot carry Wave-0 kind {kind!r}",
+                    )
+                    check.require(
+                        g_key not in expected_w0_kinds,
+                        f"{uid}: Wave-{wave} cell {g_key} overlaps Wave-0 anchor or panel population",
+                    )
+            check.require(pairs == sorted(pairs), f"{uid}: cells_by_kind[{kind!r}] must be canonically sorted")
+        check.require(partition_cells == box_cells, f"{uid}: cells_by_kind does not partition unit box")
+        check.require(cbk.get("fill", []) == fill_cells, f"{uid}: cells_by_kind['fill'] disagrees with fill_cells")
+
+        ukinds = u["cell_counts_by_kind"]
+        expected_ukinds = {k: len(v) for k, v in cbk.items()}
+        check.require(
+            isinstance(ukinds, Mapping) and dict(ukinds) == expected_ukinds,
+            f"{uid}: cell_counts_by_kind disagrees with cells_by_kind",
         )
         for k, v in ukinds.items():
             agg_kinds[k] += v
 
         pred_sec = _check_finite_number(u["predicted_seconds"], f"{uid}.predicted_seconds", strictly_positive=True)
+        expected_sec = base_sec + float(len(experts)) * sum(rung_sec(q) for q in rates)
         check.require(
-            pred_sec <= max_sec + 1e-9,
-            f"{uid}: predicted_seconds {pred_sec} exceeds max_unit_seconds {max_sec}",
+            math.isclose(pred_sec, expected_sec, rel_tol=1e-9, abs_tol=1e-5),
+            f"{uid}: predicted_seconds {pred_sec} disagrees with recomputed {expected_sec:.6f}",
+        )
+        check.require(
+            expected_sec <= max_sec + 1e-9,
+            f"{uid}: predicted_seconds {expected_sec} exceeds max_unit_seconds {max_sec}",
         )
         sum_pred_sec += pred_sec
         max_pred_sec = max(max_pred_sec, pred_sec)
+
+    if wave == 0:
+        check.require(
+            seen_w0_non_fill == expected_w0_kinds,
+            f"Wave-0 manifest covers {len(seen_w0_non_fill)}/{len(expected_w0_kinds)} required Wave-0 cells",
+        )
 
     cs = manifest["cost_summary"]
     check.require(isinstance(cs, Mapping) and set(cs.keys()) == _COST_SUMMARY_KEYS, "invalid manifest.cost_summary keys")
@@ -1416,6 +1587,20 @@ def manifest_sha256(manifest: Mapping) -> str:
 def extract_fill_mask_by_layer(manifest: Mapping, panel: Wave0Panel) -> dict[int, np.ndarray]:
     """Build per-layer ``(E, K)`` boolean fill masks from a validated ``selective_encode_manifest.v1``."""
     validate_selective_encode_manifest(manifest)
+    check.require(tuple(manifest["tier_rungs"]) == panel.tier_rungs, "manifest tier_rungs disagrees with panel")
+    check.require(tuple(manifest["anchor_rungs"]) == panel.anchor_rungs, "manifest anchor_rungs disagrees with panel")
+    check.require(manifest["panel_seed"] == panel.seed, "manifest panel_seed disagrees with panel")
+    manifest_layers = tuple(sorted(int(k) for k in manifest["panel"]))
+    check.require(manifest_layers == panel.layers, "manifest panel layers disagree with panel")
+    for layer in panel.layers:
+        prec = manifest["panel"][str(layer)]
+        check.require(
+            tuple(prec["expert_ids"]) == panel.experts_by_layer[layer]
+            and tuple(prec["certainty"]) == panel.certainty_experts[layer]
+            and tuple(prec["random"]) == panel.random_experts[layer],
+            f"manifest panel[{layer}] disagrees with Wave0Panel",
+        )
+
     rung_idx = {q: i for i, q in enumerate(panel.tier_rungs)}
     masks = {
         layer: np.zeros((len(panel.experts_by_layer[layer]), len(panel.tier_rungs)), dtype=bool)
@@ -1427,8 +1612,6 @@ def extract_fill_mask_by_layer(manifest: Mapping, panel: Wave0Panel) -> dict[int
     }
     for u in manifest["units"]:
         layer = u["layer"]
-        if layer not in masks:
-            continue
         e_pos = e_pos_by_layer[layer]
         for ex_id, q in u["fill_cells"]:
             masks[layer][e_pos[ex_id], rung_idx[q]] = True

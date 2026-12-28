@@ -166,22 +166,8 @@ def routed_menus(schedule, info, rungs):
     return experts, owners, menus, cells
 
 
-def _owner_rung_bytes(owner, rows, experts, menus, rungs, costs, schedule, degree):
-    """Verify uniform affine ``(base_res, step_res)`` per slot across every admitted rung of one owner."""
-    by_slot, names = {}, {q: _format(q, schedule) for q in rungs}
-    for e in rows:
-        expert_menus = menus[experts[e]]
-        for k, q in enumerate(rungs):
-            fmt = names[q]
-            matched = [next((o for o in menu if set(o["assignment"].values()) == {fmt}), None) for _, menu in expert_menus]
-            if any(o is None for o in matched):
-                continue
-            res = tuple(sum(o["resident_bytes"][r] for o in matched) for r in range(degree))
-            slot = costs[k]
-            if slot in by_slot:
-                require(by_slot[slot] == res, f"owner {owner}: routed experts differ in resident bytes at rung R{q}")
-            else:
-                by_slot[slot] = res
+def check_owner_slot_affine(owner, by_slot, degree):
+    """Verify uniform affine ``(base_res, step_res)`` per slot across admitted rungs of one owner."""
     require(by_slot, f"owner {owner}: no admitted routed option")
     slots = sorted(by_slot)
     if len(slots) == 1:
@@ -199,6 +185,25 @@ def _owner_rung_bytes(owner, rows, experts, menus, rungs, costs, schedule, degre
             and all(base_res[r] == 0 and step_res[r] == 0 for r in range(degree) if r not in owner),
             f"owner {owner}: unexpected routed byte step {step_res} or base {base_res}")
     return base_res, step_res
+
+
+def _owner_rung_bytes(owner, rows, experts, menus, rungs, costs, schedule, degree):
+    """Verify uniform affine ``(base_res, step_res)`` per slot across every admitted rung of one owner."""
+    by_slot, names = {}, {q: _format(q, schedule) for q in rungs}
+    for e in rows:
+        expert_menus = menus[experts[e]]
+        for k, q in enumerate(rungs):
+            fmt = names[q]
+            matched = [next((o for o in menu if set(o["assignment"].values()) == {fmt}), None) for _, menu in expert_menus]
+            if any(o is None for o in matched):
+                continue
+            res = tuple(sum(o["resident_bytes"][r] for o in matched) for r in range(degree))
+            slot = costs[k]
+            if slot in by_slot:
+                require(by_slot[slot] == res, f"owner {owner}: routed experts differ in resident bytes at rung R{q}")
+            else:
+                by_slot[slot] = res
+    return check_owner_slot_affine(owner, by_slot, degree)
 
 
 def _solve_joint_subproblem(dense_blocks, routed_blocks, fixed_res, arm_caps, scope_digest, *, limits=None):
@@ -238,6 +243,102 @@ def _solve_joint_subproblem(dense_blocks, routed_blocks, fixed_res, arm_caps, sc
             f"joint PACT subproblem did not complete cleanly: status={result.status!r} complete={result.complete} "
             f"points={len(result.points)} refusal={result.first_refusal!r}")
     return dict(result.points[0].assignment)
+
+
+def solve_joint_from_curves(owner_list, curves, dense_blocks, fixed_res, arm_caps, scope_digest, dense_min, degree):
+    """Exact joint dense+routed assignment ``(chosen_u_by_owner, dense_assignment)`` from per-owner Pareto curves.
+
+    Shared between ``_plan_joint_arms`` and offline replay so TP1, symmetric-dense EP2, rank-partitioned PP2,
+    and general multi-owner topologies all execute one exact production solver contract.
+    """
+    disjoint_owners = len({r for o in owner_list for r in o}) == sum(len(o) for o in owner_list)
+    symmetric_dense = all(len(set(o["resident_bytes"])) == 1 for m in dense_blocks for o in m)
+    single_rank_dense = all(sum(1 for r in range(degree) if any(o["resident_bytes"][r] > 0 for o in m)) <= 1 for m in dense_blocks)
+
+    def _project_1d(blocks, r):
+        return [[dict(assignment=o["assignment"], loss=o["loss"], resident_bytes=[o["resident_bytes"][r]]) for o in m] for m in blocks]
+
+    if len(owner_list) == 1:
+        o = owner_list[0]
+        if symmetric_dense and all(len(set(res)) == 1 for _, _, res in curves[o]) and len(set(fixed_res)) == 1:
+            cap1 = (min(arm_caps),)
+            opts = [(str(u), loss_f, (res[0],)) for u, loss_f, res in curves[o]]
+            sol = _solve_joint_subproblem(_project_1d(dense_blocks, 0), [("__routed__", opts)], (fixed_res[0],), cap1, scope_digest)
+        else:
+            opts = [(str(u), loss_f, res) for u, loss_f, res in curves[o]]
+            sol = _solve_joint_subproblem(dense_blocks, [("__routed__", opts)], fixed_res, arm_caps, scope_digest)
+        if sol is None:
+            return None
+        return {o: int(sol["__routed__"])}, {k: v for k, v in sol.items() if k != "__routed__"}
+
+    if disjoint_owners and symmetric_dense:
+        # Collapse symmetric-dense multi-owner (e.g. ep2) into an exact 1D problem over scalar dense byte breakpoints.
+        rank_d_cap = min(arm_caps[r] - fixed_res[r] for r in range(degree))
+        allow_by_owner = {
+            o: [(u, loss_f, min(rank_d_cap, *(arm_caps[r] - fixed_res[r] - res[r] for r in o))) for u, loss_f, res in curves[o]]
+            for o in owner_list
+        }
+        d_breaks = sorted({d for rows_o in allow_by_owner.values() for _, _, d in rows_o if d >= dense_min[0]})
+        if not d_breaks:
+            return None
+        max_d = d_breaks[-1]
+        seen_tags, combined = set(), []
+        for d_cap in d_breaks:
+            picks_o = []
+            for o in owner_list:
+                ok = [entry for entry in allow_by_owner[o] if entry[2] >= d_cap]
+                if not ok:
+                    picks_o = None
+                    break
+                picks_o.append(ok[-1])
+            if picks_o is None:
+                continue
+            tag = ",".join(str(p[0]) for p in picks_o)
+            if tag in seen_tags:
+                continue
+            seen_tags.add(tag)
+            tightest_d = min(p[2] for p in picks_o)
+            combined.append((tag, sum((p[1] for p in picks_o), Fraction(0)), (max_d - tightest_d,)))
+        if not combined:
+            return None
+        sol = _solve_joint_subproblem(_project_1d(dense_blocks, 0), [("__routed__", combined)], (0,), (max_d,), scope_digest)
+        if sol is None:
+            return None
+        return (
+            {o: int(tok) for o, tok in zip(owner_list, sol["__routed__"].split(","), strict=True)},
+            {k: v for k, v in sol.items() if k != "__routed__"},
+        )
+
+    if disjoint_owners and single_rank_dense and len(owner_list) == degree and all(len(o) == 1 for o in owner_list):
+        # Rank-partitioned topology (e.g. pp2): solve each rank as an independent exact 1D problem.
+        per_rank, dense_asgn = {}, {}
+        for o in owner_list:
+            r = o[0]
+            blocks_r = [m for m in dense_blocks if any(opt["resident_bytes"][r] > 0 for opt in m)]
+            opts = [(str(u), loss_f, (res[r],)) for u, loss_f, res in curves[o]]
+            sol = _solve_joint_subproblem(_project_1d(blocks_r, r), [("__routed__", opts)], (fixed_res[r],), (arm_caps[r],), scope_digest)
+            if sol is None:
+                return None
+            per_rank[o] = int(sol["__routed__"])
+            for k, v in sol.items():
+                if k != "__routed__":
+                    dense_asgn[k] = v
+        # Zero-byte dense blocks (if any) take their minimum-loss option.
+        for m in dense_blocks:
+            if not any(any(opt["resident_bytes"][r] > 0 for r in range(degree)) for opt in m):
+                best_opt = min(m, key=lambda o: Fraction(o["loss"]))
+                dense_asgn.update(best_opt["assignment"])
+        return per_rank, dense_asgn
+
+    routed_blocks = [(f"__routed_{i}__", [(str(u), loss_f, res) for u, loss_f, res in curves[o]]) for i, o in enumerate(owner_list)]
+    sol = _solve_joint_subproblem(dense_blocks, routed_blocks, fixed_res, arm_caps, scope_digest)
+    if sol is None:
+        return None
+    routed_keys = {f"__routed_{i}__" for i in range(len(owner_list))}
+    return (
+        {o: int(sol[f"__routed_{i}__"]) for i, o in enumerate(owner_list)},
+        {k: v for k, v in sol.items() if k not in routed_keys},
+    )
 
 
 def _plan_joint_arms(joint_specs, schedule, info, experts, owners, menus, losses, available, config):
@@ -296,13 +397,6 @@ def _plan_joint_arms(joint_specs, schedule, info, experts, owners, menus, losses
         return {name: min_picks for name, _ in joint_specs}
 
     dp_tables = build_owner_tier_tables(losses, available, owners, max_dp_slots, config)
-    disjoint_owners = len({r for o in owner_list for r in o}) == sum(len(o) for o in owner_list)
-    symmetric_dense = all(len(set(o["resident_bytes"])) == 1 for m in dense_blocks for o in m)
-    single_rank_dense = all(sum(1 for r in range(degree) if any(o["resident_bytes"][r] > 0 for o in m)) <= 1 for m in dense_blocks)
-
-    def _project_1d(blocks, r):
-        return [[dict(assignment=o["assignment"], loss=o["loss"], resident_bytes=[o["resident_bytes"][r]]) for o in m] for m in blocks]
-
     results = {}
     for name, arm_caps in joint_specs:
         bounds = per_arm_bounds[name]
@@ -316,72 +410,8 @@ def _plan_joint_arms(joint_specs, schedule, info, experts, owners, menus, losses
             raw = dp_tables.curve(o, u_hi, u_floor)
             curves[o] = [(u, loss_f, tuple(meta["base_total"][r] + u * meta["step_res"][r] for r in range(degree))) for u, loss_f in raw]
         require(all(curves.values()), f"arm {name}: empty routed Pareto curve within feasible slot bounds")
-
-        chosen_u = None
-        if len(owner_list) == 1:
-            o = owner_list[0]
-            if symmetric_dense and all(len(set(res)) == 1 for _, _, res in curves[o]) and len(set(fixed_res)) == 1:
-                cap1 = (min(arm_caps),)
-                opts = [(str(u), loss_f, (res[0],)) for u, loss_f, res in curves[o]]
-                sol = _solve_joint_subproblem(_project_1d(dense_blocks, 0), [("__routed__", opts)], (fixed_res[0],), cap1, info.scope_digest)
-            else:
-                opts = [(str(u), loss_f, res) for u, loss_f, res in curves[o]]
-                sol = _solve_joint_subproblem(dense_blocks, [("__routed__", opts)], fixed_res, arm_caps, info.scope_digest)
-            if sol is not None:
-                chosen_u = {o: int(sol["__routed__"])}
-        elif disjoint_owners and symmetric_dense:
-            # Collapse symmetric-dense multi-owner (e.g. ep2) into an exact 1D problem over scalar dense byte breakpoints.
-            rank_d_cap = min(arm_caps[r] - fixed_res[r] for r in range(degree))
-            allow_by_owner = {
-                o: [(u, loss_f, min(rank_d_cap, *(arm_caps[r] - fixed_res[r] - res[r] for r in o))) for u, loss_f, res in curves[o]]
-                for o in owner_list
-            }
-            d_breaks = sorted({d for rows_o in allow_by_owner.values() for _, _, d in rows_o if d >= dense_min[0]})
-            if d_breaks:
-                max_d = d_breaks[-1]
-                seen_tags, combined = set(), []
-                for d_cap in d_breaks:
-                    picks_o = []
-                    for o in owner_list:
-                        ok = [entry for entry in allow_by_owner[o] if entry[2] >= d_cap]
-                        if not ok:
-                            picks_o = None
-                            break
-                        picks_o.append(ok[-1])
-                    if picks_o is None:
-                        continue
-                    tag = ",".join(str(p[0]) for p in picks_o)
-                    if tag in seen_tags:
-                        continue
-                    seen_tags.add(tag)
-                    tightest_d = min(p[2] for p in picks_o)
-                    combined.append((tag, sum((p[1] for p in picks_o), Fraction(0)), (max_d - tightest_d,)))
-                if combined:
-                    sol = _solve_joint_subproblem(_project_1d(dense_blocks, 0), [("__routed__", combined)], (0,), (max_d,), info.scope_digest)
-                    if sol is not None:
-                        chosen_u = {o: int(tok) for o, tok in zip(owner_list, sol["__routed__"].split(","), strict=True)}
-        elif disjoint_owners and single_rank_dense and len(owner_list) == degree and all(len(o) == 1 for o in owner_list):
-            # Rank-partitioned topology (e.g. pp2): solve each rank as an independent exact 1D problem.
-            per_rank = {}
-            ok_all = True
-            for o in owner_list:
-                r = o[0]
-                blocks_r = [m for m in dense_blocks if any(opt["resident_bytes"][r] > 0 for opt in m)]
-                opts = [(str(u), loss_f, (res[r],)) for u, loss_f, res in curves[o]]
-                sol = _solve_joint_subproblem(_project_1d(blocks_r, r), [("__routed__", opts)], (fixed_res[r],), (arm_caps[r],), info.scope_digest)
-                if sol is None:
-                    ok_all = False
-                    break
-                per_rank[o] = int(sol["__routed__"])
-            if ok_all:
-                chosen_u = per_rank
-        else:
-            routed_blocks = [(f"__routed_{i}__", [(str(u), loss_f, res) for u, loss_f, res in curves[o]]) for i, o in enumerate(owner_list)]
-            sol = _solve_joint_subproblem(dense_blocks, routed_blocks, fixed_res, arm_caps, info.scope_digest)
-            if sol is not None:
-                chosen_u = {o: int(sol[f"__routed_{i}__"]) for i, o in enumerate(owner_list)}
-
-        results[name] = min_picks if chosen_u is None else dp_tables.backtrack(chosen_u)[0]
+        solved = solve_joint_from_curves(owner_list, curves, dense_blocks, fixed_res, arm_caps, info.scope_digest, dense_min, degree)
+        results[name] = min_picks if solved is None else dp_tables.backtrack(solved[0])[0]
     return results
 
 
