@@ -3621,3 +3621,50 @@ def test_b2_pool_deltas_routed_formats_filter_skips_dense_and_preserves_contribu
         assert rec["b2"][leaf] == {} and rec["contributing"][leaf] == 4 and rec["visits"][leaf] == 4
     assert set(rec["b2"]["layers.1.ffn.experts.0.w1"]) == {"a"} and rec["b2"]["layers.1.ffn.experts.0.w1"]["a"] > 0
     assert rec["b2"]["layers.1.ffn.experts.2.w1"] == {"a": 0.0} and rec["contributing"]["layers.1.ffn.experts.2.w1"] == 0
+
+
+def test_dsv41_native_preflight_runs_without_plan_and_invalidates_on_runtime(tmp_path, monkeypatch):
+    """Native Flux preflight accepts real dsv41_campaign.v1 recipes without docs['plan'] and keys cache on runtime."""
+    world = make_world(tmp_path)
+    probes, share_checks = [], []
+
+    class FakeFluxBackend(adapter.FluxBackend):
+        @property
+        def _source(self):
+            return dict(commit="1" * 40)
+
+        def check_shares(self, host):
+            share_checks.append(host)
+
+        def check_worker(self, host, argv):
+            probes.append((host, argv[-2:]))
+            return f"{host} {world.execution['python']}"
+
+    class DoneReconciler:
+        def __init__(self, graph, *_a, **_kw):
+            self._nodes = tuple(graph.nodes)
+            self.telemetry = SimpleNamespace(summarize=lambda: None)
+
+        def reconcile(self):
+            return dag_reconciler.CampaignStatus(accepted={n: {} for n in self._nodes})
+
+    monkeypatch.setattr(adapter, "FluxBackend", FakeFluxBackend)
+    monkeypatch.setattr(controller, "require_share", lambda _path: None)
+    monkeypatch.setattr(controller, "Reconciler", DoneReconciler)
+
+    controller._worker_checks.cache_clear()
+    try:
+        spec = world.recipe()
+        opts = dict(until="dsv41_capture", ledger=tmp_path / "ledger", records=tmp_path / "records")
+        assert controller.run_campaign(spec, tmp_path / "out", **opts)["exit_code"] == 0
+        assert probes == [("dl380g10", ("--check-worker", "host"))]
+        # Second identical call hits _worker_checks cache and checks shares instead of re-probing.
+        assert controller.run_campaign(spec, tmp_path / "out", **opts)["exit_code"] == 0
+        assert probes == [("dl380g10", ("--check-worker", "host"))]
+        assert share_checks == ["dl380g10"]
+        # Changing runtime invalidates _worker_checks and probes again.
+        changed = world.recipe(runtime=world.runtime | dict(harness="/h2"))
+        assert controller.run_campaign(changed, tmp_path / "out", **opts)["exit_code"] == 0
+        assert probes == [("dl380g10", ("--check-worker", "host"))] * 2
+    finally:
+        controller._worker_checks.cache_clear()

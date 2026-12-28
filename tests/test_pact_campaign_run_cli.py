@@ -973,3 +973,74 @@ def test_draw_options_propagates_and_checks_token_scope():
                                               "capture").get("measurement", {})
     with pytest.raises(ValueError, match="conflicting token_scope"):
         _draw_options(dict(token_scope="completion", stage1=dict(measurement=dict(token_scope="all"))), "capture")
+
+
+def test_native_preflight_allows_planless_families_and_keeps_pqx_plan_guard(tmp_path, monkeypatch):
+    from prismaquant import pact_campaign_reconcile as controller
+    from prismaquant.dag_reconciler import CampaignStatus
+
+    probes = []
+
+    class FakeFluxBackend:
+        def __init__(self, checkout, records, *, fleet=None, ordered_map=map):
+            self._source = dict(commit="1" * 40)
+            self.map_checks = ordered_map
+
+        def host_capacity(self):
+            return dag_flux_backend._CAPACITY.copy()
+
+        def check_worker(self, host, argv):
+            probes.append((host, argv[-2:]))
+            return f"{host} {sys.executable}"
+
+    class DoneReconciler:
+        def __init__(self, graph, *_a, **_kw):
+            self._nodes = tuple(graph.nodes)
+            self.telemetry = SimpleNamespace(summarize=lambda: None)
+
+        def reconcile(self):
+            return CampaignStatus(accepted={n: {} for n in self._nodes})
+
+    monkeypatch.setattr(dag_flux_backend, "FluxBackend", FakeFluxBackend)
+    monkeypatch.setattr(controller, "require_share", lambda _path: None)
+    monkeypatch.setattr(controller, "Reconciler", DoneReconciler)
+
+    # Real planless G3 recipe enters _family -> g3_dag.g3_recipe (no docs["plan"]).
+    arm = tmp_path / "arm.json"
+    arm_bytes = json.dumps(dict(schema="prismaquant.g3_v2/1", device="cpu")).encode()
+    arm.write_bytes(arm_bytes)
+    g3 = tmp_path / "g3.json"
+
+    def write_g3(**execution):
+        g3.write_text(json.dumps(dict(
+            schema="prismaquant.g3_campaign.v1",
+            execution=dict(resources=dict(cores=1, memory_gib=1, walltime_s=60), **execution),
+            arms=dict(base=dict(path=arm.name, sha256=sha256(arm_bytes).hexdigest())),
+        )))
+
+    controller._worker_checks.cache_clear()
+    try:
+        write_g3()
+        opts = dict(until="g3_preflight", ledger=tmp_path / "ledger", records=tmp_path / "records")
+        assert controller.run_campaign(g3, tmp_path / "g3-out", **opts)["exit_code"] == 0
+        assert probes == [("dl380g10", ("--check-worker", "host"))]
+        # Identical invocation hits _worker_checks cache; execution change misses it.
+        assert controller.run_campaign(g3, tmp_path / "g3-out", **opts)["exit_code"] == 0
+        assert probes == [("dl380g10", ("--check-worker", "host"))]
+        write_g3(revisions=dict(g3_preflight=2))
+        assert controller.run_campaign(g3, tmp_path / "g3-out", **opts)["exit_code"] == 0
+        assert probes == [("dl380g10", ("--check-worker", "host"))] * 2
+
+        # pact_campaign.v1 keeps its PQX plan guard and fails closed on non-PQX lanes before probing.
+        pact_dir = tmp_path / "pact"
+        pact_dir.mkdir()
+        spec, out = recipe(pact_dir, stages=dict(plan=dict(placement="x86_64")))
+        assert controller.run_campaign(spec, out, until="plan", ledger=tmp_path / "ledger2",
+                                       records=tmp_path / "records2")["exit_code"] == 0
+        assert probes == [("dl380g10", ("--check-worker", "host"))] * 3
+        configure(spec, section="plan", lane="legacy")
+        with pytest.raises(ValueError, match="native preflight requires a PQX plan"):
+            controller.run_campaign(spec, out, until="plan", ledger=tmp_path / "ledger2", records=tmp_path / "records2")
+        assert probes == [("dl380g10", ("--check-worker", "host"))] * 3
+    finally:
+        controller._worker_checks.cache_clear()
