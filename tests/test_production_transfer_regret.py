@@ -4,7 +4,6 @@ import json
 import pickle
 import sys
 
-import pytest
 import torch
 from safetensors.torch import save_file
 
@@ -151,3 +150,45 @@ def test_packed_additive_compatibility():
             **dict.fromkeys(members, member_format), dense: "FP8_E4M3",
         }
         assert achieved == bits
+
+
+def test_packed_cli_matches_exhaustive_oracle(monkeypatch, tmp_path):
+    packed = _FIXTURE["packed"]
+    members, dense = packed["members"], packed["dense"]
+
+    class PackedProfile(DefaultProfile):
+        def packed_expert_format_group(self, name):
+            return packed["group_key"] if name in members else None
+
+    from prismaquant import model_profiles
+
+    profile = PackedProfile()
+    monkeypatch.setattr(model_profiles, "detect_profile", lambda path: profile)
+    monkeypatch.chdir(tmp_path)
+    names = [*members, dense]
+    stats = {n: _stats(packed["shape"], 1.0) for n in names}
+    costs = _costs(names, [(5, 1), (5, 1), (20, 1)])
+    shapes = {f"{n}.weight": packed["shape"] for n in names}
+    shapes.update(_FIXTURE["source"]["immutable_shapes"])
+    (tmp_path / "model").mkdir()
+    save_file({n: torch.zeros(shape, dtype=torch.bfloat16) for n, shape in shapes.items()},
+              "model/model.safetensors")
+    (tmp_path / "probe.pkl").write_bytes(pickle.dumps({"stats": stats, "meta": {"model": "model"}}))
+    (tmp_path / "cost.pkl").write_bytes(pickle.dumps({"costs": costs, "meta": {"formats": _FORMATS}}))
+    oracle = [(3 * 9224, 30, (0, 0)), (2 * 9224 + 16896, 11, (0, 1)),
+              (2 * 16896 + 9224, 22, (1, 0)), (3 * 16896, 3, (1, 1))]
+    for cap in (35343, 35344, 43016):
+        size, _, (group_fmt, dense_fmt) = min((row for row in oracle if row[0] <= cap),
+                                              key=lambda row: row[1])
+        monkeypatch.setattr(sys, "argv", [
+            "allocator", "--probe", "probe.pkl", "--costs", "cost.pkl",
+            "--formats", ",".join(_FORMATS), "--allow-default-profile",
+            "--bit-precision", "0.0001", "--overshoot-tolerance", "0.0",
+            "--target-bits", repr(cap * 8 / 49152), "--layer-config", "choice.json",
+            "--pareto-csv", "choice.csv",
+        ])
+        allocator.main()
+        layer = json.loads((tmp_path / "choice.json").read_text())
+        cli = {n: "FP8_E4M3" if layer[n]["bits"] == 8 else "NVFP4" for n in names}
+        assert cli == {**dict.fromkeys(members, _FORMATS[group_fmt]), dense: _FORMATS[dense_fmt]}
+        assert layer["__prismaquant__"]["body_assignment_payload_bits_total"] / 8 == size

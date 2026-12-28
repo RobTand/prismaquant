@@ -1,5 +1,6 @@
 """PACT proposal oracles. Each test uses one CPU and less than 2 GiB."""
 from copy import deepcopy
+from hashlib import sha256
 from itertools import product
 from math import exp
 
@@ -9,6 +10,7 @@ from prismaquant.activation_operators import FP8_T2, NVFP4_T2, candidate_format,
 from prismaquant.pact_continuous_surface import (
     B2Curve,
     Choice,
+    WireCatalog,
     continuous_domain,
     water_fill,
 )
@@ -51,6 +53,31 @@ def test_noisy_and_zero_routed_b2():
     assert c.selection(768)["measured_b2"] == 3.5e-9 and c.selection(640)["provenance"] == "measured"
     z = curve("unused",{512:0,768:0},structure="routed_moe")
     assert z.prediction(640) == 0 and z.kkt_rate(0) == 512
+
+
+def put_wire(directory, name, data):
+    (directory / name).write_bytes(data)
+    digest = sha256(data).hexdigest()
+    return dict(rel_path=name, source_wire_sha256=digest, blob_sha256=digest, blob_bytes=len(data))
+
+
+def test_wire_catalog_inspect_checks_present_missing_and_digest_mismatch(tmp_path):
+    corrupt = put_wire(tmp_path, "corrupt", b"good")
+    (tmp_path / "corrupt").write_bytes(b"evil")
+    missing = put_wire(tmp_path, "gone", b"x")
+    (tmp_path / "gone").unlink()
+    wires = WireCatalog(
+        {
+            f"{BF}_R512": {"k": put_wire(tmp_path, "k", b"k")},
+            f"{BF}_R528": {"q": put_wire(tmp_path, "q", b"q"), "bad": corrupt, "gone": missing},
+        },
+        tmp_path,
+    )
+    assert wires.inspect("q", f"{BF}_R528") == ((1, None),)
+    assert wires.inspect("k", f"{BF}_R528") is None
+    assert wires.inspect("gone", f"{BF}_R528") is None
+    with pytest.raises(ValueError, match="physical wire size or digest differs"):
+        wires.inspect("bad", f"{BF}_R528")
 
 
 def test_byte_and_latency_caps():

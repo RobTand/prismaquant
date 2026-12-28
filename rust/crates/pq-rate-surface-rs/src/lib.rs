@@ -98,7 +98,7 @@ pub fn fsum(values: &[f64]) -> R<f64> {
 // ---------------------------------------------------------------------------------------
 
 /// One unit's menu: ascending rungs with their score and exact byte cost.
-#[derive(Deserialize, Clone)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Unit {
     rates: Vec<i64>,
