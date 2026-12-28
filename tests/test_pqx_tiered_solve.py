@@ -12,7 +12,7 @@ from prismaquant import pact_campaign, pqx_b2_pool, pqx_runtime
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
 from prismaquant.model_profiles import detect_profile
 from prismaquant.pact_campaign_io import read_pin, write
-from prismaquant.pact_routed_tiered_dp import TieredDPConfig, solve_owner_tiers, solve_tiered_frontier, solve_tiered_per_expert_dp, tier_table
+from prismaquant.pact_routed_tiered_dp import TieredDPConfig, solve_owner_tiers, tier_table
 from prismaquant.pqx_b2_pool import pool_leaves, pool_prices, read_pool
 from prismaquant.pqx_schedule import pqx_cohorts, pqx_schedule_info, validate_pqx_assignment
 from prismaquant.pqx_spec import unit_allows_half_bits
@@ -20,7 +20,7 @@ from prismaquant.pqx_tiered_solve import arm_use, check_rungs, deployment, rank_
 from prismaquant.urtq_spec import parse_urtq_format_name
 from tests.pqx_dsv41_fixtures import FLOOR, FOUR, HEAD, IDLE, KV, MENU, RESERVE, RUNGS, assignment_of, campaign, recommit, solve, solve_spec
 
-CONFIG = TieredDPConfig(RUNGS, min_rung_q256=256, prior_beta=0)
+CONFIG = TieredDPConfig(RUNGS, min_rung_q256=256)
 ROLES, ALL = (("gate", "up"), ("down",)), ("gate", "up", "down")
 
 
@@ -65,16 +65,13 @@ def test_the_cheapest_loss_of_an_escaped_cell_is_never_taken():
     """The escaped cell has loss zero in the matrix. Without the mask the DP would take it for each expert."""
     losses = np.array([[0.0, 5, 4, 3, 2, 1]] * 4)
     available = np.ones((4, 6), dtype=bool)
-    assert solve_tiered_per_expert_dp([1] * 4, losses, 256, CONFIG).expert_rungs == (256,) * 4
+    owners = [(0,)] * 4
+    assert solve_owner_tiers(losses, available, owners, (256,), CONFIG)[0][0] == (256,) * 4
     available[2, 0] = False
     with pytest.raises(ValueError, match="not reachable"):
-        solve_tiered_per_expert_dp([1] * 4, losses, 256, CONFIG, available)
-    result = solve_tiered_per_expert_dp([1] * 4, losses, 384, CONFIG, available)
-    assert result.expert_rungs[2] != 256 and sum(result.expert_rungs) == 4 * 384
-    with pytest.raises(ValueError, match="explicit target_rungs"):
-        solve_tiered_frontier([1] * 4, losses, None, CONFIG, available)
-    with pytest.raises(ValueError, match="reference cells of the cold half"):
-        solve_tiered_per_expert_dp([4, 3, 1, 2], losses, 320, TieredDPConfig(RUNGS, min_rung_q256=256, max_cold_p95_mult=9), available)
+        solve_owner_tiers(losses, available, owners, (256,), CONFIG)
+    ((picks, _),) = solve_owner_tiers(losses, available, owners, (384,), CONFIG)
+    assert picks[2] != 256 and sum(picks) == 4 * 384
 
 
 def test_the_campaign_targets_are_exact_and_owners_share_nothing():
@@ -117,7 +114,7 @@ def test_the_tier_objective_is_exact():
     tiny = Fraction(1, 2 ** 61)
     losses = np.full((8, 2), 3 * tiny, dtype=object)
     losses[0], losses[7, 0] = Fraction(3), 6 * tiny
-    config = TieredDPConfig((256, 384), min_rung_q256=256, prior_beta=0)
+    config = TieredDPConfig((256, 384), min_rung_q256=256)
     ((rungs, loss),) = solve_owner_tiers(losses, np.ones((8, 2), dtype=bool), [(0,)] * 8, [272], config)
     assert rungs == (256,) * 7 + (384,) and loss == 3 + 21 * tiny
     ((rungs, _),) = solve_owner_tiers(np.array([[1e16, 1e16], [1.0, 0.0]]), np.ones((2, 2), dtype=bool), [(0,)] * 2, [320], config)
@@ -714,64 +711,106 @@ def test_joint_pact_target_resident_bytes_matches_exact_optimum(tmp_path, topolo
     assert joint_mid_loss < low_arm_loss
 
 
-def test_zero_visit_prior_beta_is_validated_forwarded_and_verified(tmp_path, capsys):
-    """Specifying zero_visit_prior_beta forwards to assemble_pqx_prices, raises zero-visit expert rungs under a tight cap, and is verified against prices.json."""
+def test_routing_prior_beta_is_validated_forwarded_and_verified(tmp_path, capsys):
+    """Specifying routing_prior_beta forwards to assemble_pqx_prices, shrinks all routed stacks, and is verified against pinned sensitivity."""
     plan, docs = campaign(tmp_path)
-    # Give expert 0 of layer 0 zero visits, and give active experts moderate sensitivity so high beta strictly elevates expert 0.
-    for doc in docs:
+    # Give expert 0 of layer 0 zero exposure, and give active experts distinct sensitivities across spans so EB k is finite.
+    for j, doc in enumerate(docs):
         for role in ("w1", "w2", "w3"):
             u0 = f"layers.0.ffn.experts.0.{role}"
             doc["contributing"][u0] = 0
             doc["b2"][u0] = dict.fromkeys(MENU, 0.0)
             for e in (1, 2, 3):
                 ue = f"layers.0.ffn.experts.{e}.{role}"
-                doc["b2"][ue] = {fmt: 1.0 / (2 ** idx) for idx, fmt in enumerate(MENU)}
+                scale = (1.0 + 0.5 * e) * (1.0 + 0.25 * j)
+                doc["b2"][ue] = {fmt: scale / (2 ** idx) for idx, fmt in enumerate(MENU)}
     base = solve(tmp_path, docs)
+    base_sched = json.loads((tmp_path / "solved/schedule.json").read_bytes())
+    assert base_sched["routing_prior"]["schema"] == "prismaquant.pqx_routing_prior.v1"
+    assert base_sched["routing_prior"]["source"] == "buhlmann_straub_pooled"
+    assert base_sched["routing_prior"]["evidence_kind"] == "contributing_row_probe"
+    assert set(base_sched["routing_prior"]["stacks"]) == {"layers.0.ffn.experts", "layers.1.ffn.experts"}
+    assert base_sched["routing_prior"]["stacks"]["layers.0.ffn.experts"]["zero_exposure_experts"] == 1
+    assert base_sched["routing_prior"]["stacks"]["layers.1.ffn.experts"]["zero_exposure_experts"] == 0
+
     tight_cap = base["arms"]["tier-336"]["resident_by_rank"][0]
     from prismaquant.pqx_tiered_solve import verify_arm
-    # Adding zero_visit_prior_beta to a summary priced without it must fail verify_arm.
+    # Adding routing_prior_beta to a summary priced without it must fail verify_arm.
     added_beta = copy.deepcopy(base)
-    added_beta["inputs"]["zero_visit_prior_beta"] = 0.15
-    with pytest.raises(ValueError, match="summary inputs\\['zero_visit_prior_beta'\\] differs from priced inputs"):
+    added_beta["inputs"]["routing_prior_beta"] = 0.15
+    with pytest.raises(ValueError, match="summary inputs\\['routing_prior_beta'\\] differs from priced inputs"):
         verify_arm(added_beta, tmp_path / "solved", plan, "tier-336")
     (tmp_path / "solved").rename(tmp_path / "base")
 
-    out_lo = solve(tmp_path, docs, target_rungs=[], uniform_rungs=[], target_resident_bytes=[tight_cap], zero_visit_prior_beta=0.01)
+    out_lo = solve(tmp_path, docs, target_rungs=[], uniform_rungs=[], target_resident_bytes=[tight_cap], routing_prior_beta=0.01)
     loss_lo = Fraction(out_lo["arms"][f"pact-{tight_cap}"]["loss"]) / Fraction(out_lo["arms"][f"pact-{tight_cap}"]["loss_scale"])
     rung_lo = parse_urtq_format_name(assignment_of(tmp_path, out_lo["arms"][f"pact-{tight_cap}"])["layers.0.ffn.experts.0.w2"])
     (tmp_path / "solved").rename(tmp_path / "beta_lo")
-    out_hi = solve(tmp_path, docs, target_rungs=[], uniform_rungs=[], target_resident_bytes=[tight_cap], zero_visit_prior_beta=0.90)
+    out_hi = solve(tmp_path, docs, target_rungs=[], uniform_rungs=[], target_resident_bytes=[tight_cap], routing_prior_beta=0.90)
     loss_hi = Fraction(out_hi["arms"][f"pact-{tight_cap}"]["loss"]) / Fraction(out_hi["arms"][f"pact-{tight_cap}"]["loss_scale"])
     rung_hi = parse_urtq_format_name(assignment_of(tmp_path, out_hi["arms"][f"pact-{tight_cap}"])["layers.0.ffn.experts.0.w2"])
-    assert out_hi["inputs"]["zero_visit_prior_beta"] == 0.90 and loss_hi != loss_lo and rung_hi > rung_lo
+    assert out_hi["inputs"]["routing_prior_beta"] == 0.90 and loss_hi != loss_lo and rung_hi > rung_lo
     verify_arm(out_hi, tmp_path / "solved", plan, f"pact-{tight_cap}")
-    # Changing or removing zero_visit_prior_beta or topology pin must fail verify_arm.
-    for mutate in (lambda d: d["inputs"].update(zero_visit_prior_beta=0.10), lambda d: d["inputs"].pop("zero_visit_prior_beta")):
+    # Changing or removing routing_prior_beta or topology pin must fail verify_arm.
+    for mutate in (lambda d: d["inputs"].update(routing_prior_beta=0.10), lambda d: d["inputs"].pop("routing_prior_beta")):
         changed = copy.deepcopy(out_hi)
         mutate(changed)
-        with pytest.raises(ValueError, match="summary inputs\\['zero_visit_prior_beta'\\] differs from priced inputs"):
+        with pytest.raises(ValueError, match="summary inputs\\['routing_prior_beta'\\] differs from priced inputs"):
             verify_arm(changed, tmp_path / "solved", plan, f"pact-{tight_cap}")
     missing_summary_topo = copy.deepcopy(out_hi)
     missing_summary_topo["inputs"].pop("topology")
     with pytest.raises(ValueError, match="summary topology differs from priced topology"):
         verify_arm(missing_summary_topo, tmp_path / "solved", plan, f"pact-{tight_cap}")
-    # Also verify removing topology from prices.json fails closed under a re-pinned prices reference.
+    # Re-pinning prices.json without topology, or re-pinning schedule.json with altered routing_prior or routed loss, must fail verify_arm.
     prices_path = tmp_path / "solved/prices.json"
-    orig_prices = prices_path.read_bytes()
-    prices_no_topo = json.loads(orig_prices)
-    prices_no_topo["inputs"].pop("topology")
-    raw_no_topo = codec.encoded(prices_no_topo)
-    prices_path.write_bytes(raw_no_topo)
-    changed_prices = copy.deepcopy(out_hi)
-    changed_prices["prices"]["sha256"] = bytes_sha256hex(raw_no_topo)
+    sched_path = tmp_path / "solved/schedule.json"
+    orig_prices, orig_sched = prices_path.read_bytes(), sched_path.read_bytes()
     try:
+        prices_no_topo = json.loads(orig_prices)
+        prices_no_topo["inputs"].pop("topology")
+        raw_no_topo = codec.encoded(prices_no_topo)
+        prices_path.write_bytes(raw_no_topo)
+        changed_prices = copy.deepcopy(out_hi)
+        changed_prices["prices"]["sha256"] = bytes_sha256hex(raw_no_topo)
         with pytest.raises(ValueError, match="summary topology differs from priced topology"):
             verify_arm(changed_prices, tmp_path / "solved", plan, f"pact-{tight_cap}")
+
+        # Alter routing_prior.k in schedule.json and re-pin both schedule.json and prices.json.
+        altered_sched = json.loads(orig_sched)
+        altered_sched["routing_prior"]["stacks"]["layers.0.ffn.experts"]["k"] = 999.0
+        altered_sched["routing_prior"]["stacks"]["layers.0.ffn.experts"]["mode"] = "eb"
+        raw_altered_sched = codec.encoded(altered_sched)
+        sched_path.write_bytes(raw_altered_sched)
+        repinned_prices = json.loads(orig_prices)
+        repinned_prices["schedule"]["sha256"] = bytes_sha256hex(raw_altered_sched)
+        raw_repinned_prices = codec.encoded(repinned_prices)
+        prices_path.write_bytes(raw_repinned_prices)
+        changed_prior = copy.deepcopy(out_hi)
+        changed_prior["prices"]["sha256"] = bytes_sha256hex(raw_repinned_prices)
+        with pytest.raises(ValueError, match="schedule routing_prior differs from recomputed pinned sensitivity moments"):
+            verify_arm(changed_prior, tmp_path / "solved", plan, f"pact-{tight_cap}")
+
+        # Keep routing_prior intact, alter one routed block loss, and re-pin schedule.json + prices.json.
+        altered_loss = json.loads(orig_sched)
+        for blk in altered_loss["blocks"]:
+            if ".experts." in next(iter(blk[0]["assignment"])):
+                blk[0]["loss"] = "999999"
+                break
+        raw_altered_loss = codec.encoded(altered_loss)
+        sched_path.write_bytes(raw_altered_loss)
+        repinned_prices["schedule"]["sha256"] = bytes_sha256hex(raw_altered_loss)
+        raw_repinned_prices = codec.encoded(repinned_prices)
+        prices_path.write_bytes(raw_repinned_prices)
+        changed_loss = copy.deepcopy(out_hi)
+        changed_loss["prices"]["sha256"] = bytes_sha256hex(raw_repinned_prices)
+        with pytest.raises(ValueError, match="schedule routed block menus or losses differ from recomputed pinned sensitivity"):
+            verify_arm(changed_loss, tmp_path / "solved", plan, f"pact-{tight_cap}")
     finally:
         prices_path.write_bytes(orig_prices)
+        sched_path.write_bytes(orig_sched)
     # Inflating routed resident_bytes in schedule.json (even affinely) must be refused by verify_options=True.
     from prismaquant.pqx_tiered_solve import planned_arms, release_memory
-    inflated_sched = json.loads((tmp_path / "solved/schedule.json").read_bytes())
+    inflated_sched = json.loads(orig_sched)
     rungs_map = {fmt: idx for idx, fmt in enumerate(MENU)}
     for blk in inflated_sched["blocks"]:
         first = next(iter(blk[0]["assignment"]))
@@ -782,10 +821,19 @@ def test_zero_visit_prior_beta_is_validated_forwarded_and_verified(tmp_path, cap
                     opt["resident_bytes"] = [b + 256 * rungs_map[fmt] for b in opt["resident_bytes"]]
     with pytest.raises(ValueError, match="PQX wire or resident bytes differ"):
         planned_arms(out_hi["inputs"], plan, release_memory(plan), inflated_sched)
+    # Schedule missing routing_prior must fail closed in planned_arms.
+    no_prior_sched = json.loads(orig_sched)
+    no_prior_sched.pop("routing_prior")
+    with pytest.raises(ValueError, match="schedule routing_prior is missing"):
+        planned_arms(out_hi["inputs"], plan, release_memory(plan), no_prior_sched)
+    # Legacy zero_visit_prior_beta must be refused cleanly.
+    with pytest.raises(SystemExit):
+        solve(tmp_path, docs, zero_visit_prior_beta=0.15)
+    assert "unsupported PQX solve fields ['zero_visit_prior_beta']" in capsys.readouterr().err
     for bad in (0, 0.0, 1, 1.0, -0.1, True, "0.5"):
         with pytest.raises(SystemExit):
-            solve(tmp_path, docs, zero_visit_prior_beta=bad)
-        assert "zero_visit_prior_beta must lie in (0, 1)" in capsys.readouterr().err
+            solve(tmp_path, docs, routing_prior_beta=bad)
+        assert "routing_prior_beta must lie in (0, 1)" in capsys.readouterr().err
 
 
 def test_joint_pact_fails_closed_on_incomplete_search(tmp_path, monkeypatch):
@@ -864,7 +912,7 @@ def test_joint_pact_covers_escaped_cells_and_multirank_fallback_paths(tmp_path):
         tables = urtq1_moe_plan_tables(info.units, info.roles, info.gated, info.degree, info.runtime, must_understand=info.must_understand)
         fixed = [info.fixed_resident[r] + sum(v[1][r] for t in tables.values() for v in t.values()) for r in range(2)]
         rungs = tuple(out_topo["inputs"]["tier_rungs"])
-        config = TieredDPConfig(rungs, min_rung_q256=rungs[0], prior_beta=0)
+        config = TieredDPConfig(rungs, min_rung_q256=rungs[0])
         experts, owners, menus, cells = routed_menus(sched, info, config.tier_rungs)
         losses, available = tier_table(cells, len(experts), config.tier_rungs, ("gate", "up", "down"))
         # Pick an asymmetric tight cap between min and max resident totals (including MoE plan tables).
@@ -900,7 +948,7 @@ def test_owner_tier_tables_curve_matches_brute_enumeration():
     rng = random.Random(20261228)
     rungs = (256, 384, 512, 768)
     _, costs = _tier_slots(rungs)
-    config = TieredDPConfig(rungs, min_rung_q256=256, prior_beta=0)
+    config = TieredDPConfig(rungs, min_rung_q256=256)
     E = 5
     owners = [(0,)] * E
     for _ in range(15):

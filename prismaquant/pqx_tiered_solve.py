@@ -18,12 +18,13 @@ from .digests import DIRECT_ASCII_STRICT as codec
 from .io_engine import ordered_process_map
 from .model_profiles import detect_profile
 from .pact_campaign_io import campaign_json, pin, pinned_bytes, read_pin, require, write
-from .pact_campaign_prices import assemble_pqx_prices
+from .pact_campaign_prices import assemble_pqx_prices, verify_pqx_routing_prior
 from .pact_exact_v2 import (
     Caps, EdgeFactor, Limits, PactV2Problem, PlacementRule, PricedBlockOption, PricedExecutionPlan, exact_column, solve_pact_v2,
 )
 from .pact_routed_tiered_dp import (
-    DEFAULT_PRIOR_BETA, TieredDPConfig, _tier_slots, build_owner_tier_tables, solve_owner_tiers, tier_table,
+    DEFAULT_ROUTING_PRIOR_BETA, ROUTING_EVIDENCE_KIND, ROUTING_PRIOR_SCHEMA, ROUTING_PRIOR_SOURCE,
+    TieredDPConfig, _tier_slots, build_owner_tier_tables, solve_owner_tiers, tier_table,
 )
 from .pact_v2_binder import WorkloadCaps, decode_workload, replay_pareto_v2, solve_and_publish_v2
 from .pact_v2_cli import replay_proposal_bytes
@@ -36,7 +37,7 @@ from .urtq_names import allows_v11, format_urtq_name
 SUMMARY_SCHEMA = "prismaquant.pqx_tiered_frontier.v2"
 _MEMORY = {"mem_available_bytes", "context_tokens", "sequences", "kv_cache_bytes"}
 _FIELDS = {"lane", "plan_inputs", "topology", "b2_pool", "tier_rungs", "min_rung_q256", "target_rungs", "target_resident_bytes",
-           "uniform_rungs", "uniform_repair_next_rung", "zero_visit_prior_beta",
+           "uniform_rungs", "uniform_repair_next_rung", "routing_prior_beta",
            "admission_limit_bytes", "reserve_bytes", "runtime", "workers", *_MEMORY}
 
 
@@ -139,7 +140,7 @@ def price_campaign(spec, base, output, plan):
                 "lookup prices differ from the planned units, draw or completion mask")
         costs["per_unit"].update(lookup["per_unit"])
     refs = dict(topology=write(output, "topology.json", menus), sensitivity=[write(output, "sensitivity.json", codec.encoded(costs))])
-    forwarded = {k: spec[k] for k in ("runtime", "zero_visit_prior_beta") if k in spec}
+    forwarded = {k: spec[k] for k in ("runtime", "routing_prior_beta") if k in spec}
     ref = assemble_pqx_prices(plan | refs | forwarded, output, output, gate_estimator=POOL_GATE_ESTIMATOR)
     return ref, read_pin(output, read_pin(output, ref)["schedule"])
 
@@ -412,11 +413,11 @@ def check_inputs(spec, plan, memory):
     require(spec.keys() <= _FIELDS, f"unsupported PQX solve fields {sorted(spec.keys() - _FIELDS)}")
     require(type(spec.get("uniform_repair_next_rung", False)) is bool, "uniform_repair_next_rung is true or false")
     require(spec.get("runtime") in (None, PQX_RUNTIME), f"unknown PQX runtime {spec.get('runtime')!r}")
-    if "zero_visit_prior_beta" in spec:
-        beta = spec["zero_visit_prior_beta"]
+    if "routing_prior_beta" in spec:
+        beta = spec["routing_prior_beta"]
         require(type(beta) in (int, float) and math.isfinite(beta) and 0.0 < beta < 1.0,
-                "zero_visit_prior_beta must lie in (0, 1)")
-    config = TieredDPConfig(tuple(spec["tier_rungs"]), min_rung_q256=spec["min_rung_q256"], prior_beta=0)
+                "routing_prior_beta must lie in (0, 1)")
+    config = TieredDPConfig(tuple(spec["tier_rungs"]), min_rung_q256=spec["min_rung_q256"])
     for rung in config.tier_rungs:
         _format(rung, plan)
     targets = spec.get("target_rungs", [])
@@ -446,10 +447,33 @@ def planned_arms(spec, plan, memory, schedule):
     info, envelope = pqx_schedule_info(schedule, verify_options=True), memory["envelopes"].get(topology)
     require(allows_v11(plan) == allows_v11(schedule), "quarter-rate capability differs from the plan")
     require(info.runtime == spec.get("runtime"), "schedule runtime differs from solve inputs")
-    if "zero_visit_prior" in schedule:
-        expected_beta = float(spec.get("zero_visit_prior_beta", DEFAULT_PRIOR_BETA))
-        require(float(schedule["zero_visit_prior"]["beta"]) == expected_beta,
-                "schedule zero_visit_prior.beta differs from solve inputs")
+    expected_beta = float(spec.get("routing_prior_beta", DEFAULT_ROUTING_PRIOR_BETA))
+    prior = schedule.get("routing_prior")
+    routed_stacks = {stack for stack, _, _ in info.roles.values()}
+    require(isinstance(prior, dict)
+            and prior.keys() == {"schema", "source", "evidence_kind", "beta", "stacks"}
+            and prior["schema"] == ROUTING_PRIOR_SCHEMA
+            and prior["source"] == ROUTING_PRIOR_SOURCE
+            and prior["evidence_kind"] == ROUTING_EVIDENCE_KIND
+            and type(prior["beta"]) in (int, float) and math.isfinite(prior["beta"])
+            and math.isclose(float(prior["beta"]), expected_beta, rel_tol=0.0, abs_tol=1e-12)
+            and isinstance(prior["stacks"], dict)
+            and prior["stacks"].keys() == routed_stacks,
+            "schedule routing_prior is missing, incomplete, or disagrees with solve inputs")
+    stack_keys = {"reference_format", "experts", "active_experts", "zero_exposure_experts", "spans", "df_w", "total_exposure", "mode", "k", "w", "t"}
+    for stack, srec in prior["stacks"].items():
+        require(isinstance(srec, dict) and srec.keys() == stack_keys
+                and isinstance(srec["reference_format"], str) and bool(srec["reference_format"])
+                and all(type(srec[f]) is int for f in ("experts", "active_experts", "zero_exposure_experts", "spans", "df_w"))
+                and srec["experts"] >= 2 and srec["active_experts"] >= 2 and srec["spans"] >= 2 and srec["df_w"] > 0
+                and srec["active_experts"] + srec["zero_exposure_experts"] == srec["experts"]
+                and type(srec["total_exposure"]) in (int, float) and math.isfinite(srec["total_exposure"]) and srec["total_exposure"] > 0
+                and srec["mode"] in ("eb", "full_pool")
+                and ((srec["mode"] == "full_pool" and srec["k"] is None)
+                     or (srec["mode"] == "eb" and type(srec["k"]) in (int, float) and math.isfinite(srec["k"]) and srec["k"] >= 0))
+                and type(srec["w"]) in (int, float) and math.isfinite(srec["w"]) and srec["w"] >= 0
+                and type(srec["t"]) in (int, float) and math.isfinite(srec["t"]),
+                f"{stack}: invalid schedule routing_prior stack summary")
     runtime = (pqx_runtime.identity_v2() if allows_v11(plan) else pqx_runtime.identity()) if spec.get("runtime") else None
     if row is None:
         # No two-Spark measurement exists. Charge at least the corresponding TP1 reserve and runtime buffers per rank.
@@ -591,13 +615,14 @@ def verify_arm(summary, root, plan, name):
     prices = read_pin(root, summary["prices"])
     prices_inputs, schedule = prices["inputs"], read_pin(root, prices["schedule"])
     spec_inputs = summary["inputs"]
-    for key in ("runtime", "zero_visit_prior_beta"):
+    for key in ("runtime", "routing_prior_beta"):
         require((key in prices_inputs) == (key in spec_inputs) and prices_inputs.get(key) == spec_inputs.get(key),
                 f"summary inputs[{key!r}] differs from priced inputs")
     require(isinstance(spec_inputs.get("topology"), dict) and isinstance(prices_inputs.get("topology"), dict)
             and isinstance(spec_inputs["topology"].get("sha256"), str)
             and prices_inputs["topology"].get("sha256") == spec_inputs["topology"]["sha256"],
             "summary topology differs from priced topology")
+    verify_pqx_routing_prior(schedule, prices_inputs, root)
     want, rows, arm_schedule = planned_arms(spec_inputs, plan, release_memory(plan), schedule)
     plain = lambda doc: campaign_json(codec.encoded(doc))
     require(all(summary.get(k) == v for k, v in plain(want).items() if k != "arms"), "the summary differs from the arms that its inputs plan")

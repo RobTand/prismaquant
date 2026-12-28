@@ -343,8 +343,10 @@ def _pqx_menu(kind):
 
 
 def _routed_tiers(target):
-    from prismaquant.pact_routed_tiered_dp import solve_tiered_per_expert_dp
-    return solve_tiered_per_expert_dp([.5, .5], [[10, 6, 1], [3, 2, 1]], target).expert_rungs
+    import numpy as np
+    from prismaquant.pact_routed_tiered_dp import TieredDPConfig, solve_owner_tiers
+    losses = np.array([[10, 6, 1], [3, 2, 1]], dtype=float)
+    return solve_owner_tiers(losses, np.ones((2, 3), dtype=bool), [(0,), (0,)], (target,), TieredDPConfig())[0][0]
 
 
 def test_pqx_menus_and_routed_tiers_keep_the_ordered_answers(processes):

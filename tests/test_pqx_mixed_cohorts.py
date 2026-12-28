@@ -321,7 +321,7 @@ def _units():
 
 
 def _prices(root, units, formats=(K2, K3), **policy):
-    costs = {n: {fmt: dict(b2=0) for fmt in formats} for n in units}
+    costs = {n: {fmt: dict(b2=1) for fmt in formats} for n in units}
     visits = {n: 1 for n in units}
     pin = write(root, "costs.json", codec.encoded(dict(per_unit=costs, sequences_with_gradient=visits)))
     assemble_pqx_prices(dict(units=units, sensitivity=[pin], **policy), root, root)
@@ -369,8 +369,8 @@ def test_strict_schedule_and_scope_bytes(tmp_path):
     down = {n: K2 for n in units if n.endswith(".w2")}
     expected = dict(lane="pqx", byte_scope="pqx_safetensors_v1_payload_bytes", units=units, gated=True,
                     fixed={}, fixed_wire=0, fixed_resident=[0], token_scope="all",
-                    blocks=[[dict(row, assignment=pair, wire_bytes=18448, resident_bytes=[18432])],
-                            [dict(row, assignment=down, wire_bytes=9224, resident_bytes=[9216])]])
+                    blocks=[[dict(row, loss="4", assignment=pair, wire_bytes=18448, resident_bytes=[18432])],
+                            [dict(row, loss="2", assignment=down, wire_bytes=9224, resident_bytes=[9216])]])
     assert (tmp_path / "schedule.json").read_bytes() == codec.encoded(expected)
     assert bind_pqx_problem(schedule, CAPS).plan.scope_digest == codec.sha256(units)
     capped = _prices(tmp_path / "capped", units, (K2,), max_buckets_per_layer=1)

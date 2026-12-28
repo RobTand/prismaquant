@@ -21,13 +21,14 @@ from .dag_federated_contracts import (
 from .digests import IncrementalSha256, bytes_sha256hex, is_sha256hex
 from .io_engine import ordered_process_map
 from .pact_campaign_io import pinned_bytes, read_pin
+from .pact_routed_tiered_dp import DEFAULT_MIN_RUNG_Q256, ROUTING_EVIDENCE_KIND, ROUTING_EVIDENCE_SCHEMA
 from .pqx_dsv41_contract import check_method, measured, rejections
 from .pqx_release_compiler import STREAM_BLOCK_BYTES, _OPEN, _disk_gate_for, _hash_pipeline
-from .pqx_spec import TORCH_TO_WIRE_DTYPE
+from .pqx_spec import TORCH_TO_WIRE_DTYPE, resolve_moe_expert_role
 from .safetensors_header import read_descriptor_header, safetensors_header_spans
 from .urtq_names import allows_v11
 from .urtq_spec import (COLLAPSE_REL_FROB, COLLAPSE_ROW_MIN_REL_FROB, COLLAPSE_ROW_REL_FROB, check_urtq_tensors, collapse_reasons,
-                        parse_urtq_format_name)
+                        parse_urtq_format_name, select_routing_reference_format)
 
 DECISION_SCHEMA, SCHEMA = "prismaquant.pqx_release_decision.v1", "prismaquant.pqx_b2_pool.v2"
 #: The render, the difference to the FP32 source and the product are FP32. The loss sums the products of a window before it squares.
@@ -311,12 +312,52 @@ def pool_cost_document(plan, plan_sha256, root, receipts, evidence, targets, wor
     # A unit without an admitted cell has no receipt. The price assembly refuses it.
     visits = {unit: sum(rows.values()) for unit, rows in seen.items()}
     check.require(all(n > 0 or plan["units"][u]["structure"] == "routed_moe" for u, n in visits.items()), "a dense unit without a contribution")
+    doc = dict(token_scope="completion", completion_tokens=total, plan_inputs_sha256=plan_sha256, fit_ids_sha256=method["draw_sha256"],
+               completion_mask_sha256=method["mask_sha256"], guard_version=evidence["guard"]["version"], total_seqs=len(targets),
+               k_probes=method["probes"], seed_base=method["seed"], seq_len=method["seq_len"], probe_distribution=method["probe_distribution"],
+               temperature=method["temperature"], components=["W", "A", "WA"], weight_delta_contract=CONTRACT, evidence=evidence,
+               gate_estimator=POOL_GATE_ESTIMATOR, sequences_with_gradient=visits, per_unit=per_unit)
+    routed_units = {u: spec for u, spec in plan["units"].items() if spec.get("structure") == "routed_moe"}
+    if routed_units:
+        stacks_map = defaultdict(lambda: defaultdict(dict))
+        for unit, spec in sorted(routed_units.items()):
+            role = resolve_moe_expert_role(unit, spec)
+            check.require(role is not None, f"{unit}: routed_moe unit cannot resolve MoE expert role")
+            stack, expert_id, proj = role
+            check.require(proj not in stacks_map[stack][expert_id], f"{unit}: duplicate MoE role {role}")
+            stacks_map[stack][expert_id][proj] = unit
+        routing_stacks = {}
+        allow_v11 = allows_v11(plan)
+        for stack, by_expert in sorted(stacks_map.items()):
+            experts = sorted(by_expert)
+            check.require(len(experts) >= 2, f"{stack}: routing evidence needs at least two experts")
+            proj_sets = {tuple(sorted(by_expert[e])) for e in experts}
+            check.require(len(proj_sets) == 1, f"{stack}: routed experts differ in projection roles")
+            projections = list(next(iter(proj_sets)))
+            stack_units = [by_expert[e][p] for e in experts for p in projections]
+            span_partitions = {tuple(sorted(seen[u])) for u in stack_units}
+            check.require(len(span_partitions) == 1, f"{stack}: routed units have differing receipt span partitions")
+            stack_spans = list(next(iter(span_partitions)))
+            check.require(len(stack_spans) >= 2, f"{stack}: routing evidence requires at least two spans (got {len(stack_spans)})")
+            common_fmts = set.intersection(*(admitted[u] for u in stack_units))
+            ref_fmt = select_routing_reference_format(common_fmts, allow_v11=allow_v11, min_rung_q256=DEFAULT_MIN_RUNG_Q256)
+            routing_stacks[stack] = dict(
+                reference_format=ref_fmt,
+                projections=projections,
+                experts=experts,
+                spans=[list(s) for s in stack_spans],
+                span_weights=[weights[s] for s in stack_spans],
+                span_exposure_sum=[[sum(seen[by_expert[e][p]][s] for p in projections) for e in experts] for s in stack_spans],
+                span_b2=[[float(sum(Fraction(scores[by_expert[e][p], ref_fmt][s]) for p in projections)) for e in experts] for s in stack_spans],
+            )
+        doc["routing_evidence"] = dict(
+            schema=ROUTING_EVIDENCE_SCHEMA,
+            evidence_kind=ROUTING_EVIDENCE_KIND,
+            unit_exposure={u: visits[u] for u in sorted(routed_units)},
+            stacks=routing_stacks,
+        )
     # The served leaves take A16 inputs, so the input and cross terms of the loss are zero.
-    return dict(token_scope="completion", completion_tokens=total, plan_inputs_sha256=plan_sha256, fit_ids_sha256=method["draw_sha256"],
-                completion_mask_sha256=method["mask_sha256"], guard_version=evidence["guard"]["version"], total_seqs=len(targets),
-                k_probes=method["probes"], seed_base=method["seed"], seq_len=method["seq_len"], probe_distribution=method["probe_distribution"],
-                temperature=method["temperature"], components=["W", "A", "WA"], weight_delta_contract=CONTRACT, evidence=evidence,
-                gate_estimator=POOL_GATE_ESTIMATOR, sequences_with_gradient=visits, per_unit=per_unit)
+    return doc
 
 
 def pool_prices(base, spec, plan, plan_sha256, workers=None):
