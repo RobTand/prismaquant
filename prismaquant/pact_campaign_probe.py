@@ -902,8 +902,8 @@ def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozen
                     require(replayed == env_val,
                             f"{key}: sequence_rows replay ({replayed!r}) differs from guarded B2 ({env_val!r})")
     # Unrouted experts carry seen[name] == 0 and raw b2 == 0.0 as a sentinel; price assembly
-    # (assemble_pqx_prices) applies the beta=0.15 uniform + layer-median sensitivity prior and
-    # refuses unpriored zero prices when visit/prior provenance is absent.
+    # (assemble_pqx_prices) refuses unpriored zero prices unless multi-span routing_evidence
+    # is supplied for the Bühlmann-Straub Empirical-Bayes routing prior.
     for name in unrouted.intersection(menus):
         seen[name] = 0
         result.update(((name, fmt), 0.0) for fmt in menus[name])

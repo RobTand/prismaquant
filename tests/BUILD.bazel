@@ -14422,6 +14422,7 @@ pq_py_library(
         "//:prismaquant/pact_campaign_prices",
         "//:prismaquant/pact_routed_tiered_dp",
         "//:prismaquant/pact_v2_binder",
+        "//:prismaquant/urtq_spec",
         "@pq_pip//pytest",
     ],
 )
@@ -22326,6 +22327,7 @@ pq_py_library(
         "//:prismaquant/shipcard",
         "//:prismaquant/shipcard_rs",
         ":pact_v2_fixtures",
+        "@pq_pip//numpy",
         "@pq_pip//pytest",
         "@pq_pip//scipy",
     ],
@@ -25079,6 +25081,7 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/pact_routed_tiered_dp",
+        "@pq_pip//numpy",
         "@pq_pip//pytest",
     ],
 )

@@ -9,7 +9,7 @@ from safetensors.torch import save_file
 from prismaquant import on_policy_sampling, on_policy_traces as traces, pact_campaign_gold as gold
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
 from prismaquant.pact_campaign_hessian import _routed_coverage
-from prismaquant.pact_routed_tiered_dp import TieredDPConfig, default_target_rungs, solve_tiered_frontier, solve_tiered_per_expert_dp
+from prismaquant.pact_routed_tiered_dp import TieredDPConfig, solve_owner_tiers
 from tests.pact_v2_fixtures import BF
 
 KFC = (512, 640, 768, 896, 1024, 1280)
@@ -102,19 +102,18 @@ def test_all_tiers_are_reachable_with_exact_integer_budgets(tiers, winner, targe
     cfg = TieredDPConfig(tiers)
     assert TieredDPConfig().tier_rungs == (512, 640, 768)
     # Each expert needs at least its specified rate to attain zero loss. The budget leaves no slack.
-    costs = [[int(q < floor) for q in tiers] for floor in winner]
-    optimum = solve_tiered_per_expert_dp([1]*8, costs, target, cfg)
-    assert optimum.expert_rungs == winner and optimum.expected_loss == 0
-    targets = default_target_rungs(tiers, 256)
-    assert targets == tuple(sorted(set(targets))) and set(tiers[1:-1]) <= set(targets)
-    assert tiers[0] < targets[0] < targets[-1] < tiers[-1] and len(targets) <= 16
-    frontier = solve_tiered_frontier([1]*256, costs*32, config=cfg)
-    assert tuple(r.target_q256 for r in frontier) == targets
-    for result in frontier:
-        assert set(result.expert_rungs) <= set(tiers) and sum(result.expert_rungs) == 256 * result.target_q256
-        assert result.effective_avg_q256 == result.target_q256
+    costs = np.array([[int(q < floor) for q in tiers] for floor in winner], dtype=float)
+    avail = np.ones_like(costs, dtype=bool)
+    ((picks, loss),) = solve_owner_tiers(costs, avail, [(0,)] * 8, (target,), cfg)
+    assert picks == winner and loss == 0
+    targets = tuple(tiers[1:-1])
+    big_costs = np.tile(costs, (32, 1))
+    big_avail = np.ones_like(big_costs, dtype=bool)
+    frontier = solve_owner_tiers(big_costs, big_avail, [(0,)] * 256, targets, cfg)
+    for (rungs, _), tgt in zip(frontier, targets, strict=True):
+        assert set(rungs) <= set(tiers) and sum(rungs) == 256 * tgt
     with pytest.raises(ValueError, match="exact slot"):
-        solve_tiered_per_expert_dp([1]*8, costs, target + 1, cfg)
+        solve_owner_tiers(costs, avail, [(0,)] * 8, (target + 1,), cfg)
 
 
 def test_release_keeps_four_classes_by_default_and_can_select_eight():

@@ -1,16 +1,14 @@
-"""Exact tiered per-expert rate allocation for one routed MoE stack, or for all stacks that share a rank budget.
+"""Exact tiered per-expert rate allocation for routed MoE stacks sharing a rank budget.
 
-Inputs are fit-only: the fit routing mass of each expert and its Stage 1 B2 loss at each tier rung.
-The integer-slot DP spends exactly ``experts * target_q256``, so the mean rate is the target. One rung covers the
-gate, up and down projections of an expert. A cell that the row-collapse guard refused is never a choice.
+The integer-slot DP spends exactly ``experts * target_q256`` per owner (or builds the full exact slot table
+for joint dense+routed optimization). One rung covers the gate, up and down projections of an expert. A cell
+that the row-collapse guard refused is never a choice.
 """
 from __future__ import annotations
 
-from bisect import bisect_left
 from dataclasses import dataclass
 from fractions import Fraction
 import math
-import sys
 
 import numpy as np
 
@@ -18,19 +16,14 @@ from .contract_checks import Contract
 
 DEFAULT_TIER_RUNGS = (512, 640, 768)
 DEFAULT_MIN_RUNG_Q256 = 512
-DEFAULT_PRIOR_BETA = 0.15
-TIER_MODES = ("full", "routing_only")
-DEFAULT_EPS_MASS = 1e-12
-#: Default targets are multiples of 32 q256 (0.125 bpw) above the lowest tier, at most 16 per stack.
-TARGET_SPACING_Q256 = 32
-MAX_DEFAULT_TARGETS = 16
+DEFAULT_ROUTING_PRIOR_BETA = 0.15
+ROUTING_PRIOR_SCHEMA = "prismaquant.pqx_routing_prior.v1"
+ROUTING_PRIOR_SOURCE = "buhlmann_straub_pooled"
+ROUTING_EVIDENCE_SCHEMA = "prismaquant.pqx_routing_evidence.v1"
+ROUTING_EVIDENCE_KIND = "contributing_row_probe"
 
 
 check = Contract(ValueError)
-
-
-def _real(value):
-    return type(value) in (int, float) and math.isfinite(value)
 
 
 def _tier_slots(tier_rungs):
@@ -45,115 +38,234 @@ def _tier_slots(tier_rungs):
 @dataclass(frozen=True)
 class TieredDPConfig:
     tier_rungs: tuple[int, ...] = DEFAULT_TIER_RUNGS
-    tier_mode: str = "full"
-    prior_beta: float = DEFAULT_PRIOR_BETA
     min_rung_q256: int = DEFAULT_MIN_RUNG_Q256
-    max_cold_p95_mult: float | None = None
-    eps_mass: float = DEFAULT_EPS_MASS
 
     def __post_init__(self):
         _tier_slots(self.tier_rungs)
         check.require(type(self.min_rung_q256) is int and self.min_rung_q256 > 0, "min_rung_q256 must be a positive integer")
         check.require(self.tier_rungs[0] >= self.min_rung_q256,
                  f"tier rung R{self.tier_rungs[0]} is below the min_rung_q256 floor R{self.min_rung_q256}")
-        check.require(self.tier_mode in TIER_MODES, f"tier_mode must be one of {TIER_MODES}")
-        check.require(_real(self.prior_beta) and 0 <= self.prior_beta <= 1, "prior_beta must be a number in [0, 1]")
-        check.require(self.max_cold_p95_mult is None or _real(self.max_cold_p95_mult) and self.max_cold_p95_mult >= 1,
-                 "max_cold_p95_mult must be null or a number >= 1")
-        check.require(_real(self.eps_mass) and self.eps_mass >= 0, "eps_mass must be a non-negative number")
 
 
 @dataclass(frozen=True)
-class TieredAllocationResult:
-    target_q256: int
-    expert_rungs: tuple[int, ...]
-    tier_counts: dict[int, int]
-    #: The minimized DP objective: the sum of each expert's planned loss at its chosen rung.
-    expected_loss: float
-    cold_p95_mult: float | None
-    passed_cold_guardrail: bool
-    effective_avg_q256: Fraction
+class BuhlmannStraubMoments:
+    """Closed-form Bühlmann–Straub Empirical-Bayes moments derived from multi-span stack evidence."""
+    experts: int
+    active_experts: int
+    zero_exposure_experts: int
+    spans: int
+    df_w: int
+    total_exposure: float
+    mode: str
+    k: float | None
+    w: float
+    t: float
 
 
-def _reachable(costs, experts):
-    """``reach[u]`` is True when ``experts`` choices of ``costs`` sum to exactly ``u`` slots."""
-    width = experts * max(costs) + 1
-    reach = np.zeros(width, dtype=bool)
-    reach[0] = True
-    for _ in range(experts):
-        step = np.zeros_like(reach)
-        for c in costs:
-            step[c:] |= reach[:width - c]
-        reach = step
-    return reach
+def _numeric_array(values, ndim, name, *, strictly_positive=False):
+    try:
+        cells = np.asarray(values, dtype=object)
+        value = np.asarray(values)
+    except ValueError as error:
+        raise ValueError(f"{name} must be a rectangular numeric array") from error
+    check.require(not any(isinstance(x, (bool, np.bool_)) for x in cells.flat), f"{name} must not hold booleans")
+    check.require(value.ndim == ndim and value.size and value.dtype.kind in "iuf" and np.isfinite(value).all()
+                  and ((value > 0).all() if strictly_positive else (value >= 0).all()),
+                  f"{name} must hold finite {'positive' if strictly_positive else 'non-negative'} numbers")
+    return value.astype(np.float64)
 
 
-def default_target_rungs(tier_rungs, num_experts) -> tuple[int, ...]:
-    """Interior targets that the slot grid and the tier costs reach exactly: interior tiers plus an even grid."""
-    tier_rungs = tuple(tier_rungs)
-    step, costs = _tier_slots(tier_rungs)
-    check.require(type(num_experts) is int and num_experts >= 2, "num_experts must be an integer >= 2")
-    lo, hi = tier_rungs[0], tier_rungs[-1]
-    reach = _reachable(costs, num_experts)
+def _exact_buhlmann_straub_moments(
+    span_exposure, span_b2, span_weights, exposure_divisor: int,
+    experts: int, e_act: int, n_spans: int, df_w: int,
+) -> BuhlmannStraubMoments:
+    """Exact rational Bühlmann–Straub boundary evaluator (zero roundoff on constant-rate or near-cancellation stacks)."""
+    w_f = [Fraction(x) for x in span_weights]
+    total_w_f = sum(w_f)
+    v_f = [[Fraction(span_exposure[r][e]) / exposure_divisor for e in range(experts)] for r in range(n_spans)]
+    b_f = [[(w_f[r] / total_w_f) * Fraction(span_b2[r][e]) for e in range(experts)] for r in range(n_spans)]
+    v_e_f = [sum(v_f[r][e] for r in range(n_spans)) for e in range(experts)]
+    b_e_f = [sum(b_f[r][e] for r in range(n_spans)) for e in range(experts)]
+    total_v_f = sum(v_e_f)
+    total_b_f = sum(b_e_f)
+    m_f = total_b_f / total_v_f
+    s_e_f = [b_e_f[e] / v_e_f[e] if v_e_f[e] > 0 else Fraction(0) for e in range(experts)]
 
-    def exact(t):
-        return (num_experts * (t - lo)) % step == 0 and reach[num_experts * (t - lo) // step]
+    ss_w_f = Fraction(0)
+    for r in range(n_spans):
+        for e in range(experts):
+            if v_f[r][e] > 0:
+                diff = b_f[r][e] / v_f[r][e] - s_e_f[e]
+                ss_w_f += v_f[r][e] * diff * diff
+    within_f = ss_w_f / df_w
+    q_b_f = sum((v_e_f[e] * (s_e_f[e] - m_f) ** 2 for e in range(experts) if v_e_f[e] > 0), Fraction(0))
+    c_f = total_v_f - sum((ve * ve for ve in v_e_f), Fraction(0)) / total_v_f
+    between_f = (q_b_f - (e_act - 1) * within_f) / c_f
 
-    grain = step // math.gcd(step, num_experts)
-    base = math.lcm(grain, TARGET_SPACING_Q256)
-    if not any(map(exact, range(lo + base, hi, base))):
-        base = grain
-    interior = {t for t in tier_rungs[1:-1] if exact(t)}
-    spacing = base
-    while True:
-        targets = sorted(interior.union(filter(exact, range(lo + spacing, hi, spacing))))
-        if len(targets) <= MAX_DEFAULT_TARGETS or spacing >= hi - lo:
-            break
-        spacing += base
-    check.require(len(targets) <= MAX_DEFAULT_TARGETS, "too many interior tier rungs for a default target menu")
-    return tuple(targets)
+    try:
+        total_v = float(total_v_f)
+        w_raw = float(within_f)
+        t_raw = float(between_f)
+    except OverflowError as error:
+        raise ValueError("Bühlmann-Straub variance overflows float64") from error
+    check.require(math.isfinite(total_v) and math.isfinite(w_raw) and math.isfinite(t_raw),
+                  "Bühlmann-Straub variance overflows float64")
+
+    if between_f <= 0:
+        mode, k = "full_pool", None
+    else:
+        try:
+            k_val = float(within_f / between_f)
+        except OverflowError:
+            k_val = math.inf
+        if math.isfinite(k_val) and k_val >= 0.0:
+            mode, k = "eb", k_val
+        else:
+            mode, k = "full_pool", None
+
+    return BuhlmannStraubMoments(
+        experts=experts, active_experts=e_act, zero_exposure_experts=experts - e_act,
+        spans=n_spans, df_w=df_w, total_exposure=total_v, mode=mode, k=k, w=w_raw, t=t_raw,
+    )
 
 
-def apply_zero_visit_prior(
-    routing_mass,
+def buhlmann_straub_stack_moments(
+    span_exposure, span_b2, span_weights, *, exposure_divisor: int = 1,
+) -> BuhlmannStraubMoments:
+    """Closed-form Bühlmann–Straub Empirical-Bayes shrinkage constant ``k = w / t`` for one routed MoE stack.
+
+    Applies span weights ``W_r / sum(W)`` once to ``span_b2`` while keeping ``span_exposure`` unweighted so the
+    weighted span sum equals the pooled stack B2 and ``k`` lives in exposure units. When ``t <= 0`` or ``w / t``
+    overflows, returns ``mode="full_pool", k=None``. Near zero-variance or sign-flip boundaries, resolves exact
+    rational moments via ``Fraction`` so floating-point roundoff cannot fabricate ``k = 0``.
+    """
+    check.require(type(exposure_divisor) is int and exposure_divisor >= 1, "exposure_divisor must be a positive integer")
+    raw_v = _numeric_array(span_exposure, 2, "span_exposure")
+    v = raw_v / float(exposure_divisor) if exposure_divisor != 1 else raw_v
+    raw_b2 = _numeric_array(span_b2, 2, "span_b2")
+    weights = _numeric_array(span_weights, 1, "span_weights", strictly_positive=True)
+    n_spans, experts = v.shape
+    check.require(raw_b2.shape == v.shape and weights.shape == (n_spans,),
+                  "span_exposure, span_b2 and span_weights shapes disagree")
+    check.require(n_spans >= 2, f"Bühlmann-Straub requires at least 2 spans (got {n_spans})")
+    check.require(experts >= 2, f"Bühlmann-Straub requires at least 2 experts (got {experts})")
+    check.require(not np.any((v == 0.0) & (raw_b2 > 0.0)), "zero-exposure span cell has nonzero B2")
+
+    total_w = float(weights.sum())
+    b = (weights[:, None] / total_w) * raw_b2
+    v_e = v.sum(axis=0)
+    total_v = float(v_e.sum())
+    pos = v > 0.0
+    act = v_e > 0.0
+    e_act = int(act.sum())
+    df_w = int(pos.sum()) - e_act
+    check.require(math.isfinite(total_v) and total_v > 0.0 and e_act >= 2,
+                  f"Bühlmann-Straub requires at least 2 active experts (got {e_act})")
+    check.require(df_w > 0, f"Bühlmann-Straub requires positive within-expert degrees of freedom (got {df_w})")
+
+    v_scale = float(v[pos].max())
+    v_n = v / v_scale
+    v_e_n = v_n.sum(axis=0)
+    total_v_n = float(v_e_n.sum())
+
+    # Exact cancellation-free form of N - sum(v_e^2) / N on normalized exposures to avoid v^2 overflow.
+    top = int(np.argmax(v_e_n))
+    other = np.delete(v_e_n, top)
+    rest = float(other.sum())
+    c_denom_n = float((2.0 * float(v_e_n[top]) * rest + float(np.sum(other * (rest - other)))) / total_v_n)
+    check.require(math.isfinite(c_denom_n) and c_denom_n > 0.0, "between-expert exposure denominator must be positive")
+
+    b_max = float(b[pos].max())
+    if b_max == 0.0:
+        return BuhlmannStraubMoments(
+            experts=experts, active_experts=e_act, zero_exposure_experts=experts - e_act,
+            spans=n_spans, df_w=df_w, total_exposure=total_v, mode="full_pool", k=None, w=0.0, t=0.0,
+        )
+
+    b_n = b / b_max
+
+    s_n = np.zeros_like(b_n)
+    with np.errstate(over="ignore"):
+        s_n[pos] = b_n[pos] / v_n[pos]
+    s_n_max = float(s_n[pos].max())
+    check.require(math.isfinite(s_n_max) and s_n_max > 0.0, "normalized span sensitivity overflows float64")
+
+    s_hat = s_n / s_n_max
+    b_e_n = b_n.sum(axis=0)
+    total_b_n = float(b_e_n.sum())
+    s_e_hat = np.zeros(experts, dtype=np.float64)
+    s_e_hat[act] = (b_e_n[act] / v_e_n[act]) / s_n_max
+    m_hat = (total_b_n / total_v_n) / s_n_max
+
+    diff_w = np.where(pos, s_hat - s_e_hat[None, :], 0.0)
+    w_hat = float(np.sum(v_n * diff_w * diff_w)) / df_w
+    q_b_hat = 0.0 if float(s_e_hat[act].min()) == float(s_e_hat[act].max()) else float(
+        np.sum(v_e_n[act] * (s_e_hat[act] - m_hat) ** 2)
+    )
+    t_hat = (q_b_hat - (e_act - 1) * w_hat) / c_denom_n
+
+    scale_q = max(q_b_hat, (e_act - 1) * w_hat, float(np.sum(v_e_n[act] * s_e_hat[act] ** 2)))
+    if w_hat <= 1e-12 * scale_q or q_b_hat <= 1e-12 * scale_q or abs(t_hat * c_denom_n) <= 1e-10 * scale_q:
+        return _exact_buhlmann_straub_moments(
+            raw_v.tolist() if isinstance(span_exposure, np.ndarray) else span_exposure,
+            raw_b2.tolist() if isinstance(span_b2, np.ndarray) else span_b2,
+            weights.tolist() if isinstance(span_weights, np.ndarray) else span_weights,
+            exposure_divisor, experts, e_act, n_spans, df_w,
+        )
+
+    with np.errstate(over="ignore", under="ignore"):
+        s_scale = (b_max / v_scale) * s_n_max
+        w_raw = float((w_hat * s_scale) * (v_scale * s_scale))
+        t_raw = float((t_hat * s_scale) * s_scale)
+    check.require(math.isfinite(w_raw) and math.isfinite(t_raw), "Bühlmann-Straub variance overflows float64")
+
+    if t_hat <= 0.0:
+        mode, k = "full_pool", None
+    else:
+        with np.errstate(over="ignore"):
+            k_val = float(v_scale * (w_hat / t_hat))
+        if math.isfinite(k_val) and k_val >= 0.0:
+            mode, k = "eb", k_val
+        else:
+            mode, k = "full_pool", None
+
+    return BuhlmannStraubMoments(
+        experts=experts, active_experts=e_act, zero_exposure_experts=experts - e_act,
+        spans=n_spans, df_w=df_w, total_exposure=total_v, mode=mode, k=k, w=w_raw, t=t_raw,
+    )
+
+
+def apply_buhlmann_straub_prior(
+    exposure,
     b2_raw,
     *,
-    prior_beta: float = DEFAULT_PRIOR_BETA,
-    eps_mass: float = DEFAULT_EPS_MASS,
-    tier_mode: str = "full",
-    available_mask=None, skip_unavailable=False,
+    k: float | None,
+    beta: float = DEFAULT_ROUTING_PRIOR_BETA,
+    available_mask=None,
 ):
-    """Apply the ``beta``-uniform mixture + layer-median conditional sensitivity prior to a routed cohort.
+    """Apply Bühlmann–Straub Empirical-Bayes shrinkage in both terms of the ``beta``-uniform mixture to one cohort.
 
-    Returns ``(pf, conditional, objective, scale, planned_b2)``. ``objective`` is in units of ``scale``
-    (the largest active B2) so finite B2 cannot overflow ``B2 / pf``; ``planned_b2`` restores raw B2 units
-    (``objective * scale`` when ``scale > 0`` else ``objective``) so zero-visit experts receive
-    ``(prior_beta / E) * median_active(b2 / pf)`` instead of ``0.0``. When ``available_mask`` (bool ``[E, R]``)
-    is supplied for a mixed-menu cohort, ``pf`` and ``(1 - beta) * pf + beta / E`` always preserve the full
-    layer cohort mass and expert count ``E`` while restricting each column's conditional sensitivity median to
-    active experts that offer that column.
+    For each expert ``e`` with exposure ``v[e]`` (total ``N = sum(v)`` across all ``E`` experts) and format ``j``
+    offered by active experts ``A_j = {e : v[e] > 0 and avail[e, j]}``:
+
+        s_pool[j]    = sum_{e in A_j} B[e, j] / sum_{e in A_j} v[e]
+        s_eb[e, j]   = s_pool[j]                                   if k is None or (k == 0 and v[e] == 0)
+                     = (B[e, j] + k * s_pool[j]) / (v[e] + k)      otherwise
+        planned[e,j] = ((1 - beta) * v[e] + beta * N / E) * s_eb[e, j]
+
+    Returns ``(pf, s_pool, s_eb, planned_b2)``. Preserves full-cohort ``N`` and ``E`` across mixed menus while
+    pooling each format strictly over active experts that offer it.
     """
-    def array(values, ndim, name):
-        try:
-            cells = np.asarray(values, dtype=object)
-            value = np.asarray(values)
-        except ValueError as error:
-            raise ValueError(f"{name} must be a rectangular numeric array") from error
-        check.require(not any(isinstance(x, (bool, np.bool_)) for x in cells.flat), f"{name} must not hold booleans")
-        check.require(value.ndim == ndim and value.size and value.dtype.kind in "iuf" and np.isfinite(value).all()
-                 and (value >= 0).all(), f"{name} must hold finite non-negative numbers")
-        return value.astype(np.float64)
-
-    check.require(type(prior_beta) in (int, float) and math.isfinite(prior_beta) and 0.0 <= prior_beta <= 1.0,
-                  "prior_beta must lie in [0, 1]")
-    check.require(type(eps_mass) in (int, float) and math.isfinite(eps_mass) and eps_mass >= 0.0,
-                  "eps_mass must be finite and non-negative")
-    check.require(tier_mode in TIER_MODES, f"tier_mode must be one of {TIER_MODES}")
-    mass = array(routing_mass, 1, "routing_mass")
-    experts = len(mass)
-    check.require(experts >= 2 and mass.max() > 0, "routing_mass needs at least two experts and a positive total")
-    b2 = array(b2_raw, 2, "b2_raw")
-    check.require(b2.shape[0] == experts and b2.shape[1] >= 1, "b2_raw must be experts x rates")
+    check.require(type(beta) in (int, float) and math.isfinite(beta) and 0.0 <= beta <= 1.0,
+                  "routing_prior_beta must lie in [0, 1]")
+    check.require(k is None or (type(k) in (int, float) and math.isfinite(k) and k >= 0.0),
+                  "Bühlmann-Straub k must be None or a finite non-negative number")
+    v = _numeric_array(exposure, 1, "exposure")
+    experts = len(v)
+    total_v = float(v.sum())
+    check.require(experts >= 2 and total_v > 0.0, "exposure needs at least two experts and a positive total")
+    b2 = _numeric_array(b2_raw, 2, "b2_raw")
+    check.require(b2.shape[0] == experts and b2.shape[1] >= 1, "b2_raw must be experts x formats")
     if available_mask is None:
         avail = np.ones(b2.shape, dtype=bool)
     else:
@@ -165,33 +277,37 @@ def apply_zero_visit_prior(
         check.require(avail.shape == b2.shape and all(isinstance(x, (bool, np.bool_)) for x in mask_cells.flat),
                       "available_mask must be a boolean array matching b2_raw shape")
         avail = avail.astype(bool)
-    mass = mass / mass.max()
-    pf = mass / mass.sum()
-    active = pf > eps_mass
-    check.require(active.any(), "no routed expert has fit mass above eps_mass")
-    active_avail = active[:, None] & avail
+
+    active = v > 0.0
+    check.require(not np.any((~active)[:, None] & avail & (b2 > 0.0)), "zero-exposure routed expert has nonzero B2")
+    pf = v / total_v
+    plan_exposure = (1.0 - beta) * v + beta * (total_v / experts)
+    s_pool = np.zeros(b2.shape[1], dtype=np.float64)
+    s_eb = np.zeros_like(b2)
+    planned = np.zeros_like(b2)
+
     for j in range(b2.shape[1]):
-        check.require(bool(active_avail[:, j].any()) or skip_unavailable and not avail[:, j].any(),
-                      f"no active routed expert offers column {j} above eps_mass")
-    scale = float(b2[active_avail].max())
-    sensitivity = np.zeros_like(b2)
-    with np.errstate(over="ignore"):
-        scaled_b2 = b2 / scale if scale > 0 else b2
-        rows, cols = np.nonzero(active_avail)
-        sensitivity[rows, cols] = scaled_b2[rows, cols] / pf[rows]
-    check.require(np.isfinite(sensitivity[active_avail]).all(), "B2 / pf overflows float64")
-    median = np.empty(b2.shape[1], dtype=np.float64)
-    for j in range(b2.shape[1]):
-        median[j] = float(np.median(sensitivity[active_avail[:, j], j])) if avail[:, j].any() else 0.
-        # An expert without fit mass keeps the layer's median conditional sensitivity (zero if every active B2 is zero).
-        sensitivity[(~active) & avail[:, j], j] = median[j]
-    plan = (1.0 - prior_beta) * pf + prior_beta / experts
-    conditional = sensitivity if tier_mode == "full" else np.where(avail, median[None, :], 0.0)
-    objective = plan[:, None] * conditional
-    check.require(np.isfinite(objective).all(), "planned tier objective overflows float64")
-    planned_b2 = objective * scale if scale > 0 else objective
-    check.require(np.isfinite(planned_b2).all(), "planned prior B2 overflows float64")
-    return pf, conditional, objective, scale, planned_b2
+        avail_j = avail[:, j]
+        active_j = active & avail_j
+        unseen_j = (~active) & avail_j
+        check.require(bool(active_j.any()), f"no active routed expert offers format column {j}")
+        v_offer = float(v[active_j].sum())
+        sp = float(b2[active_j, j].sum()) / v_offer
+        check.require(math.isfinite(sp), f"pooled sensitivity overflows float64 at column {j}")
+        s_pool[j] = sp
+        if sp == 0.0:
+            check.require(not bool(unseen_j.any()),
+                          f"cannot derive nonzero routing prior at column {j} when all active siblings have zero B2")
+            continue
+        if k is None:
+            s_eb[avail_j, j] = sp
+        else:
+            s_eb[active_j, j] = (b2[active_j, j] + k * sp) / (v[active_j] + k)
+            s_eb[unseen_j, j] = sp
+        planned[avail_j, j] = plan_exposure[avail_j] * s_eb[avail_j, j]
+
+    check.require(np.isfinite(s_eb).all() and np.isfinite(planned).all(), "planned routing prior B2 overflows float64")
+    return pf, s_pool, s_eb, planned
 
 
 def tier_table(cells, experts, tier_rungs, roles):
@@ -218,21 +334,6 @@ def tier_table(cells, experts, tier_rungs, roles):
     check.require(not stuck.size, f"experts {stuck[:5].tolist()} have no admitted tier rung")
     losses[~available] = Fraction(0)
     return losses, available
-
-
-def _planned_objective(routing_mass, b2_raw, config, available=None, *, skip_unavailable=False):
-    """Return (pf, guard sensitivity, objective, scale). The objective is in units of ``scale``, the largest active B2,
-    so a finite B2 cannot overflow ``B2 / pf``. Both "full" and "routing_only" guard with the sensitivity they plan by."""
-    check.require(isinstance(config, TieredDPConfig), "config must be a TieredDPConfig")
-    try:
-        b2 = np.asarray(b2_raw)
-    except ValueError as error:
-        raise ValueError("b2_raw must be a rectangular numeric array") from error
-    check.require(b2.ndim == 2 and b2.shape[1] == len(config.tier_rungs), "b2_raw must be experts x tier rungs")
-    return apply_zero_visit_prior(
-        routing_mass, b2_raw, prior_beta=config.prior_beta, eps_mass=config.eps_mass, tier_mode=config.tier_mode,
-        available_mask=available, skip_unavailable=skip_unavailable,
-    )[:4]
 
 
 #: Bits of one int64 limb of an exact objective. The sum of two limbs and a carry stays below 2**63.
@@ -398,80 +499,3 @@ def solve_owner_tiers(losses, available, owners, target_rungs, config):
             for e, k in zip(rows, choice):
                 picks[i][e] = rungs[k]
     return [(tuple(p), loss) for p, loss in zip(picks, totals)]
-
-
-def _linear_quantile(values, q):
-    """Linear interpolation between order statistics; an infinite upper neighbor stays infinite."""
-    values = sorted(values)
-    position = (len(values) - 1) * q / 100
-    lo = math.floor(position)
-    hi = min(lo + 1, len(values) - 1)
-    fraction = position - lo
-    if fraction == 0 or values[lo] == values[hi]:
-        return float(values[lo])
-    return float(values[lo] + fraction * (values[hi] - values[lo]))
-
-
-def _solve_targets(prepared, targets, config, available=None, *, skip_unreachable=False):
-    slots = [_target_slots(len(prepared[0]), t, config.tier_rungs) for t in targets]
-    results = _exact_dp(prepared[2], slots[0][1], [n for n, _ in slots], available, skip_unreachable=skip_unreachable)
-    return tuple(filter(None, (_tier_result(prepared, t, config, available, *found, skip_unreachable=skip_unreachable)
-                               for t, found in zip(targets, results, strict=True) if found is not None)))
-
-
-def _tier_result(prepared, target_q256, config, available, choice, loss, *, skip_unreachable=False):
-    pf, sensitivity, _, scale = prepared
-    experts, rungs = len(pf), config.tier_rungs
-    loss = loss * Fraction(scale) if scale > 0 else loss
-    check.require(loss <= sys.float_info.max, "tiered DP expected loss overflows float64")
-    expert_rungs = tuple(rungs[k] for k in choice)
-    check.require(sum(expert_rungs) == experts * target_q256, "tiered DP did not conserve the bit budget")
-    i = bisect_left(rungs, target_q256)
-    around = (i,) if rungs[i] == target_q256 else (i - 1, i)
-    if len(around) == 1:
-        reference = sensitivity[:, i]
-    else:
-        weight = (target_q256 - rungs[i - 1]) / (rungs[i] - rungs[i - 1])
-        reference = (1 - weight) * sensitivity[:, i - 1] + weight * sensitivity[:, i]
-    # The cold half: the ceil(E / 2) experts first in (fit mass, index) order. An expert tied at the cut is out.
-    cold = sorted(range(experts), key=lambda e: (pf[e], e))[:math.ceil(experts / 2)]
-    # An expert with an escaped reference cell has no reference, so a capped solve refuses it.
-    known = [e for e in cold if available is None or available[e, list(around)].all()]
-    if config.max_cold_p95_mult is not None and len(known) != len(cold):
-        if skip_unreachable:
-            return None
-        raise ValueError("max_cold_p95_mult needs the reference cells of the cold half")
-    ratios = []
-    for e in known:
-        chosen = sensitivity[e, choice[e]]
-        ratios.append(chosen / reference[e] if reference[e] > 0 else 1.0 if chosen == 0 else math.inf)
-    p95 = _linear_quantile(ratios, 95) if ratios else None
-    return TieredAllocationResult(
-        target_q256, expert_rungs, {q: n for q in rungs if (n := expert_rungs.count(q))}, float(loss), p95,
-        config.max_cold_p95_mult is None or p95 <= config.max_cold_p95_mult, Fraction(sum(expert_rungs), experts))
-
-
-def solve_tiered_per_expert_dp(routing_mass, b2_raw, target_q256, config=TieredDPConfig(), available=None) -> TieredAllocationResult:
-    return _solve_targets(_planned_objective(routing_mass, b2_raw, config, available), (target_q256,), config, available)[0]
-
-
-def solve_tiered_frontier(routing_mass, b2_raw, target_rungs=None, config=TieredDPConfig(), available=None,
-                          *, skip_unreachable=False) -> tuple[TieredAllocationResult, ...]:
-    masked = skip_unreachable and available is not None
-    if masked:
-        # A rung without an active expert cannot supply the zero-visit prior.
-        mass = np.asarray(routing_mass)
-        mask = np.asarray(available)
-        available = mask & mask[mass > config.eps_mass * mass.sum()].any(0)
-        if not available.any(1).all():
-            return ()
-    prepared = _planned_objective(routing_mass, b2_raw, config, available, skip_unavailable=masked)
-    if target_rungs is None:
-        check.require(available is None, "a menu with escaped cells needs explicit target_rungs")
-        target_rungs = default_target_rungs(config.tier_rungs, len(prepared[0]))
-    else:
-        check.require(isinstance(target_rungs, (tuple, list)) and target_rungs
-                 and all(type(t) is int for t in target_rungs)
-                 and all(a < b for a, b in zip(target_rungs, target_rungs[1:])),
-                 "target_rungs must be a strictly increasing nonempty integer array")
-    return _solve_targets(prepared, target_rungs, config, available, skip_unreachable=masked) if target_rungs else ()

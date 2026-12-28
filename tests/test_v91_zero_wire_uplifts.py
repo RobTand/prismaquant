@@ -14,9 +14,7 @@ import torch
 
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
 from prismaquant.pact_campaign_io import DEFAULT_MOE_HESSIAN_EPS, routed_hessian_policy, write
-from prismaquant.pact_routed_tiered_dp import (
-    DEFAULT_MIN_RUNG_Q256, DEFAULT_PRIOR_BETA, TieredDPConfig, default_target_rungs, solve_tiered_frontier,
-    solve_tiered_per_expert_dp)
+from prismaquant.pact_routed_tiered_dp import DEFAULT_MIN_RUNG_Q256, TieredDPConfig, solve_owner_tiers
 from tests.pact_campaign_checkout import put  # noqa: F401
 
 TIERS = (512, 640, 768)
@@ -26,131 +24,64 @@ TIERS = (512, 640, 768)
 
 def test_dp_is_the_exact_brute_force_optimum_and_conserves_bits():
     rng = np.random.default_rng(6457)
-    mass = rng.integers(1, 50, 5)
-    b2 = np.sort(rng.random((5, 3)) * 10, axis=1)[:, ::-1]
-    # beta = 0 and "full" make each planned loss the raw B2 at that rung: pf * (b2 / pf).
-    config = TieredDPConfig(prior_beta=0.0)
-    for target in default_target_rungs(TIERS, 5):
-        result = solve_tiered_per_expert_dp(mass, b2, target, config)
-        feasible = [ks for ks in product(range(3), repeat=5) if sum(TIERS[k] for k in ks) == 5 * target]
-        best = min(sum(b2[e, k] for e, k in enumerate(ks)) for ks in feasible)
-        chosen = sum(b2[e, TIERS.index(q)] for e, q in enumerate(result.expert_rungs))
-        assert chosen == pytest.approx(best, rel=1e-12) and result.expected_loss == pytest.approx(best, rel=1e-12)
-        assert sum(result.expert_rungs) == 5 * target and result.effective_avg_q256 == target
+    b2 = np.sort(rng.random((4, 3)) * 10, axis=1)[:, ::-1]
+    avail = np.ones_like(b2, dtype=bool)
+    owners = [(0,)] * 4
+    config = TieredDPConfig()
+    targets = (576, 640, 704)
+    for (picks, total), target in zip(solve_owner_tiers(b2, avail, owners, targets, config), targets, strict=True):
+        feasible = [ks for ks in product(range(3), repeat=4) if sum(TIERS[k] for k in ks) == 4 * target]
+        best = min(sum(Fraction(b2[e, k]) for e, k in enumerate(ks)) for ks in feasible)
+        chosen = sum(Fraction(b2[e, TIERS.index(q)]) for e, q in enumerate(picks))
+        assert chosen == best == total
+        assert sum(picks) == 4 * target and Fraction(sum(picks), 4) == target
 
 
 def test_256_experts_conserve_every_default_target():
     rng = np.random.default_rng(1)
-    mass = rng.integers(0, 1000, 256)
-    mass[:7] = 0
     b2 = np.sort(rng.random((256, 3)), axis=1)[:, ::-1]
-    targets = default_target_rungs(TIERS, 256)
-    assert targets == (544, 576, 608, 640, 672, 704, 736)
-    results = solve_tiered_frontier(mass, b2, config=TieredDPConfig())
-    assert tuple(r.target_q256 for r in results) == targets
-    for r in results:
-        assert sum(r.expert_rungs) == 256 * r.target_q256 and r.effective_avg_q256 == Fraction(r.target_q256)
-        assert set(r.expert_rungs) <= set(TIERS) and sum(r.tier_counts.values()) == 256
-        assert list(r.tier_counts) == sorted(r.tier_counts) and all(n > 0 for n in r.tier_counts.values())
-    assert [r.expected_loss for r in results] == sorted((r.expected_loss for r in results), reverse=True)
+    avail = np.ones_like(b2, dtype=bool)
+    owners = [(0,)] * 256
+    targets = (544, 576, 608, 640, 672, 704, 736)
+    results = solve_owner_tiers(b2, avail, owners, targets, TieredDPConfig())
+    for (picks, _), target in zip(results, targets, strict=True):
+        assert sum(picks) == 256 * target and Fraction(sum(picks), 256) == Fraction(target)
+        assert set(picks) <= set(TIERS)
+    assert [loss for _, loss in results] == sorted((loss for _, loss in results), reverse=True)
 
 
-def test_routing_only_ignores_per_expert_sensitivity():
-    mass = [1, 2, 3, 4]
-    b2 = [[8, 1, 0], [2, 1.9, 1.8], [2, 1.9, 1.8], [2, 1.9, 1.8]]
-    full = solve_tiered_per_expert_dp(mass, b2, 576)
-    routing = solve_tiered_per_expert_dp(mass, b2, 576, TieredDPConfig(tier_mode="routing_only"))
-    # Full spends both slots on expert 0's 7-unit drop; routing-only spends them on the hottest expert.
-    assert full.expert_rungs == (768, 512, 512, 512)
-    assert routing.expert_rungs == (512, 512, 512, 768)
-    # Rotating which expert owns which conditional sensitivity keeps the layer medians.
-    pf = np.array(mass) / sum(mass)
-    rotated = [list(pf[e] * np.array(b2[(e + 1) % 4]) / pf[(e + 1) % 4]) for e in range(4)]
-    assert solve_tiered_per_expert_dp(mass, rotated, 576, TieredDPConfig(tier_mode="routing_only")).expert_rungs == routing.expert_rungs
-    assert solve_tiered_per_expert_dp(mass, rotated, 576).expert_rungs != full.expert_rungs
+def test_large_finite_b2_keeps_the_true_optimum():
+    b2 = np.array([[1e308, 8e307], [8e307, 0.0]], dtype=float)
+    avail = np.ones((2, 2), dtype=bool)
+    ((picks, total),) = solve_owner_tiers(b2, avail, [(0,), (0,)], (640,), TieredDPConfig((512, 768)))
+    assert picks == (512, 768) and total == Fraction(1e308)
 
 
-def test_routing_only_cold_guard_reads_only_the_layer_median():
-    # Both B2 tables have medians B2 / pf = (5, 1) (in units of their largest B2) and assign (512, 768).
-    # The cold expert's ratio is median(512) / interpolated median(640) = 5 / 3 for both, under the 1.7 cap.
-    config = TieredDPConfig((512, 768), tier_mode="routing_only", max_cold_p95_mult=1.7)
-    for b2 in ([[2, 0.25], [1.5, 0.75]], [[0.5, 0.25], [6, 0.75]]):
-        result = solve_tiered_per_expert_dp([1, 3], b2, 640, config)
-        assert result.expert_rungs == (512, 768) and result.cold_p95_mult == pytest.approx(5 / 3)
-        assert result.passed_cold_guardrail is True
-
-
-def test_large_finite_b2_keeps_the_true_optimum_or_refuses():
-    # Equal mass and beta 0.15 make the objective B2 itself: (512, 768) costs 1e308 and (768, 512) 1.6e308.
-    result = solve_tiered_per_expert_dp([1, 1], [[1e308, 8e307], [8e307, 0]], 640, TieredDPConfig((512, 768)))
-    assert result.expert_rungs == (512, 768) and result.expected_loss == pytest.approx(1e308)
-    with pytest.raises(ValueError, match="overflows"):
-        solve_tiered_per_expert_dp([1, 1], [[1e308, 0], [1e308, 0]], 512, TieredDPConfig((512, 768)))
-    for mass, b2 in (([True, 1], [[1, 0], [1, 0]]), ([1, 1], [[True, 1.0], [1.0, 1.0]]),
-                     (np.array([1, 1]), np.array([[True, False], [True, True]]))):
-        with pytest.raises(ValueError, match="booleans"):
-            solve_tiered_per_expert_dp(mass, b2, 640, TieredDPConfig((512, 768)))
-
-
-def test_zero_median_prior_and_cold_half_tie_break():
-    # The active expert's B2 is all zero, so the unrouted expert's prior is zero at every rung, whatever its own B2.
-    result = solve_tiered_per_expert_dp([1, 0], [[0, 0], [5, 5]], 640, TieredDPConfig((512, 768)))
-    assert (result.expert_rungs, result.expected_loss, result.cold_p95_mult) == ((768, 512), 0.0, 1.0)
-    # Four equal masses: the cold half is experts 0 and 1 by index, not every expert tied at the cut.
-    # They take R768: s = (4, 0.4), reference 2.2, ratio 0.4 / 2.2. Experts 2 and 3 (ratio 1.6) are not cold.
-    tied = solve_tiered_per_expert_dp([1, 1, 1, 1], [[10, 1], [10, 1], [4, 1], [4, 1]], 640,
-                                      TieredDPConfig((512, 768), prior_beta=0.0, max_cold_p95_mult=1.0))
-    assert tied.expert_rungs == (768, 768, 512, 512) and tied.cold_p95_mult == pytest.approx(2 / 11)
-    assert tied.passed_cold_guardrail and tied.expected_loss == pytest.approx(10)
-
-
-def test_unrouted_expert_keeps_the_layer_median_sensitivity():
-    # pf = (1/2, 1/2, 0); s = (2, 6, median 4); p_plan = 0.7 pf + 0.1. At R512: 0.45*2 + 0.45*6 + 0.1*4 = 4.0.
-    config = TieredDPConfig(prior_beta=0.3)
-    for cold in (100.0, 0.0):
-        result = solve_tiered_per_expert_dp([1, 1, 0], [[1, 0, 0], [3, 0, 0], [cold, 0, 0]], 512, config)
-        assert result.expected_loss == pytest.approx(4.0)
-
-
-def test_cold_tail_guardrail_and_config_refusals():
-    # Hot experts take R768, the cold half drops to R512: their error is s(512)/s(640) = 4/2 = 2.
-    mass, b2 = [100, 100, 1, 1], [[4 * p, 2 * p, p] for p in (0.495, 0.495, 0.005, 0.005)]
-    result = solve_tiered_per_expert_dp(mass, b2, 640, TieredDPConfig(max_cold_p95_mult=2.5))
-    assert result.expert_rungs == (768, 768, 512, 512) and result.cold_p95_mult == pytest.approx(2.0)
-    assert result.passed_cold_guardrail
-    assert not solve_tiered_per_expert_dp(mass, b2, 640, TieredDPConfig(max_cold_p95_mult=1.5)).passed_cold_guardrail
+def test_config_refusals():
     with pytest.raises(ValueError, match="min_rung_q256"):
         TieredDPConfig((384, 640, 896))
     assert TieredDPConfig((384, 640, 896), min_rung_q256=384).tier_rungs == (384, 640, 896)
     for bad in (dict(tier_rungs=(512,)), dict(tier_rungs=(640, 512)), dict(tier_rungs=(512, True)),
-                dict(tier_rungs=[512, 640]), dict(tier_mode="hot"), dict(prior_beta=True), dict(prior_beta=1.5),
-                dict(prior_beta=math.nan), dict(min_rung_q256=True), dict(max_cold_p95_mult=0.5),
-                dict(max_cold_p95_mult=math.inf), dict(eps_mass=-1.0)):
+                dict(tier_rungs=[512, 640]), dict(min_rung_q256=True), dict(min_rung_q256=0)):
         with pytest.raises(ValueError):
             TieredDPConfig(**bad)
 
 
-def test_uneven_tiers_skip_unreachable_targets():
+def test_uneven_tiers_refuse_unreachable_targets():
     # Slot costs (0, 2, 3) over two experts reach every total but 1, so R576 passes the modulus and is infeasible.
-    assert default_target_rungs((512, 768, 896), 2) == (640, 704, 768, 832)
+    losses = np.array([[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=float)
+    avail = np.ones((2, 3), dtype=bool)
+    owners = [(0,), (0,)]
+    cfg = TieredDPConfig((512, 768, 896))
     with pytest.raises(ValueError, match="not reachable"):
-        solve_tiered_per_expert_dp([1, 1], [[1, 0, 0], [1, 0, 0]], 576, TieredDPConfig((512, 768, 896)))
+        solve_owner_tiers(losses, avail, owners, (576,), cfg)
     with pytest.raises(ValueError, match="exact slot total"):
-        solve_tiered_per_expert_dp([1, 1], [[1, 0, 0], [1, 0, 0]], 600, TieredDPConfig((512, 768, 896)))
+        solve_owner_tiers(losses, avail, owners, (600,), cfg)
     mask = np.array([[True, False, True], [False, False, True]])
-    only, = solve_tiered_frontier([1, 1], [[1, 0, 0]] * 2, (640, 704), TieredDPConfig((512, 768, 896)),
-                                  mask, skip_unreachable=True)
-    assert only.expert_rungs == (512, 896)
-    capped = TieredDPConfig((512, 768, 896), max_cold_p95_mult=2)
-    known, = solve_tiered_frontier([1, 1], [[1, 0, 0]] * 2, (704, 896), capped, mask, skip_unreachable=True)
-    assert known.expert_rungs == (896, 896)
-    for targets in ((704, 640), (), (True,)):
-        with pytest.raises(ValueError, match="target_rungs"):
-            solve_tiered_frontier([1, 1], [[1, 0, 0], [1, 0, 0]], targets, TieredDPConfig((512, 768, 896)))
-    for mass, b2 in (([1], [[1, 0, 0]]), ([0, 0], [[1, 0, 0]] * 2), ([1, -1], [[1, 0, 0]] * 2),
-                     ([1, 1], [[1, 0]] * 2), ([1, 1], [[1, math.nan, 0]] * 2), ([True, True], [[1, 0, 0]] * 2)):
-        with pytest.raises(ValueError):
-            solve_tiered_per_expert_dp(mass, b2, 640, TieredDPConfig((512, 768, 896)))
+    ((picks, _),) = solve_owner_tiers(losses, mask, owners, (704,), cfg)
+    assert picks == (512, 896)
+    with pytest.raises(ValueError, match="not reachable"):
+        solve_owner_tiers(losses, mask, owners, (640,), cfg)
 
 
 def test_wire_damping_policy_is_planned_and_echoed_only():
