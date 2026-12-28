@@ -1,7 +1,7 @@
 """Bind measured B2, isolated latency, resident storage and actual wire frames to one schedule."""
 from collections import defaultdict
 from fractions import Fraction
-from math import isclose, isfinite
+from math import isfinite
 
 from .digests import DIRECT_ASCII_STRICT as codec, is_sha256hex
 from .pact_campaign_io import (
@@ -551,7 +551,7 @@ def _apply_pqx_routing_prior(units, costs, routing_evidence, beta, *, allow_v11=
                             f"{stack}.{proj}/{fmt} expert {e} span {spans[r]}: zero-exposure span cell has nonzero B2")
                 reconciled_b2 = float(sum(Fraction(span_weights[r], total_w) * Fraction(span_cell_b2[ci][r][ei]) for r in range(n_spans)))
                 cost_b2 = float(costs[u][fmt]["b2"])
-                require(isclose(reconciled_b2, cost_b2, rel_tol=1e-9, abs_tol=0.0),
+                require(reconciled_b2 == cost_b2,
                         f"{stack}.{proj}/{fmt} expert {e}: weighted span_cell_b2 ({reconciled_b2}) disagrees with b2 ({cost_b2})")
 
         cell_span_exposure = [exp_mat[proj_idx[proj]] for proj, _ in expected_cells]

@@ -2,7 +2,9 @@
 import copy
 from fractions import Fraction
 import json
+import math
 
+import numpy as np
 import pytest
 
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec
@@ -17,10 +19,9 @@ from prismaquant.pact_routed_tiered_dp import (
     apply_buhlmann_straub_prior,
     apply_buhlmann_straub_rate_shape_prior,
     buhlmann_straub_rate_shape_moments,
-    buhlmann_straub_stack_moments,
 )
 from prismaquant.pact_v2_binder import WorkloadCaps, solve_pqx_schedule
-from prismaquant.urtq_spec import format_urtq_name, quantized_format_q256
+from prismaquant.urtq_spec import URTQ1_QUARTER_RATES_TOKEN, format_urtq_name, quantized_format_q256
 
 STACK = "model.layers.0.mlp.experts"
 R1, R2, R3, R4 = "URTQ1_KA1_M0000", "URTQ1_KA2_M0000", "URTQ1_KA3_M0000", "URTQ1_KA4_M0000"
@@ -284,11 +285,28 @@ def test_rate_shape_matches_exact_fraction_oracle_with_and_without_unseen_expert
     pin2 = write(sub, "sens.json", codec.encoded(doc2))
     assemble_pqx_prices(dict(units=units, sensitivity=[pin2], **POLICY), sub, sub)
     sched2 = json.loads((sub / "schedule.json").read_bytes())
-    assert sched2["routing_prior"]["stacks"][STACK]["zero_exposure_experts"] == 0
+    st2 = sched2["routing_prior"]["stacks"][STACK]
+    assert st2["zero_exposure_experts"] == 0
+    srec2 = doc2["routing_evidence"]["stacks"][STACK]
+    cell_exp2 = [srec2["span_exposure"][proj_idx[p]] for p, _ in srec2["cells"]]
+    mode2, k_f2, w_f2, t_f2, df_w2, n_tot2 = _exact_rate_shape_moments_oracle(cell_exp2, srec2["span_cell_b2"], weights)
+    assert st2["mode"] == mode2 == "eb" and st2["df_w"] == df_w2
+    assert st2["total_exposure"] == pytest.approx(float(n_tot2), rel=1e-12, abs=0.0)
+    assert st2["k"] == pytest.approx(float(k_f2), rel=1e-12, abs=0.0)
+    assert st2["w"] == pytest.approx(float(w_f2), rel=1e-12, abs=0.0)
+    assert st2["t"] == pytest.approx(float(t_f2), rel=1e-12, abs=0.0)
+    proj_exp2 = [[doc2["routing_evidence"]["unit_exposure"][f"{STACK}.{e}.{p}"] for e in range(4)] for p in PROJS]
+    cell_b2_2 = [[doc2["per_unit"][f"{STACK}.{e}.{p}"][f]["b2"] for e in range(4)] for p, f in all_cells]
+    _, _, want_planned2 = _exact_rate_shape_prior_oracle(
+        proj_exp2, cell_b2_2, cell_pi, list(range(len(all_cells))), k=k_f2,
+    )
     by_unit2 = {
         next(iter(menu[0]["assignment"])): {next(iter(o["assignment"].values())): float(Fraction(o["loss"])) for o in menu}
         for menu in sched2["blocks"]
     }
+    for ci, (p, f) in enumerate(all_cells):
+        for e in range(4):
+            assert by_unit2[f"{STACK}.{e}.{p}"][f] == pytest.approx(float(want_planned2[ci][e]), rel=1e-12, abs=0.0)
     assert by_unit2[f"{STACK}.0.down"][R2] != pytest.approx(doc2["per_unit"][f"{STACK}.0.down"][R2]["b2"], rel=1e-3)
 
 
@@ -355,15 +373,16 @@ def test_guard_escape_unbiased_rate_shape_and_nonmonotone_reporting(tmp_path):
             if avail[ci][e]:
                 assert by_unit[f"{STACK}.{e}.{p}"][f] == pytest.approx(float(want_planned[ci][e]), rel=1e-12)
     # At beta=0, predicted active sum over offering experts equals observed sum exactly even with active guard escape!
-    _, _, planned_b0 = apply_buhlmann_straub_rate_shape_prior(
+    theta_b0, s_pool_b0, planned_b0 = apply_buhlmann_straub_rate_shape_prior(
         proj_exp, cell_b2, [proj_idx[p] for p, _ in all_cells], common_idx,
         k=float(k_f), beta=0.0, available_mask=avail,
     )
     gate_r1_ci = all_cells.index(("gate", R1))
     obs_sum = sum(cell_b2[gate_r1_ci][e] for e in (0, 1))
     pred_sum = float(planned_b0[gate_r1_ci, 0] + planned_b0[gate_r1_ci, 1])
-    assert pred_sum == pytest.approx(obs_sum, rel=1e-12)
-    assert s_pool_f[gate_r1_ci] > 0 and theta_f[3] == 1
+    assert pred_sum == pytest.approx(obs_sum, rel=1e-12, abs=0.0)
+    assert s_pool_b0[gate_r1_ci] == pytest.approx(float(s_pool_f[gate_r1_ci]), rel=1e-12, abs=0.0)
+    assert theta_b0[3] == 1.0 and by_unit[f"{STACK}.3.gate"][R1] > 0.0
 
 
 def test_continuity_scale_invariance_and_exact_rational_rate_shape_boundaries():
@@ -397,11 +416,11 @@ def test_continuity_scale_invariance_and_exact_rational_rate_shape_boundaries():
     for factor in (1e-20, 1e20):
         scaled_b = [[[factor * (c + 1) * x for x in row] for row in mat] for c, mat in enumerate(cell_b)]
         m_b = buhlmann_straub_rate_shape_moments(cell_v, scaled_b, weights)
-        assert m_b.k == pytest.approx(m0.k, rel=1e-11)
+        assert m_b.k == pytest.approx(m0.k, rel=1e-11, abs=0.0)
         b_tot_s = [[factor * (c + 1) * x for x in b_tot[c]] for c in range(2)]
         _, _, p_b = apply_buhlmann_straub_rate_shape_prior(v_tot, b_tot_s, [0, 0], [0, 1], k=m_b.k, beta=0.15)
         for c in range(2):
-            assert p_b[c] == pytest.approx(p0[c] * factor * (c + 1), rel=1e-11)
+            assert p_b[c] == pytest.approx(p0[c] * factor * (c + 1), rel=1e-11, abs=0.0)
 
     # 3) Exact rational normalization at zero-variance boundary (never fabricates k=0 from float roundoff in Y).
     v_z = [[[1, 1], [2, 10]], [[1, 1], [2, 10]]]
@@ -429,16 +448,30 @@ def test_continuity_scale_invariance_and_exact_rational_rate_shape_boundaries():
     theta_sp, _, _ = apply_buhlmann_straub_rate_shape_prior(v_one, b_spike, [0], [0], k=1000.0, beta=0.15)
     assert theta_sp[3] < 1.01
 
+    # 6) Exact fallback preserves original int64 NumPy values (matches Python lists bit-for-bit above 2**53).
+    big = 2**53
+    v_big = [[[1, 1], [1, 1]]]
+    b_big = [[[big, big + 1], [big, big + 1]]]
+    w_big = [1, 1]
+    m_big_list = buhlmann_straub_rate_shape_moments(v_big, b_big, w_big)
+    m_big_arr = buhlmann_straub_rate_shape_moments(
+        np.array(v_big, dtype=np.int64),
+        np.array(b_big, dtype=np.int64),
+        np.array(w_big, dtype=np.int64),
+    )
+    assert m_big_list.mode == "eb" and m_big_list.w == 0.0 and m_big_list.t > 0.0 and m_big_list.k == 0.0
+    assert m_big_arr == m_big_list
+
 
 def test_buhlmann_straub_edge_cases_and_zero_pool_cells():
-    """Verify boundary conditions for both base and rate-shape Bühlmann–Straub estimators."""
-    # Base estimator guards still hold.
+    """Verify boundary conditions for the rate-shape Bühlmann–Straub estimator and base shrinkage helper."""
+    # Structural moment guards hold on the live rate-shape entry point.
     with pytest.raises(ValueError, match="at least 2 spans"):
-        buhlmann_straub_stack_moments([[10, 10]], [[1.0, 2.0]], [10])
+        buhlmann_straub_rate_shape_moments([[[10, 10]]], [[[1.0, 2.0]]], [10])
     with pytest.raises(ValueError, match="at least 2 active experts"):
-        buhlmann_straub_stack_moments([[10, 0], [10, 0]], [[1.0, 0.0], [2.0, 0.0]], [10, 10])
+        buhlmann_straub_rate_shape_moments([[[10, 0], [10, 0]]], [[[1.0, 0.0], [2.0, 0.0]]], [10, 10])
     with pytest.raises(ValueError, match="within-expert degrees of freedom"):
-        buhlmann_straub_stack_moments([[10, 0], [0, 10]], [[1.0, 0.0], [0.0, 2.0]], [10, 10])
+        buhlmann_straub_rate_shape_moments([[[10, 0], [0, 10]]], [[[1.0, 0.0], [0.0, 2.0]]], [10, 10])
     with pytest.raises(ValueError, match="zero-exposure span cell has nonzero B2"):
         buhlmann_straub_rate_shape_moments([[[10, 0], [10, 10]]], [[[1.0, 0.5], [1.0, 2.0]]], [10, 10])
     with pytest.raises(ValueError, match="zero-exposure routed expert has nonzero B2"):
@@ -486,9 +519,14 @@ def test_buhlmann_straub_edge_cases_and_zero_pool_cells():
             [[10, 90, 0]], [[2.0, 18.0, 0.0], [0.0, 0.0, 0.0]], [0, 0], [0], k=5.0,
             available_mask=[[True, True, True], [False, False, True]],
         )
-    # Overflowing w / t in base estimator degrades to full_pool.
-    m_ovf = buhlmann_straub_stack_moments([[1e306, 1e306], [1e306, 1e306]], [[0.0, 8.0], [8.0, 8.001]], [1, 1])
+    # Overflowing w / t in rate-shape estimator degrades to full_pool.
+    m_ovf = buhlmann_straub_rate_shape_moments([[[1e306, 1e306], [1e306, 1e306]]], [[[0.0, 8.0], [8.0, 8.001]]], [1, 1])
     assert m_ovf.mode == "full_pool" and m_ovf.k is None
+    # Positive pooled B2 whose sensitivity underflows float64 fails closed instead of silently zeroing unseen experts.
+    with pytest.raises(ValueError, match="pooled rate shape overflows or underflows float64 at cell 0"):
+        apply_buhlmann_straub_rate_shape_prior([[1000, 1000, 0]], [[1e-321, 1e-321, 0.0]], [0], [0], k=None)
+    with pytest.raises(ValueError, match="pooled sensitivity overflows or underflows float64 at column 0"):
+        apply_buhlmann_straub_prior([1000, 1000, 0], [[1e-321], [1e-321], [0.0]], k=None)
     _, sp_base, s_eb_base, _ = apply_buhlmann_straub_prior([10, 20, 0], [[10.0], [40.0], [0.0]], k=None)
     assert s_eb_base[:, 0] == pytest.approx([sp_base[0]] * 3, rel=1e-12)
 
@@ -621,12 +659,30 @@ def test_legacy_keys_prepriored_rows_and_inconsistent_routing_evidence_fail_clos
     bad_exp["routing_evidence"]["stacks"][STACK]["span_exposure"][0][0][0] += 1
     _run("bad_exp_sum", bad_exp, match="span_exposure .* disagrees with unit_exposure")
 
-    # 7) Weighted span_cell_b2 disagreeing with pooled unit b2 refused.
+    # 7) Weighted span_cell_b2 disagreeing with pooled unit b2 (including a 1-ULP discrepancy) refused.
     bad_sb2 = copy.deepcopy(good)
     bad_sb2["routing_evidence"]["stacks"][STACK]["span_cell_b2"][0][0][0] += 1.0
     _run("bad_span_b2", bad_sb2, match="weighted span_cell_b2 .* disagrees with")
 
-    # 8) Missing stack coverage refused.
+    bad_ulp = copy.deepcopy(good)
+    orig_b2 = bad_ulp["per_unit"][f"{STACK}.0.down"][R1]["b2"]
+    bad_ulp["per_unit"][f"{STACK}.0.down"][R1]["b2"] = math.nextafter(orig_b2, math.inf)
+    _run("bad_span_b2_ulp", bad_ulp, match="weighted span_cell_b2 .* disagrees with")
+
+    # 8) Nonzero span_cell_b2 on a zero-exposure unit or on a zero-exposure span of an active unit refused.
+    bad_zero_unit = copy.deepcopy(good)
+    bad_zero_unit["routing_evidence"]["stacks"][STACK]["span_cell_b2"][0][0][2] = 0.25
+    _run("bad_zero_unit_sb2", bad_zero_unit, match="zero-exposure span_cell_b2 must be zero")
+
+    span_exp_gap = copy.deepcopy(span_exp)
+    span_b2_gap = copy.deepcopy(span_b2)
+    span_exp_gap[f"{STACK}.0.down"] = [0, 10]
+    span_b2_gap[f"{STACK}.0.down"] = {R1: [0.0, 12.0], R2: [0.0, 6.0], R3: [0.0, 3.0]}
+    bad_zero_span = _build_sensitivity_doc(units, span_exp_gap, span_b2_gap, weights)
+    bad_zero_span["routing_evidence"]["stacks"][STACK]["span_cell_b2"][0][0][0] = 0.25
+    _run("bad_zero_span_sb2", bad_zero_span, match="zero-exposure span cell has nonzero B2")
+
+    # 9) Missing stack coverage refused.
     missing_stack = copy.deepcopy(good)
     missing_stack["routing_evidence"]["stacks"].clear()
     _run("missing_stack", missing_stack, match="does not cover all routed_moe stacks")
@@ -721,3 +777,45 @@ def test_quantized_format_q256_and_replay_menu_verification(tmp_path):
     with pytest.raises(ValueError, match="routing_evidence.stacks names stacks absent from this document"):
         assemble_pqx_prices(dict(units=units | units1, sensitivity=[p_s0, p_s1], **POLICY),
                             tmp_path / "split_xstack", tmp_path / "split_xstack")
+
+
+def test_v11_quarter_rate_routed_pricing_and_replay(tmp_path):
+    """Gated v1.1 quarter-rate routed pricing reconciles, counts quarter-rate inversions, replays, and solves."""
+    q125 = format_urtq_name(1.25, allow_v11=True)
+    q175 = format_urtq_name(1.75, allow_v11=True)
+    units = _moe_units(3)
+    weights = [20, 20]
+    span_exp, span_b2 = {}, {}
+    for e in range(3):
+        sens = (1.0, 4.0, 0.0)[e]
+        for p in PROJS:
+            name = f"{STACK}.{e}.{p}"
+            span_exp[name] = [5, 5] if e < 2 else [0, 0]
+            # Deliberate quarter-rate inversion on down (q175 > q125) to verify v1.1 q256 ordering.
+            q125_mul = 1.5 if p == "down" else 3.0
+            q175_mul = 2.0 if p == "down" else 1.8
+            span_b2[name] = {
+                q125: [float(sens * q125_mul * (1.0 + 0.1 * r)) for r in range(2)],
+                q175: [float(sens * q175_mul * (1.0 + 0.1 * r)) for r in range(2)],
+                R2: [float(sens * 1.0 * (1.0 + 0.1 * r)) for r in range(2)],
+            }
+    doc = _build_sensitivity_doc(units, span_exp, span_b2, weights)
+    pin = write(tmp_path, "sens_v11.json", codec.encoded(doc))
+
+    with pytest.raises(ValueError, match=URTQ1_QUARTER_RATES_TOKEN):
+        assemble_pqx_prices(dict(units=units, sensitivity=[pin], **POLICY), tmp_path, tmp_path / "off")
+
+    v11_policy = dict(
+        compat_profile="extended",
+        must_understand=["per_expert_mixed_k", "split_gate_up_k", URTQ1_QUARTER_RATES_TOKEN],
+    )
+    prices_ref = assemble_pqx_prices(dict(units=units, sensitivity=[pin], **v11_policy), tmp_path, tmp_path / "on")
+    prices = json.loads((tmp_path / "on" / prices_ref["path"]).read_bytes())
+    schedule = json.loads((tmp_path / "on" / prices["schedule"]["path"]).read_bytes())
+    verify_pqx_routing_prior(schedule, prices["inputs"], tmp_path)
+
+    st = schedule["routing_prior"]["stacks"][STACK]
+    assert st["monotonicity_inversions"] == 1
+    assert ["down", q125] in st["cells"] and ["down", q175] in st["cells"]
+    solved = solve_pqx_schedule(schedule, WorkloadCaps(None, None, None, None)).points[0]
+    assert set(dict(solved.assignment).values()) == {R2}

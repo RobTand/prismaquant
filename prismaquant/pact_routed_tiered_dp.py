@@ -124,16 +124,8 @@ def _moments_from_exact_fractions(
     )
 
 
-def _exact_buhlmann_straub_moments(
-    span_exposure, span_b2, span_weights, exposure_divisor: int,
-    experts: int, e_act: int, n_spans: int, df_w: int,
-) -> BuhlmannStraubMoments:
-    """Exact rational Bühlmann–Straub boundary evaluator (zero roundoff on constant-rate or near-cancellation stacks)."""
-    w_f = [Fraction(x) for x in span_weights]
-    total_w_f = sum(w_f)
-    v_f = [[Fraction(span_exposure[r][e]) / exposure_divisor for e in range(experts)] for r in range(n_spans)]
-    b_f = [[(w_f[r] / total_w_f) * Fraction(span_b2[r][e]) for e in range(experts)] for r in range(n_spans)]
-    return _moments_from_exact_fractions(v_f, b_f, experts, e_act, n_spans, df_w)
+def _exact_fraction(x) -> Fraction:
+    return Fraction(x.item() if isinstance(x, np.generic) else x)
 
 
 def _exact_rate_shape_moments(
@@ -141,11 +133,17 @@ def _exact_rate_shape_moments(
     n_cells: int, experts: int, e_act: int, n_spans: int, df_w: int,
 ) -> BuhlmannStraubMoments:
     """Recompute rate-shape normalization ``P_c``, ``Y_{se}``, ``v_bar_{se}`` and moments from original rational inputs."""
-    w_f = [Fraction(x) for x in span_weights]
+    w_f = [_exact_fraction(span_weights[r]) for r in range(n_spans)]
     total_w_f = sum(w_f)
     a_f = [wf / total_w_f for wf in w_f]
-    v_cse = [[[Fraction(cell_span_exposure[c][r][e]) for e in range(experts)] for r in range(n_spans)] for c in range(n_cells)]
-    b_cse = [[[Fraction(cell_span_b2[c][r][e]) for e in range(experts)] for r in range(n_spans)] for c in range(n_cells)]
+    v_cse = [
+        [[_exact_fraction(cell_span_exposure[c][r][e]) for e in range(experts)] for r in range(n_spans)]
+        for c in range(n_cells)
+    ]
+    b_cse = [
+        [[_exact_fraction(cell_span_b2[c][r][e]) for e in range(experts)] for r in range(n_spans)]
+        for c in range(n_cells)
+    ]
     p_f = []
     for c in range(n_cells):
         num = sum((a_f[r] * b_cse[c][r][e] for r in range(n_spans) for e in range(experts)), Fraction(0))
@@ -250,31 +248,6 @@ def _buhlmann_straub_moments_impl(
     )
 
 
-def buhlmann_straub_stack_moments(
-    span_exposure, span_b2, span_weights, *, exposure_divisor: int = 1,
-) -> BuhlmannStraubMoments:
-    """Closed-form Bühlmann–Straub Empirical-Bayes shrinkage constant ``k = w / t`` for one routed MoE stack.
-
-    Applies span weights ``W_r / sum(W)`` once to ``span_b2`` while keeping ``span_exposure`` unweighted so the
-    weighted span sum equals the pooled stack B2 and ``k`` lives in exposure units. When ``t <= 0`` or ``w / t``
-    overflows, returns ``mode="full_pool", k=None``. Near zero-variance or sign-flip boundaries, resolves exact
-    rational moments via ``Fraction`` so floating-point roundoff cannot fabricate ``k = 0``.
-    """
-    check.require(type(exposure_divisor) is int and exposure_divisor >= 1, "exposure_divisor must be a positive integer")
-    raw_v = _numeric_array(span_exposure, 2, "span_exposure")
-    raw_b2 = _numeric_array(span_b2, 2, "span_b2")
-    weights = _numeric_array(span_weights, 1, "span_weights", strictly_positive=True)
-    orig_v = raw_v.tolist() if isinstance(span_exposure, np.ndarray) else span_exposure
-    orig_b = raw_b2.tolist() if isinstance(span_b2, np.ndarray) else span_b2
-    orig_w = weights.tolist() if isinstance(span_weights, np.ndarray) else span_weights
-    return _buhlmann_straub_moments_impl(
-        raw_v, raw_b2, weights, exposure_divisor,
-        lambda experts, e_act, n_spans, df_w: _exact_buhlmann_straub_moments(
-            orig_v, orig_b, orig_w, exposure_divisor, experts, e_act, n_spans, df_w,
-        ),
-    )
-
-
 def buhlmann_straub_rate_shape_moments(
     cell_span_exposure, cell_span_b2, span_weights,
 ) -> BuhlmannStraubMoments:
@@ -312,13 +285,10 @@ def buhlmann_straub_rate_shape_moments(
     y_se /= float(n_cells)
     check.require(np.isfinite(y_se).all(), "normalized rate-shape span totals overflow float64")
     v_sum_se = raw_v.sum(axis=0)
-    orig_v = raw_v.tolist() if isinstance(cell_span_exposure, np.ndarray) else cell_span_exposure
-    orig_b = raw_b.tolist() if isinstance(cell_span_b2, np.ndarray) else cell_span_b2
-    orig_w = weights.tolist() if isinstance(span_weights, np.ndarray) else span_weights
     return _buhlmann_straub_moments_impl(
         v_sum_se, y_se, weights, n_cells,
         lambda e_cnt, e_act, s_cnt, df_w: _exact_rate_shape_moments(
-            orig_v, orig_b, orig_w, n_cells, e_cnt, e_act, s_cnt, df_w,
+            cell_span_exposure, cell_span_b2, span_weights, n_cells, e_cnt, e_act, s_cnt, df_w,
         ),
     )
 
@@ -380,8 +350,11 @@ def apply_buhlmann_straub_prior(
         unseen_j = (~active) & avail_j
         check.require(bool(active_j.any()), f"no active routed expert offers format column {j}")
         v_offer = float(v[active_j].sum())
-        sp = float(b2[active_j, j].sum()) / v_offer
-        check.require(math.isfinite(sp), f"pooled sensitivity overflows float64 at column {j}")
+        numer = float(b2[active_j, j].sum())
+        check.require(math.isfinite(numer), f"pooled B2 overflows float64 at column {j}")
+        sp = numer / v_offer
+        check.require(math.isfinite(sp) and (numer == 0.0 or sp > 0.0),
+                      f"pooled sensitivity overflows or underflows float64 at column {j}")
         s_pool[j] = sp
         if sp == 0.0:
             check.require(not bool(unseen_j.any()),
@@ -393,6 +366,8 @@ def apply_buhlmann_straub_prior(
             s_eb[active_j, j] = (b2[active_j, j] + k * sp) / (v[active_j] + k)
             s_eb[unseen_j, j] = sp
         planned[avail_j, j] = plan_exposure[avail_j] * s_eb[avail_j, j]
+        check.require(not np.any((plan_exposure[avail_j] > 0.0) & (s_eb[avail_j, j] > 0.0) & (planned[avail_j, j] == 0.0)),
+                      f"planned routing prior B2 underflows float64 at column {j}")
 
     check.require(np.isfinite(s_eb).all() and np.isfinite(planned).all(), "planned routing prior B2 overflows float64")
     return pf, s_pool, s_eb, planned
@@ -499,9 +474,12 @@ def apply_buhlmann_straub_rate_shape_prior(
         check.require(math.isfinite(denom) and denom > 0.0,
                       f"cell {c}: non-positive theta-weighted exposure")
         sp = numer / denom
-        check.require(math.isfinite(sp), f"pooled rate shape overflows float64 at cell {c}")
+        check.require(math.isfinite(sp) and sp > 0.0,
+                      f"pooled rate shape overflows or underflows float64 at cell {c}")
         s_pool[c] = sp
         planned[c, avail_c] = plan_v_by_proj[p][avail_c] * theta[avail_c] * sp
+        check.require(not np.any((plan_v_by_proj[p][avail_c] > 0.0) & (theta[avail_c] > 0.0) & (planned[c, avail_c] == 0.0)),
+                      f"planned rate-shape routing prior B2 underflows float64 at cell {c}")
 
     check.require(np.isfinite(theta).all() and np.isfinite(s_pool).all() and np.isfinite(planned).all(),
                   "planned rate-shape routing prior B2 overflows float64")
