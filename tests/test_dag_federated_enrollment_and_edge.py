@@ -712,7 +712,9 @@ def test_enrolled_supervisor_collects_metered_rates_across_restart(
         keys = stage_grams(meter, manifest, data)
         with backend() as first:
             controller = first.v2
-            for invalid in ({"WEIGHT_W1": keys["GRAM_H2"]}, {"GRAM_H2": "sidecar/other/gram"}):
+            for invalid in ({"WEIGHT_W1": keys["GRAM_H2"]}, {"GRAM_H2": "sidecar/other/gram"},
+                            {"GRAM_H2": f"sidecar/{binding.campaign_id}/gram-é"},
+                            {"GRAM_H2": f"sidecar/{binding.campaign_id}/" + "a" * 512}):
                 with pytest.raises(ValueError, match="sidecar"):
                     controller.offer(manifest, sidecar_keys=invalid)
             offer = controller.offer(manifest, sidecar_keys=keys)
@@ -726,7 +728,10 @@ def test_enrolled_supervisor_collects_metered_rates_across_restart(
                     controller.ingest_enrollment(forged)
             assert WORKER_ID not in controller.workers
             result = controller.consume_relay_messages(poll(app, next(nonces)))
-            assert result == dict(enrolled=[WORKER_ID], grants=[], reports=[], claims=[])
+            assert result == dict(enrolled=[WORKER_ID], grants=[], reports=[], claims=[], refused=[])
+            for table, in first.sql("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'v2_%'"):
+                assert "BLOB" not in {col["type"] for col in first.sql(f"PRAGMA table_info({table})")}
+                assert all(not isinstance(v, bytes) for row in first.sql(f"SELECT * FROM {table}") for v in row)
             assert controller.ingest_enrollment(request) == WORKER_ID
             with pytest.raises(ValueError, match="conflicting enrollment"):
                 controller.ingest_enrollment(replace(request, enrollment_mode="SCIENCE_UNITED").signed(WORKER))
@@ -795,6 +800,275 @@ def test_enrolled_supervisor_collects_metered_rates_across_restart(
             with pytest.raises(ValueError, match="revoked account"):
                 third.v2.ingest_enrollment(replace(request, worker_public_key_hex=public_key.hex(),
                                                    consent=other_consent).signed(seed))
+
+
+def test_consume_relay_messages_isolates_refusals_and_drains_inbox(
+        approved_campaign, golden, tmp_path, clock, monkeypatch):
+    from prismaquant import dag_federated_backend as fed
+
+    campaigns, manifest = approved_campaign
+    public, binding = wire.TrustClass.PUBLIC_VOLUNTEER, manifest.binding
+    capability = wire.HardwareCapabilityRecord.parse(golden["capability"])
+    root = tmp_path / "storage_pool/pq-campaigns"
+    root.mkdir(parents=True)
+    serial, nonces = count(1), count(1)
+    for module in (wire, fed):
+        monkeypatch.setattr(module, "secrets", SimpleNamespace(token_hex=lambda n: f"{next(serial):0{2*n}x}"))
+
+    def now():
+        return clock[0]
+
+    def make_worker(seed_byte):
+        seed = bytes([seed_byte]) * 32
+        pub = wire.ed25519_public_key(seed)
+        wid = wire.worker_key_id_from_public_key(pub)
+        return seed, pub, wid
+
+    seed2, pub2, wid2 = make_worker(11)
+    seed3, pub3, wid3 = make_worker(12)
+    seed4, pub4, wid4 = make_worker(13)
+    mode = "BOINC_WEAK_KEY"
+    links = [(mode, enroll.account_key_digest(mode, bytes([i]) * 16, b"acct"), wid)
+             for i, wid in enumerate((WORKER_ID, wid2, wid3, wid4), 1)]
+
+    def make_enroll(seed, pub, wid, digest, accepted=None):
+        c = replace(wire.VolunteerCampaignConsent.parse(golden["consent"]), worker_key_id=wid,
+                    campaign_id=binding.campaign_id, accepted_utc_s=now() if accepted is None else accepted).signed(seed)
+        req = enroll.EnrollmentRequest(pub.hex(), public, mode, asdict(c),
+                                       account_key_digest_sha256=digest).signed(seed)
+        return req, c
+
+    def make_start(offer, cell_manifest, seed, wid, consent_obj, *, when=None):
+        return wire.SupervisorStartRequest(
+            offer.offer_id, cell_manifest.sha256, wid, consent_obj.sha256, capability.sha256,
+            now() if when is None else when, wire.mint_boinc_offer_id()).signed(seed)
+
+    def make_claim(lease, cell_manifest, seed, rate_label):
+        size = lease.expected_rate_bytes_map[rate_label] // 3
+        parts = [bytes([i + 1]) * size for i in range(3)]
+        roles = tuple(wire.RoleUploadEntry(role, f"layers.1.ffn.experts.3.{role}", size, bytes_sha256hex(data), False)
+                      for role, data in zip(wire.EXPERT_ROLE_ORDER, parts, strict=True))
+        meta = wire.UploadReceiptMeta(rate_label, size * 3, bytes_sha256hex(b"".join(parts)), roles)
+        return wire.WorkerClaimEnvelope(lease.worker_key_id, lease.sha256, cell_manifest.software, meta).signed(seed), parts
+
+    with (closing(enroll.EnrollmentRegistry(bindings=[binding], account_links=links, clock=now)) as registry,
+          closing(KeylessRelayV2(MINT.public_key, {}, enrollment=registry, clock=now)) as app,
+          closing(fed.FederatedPullBackend(tmp_path / "state", clock=now, lease_s=30, v2=dict(
+              keys={public: CONTROLLER}, workers=[], project_url=golden["boinc_offer"]["boinc_project_url"],
+              object_root=root, campaign_registry=campaigns, allow_public_enrollment=True,
+              verify_depth=1, start_age_s=60))) as backend):
+        controller = backend.v2
+
+        def poll_now(ack=()):
+            doc = dict(protocol=wire.PROTOCOL_V2, issued_utc_s=now(), nonce=f"{next(nonces):032x}", ack=list(ack))
+            sig = wire.sign_dsse_ed25519(RELAY_POLL_TYPE, wire.codec.encoded(doc), CONTROLLER)
+            return app.poll(dict(doc, signature=sig))
+
+        def send(queue, seq, kind, message):
+            if kind == "ack":
+                poll_now(message["ack"])
+            else:
+                app.push(kind, message)
+            return True
+
+        req1, c1 = make_enroll(WORKER, PUBLIC, WORKER_ID, links[0][1])
+        req2, c2 = make_enroll(seed2, pub2, wid2, links[1][1])
+        req3, c3 = make_enroll(seed3, pub3, wid3, links[2][1])
+        req4, c4 = make_enroll(seed4, pub4, wid4, links[3][1])
+        for req in (req1, req2, req3):
+            app.dispatch("POST", "/v2/enroll/register", asdict(req), IP)
+        res = controller.consume_relay_messages(poll_now())
+        assert set(res["enrolled"]) == {WORKER_ID, wid2, wid3} and not res["refused"]
+        assert controller.reconcile_outbound(send) and not poll_now()
+
+        m_a = replace(manifest, cell_id="cell-a").signed(CONTROLLER)
+        m_b = replace(manifest, cell_id="cell-b").signed(CONTROLLER)
+        m_c = replace(manifest, cell_id="cell-c").signed(CONTROLLER)
+        m_d = replace(manifest, cell_id="cell-d").signed(CONTROLLER)
+        o_a, o_b, o_c, o_d = [controller.offer(m) for m in (m_a, m_b, m_c, m_d)]
+        assert controller.reconcile_outbound(send)
+
+        # 1. Second start on same offer + valid start behind it in same poll.
+        s_a1 = make_start(o_a, m_a, WORKER, WORKER_ID, c1)
+        s_a2 = make_start(o_a, m_a, seed2, wid2, c2)
+        s_b1 = make_start(o_b, m_b, seed2, wid2, c2)
+        for s in (s_a1, s_a2, s_b1):
+            app.dispatch("POST", "/v2/start", asdict(s), IP)
+        res = controller.consume_relay_messages(poll_now(), capability_lookup=lambda _: capability)
+        assert [g.cell_id for g in res["grants"]] == ["cell-a", "cell-b"]
+        assert [r["id"] for r in res["refused"]] == [s_a2.sha256]
+        assert "cell unavailable" in res["refused"][0]["error"]
+        lease_a, lease_b = res["grants"]
+        assert controller.reconcile_outbound(send) and not poll_now()
+
+        # 2. Late yield (racing EXPIRE) + revoked worker start + consent change + corrupt claim,
+        #    all followed by a valid claim in the same poll.
+        late_yield = wire.LeaseYieldReport(wid2, lease_b.sha256, lease_b.attempt_id,
+                                           "HOST_YIELD", 1, 2, 3).signed(seed2)
+        app.dispatch("POST", "/v2/yield", asdict(late_yield), IP)
+        controller.transition(lease_b, "REVOKE")  # closes lease_b before late_yield is consumed
+        controller.release_worker(wid3)  # revoked only on controller, not on relay
+        revoked_start = make_start(o_c, m_c, seed3, wid3, c3)
+        app.dispatch("POST", "/v2/start", asdict(revoked_start), IP)
+        # Worker 1 sends start with c1, then newer consent c1_new in same poll.
+        start_old_consent = make_start(o_c, m_c, WORKER, WORKER_ID, c1)
+        clock[0] += 1
+        c1_new = replace(c1, accepted_utc_s=now()).signed(WORKER)
+        app.dispatch("POST", "/v2/start", asdict(start_old_consent), IP)
+        app.dispatch("POST", "/v2/enroll/consent", asdict(c1_new), IP)
+        rate0, rate1 = list(lease_a.expected_rate_bytes_map)
+        valid_claim0, parts0 = make_claim(lease_a, m_a, WORKER, rate0)
+        valid_claim1, parts1 = make_claim(lease_a, m_a, WORKER, rate1)
+        app.dispatch("POST", "/v2/claim", asdict(valid_claim0), IP)
+        corrupt_id = "f" * 64
+        stale_claim = replace(valid_claim1, lease_sha256=lease_b.sha256).signed(WORKER)
+        batch = [
+            dict(id=corrupt_id, kind="claim", record={"broken": True}),
+            dict(id=stale_claim.sha256, kind="claim", record=asdict(stale_claim)),
+            *poll_now(),
+        ]
+        res = controller.consume_relay_messages(batch, capability_lookup=lambda _: capability)
+        refused_ids = {r["id"] for r in res["refused"]}
+        assert {corrupt_id, stale_claim.sha256, late_yield.sha256,
+                revoked_start.sha256, start_old_consent.sha256} <= refused_ids
+        assert res["enrolled"] == [WORKER_ID] and res["claims"] == [valid_claim0]
+        assert controller.reconcile_outbound(send)
+        # Only the valid uncollected claim remains in the relay inbox.
+        assert [m["id"] for m in poll_now()] == [valid_claim0.sha256]
+
+        # 3. _reject_upload acks a corrupt R2 upload so the claim leaves the relay inbox.
+        with pytest.raises(ValueError, match="declared size"):
+            controller.collect(lease_a, valid_claim0, parts0[:-1])
+        assert controller.reconcile_outbound(send)
+        assert not poll_now()
+
+        # 4. Missing enrollment (delayed behind active traffic) held temporarily within start_age,
+        #    while a valid start behind it succeeds; then either enrolls in time or expires after start_age.
+        o_b2 = wire.BoincWorkOfferRef.parse(wire.loads(controller._cell(m_b.sha256)["offer"]))
+        assert controller.reconcile_outbound(send)
+        app.dispatch("POST", "/v2/enroll/register", asdict(req4), IP)
+        unregistered_start = make_start(o_c, m_c, seed4, wid4, c4)
+        valid_start_b2 = make_start(o_b2, m_b, WORKER, WORKER_ID, c1_new)
+        app.dispatch("POST", "/v2/start", asdict(unregistered_start), IP)
+        app.dispatch("POST", "/v2/start", asdict(valid_start_b2), IP)
+        # Simulate relay poll window delivering active starts before the delayed register arrives.
+        active_only = [m for m in poll_now() if m["kind"] == "start"]
+        res = controller.consume_relay_messages(active_only, capability_lookup=lambda _: capability)
+        assert [g.cell_id for g in res["grants"]] == ["cell-b"] and not res["refused"]
+        assert controller.reconcile_outbound(send)
+        # Next poll delivers both the delayed register and the still-unacked unregistered_start -> succeeds.
+        res = controller.consume_relay_messages(poll_now(), capability_lookup=lambda _: capability)
+        assert res["enrolled"] == [wid4] and [g.cell_id for g in res["grants"]] == ["cell-c"] and not res["refused"]
+        lease_b2 = controller._head(controller._cell(m_b.sha256)["attempt"])
+        assert controller.reconcile_outbound(send) and not poll_now()
+
+        # 5. BlockingIOError (verify_queue full) & never-arriving enrollment leave start unacked within
+        #    start_age while valid message behind them succeeds; past start_age both are refused and acked.
+        for label in lease_b2.expected_rate_bytes_map:
+            cl, pts = make_claim(lease_b2, m_b, WORKER, label)
+            controller.collect(lease_b2, cl, pts)
+        blocked_start = make_start(o_d, m_d, WORKER, WORKER_ID, c1_new)
+        seed5, pub5, wid5 = make_worker(14)
+        c5 = replace(wire.VolunteerCampaignConsent.parse(golden["consent"]), worker_key_id=wid5,
+                     campaign_id=binding.campaign_id, accepted_utc_s=now()).signed(seed5)
+        orphan_start = make_start(o_d, m_d, seed5, wid5, c5)
+        lease_c = controller._head(controller._cell(m_c.sha256)["attempt"])
+        valid_yield_c = wire.LeaseYieldReport(wid4, lease_c.sha256, lease_c.attempt_id,
+                                              "HOST_YIELD", 1, 2, 3).signed(seed4)
+        app.dispatch("POST", "/v2/start", asdict(blocked_start), IP)
+        app.dispatch("POST", "/v2/yield", asdict(valid_yield_c), IP)
+        res = controller.consume_relay_messages([
+            dict(id=orphan_start.sha256, kind="start", record=asdict(orphan_start)),
+            *poll_now(),
+        ], capability_lookup=lambda _: capability)
+        assert not res["grants"] and not res["refused"] and len(res["reports"]) == 1
+        assert controller.reconcile_outbound(send)
+        assert [m["id"] for m in poll_now()] == [blocked_start.sha256]
+        clock[0] += 61
+        res = controller.consume_relay_messages([
+            dict(id=orphan_start.sha256, kind="start", record=asdict(orphan_start)),
+            *poll_now(),
+        ], capability_lookup=lambda _: capability)
+        assert {r["id"] for r in res["refused"]} == {orphan_start.sha256, blocked_start.sha256}
+        assert all("stale" in r["error"] for r in res["refused"])
+        assert controller.reconcile_outbound(send) and not poll_now()
+
+
+def test_dag_submit_with_sidecar_keys_mints_gram_get_tokens(approved_campaign, expert, golden, tmp_path, clock):
+    from prismaquant import dag_federated_backend as fed
+    from prismaquant.artifact_store import publish_atomic
+    from prismaquant.dag_protocol import JobSpec
+
+    campaigns, manifest = approved_campaign
+    _, _, _, data, _ = expert
+    public = wire.TrustClass.PUBLIC_VOLUNTEER
+    capability = wire.HardwareCapabilityRecord.parse(golden["capability"])
+    worker = wire.WorkerIdentity(WORKER_ID, public, ("routed_moe_encode",))
+    consent = replace(wire.VolunteerCampaignConsent.parse(golden["consent"]),
+                      campaign_id=manifest.binding.campaign_id,
+                      accepted_utc_s=clock[0]).signed(WORKER)
+    root = tmp_path / "storage_pool/pq-campaigns"
+    root.mkdir(parents=True)
+    with closing(DurableObjectMeterSimulator(R2SpendCeilingConfig(), MINT.public_key, clock=lambda: clock[0])) as meter:
+        keys = stage_grams(meter, manifest, data)
+    with closing(fed.FederatedPullBackend(tmp_path / "state", clock=lambda: clock[0], v2=dict(
+            keys={public: CONTROLLER}, workers=[(worker, PUBLIC)],
+            project_url=golden["boinc_offer"]["boinc_project_url"], object_root=root,
+            campaign_registry=campaigns, mint_upload_tokens=True))) as backend:
+        node = fed.collection_node(manifest, after=(), filesystem=root)
+        bad_doc = dict(name="federated_collect", spec=dict(
+            manifest=asdict(manifest), queue=public, sidecar_keys={"GRAM_H2": "sidecar/other/gram"}))
+        bad_pin = publish_atomic(tmp_path / "bad_job", wire.codec.encoded(bad_doc), name="request.json")
+        bad_spec = JobSpec("b" * 64, (*node.argv, str(tmp_path / "bad_job" / bad_pin["path"]), bad_pin["sha256"], "1"),
+                           node.resource_req, operation="federated_collect")
+        with pytest.raises(ValueError, match="sidecar"):
+            backend.submit(bad_spec, after=())
+
+        good_doc = dict(name="federated_collect", spec=dict(
+            manifest=asdict(manifest), queue=public, sidecar_keys=keys))
+        good_pin = publish_atomic(tmp_path / "good_job", wire.codec.encoded(good_doc), name="request.json")
+        good_spec = JobSpec("a" * 64, (*node.argv, str(tmp_path / "good_job" / good_pin["path"]), good_pin["sha256"], "1"),
+                            node.resource_req, operation="federated_collect")
+        backend.submit(good_spec, after=())
+        offer = wire.BoincWorkOfferRef.parse(wire.loads(backend.v2._cell(manifest.sha256)["offer"]))
+        start = wire.SupervisorStartRequest(offer.offer_id, manifest.sha256, WORKER_ID, consent.sha256,
+                                            capability.sha256, clock[0], "1" * 32).signed(WORKER)
+        lease = backend.v2.start(start, consent, capability)
+        sent = []
+        assert backend.v2.reconcile_outbound(lambda q, seq, kind, msg: sent.append((kind, msg)) or True)
+        grants = [msg for kind, msg in sent if kind == "grant"]
+        assert len(grants) == 1
+        assert grants[0]["upload_tokens"].keys() == lease.expected_rate_bytes_map.keys() | keys.keys()
+        for role, key in keys.items():
+            assert grants[0]["upload_tokens"][role] == MINT.authorize("GET", lease.expires_utc_s, key)
+
+
+def test_static_public_worker_preserves_qualified_ops_across_enrollment_and_restart(
+        approved_campaign, golden, tmp_path, clock):
+    from prismaquant import dag_federated_backend as fed
+
+    campaigns, manifest = approved_campaign
+    public, binding = wire.TrustClass.PUBLIC_VOLUNTEER, manifest.binding
+    limited = wire.WorkerIdentity(WORKER_ID, public, ("routed_moe_encode",))
+    root = tmp_path / "storage_pool/pq-campaigns"
+    root.mkdir(parents=True)
+    digest = enroll.account_key_digest("BOINC_WEAK_KEY", bytes(16), b"acct")
+    consent = replace(wire.VolunteerCampaignConsent.parse(golden["consent"]), worker_key_id=WORKER_ID,
+                      campaign_id=binding.campaign_id, accepted_utc_s=clock[0]).signed(WORKER)
+    request = enroll.EnrollmentRequest(PUBLIC.hex(), public, "BOINC_WEAK_KEY", asdict(consent),
+                                       account_key_digest_sha256=digest).signed(WORKER)
+
+    def make_backend():
+        return closing(fed.FederatedPullBackend(tmp_path / "state", clock=lambda: clock[0], v2=dict(
+            keys={public: CONTROLLER}, workers=[(limited, PUBLIC)],
+            project_url=golden["boinc_offer"]["boinc_project_url"], object_root=root,
+            campaign_registry=campaigns, allow_public_enrollment=True)))
+
+    with make_backend() as first:
+        assert first.v2.ingest_enrollment(request) == WORKER_ID
+        assert first.v2.workers[WORKER_ID][0].qualified_ops == ("routed_moe_encode",)
+    with make_backend() as second:
+        assert second.v2.workers[WORKER_ID][0].qualified_ops == ("routed_moe_encode",)
 
 
 def upload(meter, campaign, identifier, body=b"abc"):

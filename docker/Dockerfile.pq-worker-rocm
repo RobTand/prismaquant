@@ -22,9 +22,11 @@ WORKDIR /opt/prismaquant
 COPY prismaquant/__init__.py prismaquant/contract_checks.py prismaquant/digests.py \
      prismaquant/file_identity.py prismaquant/io_buffers.py prismaquant/io_rs.py prismaquant/io_engine.py \
      prismaquant/rust_engines.py prismaquant/staged_manifest.py prismaquant/staged_tier_policy.py \
-     prismaquant/residency_map.py prismaquant/staged_lease.py prismaquant/staged_whole_file.py \
+     prismaquant/residency_map.py prismaquant/staged_lease.py prismaquant/staged_launch.py \
+     prismaquant/staged_whole_file.py prismaquant/mount_facts.py \
      prismaquant/checkpoint_read_scope.py prismaquant/artifact_store.py prismaquant/safetensors_header.py \
-     prismaquant/dag_federated_protocol.py prismaquant/dag_federated_verify.py prismaquant/dag_federated_prep.py \
+     prismaquant/dag_federated_protocol.py prismaquant/dag_federated_enrollment.py \
+     prismaquant/dag_federated_verify.py prismaquant/dag_federated_prep.py \
      prismaquant/dag_federated_contracts.py prismaquant/federated_release_contracts.py \
      prismaquant/dag_federated_compute_entry.py prismaquant/dag_boinc_adapter.py \
      prismaquant/trust_policy.py prismaquant/model_structure_metadata.py prismaquant/wire_producer_contract.py \

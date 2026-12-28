@@ -241,7 +241,7 @@ class FederatedControllerV2:
             CREATE INDEX IF NOT EXISTS v2_verify ON v2_cells(queue,collected) WHERE winner IS NULL;
             CREATE TABLE IF NOT EXISTS v2_revoked(worker TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS v2_enrolled_workers(
-                worker TEXT PRIMARY KEY, public BLOB NOT NULL, mode TEXT NOT NULL,
+                worker TEXT PRIMARY KEY, public TEXT NOT NULL, mode TEXT NOT NULL,
                 account_digest TEXT, enrolled INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS v2_consents(
                 worker TEXT NOT NULL, campaign TEXT NOT NULL, accepted INTEGER NOT NULL, doc TEXT NOT NULL,
@@ -264,7 +264,8 @@ class FederatedControllerV2:
                 SELECT worker,public FROM v2_enrolled_workers
                 WHERE worker NOT IN (SELECT worker FROM v2_revoked)
                 AND NOT EXISTS (SELECT 1 FROM v2_revoked_accounts WHERE digest=account_digest)"""):
-            self.workers[worker] = self._volunteer(worker, public)
+            raw = bytes.fromhex(public) if isinstance(public, str) else bytes(public)
+            self.workers[worker] = self._volunteer(worker, raw)
         self.pending_restart = dict(self.sql("SELECT queue,max(seq) FROM v2_outbound GROUP BY queue"))
         if send:
             self.reconcile_outbound()
@@ -306,6 +307,10 @@ class FederatedControllerV2:
     def _ack(self, queue, message):
         self._emit(queue, "ack", dict(ack=[message.sha256]))
 
+    @transaction
+    def _ack_id(self, queue, digest):
+        self._emit(queue, "ack", dict(ack=[check.sha256(digest, where="ack")]))
+
     def _authorize(self, queue, manifest):
         check.require(queue in self.keys and manifest.authentic(self.public[queue]), "wrong manifest signing key")
         if queue == wire.TrustClass.PUBLIC_VOLUNTEER:
@@ -316,17 +321,23 @@ class FederatedControllerV2:
         check.require(row and row["queue"] in self.keys, "unknown campaign cell or queue")
         return row
 
+    @staticmethod
+    def _check_sidecar_keys(manifest, sidecar_keys):
+        sidecar_keys = dict(check.mapping(sidecar_keys, where="sidecar keys"))
+        prefix = f"sidecar/{manifest.binding.campaign_id}/"
+        check.require(sidecar_keys.keys() <= {"GRAM_H13", "GRAM_H2", "PRIOR_H13", "PRIOR_H2"}
+                      and all(check.string(key, where="sidecar key").startswith(prefix)
+                              and key.isascii() and len(key) <= 512
+                              for key in sidecar_keys.values()), "invalid campaign sidecar")
+        return sidecar_keys
+
     @transaction
     def offer(self, manifest, queue=wire.TrustClass.PUBLIC_VOLUNTEER, *, previous=None, sidecar_keys=None):
         if previous is None:
             self._ready(queue)
         self._authorize(queue, manifest)
         if sidecar_keys is not None:
-            sidecar_keys = dict(check.mapping(sidecar_keys, where="sidecar keys"))
-            prefix = f"sidecar/{manifest.binding.campaign_id}/"
-            check.require(sidecar_keys.keys() <= {"GRAM_H13", "GRAM_H2", "PRIOR_H13", "PRIOR_H2"}
-                          and all(check.string(key, where="sidecar key").startswith(prefix)
-                                  for key in sidecar_keys.values()), "invalid campaign sidecar")
+            sidecar_keys = self._check_sidecar_keys(manifest, sidecar_keys)
         offer = self._issue(manifest, queue, previous)
         if sidecar_keys is not None:
             self.sql("UPDATE v2_cells SET sidecar_keys=? WHERE id=?", (codec.text(sidecar_keys), manifest.sha256))
@@ -378,6 +389,8 @@ class FederatedControllerV2:
         check.require(worker == wire.worker_key_id_from_public_key(public) and public not in self.public.values()
                       and (not known or known[0].trust_class == queue and known[1] == public),
                       "conflicting volunteer key or queue")
+        if known:
+            return known
         return wire.WorkerIdentity(worker, queue, ("routed_moe_encode", "routed_expert_quantize")), public
 
     @transaction
@@ -405,10 +418,12 @@ class FederatedControllerV2:
         check.require(proposal.status == CampaignStatus.APPROVED and consent.accepted_utc_s <= now
                       and consent.covers(proposal.binding, worker, public), "invalid campaign consent")
         if registering:
-            link = (public, record.enrollment_mode, digest)
+            link = (public.hex(), record.enrollment_mode, digest)
             existing = self.one("SELECT public,mode,account_digest FROM v2_enrolled_workers WHERE worker=?", worker)
             if existing:
-                check.require(tuple(existing) == link, "conflicting enrollment")
+                stored = (existing["public"].hex() if isinstance(existing["public"], bytes) else existing["public"],
+                          existing["mode"], existing["account_digest"])
+                check.require(stored == link, "conflicting enrollment")
             else:
                 self.sql("INSERT INTO v2_enrolled_workers VALUES(?,?,?,?,?)", (worker, *link, now))
         result = self.sql("""
@@ -435,31 +450,80 @@ class FederatedControllerV2:
             row = self.one("SELECT doc FROM v2_consents WHERE worker=? AND campaign=?", worker_key_id, campaign_id)
             return wire.VolunteerCampaignConsent.parse(loads(row[0])) if row else None
 
+    def _consume_start(self, queue, doc, msg_id, capability_lookup):
+        request = wire.SupervisorStartRequest.parse(doc)
+        check.require(msg_id == request.sha256, "mismatched message id")
+        with self.lock:
+            self._require_worker(request.worker_key_id)
+            row = self._cell(request.manifest_sha256)
+            check.require(row["queue"] == queue, "wrong worker queue")
+            self._authorize(queue, wire.WorkManifestV2.parse(loads(row["manifest"])))
+            now = int(self.clock())
+            check.require(0 <= now - request.requested_utc_s <= self.start_age, "stale or future start")
+            offer = wire.BoincWorkOfferRef.parse(loads(row["offer"]))
+            check.require(request.offer_id == offer.offer_id, "wrong offer id")
+            check.require(offer.offer_issued_utc_s <= now < offer.offer_expires_utc_s, "outside offer interval")
+            check.require(not row["attempt"] and not row["winner"] and row["revoked_reason"] is None
+                          and row["route"] != FALLBACK, "cell unavailable")
+            known = self.workers.get(request.worker_key_id)
+            consent = self.stored_consent(request.worker_key_id, row["campaign"])
+            if self.allow_public_enrollment and (known is None or consent is None):
+                raise BlockingIOError("awaiting volunteer enrollment")
+            check.require(known is not None, "unknown supervisor")
+            check.require(consent is not None and consent.sha256 == request.consent_sha256, "wrong consent digest")
+        return self.start(request, consent, capability_lookup(request), from_relay=True)
+
+    def _consume_claim(self, queue, doc, msg_id):
+        claim = wire.WorkerClaimEnvelope.parse(doc)
+        check.require(msg_id == claim.sha256, "mismatched message id")
+        with self.lock:
+            row = self.one("SELECT record FROM v2_leases WHERE digest=?", claim.lease_sha256)
+            check.require(row, "unknown lease")
+            lease = wire.LeaseTransitionRecord.parse(loads(row["record"]))
+            check.require(lease.trust_class == queue, "wrong worker queue")
+            self._check_upload(lease, claim)
+        return claim
+
     def consume_relay_messages(self, messages, *, capability_lookup=None):
-        """Apply enrollment before starts in the same poll. Only collect acknowledges a claim."""
-        result = dict(enrolled=[], grants=[], reports=[], claims=[])
+        """Apply enrollment before starts in the same poll. Only collect acknowledges a valid claim."""
+        queue = wire.TrustClass.PUBLIC_VOLUNTEER
+        result = dict(enrolled=[], grants=[], reports=[], claims=[], refused=[])
         enrollments = {"register": EnrollmentRequest, "consent": wire.VolunteerCampaignConsent}
         reports = {"yield": wire.LeaseYieldReport, "fail": wire.LeaseFailureReportV2}
-        for message in sorted(messages, key=lambda m: m["kind"] not in enrollments):
-            kind, doc = message["kind"], message["record"]
-            if kind in enrollments:
-                record = enrollments[kind].parse(doc)
-                result["enrolled"].append(self.ingest_enrollment(record, from_relay=True))
-            elif kind == "start":
-                request = wire.SupervisorStartRequest.parse(doc)
+        order = {"register": 0, "consent": 1}
+        for message in sorted(messages, key=lambda m: order.get(m.get("kind"), 2)):
+            kind, doc = message.get("kind"), message.get("record")
+            if kind == "proposal":
+                continue
+            if kind == "start":
                 check.require(callable(capability_lookup), "missing capability lookup")
-                with self.lock:
-                    campaign = self._cell(request.manifest_sha256)["campaign"]
-                    consent = self.stored_consent(request.worker_key_id, campaign)
-                    check.require(consent and consent.sha256 == request.consent_sha256, "wrong consent digest")
-                    grant = self.start(request, consent, capability_lookup(request), from_relay=True)
-                result["grants"].append(grant)
-            elif kind in reports:
-                result["reports"].append(self.report(reports[kind].parse(doc)))
-            elif kind == "claim":
-                result["claims"].append(wire.WorkerClaimEnvelope.parse(doc))
+            msg_id = message.get("id")
+            if msg_id is not None:
+                check.sha256(msg_id, where="message id")
             else:
-                check.require(kind == "proposal", "unknown relay message")
+                msg_id = codec.sha256(doc)
+            try:
+                if kind in enrollments:
+                    record = enrollments[kind].parse(doc)
+                    check.require(msg_id == record.sha256, "mismatched message id")
+                    result["enrolled"].append(self.ingest_enrollment(record, from_relay=True))
+                elif kind == "start":
+                    result["grants"].append(self._consume_start(queue, doc, msg_id, capability_lookup))
+                elif kind in reports:
+                    record = reports[kind].parse(doc)
+                    check.require(msg_id == record.sha256, "mismatched message id")
+                    with self.lock:
+                        check.require(self._head(record.attempt_id).trust_class == queue, "wrong worker queue")
+                        result["reports"].append(self.report(record))
+                elif kind == "claim":
+                    result["claims"].append(self._consume_claim(queue, doc, msg_id))
+                else:
+                    raise ValueError("unknown relay message")
+            except BlockingIOError:
+                continue
+            except (ValueError, TypeError, KeyError, PermissionError, WorkerRefused) as exc:
+                self._ack_id(queue, msg_id)
+                result["refused"].append(dict(id=msg_id, kind=kind, error=str(exc)))
         return result
 
     @transaction
@@ -673,6 +737,7 @@ class FederatedControllerV2:
     def _reject_upload(self, lease, claim):
         self._check_upload(lease, claim)
         self.event(self._head(lease.attempt_id), Event.COMMIT_FAILURE)
+        self._ack(lease.trust_class, claim)
 
     @transaction
     def _consume(self, lease, claim, digest, path):
@@ -697,21 +762,25 @@ class FederatedControllerV2:
             if now >= offer.offer_expires_utc_s:
                 self._reoffer(row)
 
-    @staticmethod
-    def _request(path, digest):
+    @classmethod
+    def _request(cls, path, digest):
         raw = read_document(path, 16 << 20)[0]
         check.require(bytes_sha256hex(raw) == digest, "changed collection request")
         request = loads(raw)["spec"]
-        return wire.WorkManifestV2.parse(request["manifest"]), wire.TrustClass(request["queue"])
+        manifest = wire.WorkManifestV2.parse(request["manifest"])
+        sidecar_keys = request.get("sidecar_keys")
+        if sidecar_keys is not None:
+            sidecar_keys = cls._check_sidecar_keys(manifest, sidecar_keys)
+        return manifest, wire.TrustClass(request["queue"]), sidecar_keys
 
-    def _admit(self, sid, manifest, queue):
+    def _admit(self, sid, manifest, queue, sidecar_keys=None):
         if self.one("SELECT 1 FROM v2_cells WHERE id=?", manifest.sha256):
             check.require(self._cell(manifest.sha256)["queue"] == queue, "wrong queue")
         elif queue in self.pending_restart:
             return JobStatus(JobState.PENDING)
         else:
             try:
-                self.offer(manifest, queue)
+                self.offer(manifest, queue, sidecar_keys=sidecar_keys)
             except PermissionError as exc:
                 self.sql("UPDATE jobs SET failure=?,detail=?,finished_at=? WHERE sid=?",
                          (FailureClass.CONTRACT_FAILURE, str(exc), self.clock(), sid))
@@ -721,7 +790,7 @@ class FederatedControllerV2:
     def submit(self, spec, after):
         path, digest = _batch_request(spec)
         check.require(path, "collection needs a DAG request")
-        manifest, queue = self._request(path, digest)
+        manifest, queue, sidecar_keys = self._request(path, digest)
         req = spec.resource_req
         check.require(spec.argv[1] == manifest.sha256 and req.output_bytes == manifest.output_bytes
                       and req.filesystem == str(self.root) and req.placement == "host:" + QUEUES[queue],
@@ -732,7 +801,7 @@ class FederatedControllerV2:
         sid = f"{spec.node_key}/{spec.attempt}/fed-v2-{seq}"
         self.sql("UPDATE jobs SET sid=? WHERE seq=?", (sid, seq))
         self.sql("INSERT INTO v2_jobs(sid,id) VALUES(?,?)", (sid, manifest.sha256))
-        self._admit(sid, manifest, queue)
+        self._admit(sid, manifest, queue, sidecar_keys)
 
     @restart_transaction
     def poll(self, sid):

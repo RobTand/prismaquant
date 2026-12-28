@@ -7035,6 +7035,7 @@ pq_py_library(
     ],
     deps = [
         "//:prismaquant/__init__",
+        "//:prismaquant/artifact_store",
         "//:prismaquant/campaign_registry",
         "//:prismaquant/dag_federated_backend",
         "//:prismaquant/dag_federated_enrollment",
@@ -7042,6 +7043,7 @@ pq_py_library(
         "//:prismaquant/dag_federated_protocol",
         "//:prismaquant/dag_federated_r2_meter",
         "//:prismaquant/dag_federated_relay",
+        "//:prismaquant/dag_protocol",
         "//:prismaquant/digests",
         "//:prismaquant/pq_worker_daemon",
         "//:prismaquant/pq_worker_sandbox",

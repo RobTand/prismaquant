@@ -363,6 +363,7 @@ def test_nonroot_offline_worker_images(path):
                   "PQ_REQUIRE_HOST_PID=1", "bubblewrap", "bwrap --unshare-all --proc /proc", "PQ_WORKER_IMAGE_DIGEST",
                   "/etc/pq-worker-image-digest", "systempaths=unconfined", "pq_worker_sandbox.py", "pq_worker_daemon.py",
                   "dag_boinc_adapter.py", "dag_federated_compute_entry.py", "dag_federated_contracts.py",
+                  "dag_federated_enrollment.py", "mount_facts.py", "staged_launch.py",
                   "federated_release_contracts.py", "trust_policy.py", "site-packages/prismaquant/"):
         assert token in text
     assert "trust_remote_code" not in text.lower()
