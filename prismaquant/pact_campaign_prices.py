@@ -250,6 +250,73 @@ _ROUTING_STACK_EVIDENCE_KEYS = frozenset({
 _FORBIDDEN_RAW_ROW_PRIOR_KEYS = ("zero_visit_prior", "routing_prior")
 
 
+def _validate_doc_routing_evidence(doc, doc_routed_names):
+    """Validate one sensitivity document's ``routing_evidence`` against its per-unit visits and draw metadata."""
+    from .pact_routed_tiered_dp import ROUTING_EVIDENCE_KIND, ROUTING_EVIDENCE_SCHEMA
+
+    ev = doc["routing_evidence"]
+    require(isinstance(ev, dict) and set(ev.keys()) == _ROUTING_EVIDENCE_KEYS,
+            "invalid routing_evidence fields")
+    require(ev["schema"] == ROUTING_EVIDENCE_SCHEMA,
+            f"unsupported routing_evidence schema {ev['schema']!r}")
+    require(ev["evidence_kind"] == ROUTING_EVIDENCE_KIND,
+            f"unsupported routing_evidence evidence_kind {ev['evidence_kind']!r}")
+    require(isinstance(ev["unit_exposure"], dict) and isinstance(ev["stacks"], dict),
+            "routing_evidence unit_exposure and stacks must be dicts")
+    require(set(ev["unit_exposure"].keys()) == set(doc_routed_names),
+            "routing_evidence.unit_exposure does not match the document's routed_moe units")
+
+    swg = doc.get("sequences_with_gradient")
+    require(isinstance(swg, dict),
+            "sensitivity document with routing_evidence requires sequences_with_gradient")
+    for unit in sorted(doc_routed_names):
+        count = ev["unit_exposure"][unit]
+        require(type(count) is int and count >= 0,
+                f"invalid routing_evidence.unit_exposure at {unit!r}")
+        require(unit in swg and type(swg[unit]) is int and swg[unit] >= 0 and swg[unit] == count,
+                f"{unit}: routing_evidence.unit_exposure ({count}) disagrees with sequences_with_gradient ({swg.get(unit)!r})")
+
+    total_seqs = doc.get("total_seqs")
+    completion_tokens = doc.get("completion_tokens")
+    require(type(total_seqs) is int and total_seqs > 0,
+            "sensitivity document with routing_evidence requires positive integer total_seqs")
+    require(type(completion_tokens) is int and completion_tokens > 0,
+            "sensitivity document with routing_evidence requires positive integer completion_tokens")
+    k_probes, seq_len = doc.get("k_probes"), doc.get("seq_len")
+    if k_probes is not None or seq_len is not None:
+        require(type(k_probes) is int and k_probes > 0 and type(seq_len) is int and seq_len > 0,
+                "invalid k_probes or seq_len in sensitivity document")
+        per_proj_row_cap = k_probes * seq_len
+    else:
+        per_proj_row_cap = None
+
+    for stack, srec in ev["stacks"].items():
+        require(isinstance(stack, str) and isinstance(srec, dict) and set(srec.keys()) == _ROUTING_STACK_EVIDENCE_KEYS,
+                f"{stack}: invalid routing_evidence stack fields")
+        spans = srec["spans"]
+        span_weights = srec["span_weights"]
+        require(isinstance(spans, list) and len(spans) >= 2
+                and all(isinstance(s, list) and len(s) == 2 and all(type(x) is int for x in s) and 0 <= s[0] < s[1] for s in spans)
+                and spans[0][0] == 0
+                and all(a[1] == b[0] for a, b in zip(spans, spans[1:]))
+                and spans[-1][1] == total_seqs,
+                f"{stack}: routing_evidence spans must contiguously cover [0, {total_seqs}) in at least two spans")
+        require(isinstance(span_weights, list) and len(span_weights) == len(spans)
+                and all(type(w) is int and w > 0 for w in span_weights)
+                and sum(span_weights) == completion_tokens,
+                f"{stack}: routing_evidence span_weights must be positive ints summing to completion_tokens ({completion_tokens})")
+        if per_proj_row_cap is not None:
+            projs = srec["projections"]
+            exp_sum_mat = srec["span_exposure_sum"]
+            require(isinstance(projs, list) and bool(projs) and isinstance(exp_sum_mat, list) and len(exp_sum_mat) == len(spans),
+                    f"{stack}: invalid projections or span_exposure_sum")
+            for r, row in enumerate(exp_sum_mat):
+                cap = len(projs) * per_proj_row_cap * (spans[r][1] - spans[r][0])
+                require(isinstance(row, list) and all(type(x) is int and 0 <= x <= cap for x in row),
+                        f"{stack} span {spans[r]}: span_exposure_sum exceeds draw cap {cap}")
+    return ev
+
+
 def _merge_routing_evidence(evidence_docs):
     from .pact_routed_tiered_dp import ROUTING_EVIDENCE_KIND, ROUTING_EVIDENCE_SCHEMA
 
@@ -277,6 +344,54 @@ def _merge_routing_evidence(evidence_docs):
         unit_exposure=unit_exposure,
         stacks=stacks,
     )
+
+
+def _parse_pqx_unit_menu(name, unit, menu, *, compat_profile, tokens, v11, unified_memory=None, validate_lookup=True):
+    """Parse one unit's raw PQX sensitivity menu into ``(admitted_costs, escapes)`` with uniform fail-closed rules."""
+    from .pact_continuous_surface import require_b2_measurement
+    from .pact_v2_binder import extended_assignment_rate, unit_allows_half_bits
+    from .pqx_spec import (HOST_BF16_FORMAT, LOOKUP_STRUCTURES, NATIVE_LEAF_FORMATS,
+                           parse_exl3_format_name, pqx_lookup_bytes)
+    from .urtq_spec import is_urtq_format_name, parse_urtq_format_name
+
+    shape = [unit["out_features"], unit["in_features"]]
+    lookup = unit.get("structure") in LOOKUP_STRUCTURES
+    unit_costs, unit_escapes = {}, {}
+    for fmt, row in menu.items():
+        for bad_key in _FORBIDDEN_RAW_ROW_PRIOR_KEYS:
+            require(bad_key not in row, f"{name}/{fmt}: raw sensitivity row must not carry {bad_key}")
+        if lookup and validate_lookup:
+            layout = pqx_lookup_bytes(name, unit, fmt, unified_memory, require=require)
+        native = is_urtq_format_name(fmt)
+        rate = (None if lookup or fmt in NATIVE_LEAF_FORMATS else parse_urtq_format_name(fmt, allow_v11=v11) if native
+                else extended_assignment_rate(fmt, compat_profile, tokens).k if fmt.startswith("EXL3_EXT_")
+                else parse_exl3_format_name(fmt))
+        if native:
+            require("guard" in row, f"{name}/{fmt}: an URTQ1 price row without its row-collapse verdict")
+        if lookup and "guard" in row:
+            require(isinstance(row["guard"], dict) and isinstance(row["guard"].get("reasons"), (list, tuple)),
+                    f"{name}/{fmt}: invalid lookup guard")
+        guard = row["guard"] if (native or (lookup and "guard" in row)) and row["guard"]["reasons"] else {}
+        if msg := wire_health(row):
+            guard = dict(guard, wire_health=msg)
+        if guard:
+            unit_escapes[fmt] = guard
+            continue
+        require_b2_measurement(row)
+        b2 = row.get("b2")
+        if lookup and validate_lookup:
+            require(row.get("shape") == shape and all(type(n) is int for n in row["shape"])
+                    and (fmt not in ("BF16", HOST_BF16_FORMAT) or b2 == 0)
+                    and row.get("pricing_basis") in (None, "lossless", "hessian", "diag_fisher", "measured_kl")
+                    and all(type(row[k]) is int and row[k] == getattr(layout, k)
+                            for k in ("disk_bytes", "resident_bytes") if k in row),
+                    f"invalid lookup B2 shape, loss or bytes at {name}/{fmt}")
+        require(type(b2) in (int, float) and isfinite(b2) and b2 >= 0 and row.get("shape", shape) == shape,
+                f"invalid B2 at {name}/{fmt}")
+        if type(rate) is not float or unit_allows_half_bits(unit, name, native=native):
+            unit_costs[fmt] = dict(row)
+    require(unit_costs, f"{name}: every URTQ1 rate escapes; give it a native FP8 or BF16 format")
+    return unit_costs, unit_escapes
 
 
 def _apply_pqx_routing_prior(units, costs, routing_evidence, beta, *, allow_v11=False):
@@ -348,8 +463,9 @@ def _apply_pqx_routing_prior(units, costs, routing_evidence, beta, *, allow_v11=
         span_weights = srec["span_weights"]
         require(isinstance(spans, list) and len(spans) >= 2
                 and all(isinstance(s, list) and len(s) == 2 and all(type(x) is int for x in s) and 0 <= s[0] < s[1] for s in spans)
-                and all(a[1] <= b[0] for a, b in zip(spans, spans[1:])),
-                f"{stack}: routing_evidence spans must be at least two ordered disjoint row spans")
+                and spans[0][0] == 0
+                and all(a[1] == b[0] for a, b in zip(spans, spans[1:])),
+                f"{stack}: routing_evidence spans must be at least two contiguous row spans starting at 0")
         n_spans = len(spans)
         require(isinstance(span_weights, list) and len(span_weights) == n_spans
                 and all(type(w) is int and w > 0 for w in span_weights),
@@ -374,14 +490,13 @@ def _apply_pqx_routing_prior(units, costs, routing_evidence, beta, *, allow_v11=
             got_exp_sum = sum(exp_sum_mat[r][idx] for r in range(n_spans))
             require(got_exp_sum == want_exp_sum,
                     f"{stack} expert {e}: span_exposure_sum ({got_exp_sum}) disagrees with unit_exposure ({want_exp_sum})")
-            reconciled_b2 = sum((span_weights[r] / total_w) * float(span_b2_mat[r][idx]) for r in range(n_spans))
-            cost_b2 = sum(float(costs[u][expected_ref]["b2"]) for u in exp_units)
-            require(isclose(reconciled_b2, cost_b2, rel_tol=1e-9, abs_tol=1e-15),
+            reconciled_b2 = float(sum(Fraction(span_weights[r], total_w) * Fraction(span_b2_mat[r][idx]) for r in range(n_spans)))
+            cost_b2 = float(sum(Fraction(costs[u][expected_ref]["b2"]) for u in exp_units))
+            require(isclose(reconciled_b2, cost_b2, rel_tol=1e-9, abs_tol=0.0),
                     f"{stack} expert {e}: weighted span_b2 ({reconciled_b2}) disagrees with {expected_ref} b2 ({cost_b2})")
 
         n_proj = len(projections)
-        span_exposure = [[cell / n_proj for cell in row] for row in exp_sum_mat]
-        moments = buhlmann_straub_stack_moments(span_exposure, span_b2_mat, span_weights)
+        moments = buhlmann_straub_stack_moments(exp_sum_mat, span_b2_mat, span_weights, exposure_divisor=n_proj)
         stacks_provenance[stack] = dict(
             reference_format=expected_ref,
             experts=moments.experts,
@@ -424,13 +539,11 @@ def _apply_pqx_routing_prior(units, costs, routing_evidence, beta, *, allow_v11=
 
 
 def verify_pqx_routing_prior(schedule, prices_inputs, root):
-    """Recompute and verify ``schedule['routing_prior']`` and routed block losses against pinned sensitivity files."""
-    from .digests import DIRECT_ASCII_STRICT as codec
+    """Recompute and verify ``schedule['routing_prior']``, routed admitted menus, escapes and losses against pinned sensitivity."""
     from .pact_campaign_io import campaign_json
     from .pact_routed_tiered_dp import DEFAULT_ROUTING_PRIOR_BETA
-    from .pact_v2_binder import pqx_schedule_policy, unit_allows_half_bits
-    from .pqx_spec import LOOKUP_STRUCTURES, NATIVE_LEAF_FORMATS, parse_exl3_format_name
-    from .urtq_spec import URTQ1_QUARTER_RATES_TOKEN, is_urtq_format_name, parse_urtq_format_name
+    from .pact_v2_binder import pqx_cohorts, pqx_schedule_policy
+    from .urtq_spec import URTQ1_QUARTER_RATES_TOKEN
 
     require("zero_visit_prior_beta" not in prices_inputs,
             "legacy zero_visit_prior_beta is removed; use routing_prior_beta")
@@ -440,9 +553,10 @@ def verify_pqx_routing_prior(schedule, prices_inputs, root):
     units = prices_inputs["units"]
     routed_units = {n for n, u in units.items() if u.get("structure") == "routed_moe"}
     require(bool(routed_units), "verify_pqx_routing_prior requires routed_moe units")
+    gated = prices_inputs.get("gated", True)
+    require(schedule.get("gated", True) == gated, "schedule gated differs from priced inputs")
 
-    from .pact_continuous_surface import require_b2_measurement
-    raw_costs, evidence_docs, unrouted = {}, [], set()
+    raw_costs, expected_escapes, evidence_docs, unrouted = {}, {}, [], set()
     for ref in prices_inputs["sensitivity"]:
         doc = read_pin(root, ref)
         doc_unrouted = doc.get("unrouted_units")
@@ -453,26 +567,26 @@ def verify_pqx_routing_prior(schedule, prices_inputs, root):
         doc_routed = [n for n in doc["per_unit"] if n in routed_units]
         if doc_routed:
             require("routing_evidence" in doc, "pinned sensitivity document lacks routing_evidence")
-            evidence_docs.append(doc["routing_evidence"])
+            evidence_docs.append(_validate_doc_routing_evidence(doc, doc_routed))
         for name in doc_routed:
             require(name not in raw_costs, f"duplicate B2 unit {name}")
-            unit = units[name]
-            raw_costs[name] = {}
-            for fmt, row in doc["per_unit"][name].items():
-                for bad_key in _FORBIDDEN_RAW_ROW_PRIOR_KEYS:
-                    require(bad_key not in row, f"{name}/{fmt}: raw sensitivity row must not carry {bad_key}")
-                native = is_urtq_format_name(fmt)
-                if native:
-                    require("guard" in row, f"{name}/{fmt}: an URTQ1 price row without its row-collapse verdict")
-                if (native and row["guard"]["reasons"]) or wire_health(row):
-                    continue
-                require_b2_measurement(row)
-                rate = (None if unit.get("structure") in LOOKUP_STRUCTURES or fmt in NATIVE_LEAF_FORMATS
-                        else parse_urtq_format_name(fmt, allow_v11=v11) if native
-                        else None if fmt.startswith("EXL3_EXT_") else parse_exl3_format_name(fmt))
-                if type(rate) is not float or unit_allows_half_bits(unit, name, native=native):
-                    raw_costs[name][fmt] = dict(row)
+            unit_costs, unit_escapes = _parse_pqx_unit_menu(
+                name, units[name], doc["per_unit"][name],
+                compat_profile=compat_profile, tokens=tokens, v11=v11, validate_lookup=False,
+            )
+            raw_costs[name] = unit_costs
+            if unit_escapes:
+                expected_escapes[name] = unit_escapes
     require(raw_costs.keys() == routed_units, "pinned sensitivity documents do not cover all routed_moe units")
+    if "topology" in prices_inputs:
+        planned = read_pin(root, prices_inputs["topology"])
+        require(codec.sha256(planned) == prices_inputs["topology_sha256"], "the PQX topology is not that of the plan")
+        for block in planned["blocks"]:
+            menu = {fmt for _, fmt in block["candidate_formats"]}
+            for name in block["members"]:
+                if name in routed_units:
+                    require(raw_costs[name].keys() | expected_escapes.get(name, {}).keys() == menu,
+                            f"{name}: pinned B2 cells differ from the planned menu")
     merged = _merge_routing_evidence(evidence_docs)
     for name in sorted(unrouted & routed_units):
         require(merged["unit_exposure"].get(name) == 0,
@@ -481,25 +595,57 @@ def verify_pqx_routing_prior(schedule, prices_inputs, root):
     expected_prior = _apply_pqx_routing_prior(units, raw_costs, merged, beta, allow_v11=v11)
     require(schedule.get("routing_prior") == campaign_json(codec.encoded(expected_prior)),
             "schedule routing_prior differs from recomputed pinned sensitivity moments")
+
+    sched_escapes = schedule.get("row_collapse_escapes", {})
+    require(isinstance(sched_escapes, dict), "invalid schedule row_collapse_escapes")
+    for name in sorted(routed_units):
+        want_esc = campaign_json(codec.encoded(expected_escapes.get(name, {})))
+        got_esc = sched_escapes.get(name, {})
+        require(got_esc == want_esc, f"{name}: schedule row_collapse_escapes differs from pinned sensitivity")
+
+    allowed = set(prices_inputs["allowed_formats"]) if "allowed_formats" in prices_inputs else None
+    routed_groups, _ = pqx_cohorts(
+        {n: units[n] for n in routed_units}, gated,
+        compat_profile=compat_profile, must_understand=must_understand,
+    )
+    expected_menus = {}
+    for members in routed_groups:
+        fmts = sorted(set.intersection(*(set(raw_costs[m]) for m in members)))
+        if allowed is not None:
+            fmts = [f for f in fmts if f in allowed]
+        require(bool(fmts), f"no admitted routed option for {members}")
+        expected_menus[frozenset(members)] = {
+            tuple(sorted((m, fmt) for m in members)): str(sum(Fraction(raw_costs[m][fmt]["b2"]) for m in members))
+            for fmt in fmts
+        }
+
+    actual_menus = {}
     for menu in schedule["blocks"]:
-        members = menu[0]["assignment"].keys()
+        require(isinstance(menu, list) and bool(menu), "empty block menu in schedule")
+        members = frozenset(menu[0]["assignment"])
         if not (members & routed_units):
             continue
+        require(members <= routed_units, f"schedule block mixes routed and non-routed units: {sorted(members)}")
+        require(members not in actual_menus, f"duplicate routed block menu for {sorted(members)}")
+        opts = {}
         for opt in menu:
-            want_loss = str(sum(Fraction(raw_costs[u][f]["b2"]) for u, f in opt["assignment"].items()))
-            require(opt["loss"] == want_loss,
-                    f"schedule routed block loss differs from recomputed routing prior for {sorted(opt['assignment'])}")
+            key = tuple(sorted(opt["assignment"].items()))
+            require(frozenset(opt["assignment"]) == members and key not in opts,
+                    f"invalid or duplicate routed option in block {sorted(members)}")
+            opts[key] = opt["loss"]
+        actual_menus[members] = opts
+    require(actual_menus == expected_menus,
+            "schedule routed block menus or losses differ from recomputed pinned sensitivity")
 
 
 @pricing_scope()
 def assemble_pqx_prices(spec, base, output, *, gate_estimator=GATE_ESTIMATOR):
     """The PQX lane: URTQ1, native FP8, BF16 and legacy EXL3 (mul1/RTQ1) rows, all priced by measured B2."""
-    from .urtq_spec import URTQ1_QUARTER_RATES_TOKEN, is_urtq_format_name, parse_urtq_format_name
-    from .pqx_spec import (HOST_BF16_FORMAT, LOOKUP_STRUCTURES, NATIVE_LEAF_FORMATS,
-                           pqx_check_partition, pqx_lookup_bytes, parse_exl3_format_name)
-    from .pact_continuous_surface import measurement_protocol, require_b2_measurement, require_one_weight_delta
+    from .urtq_spec import URTQ1_QUARTER_RATES_TOKEN
+    from .pqx_spec import LOOKUP_STRUCTURES, pqx_check_partition
+    from .pact_continuous_surface import measurement_protocol, require_one_weight_delta
     from .pact_v2_binder import (PQX_BYTE_SCOPE, PQX_COMPAT_STRICT, pqx_fixed_bytes, pqx_schedule_policy,
-                                 extended_assignment_rate, unit_allows_half_bits)
+                                 unit_allows_half_bits)
 
     require("zero_visit_prior_beta" not in spec, "legacy zero_visit_prior_beta is removed; use routing_prior_beta")
     if "routing_prior_beta" in spec:
@@ -515,7 +661,7 @@ def assemble_pqx_prices(spec, base, output, *, gate_estimator=GATE_ESTIMATOR):
     require(spec.get("q_half_bits", True) or not any(unit_allows_half_bits(u, n, native=True) for n, u in units.items()
                                                      if u.get("structure") not in LOOKUP_STRUCTURES),
             "q_half_bits is false, but a unit allows half rates")
-    unrouted, escapes, evidence_docs, routed_docs_without_evidence = set(), {}, [], False
+    unrouted, escapes, evidence_docs, recorded_visits, routed_docs_without_evidence = set(), {}, [], {}, False
     for ref in spec["sensitivity"]:
         doc = read_pin(base, ref)
         scope = doc.get("token_scope", "all")
@@ -542,51 +688,31 @@ def assemble_pqx_prices(spec, base, output, *, gate_estimator=GATE_ESTIMATOR):
             require(isinstance(doc_unrouted, list) and all(isinstance(n, str) for n in doc_unrouted),
                     "invalid unrouted_units")
             unrouted.update(doc_unrouted)
-        doc_has_routed = any(n in units and units[n].get("structure") == "routed_moe" for n in doc["per_unit"])
+        doc_routed = [n for n in doc["per_unit"] if n in units and units[n].get("structure") == "routed_moe"]
+        if "sequences_with_gradient" in doc:
+            swg = doc["sequences_with_gradient"]
+            require(isinstance(swg, dict), "invalid sequences_with_gradient")
+            for n in doc_routed:
+                if n in swg:
+                    require(type(swg[n]) is int and swg[n] >= 0, f"invalid sequences_with_gradient at {n}")
+                    recorded_visits[n] = swg[n]
         if "routing_evidence" in doc:
-            evidence_docs.append(doc["routing_evidence"])
-        elif doc_has_routed:
+            if doc_routed:
+                evidence_docs.append(_validate_doc_routing_evidence(doc, doc_routed))
+            else:
+                evidence_docs.append(doc["routing_evidence"])
+        elif doc_routed:
             routed_docs_without_evidence = True
         for name, menu in doc["per_unit"].items():
             require(name in units and name not in costs, f"unknown or duplicate B2 unit {name}")
-            unit = units[name]
-            shape = [unit["out_features"], unit["in_features"]]
-            costs[name] = {}
-            lookup = unit.get("structure") in LOOKUP_STRUCTURES
-            for fmt, row in menu.items():
-                for bad_key in _FORBIDDEN_RAW_ROW_PRIOR_KEYS:
-                    require(bad_key not in row, f"{name}/{fmt}: raw sensitivity row must not carry {bad_key}")
-                if lookup:
-                    layout = pqx_lookup_bytes(name, unit, fmt, fixed.get("unified_memory"), require=require)
-                rate = (None if lookup or fmt in NATIVE_LEAF_FORMATS else parse_urtq_format_name(fmt, allow_v11=v11) if is_urtq_format_name(fmt)
-                        else extended_assignment_rate(fmt, compat_profile, tokens).k if fmt.startswith("EXL3_EXT_")
-                        else parse_exl3_format_name(fmt))
-                native = is_urtq_format_name(fmt)
-                if native:
-                    require("guard" in row, f"{name}/{fmt}: an URTQ1 price row without its row-collapse verdict")
-                if lookup and "guard" in row:
-                    require(isinstance(row["guard"], dict) and isinstance(row["guard"].get("reasons"), (list, tuple)),
-                            f"{name}/{fmt}: invalid lookup guard")
-                guard = row["guard"] if (native or (lookup and "guard" in row)) and row["guard"]["reasons"] else {}
-                if msg := wire_health(row):
-                    guard = dict(guard, wire_health=msg)
-                if guard:
-                    escapes.setdefault(name, {})[fmt] = guard
-                    continue
-                require_b2_measurement(row)
-                b2 = row.get("b2")
-                if lookup:
-                    require(row.get("shape") == shape and all(type(n) is int for n in row["shape"])
-                            and (fmt not in ("BF16", HOST_BF16_FORMAT) or b2 == 0)
-                            and row.get("pricing_basis") in (None, "lossless", "hessian", "diag_fisher", "measured_kl")
-                            and all(type(row[k]) is int and row[k] == getattr(layout, k)
-                                    for k in ("disk_bytes", "resident_bytes") if k in row),
-                            f"invalid lookup B2 shape, loss or bytes at {name}/{fmt}")
-                require(type(b2) in (int, float) and isfinite(b2) and b2 >= 0 and row.get("shape", shape) == shape,
-                        f"invalid B2 at {name}/{fmt}")
-                if type(rate) is not float or unit_allows_half_bits(unit, name, native=native):
-                    costs[name][fmt] = row
-            require(costs[name], f"{name}: every URTQ1 rate escapes; give it a native FP8 or BF16 format")
+            unit_costs, unit_escapes = _parse_pqx_unit_menu(
+                name, units[name], menu,
+                compat_profile=compat_profile, tokens=tokens, v11=v11,
+                unified_memory=fixed.get("unified_memory"), validate_lookup=True,
+            )
+            costs[name] = unit_costs
+            if unit_escapes:
+                escapes[name] = unit_escapes
     require(costs.keys() == units.keys() and costs, "incomplete PQX B2 unit roster")
     if "topology" in spec:  # Every cell that Stage 0 planned has a price or a recorded escape, and there is no other cell.
         planned = read_pin(base, spec["topology"])
@@ -599,15 +725,15 @@ def assemble_pqx_prices(spec, base, output, *, gate_estimator=GATE_ESTIMATOR):
     routed_names = {n for n, u in units.items() if u.get("structure") == "routed_moe"}
     routing_prior = None
     if routed_names:
-        any_pos_b2 = any(
-            costs[n][f]["b2"] > 0
-            for n in routed_names for f in costs[n] if f != "BF16"
-        )
-        any_partial_zero_b2 = any_pos_b2 and any(
+        any_zero_b2 = any(
             bool(qfmts) and all(costs[n][f]["b2"] == 0 for f in qfmts)
             for n in routed_names for qfmts in ([f for f in costs[n] if f != "BF16"],)
         )
-        needs_routing_prior = bool(evidence_docs) or ("routing_prior_beta" in spec) or any_partial_zero_b2 or bool(unrouted & routed_names)
+        any_zero_visit = any(recorded_visits.get(n) == 0 for n in routed_names)
+        needs_routing_prior = (
+            bool(evidence_docs) or ("routing_prior_beta" in spec)
+            or any_zero_b2 or any_zero_visit or bool(unrouted & routed_names)
+        )
         if needs_routing_prior:
             require(bool(evidence_docs) and not routed_docs_without_evidence,
                     "routed_moe pricing requires complete multi-span routing_evidence")

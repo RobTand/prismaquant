@@ -6,8 +6,8 @@ import json
 import pytest
 
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec
-from prismaquant.pact_campaign_io import write
-from prismaquant.pact_campaign_prices import assemble_pqx_prices
+from prismaquant.pact_campaign_io import GATE_ESTIMATOR, write
+from prismaquant.pact_campaign_prices import assemble_pqx_prices, verify_pqx_routing_prior
 from prismaquant.pact_routed_tiered_dp import (
     DEFAULT_ROUTING_PRIOR_BETA,
     ROUTING_EVIDENCE_KIND,
@@ -18,6 +18,7 @@ from prismaquant.pact_routed_tiered_dp import (
     buhlmann_straub_stack_moments,
 )
 from prismaquant.pact_v2_binder import WorkloadCaps, solve_pqx_schedule
+from prismaquant.urtq_spec import format_urtq_name, select_routing_reference_format
 
 STACK = "model.layers.0.mlp.experts"
 R1, R2, R3, R4 = "URTQ1_KA1_M0000", "URTQ1_KA2_M0000", "URTQ1_KA3_M0000", "URTQ1_KA4_M0000"
@@ -114,6 +115,9 @@ def _build_sensitivity_doc(units, span_exp_by_unit, span_b2_by_unit, span_weight
     spans = [[r * 8, (r + 1) * 8] for r in range(n_spans)]
     return dict(
         per_unit=per_unit,
+        sequences_with_gradient=dict(unit_exposure),
+        total_seqs=spans[-1][1],
+        completion_tokens=w_tot,
         routing_evidence=dict(
             schema=ROUTING_EVIDENCE_SCHEMA,
             evidence_kind=ROUTING_EVIDENCE_KIND,
@@ -280,6 +284,23 @@ def test_buhlmann_straub_edge_cases_and_mixed_menus():
     # t <= 0 -> full_pool mode (k is None), s_eb == s_pool for all experts.
     m_pool = buhlmann_straub_stack_moments([[10, 10], [10, 10]], [[1.0, 1.0], [5.0, 5.0]], [10, 10])
     assert m_pool.mode == "full_pool" and m_pool.k is None and m_pool.t <= 0.0
+    # Zero-variance roundoff boundary: exact w == t == 0 must stay full_pool (never fabricate k=0 from float roundoff).
+    for div in (1, 3):
+        v_z = [[1, 1], [2, 10]]
+        b_z = [[1.0, 1.0], [2.0, 10.0]]
+        w_z = [1, 1]
+        m_zero = buhlmann_straub_stack_moments(v_z, b_z, w_z, exposure_divisor=div)
+        o_mode, o_k, o_w, o_t, _, _ = _exact_bs_moments_oracle(
+            [[Fraction(x, div) for x in row] for row in v_z], b_z, w_z,
+        )
+        assert (m_zero.mode, m_zero.k, m_zero.w, m_zero.t) == (o_mode, o_k, float(o_w), float(o_t)) == ("full_pool", None, 0.0, 0.0)
+    # Exact nonzero-w cancellation (q_b == (E-1)*w => t == 0) must stay full_pool, and huge w/t overflow -> full_pool.
+    m_cancel = buhlmann_straub_stack_moments([[1, 1], [1, 1]], [[0.0, 8.0], [8.0, 8.0]], [1, 1])
+    assert m_cancel.mode == "full_pool" and m_cancel.k is None and m_cancel.w == 4.0 and m_cancel.t == 0.0
+    m_ovf = buhlmann_straub_stack_moments([[1e295, 1e295], [1e295, 1e295]], [[0.0, 8.0], [8.0, 8.0 * (1.0 + 2.0**-52)]], [1, 1])
+    assert m_ovf.mode == "full_pool" and m_ovf.k is None
+    m_ovf_fast = buhlmann_straub_stack_moments([[1e306, 1e306], [1e306, 1e306]], [[0.0, 8.0], [8.0, 8.001]], [1, 1])
+    assert m_ovf_fast.mode == "full_pool" and m_ovf_fast.k is None
     _, sp, s_eb, planned = apply_buhlmann_straub_prior([10, 20, 0], [[10.0], [40.0], [0.0]], k=m_pool.k, beta=0.15)
     assert s_eb[:, 0] == pytest.approx([sp[0], sp[0], sp[0]], rel=1e-12)
     want_pool = _exact_bs_prior_oracle([10, 20, 0], [[10.0], [40.0], [0.0]], k=None)
@@ -379,20 +400,56 @@ def test_legacy_keys_prepriored_rows_and_inconsistent_routing_evidence_fail_clos
         bad["per_unit"][f"{STACK}.0.down"][R2][key] = dict(beta=0.15)
         _run(f"raw_{key}", bad, match=f"raw sensitivity row must not carry {key}")
 
-    # 3) Missing routing_evidence when zero-B2 or routing_prior_beta is set (even if sequences_with_gradient/routing_mass exist).
+    # 3) Missing routing_evidence when zero-B2, zero-visit, or routing_prior_beta is set.
     no_ev = dict(per_unit=good["per_unit"], sequences_with_gradient={n: 10 for n in units}, routing_mass={n: 1.0 for n in units})
     _run("no_ev_zero", no_ev, match="requires complete multi-span routing_evidence")
+    all_zero = {n: {R2: _row(0.0), R3: _row(0.0)} for n in units}
+    _run("no_ev_all_zero", dict(per_unit=all_zero), match="requires complete multi-span routing_evidence")
+    _run("no_ev_all_zero_visits", dict(per_unit=all_zero, sequences_with_gradient={n: 0 for n in units}),
+         match="requires complete multi-span routing_evidence")
     pos_only = {n: {R2: _row(2.0), R3: _row(1.0)} for n in units}
+    _run("no_ev_pos_with_zero_visit", dict(per_unit=pos_only, sequences_with_gradient={n: 0 if ".0." in n else 10 for n in units}),
+         match="requires complete multi-span routing_evidence")
     _run("no_ev_beta", dict(per_unit=pos_only, sequences_with_gradient={n: 10 for n in units}),
          dict(routing_prior_beta=0.15), "requires complete multi-span routing_evidence")
 
-    # 4) Single-span routing_evidence refused.
+    # 4) Single-span, gapped spans, incomplete draw coverage, wrong completion_tokens, and draw-cap overflow refused.
     one_span = copy.deepcopy(good)
     s = one_span["routing_evidence"]["stacks"][STACK]
     s["spans"], s["span_weights"] = [[0, 16]], [40]
     s["span_exposure_sum"] = [[30, 30, 0]]
     s["span_b2"] = [[sum(good["per_unit"][f"{STACK}.{e}.{p}"][R2]["b2"] for p in PROJS) for e in range(3)]]
-    _run("one_span", one_span, match="at least two ordered disjoint row spans")
+    _run("one_span", one_span, match="contiguously cover")
+
+    gap_span = copy.deepcopy(good)
+    gap_span["total_seqs"] = 24
+    gap_span["routing_evidence"]["stacks"][STACK]["spans"] = [[0, 8], [16, 24]]
+    _run("gap_span", gap_span, match="contiguously cover")
+
+    short_draw = copy.deepcopy(good)
+    short_draw["total_seqs"] = 32
+    _run("short_draw", short_draw, match="contiguously cover")
+
+    bad_ctok = copy.deepcopy(good)
+    bad_ctok["completion_tokens"] = 999
+    _run("bad_ctok", bad_ctok, match="summing to completion_tokens")
+
+    over_cap = copy.deepcopy(good)
+    over_cap.update(
+        k_probes=1, seq_len=1, token_scope="completion", seed_base=0,
+        probe_distribution="rademacher", temperature=1.0,
+        components=["W", "A", "WA"], gate_estimator=GATE_ESTIMATOR,
+    )
+    over_cap["routing_evidence"]["stacks"][STACK]["span_exposure_sum"][0][0] = 25
+    over_cap["routing_evidence"]["unit_exposure"][f"{STACK}.0.down"] += 10
+    over_cap["sequences_with_gradient"][f"{STACK}.0.down"] += 10
+    _run("over_cap", over_cap, match="exceeds draw cap")
+
+    # Swapping positive projection counts in unit_exposure (preserving span_exposure_sum) disagrees with sequences_with_gradient.
+    swapped_exp = copy.deepcopy(good)
+    swapped_exp["routing_evidence"]["unit_exposure"][f"{STACK}.0.down"] += 1
+    swapped_exp["routing_evidence"]["unit_exposure"][f"{STACK}.0.up"] -= 1
+    _run("swapped_exp", swapped_exp, match="disagrees with sequences_with_gradient")
 
     # 5) Reference format below R512 or not lowest common admitted refused.
     for tag, bad_fmt in (("ref_below_floor", R1), ("ref_not_lowest", R3)):
@@ -414,3 +471,45 @@ def test_legacy_keys_prepriored_rows_and_inconsistent_routing_evidence_fail_clos
     missing_stack = copy.deepcopy(good)
     missing_stack["routing_evidence"]["stacks"].clear()
     _run("missing_stack", missing_stack, match="does not cover all routed_moe stacks")
+
+
+def test_select_routing_reference_format_and_replay_menu_verification(tmp_path):
+    """Reference format selection covers URTQ1, FP8_E4M3_BLOCK, EXL3_EXT_*, ties; replay rejects reduced menus/escapes."""
+    assert select_routing_reference_format(["BF16", R1, R2, R3]) == R2
+    q175, r25 = format_urtq_name(1.75, allow_v11=True), format_urtq_name(2.5)
+    assert select_routing_reference_format(["BF16", q175, r25], allow_v11=True) == r25
+    assert select_routing_reference_format(["BF16", q175], allow_v11=True, min_rung_q256=384) == q175
+    assert select_routing_reference_format(["BF16", "FP8_E4M3_BLOCK"]) == "FP8_E4M3_BLOCK"
+    assert select_routing_reference_format(["BF16", "EXL3_EXT_KA2_MAAAA", "EXL3_EXT_KA3_M0000"]) == "EXL3_EXT_KA2_MAAAA"
+    assert select_routing_reference_format(["URTQ1_KA8_M0000", "FP8_E4M3_BLOCK", "FP8_E4M3", "EXL3_K8"]) == "EXL3_K8"
+    assert select_routing_reference_format(["URTQ1_KA8_M0000", "FP8_E4M3_BLOCK", "FP8_E4M3"]) == "FP8_E4M3"
+    with pytest.raises(ValueError, match="no common admitted quantized format at or above R512"):
+        select_routing_reference_format(["BF16", R1])
+
+    units = _moe_units(3)
+    weights = [20, 20]
+    span_exp, span_b2 = {}, {}
+    for e in range(3):
+        for p in PROJS:
+            name = f"{STACK}.{e}.{p}"
+            span_exp[name] = [5, 5] if e < 2 else [0, 0]
+            base = (4.0, 10.0, 0.0)[e]
+            span_b2[name] = {R2: [base, base * 1.5], R3: [base * 0.5, base * 0.75]}
+    doc = _build_sensitivity_doc(units, span_exp, span_b2, weights, ref_fmt=R2)
+    pin = write(tmp_path, "sens.json", codec.encoded(doc))
+    prices_ref = assemble_pqx_prices(dict(units=units, sensitivity=[pin], **POLICY), tmp_path, tmp_path)
+    prices = json.loads((tmp_path / prices_ref["path"]).read_bytes())
+    schedule = json.loads((tmp_path / prices["schedule"]["path"]).read_bytes())
+    verify_pqx_routing_prior(schedule, prices["inputs"], tmp_path)
+
+    # Dropping an admitted rung from schedule blocks is refused.
+    dropped = copy.deepcopy(schedule)
+    dropped["blocks"][0] = [o for o in dropped["blocks"][0] if next(iter(o["assignment"].values())) != R3]
+    with pytest.raises(ValueError, match="routed block menus or losses differ"):
+        verify_pqx_routing_prior(dropped, prices["inputs"], tmp_path)
+
+    # Fabricating a row_collapse_escape for an admitted rung is refused (alone or paired with dropping the rung).
+    target_unit = next(iter(dropped["blocks"][0][0]["assignment"]))
+    dropped["row_collapse_escapes"] = {target_unit: {R3: dict(rel_frob=0.9, max_row_rel_frob=3.0, reasons=["rel_frob"])}}
+    with pytest.raises(ValueError, match="row_collapse_escapes differs from pinned sensitivity"):
+        verify_pqx_routing_prior(dropped, prices["inputs"], tmp_path)

@@ -75,14 +75,73 @@ def _numeric_array(values, ndim, name, *, strictly_positive=False):
     return value.astype(np.float64)
 
 
-def buhlmann_straub_stack_moments(span_exposure, span_b2, span_weights) -> BuhlmannStraubMoments:
+def _exact_buhlmann_straub_moments(
+    span_exposure, span_b2, span_weights, exposure_divisor: int,
+    experts: int, e_act: int, n_spans: int, df_w: int,
+) -> BuhlmannStraubMoments:
+    """Exact rational Bühlmann–Straub boundary evaluator (zero roundoff on constant-rate or near-cancellation stacks)."""
+    w_f = [Fraction(x) for x in span_weights]
+    total_w_f = sum(w_f)
+    v_f = [[Fraction(span_exposure[r][e]) / exposure_divisor for e in range(experts)] for r in range(n_spans)]
+    b_f = [[(w_f[r] / total_w_f) * Fraction(span_b2[r][e]) for e in range(experts)] for r in range(n_spans)]
+    v_e_f = [sum(v_f[r][e] for r in range(n_spans)) for e in range(experts)]
+    b_e_f = [sum(b_f[r][e] for r in range(n_spans)) for e in range(experts)]
+    total_v_f = sum(v_e_f)
+    total_b_f = sum(b_e_f)
+    m_f = total_b_f / total_v_f
+    s_e_f = [b_e_f[e] / v_e_f[e] if v_e_f[e] > 0 else Fraction(0) for e in range(experts)]
+
+    ss_w_f = Fraction(0)
+    for r in range(n_spans):
+        for e in range(experts):
+            if v_f[r][e] > 0:
+                diff = b_f[r][e] / v_f[r][e] - s_e_f[e]
+                ss_w_f += v_f[r][e] * diff * diff
+    within_f = ss_w_f / df_w
+    q_b_f = sum((v_e_f[e] * (s_e_f[e] - m_f) ** 2 for e in range(experts) if v_e_f[e] > 0), Fraction(0))
+    c_f = total_v_f - sum((ve * ve for ve in v_e_f), Fraction(0)) / total_v_f
+    between_f = (q_b_f - (e_act - 1) * within_f) / c_f
+
+    try:
+        total_v = float(total_v_f)
+        w_raw = float(within_f)
+        t_raw = float(between_f)
+    except OverflowError as error:
+        raise ValueError("Bühlmann-Straub variance overflows float64") from error
+    check.require(math.isfinite(total_v) and math.isfinite(w_raw) and math.isfinite(t_raw),
+                  "Bühlmann-Straub variance overflows float64")
+
+    if between_f <= 0:
+        mode, k = "full_pool", None
+    else:
+        try:
+            k_val = float(within_f / between_f)
+        except OverflowError:
+            k_val = math.inf
+        if math.isfinite(k_val) and k_val >= 0.0:
+            mode, k = "eb", k_val
+        else:
+            mode, k = "full_pool", None
+
+    return BuhlmannStraubMoments(
+        experts=experts, active_experts=e_act, zero_exposure_experts=experts - e_act,
+        spans=n_spans, df_w=df_w, total_exposure=total_v, mode=mode, k=k, w=w_raw, t=t_raw,
+    )
+
+
+def buhlmann_straub_stack_moments(
+    span_exposure, span_b2, span_weights, *, exposure_divisor: int = 1,
+) -> BuhlmannStraubMoments:
     """Closed-form Bühlmann–Straub Empirical-Bayes shrinkage constant ``k = w / t`` for one routed MoE stack.
 
     Applies span weights ``W_r / sum(W)`` once to ``span_b2`` while keeping ``span_exposure`` unweighted so the
     weighted span sum equals the pooled stack B2 and ``k`` lives in exposure units. When ``t <= 0`` or ``w / t``
-    overflows, returns ``mode="full_pool", k=None``.
+    overflows, returns ``mode="full_pool", k=None``. Near zero-variance or sign-flip boundaries, resolves exact
+    rational moments via ``Fraction`` so floating-point roundoff cannot fabricate ``k = 0``.
     """
-    v = _numeric_array(span_exposure, 2, "span_exposure")
+    check.require(type(exposure_divisor) is int and exposure_divisor >= 1, "exposure_divisor must be a positive integer")
+    raw_v = _numeric_array(span_exposure, 2, "span_exposure")
+    v = raw_v / float(exposure_divisor) if exposure_divisor != 1 else raw_v
     raw_b2 = _numeric_array(span_b2, 2, "span_b2")
     weights = _numeric_array(span_weights, 1, "span_weights", strictly_positive=True)
     n_spans, experts = v.shape
@@ -100,15 +159,21 @@ def buhlmann_straub_stack_moments(span_exposure, span_b2, span_weights) -> Buhlm
     act = v_e > 0.0
     e_act = int(act.sum())
     df_w = int(pos.sum()) - e_act
-    check.require(total_v > 0.0 and e_act >= 2, f"Bühlmann-Straub requires at least 2 active experts (got {e_act})")
+    check.require(math.isfinite(total_v) and total_v > 0.0 and e_act >= 2,
+                  f"Bühlmann-Straub requires at least 2 active experts (got {e_act})")
     check.require(df_w > 0, f"Bühlmann-Straub requires positive within-expert degrees of freedom (got {df_w})")
 
-    # Exact cancellation-free form of N - sum(v_e^2) / N = (2 * v_top * rest + sum_{i != top} v_i * (rest - v_i)) / N.
-    top = int(np.argmax(v_e))
-    other = np.delete(v_e, top)
+    v_scale = float(v[pos].max())
+    v_n = v / v_scale
+    v_e_n = v_n.sum(axis=0)
+    total_v_n = float(v_e_n.sum())
+
+    # Exact cancellation-free form of N - sum(v_e^2) / N on normalized exposures to avoid v^2 overflow.
+    top = int(np.argmax(v_e_n))
+    other = np.delete(v_e_n, top)
     rest = float(other.sum())
-    c_denom = float((2.0 * float(v_e[top]) * rest + float(np.sum(other * (rest - other)))) / total_v)
-    check.require(math.isfinite(c_denom) and c_denom > 0.0, "between-expert exposure denominator must be positive")
+    c_denom_n = float((2.0 * float(v_e_n[top]) * rest + float(np.sum(other * (rest - other)))) / total_v_n)
+    check.require(math.isfinite(c_denom_n) and c_denom_n > 0.0, "between-expert exposure denominator must be positive")
 
     b_max = float(b[pos].max())
     if b_max == 0.0:
@@ -117,11 +182,6 @@ def buhlmann_straub_stack_moments(span_exposure, span_b2, span_weights) -> Buhlm
             spans=n_spans, df_w=df_w, total_exposure=total_v, mode="full_pool", k=None, w=0.0, t=0.0,
         )
 
-    v_scale = float(v[pos].max())
-    v_n = v / v_scale
-    v_e_n = v_n.sum(axis=0)
-    total_v_n = float(v_e_n.sum())
-    c_denom_n = c_denom / v_scale
     b_n = b / b_max
 
     s_n = np.zeros_like(b_n)
@@ -131,14 +191,27 @@ def buhlmann_straub_stack_moments(span_exposure, span_b2, span_weights) -> Buhlm
     check.require(math.isfinite(s_n_max) and s_n_max > 0.0, "normalized span sensitivity overflows float64")
 
     s_hat = s_n / s_n_max
+    b_e_n = b_n.sum(axis=0)
+    total_b_n = float(b_e_n.sum())
     s_e_hat = np.zeros(experts, dtype=np.float64)
-    s_e_hat[act] = (b_n.sum(axis=0)[act] / v_e_n[act]) / s_n_max
-    m_hat = (float(b_n.sum()) / total_v_n) / s_n_max
+    s_e_hat[act] = (b_e_n[act] / v_e_n[act]) / s_n_max
+    m_hat = (total_b_n / total_v_n) / s_n_max
 
     diff_w = np.where(pos, s_hat - s_e_hat[None, :], 0.0)
     w_hat = float(np.sum(v_n * diff_w * diff_w)) / df_w
-    q_b_hat = float(np.sum(v_e_n[act] * (s_e_hat[act] - m_hat) ** 2))
+    q_b_hat = 0.0 if float(s_e_hat[act].min()) == float(s_e_hat[act].max()) else float(
+        np.sum(v_e_n[act] * (s_e_hat[act] - m_hat) ** 2)
+    )
     t_hat = (q_b_hat - (e_act - 1) * w_hat) / c_denom_n
+
+    scale_q = max(q_b_hat, (e_act - 1) * w_hat, float(np.sum(v_e_n[act] * s_e_hat[act] ** 2)))
+    if w_hat <= 1e-12 * scale_q or q_b_hat <= 1e-12 * scale_q or abs(t_hat * c_denom_n) <= 1e-10 * scale_q:
+        return _exact_buhlmann_straub_moments(
+            raw_v.tolist() if isinstance(span_exposure, np.ndarray) else span_exposure,
+            raw_b2.tolist() if isinstance(span_b2, np.ndarray) else span_b2,
+            weights.tolist() if isinstance(span_weights, np.ndarray) else span_weights,
+            exposure_divisor, experts, e_act, n_spans, df_w,
+        )
 
     with np.errstate(over="ignore", under="ignore"):
         s_scale = (b_max / v_scale) * s_n_max

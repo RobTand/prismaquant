@@ -803,7 +803,7 @@ def test_routing_prior_beta_is_validated_forwarded_and_verified(tmp_path, capsys
         prices_path.write_bytes(raw_repinned_prices)
         changed_loss = copy.deepcopy(out_hi)
         changed_loss["prices"]["sha256"] = bytes_sha256hex(raw_repinned_prices)
-        with pytest.raises(ValueError, match="schedule routed block loss differs from recomputed routing prior"):
+        with pytest.raises(ValueError, match="schedule routed block menus or losses differ from recomputed pinned sensitivity"):
             verify_arm(changed_loss, tmp_path / "solved", plan, f"pact-{tight_cap}")
     finally:
         prices_path.write_bytes(orig_prices)

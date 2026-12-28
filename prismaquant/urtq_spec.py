@@ -12,7 +12,7 @@ import re
 from .digests import bytes_sha256hex
 from .urtq_names import (FAMILY, RATES, RATES_V11, QUARTER_RATES, URTQ1_QUARTER_RATES_TOKEN, urtq_rate, format_urtq_name,
                          is_urtq_format_name, is_v11_quarter_rate, k2_of, k4_of, parse_urtq_format_name)
-from .pqx_rates import TILE, LinearBytes, parse_exl3_format_name
+from .pqx_rates import TILE, LinearBytes, ResolvedRate, parse_exl3_format_name
 from .pqx_spec import EMBED_GROUP_DIM, EMBEDDING_LOOKUP_OWNERS, MUL1_RING_FORMAT, embedding_scopes, ring_embedding_shapes
 
 QUANT_FORMAT, CODEBOOK, NONE_CODEBOOK = "urtq1", "urtq1_cubic", "none"
@@ -96,21 +96,27 @@ def moe_plan_table_bytes(local_experts, roles, global_experts) -> int:
 
 
 def select_routing_reference_format(common_formats, *, allow_v11=False, min_rung_q256: int = 512) -> str:
-    """Lowest common admitted quantized format at or above ``min_rung_q256`` (default ``R512`` / 2.0 bpw)."""
+    """Lowest common admitted quantized format at or above ``min_rung_q256`` (default ``R512`` / 2.0 bpw).
+
+    Equal-rate ties break deterministically by lexicographic format name.
+    """
     _check_urtq(type(min_rung_q256) is int and min_rung_q256 > 0, "min_rung_q256 must be a positive integer")
     candidates = []
     for fmt in common_formats:
         if fmt == "BF16":
             continue
         if is_urtq_format_name(fmt):
-            rate = parse_urtq_format_name(fmt, allow_v11=allow_v11)
-        elif fmt == "FP8_E4M3":
-            rate = 8.0
+            q256 = TILE * urtq_rate(parse_urtq_format_name(fmt, allow_v11=allow_v11), allow_v11=allow_v11).words
+        elif fmt in ("FP8_E4M3", "FP8_E4M3_BLOCK"):
+            q256 = 8 * 256
+        elif isinstance(fmt, str) and fmt.startswith("EXL3_EXT_"):
+            match = re.fullmatch(r"EXL3_EXT_KA([1-8])_M([0-9A-F]{4})", fmt)
+            _check_urtq(bool(match), f"extended EXL3 format {fmt!r}")
+            q256 = TILE * ResolvedRate(int(match[1]), int(match[2], 16)).words
         elif isinstance(fmt, str) and fmt.startswith("EXL3_"):
-            rate = parse_exl3_format_name(fmt)
+            q256 = int(round(parse_exl3_format_name(fmt, allow_extended=True) * 256))
         else:
             continue
-        q256 = int(round(rate * 256))
         if q256 >= min_rung_q256:
             candidates.append((q256, fmt))
     if not candidates:

@@ -14422,6 +14422,7 @@ pq_py_library(
         "//:prismaquant/pact_campaign_prices",
         "//:prismaquant/pact_routed_tiered_dp",
         "//:prismaquant/pact_v2_binder",
+        "//:prismaquant/urtq_spec",
         "@pq_pip//pytest",
     ],
 )
