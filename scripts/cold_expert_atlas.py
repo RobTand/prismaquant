@@ -287,7 +287,7 @@ def _load_tokenizer(model_dir: Path):
         model_dir,
         config=tokenizer_config,
         local_files_only=True,
-        trust_remote_code=True,
+        trust_remote_code=False,
     )
 
 

@@ -3,11 +3,16 @@ from __future__ import annotations
 
 from copy import deepcopy
 import json
+import os
 from pathlib import Path, PureWindowsPath
-from types import ModuleType
+import stat
+import sys
 
 from . import model_structure_metadata
 from .contract_checks import Contract, exact_json_equals
+from .dag_federated_contracts import (
+    CampaignTrustPolicy, validate_vendored_prompt_encoder_pin, verify_inert_source_py_bytes,
+)
 from .digests import bytes_sha256hex
 from .file_identity import durable_package_path
 
@@ -19,16 +24,19 @@ _FIELDS = frozenset({
 })
 
 
+def _checkpoint_profile(root):
+    try:
+        raw = _read_member(root, "config.json")
+    except FileNotFoundError:
+        return None
+    config = _CHECK.mapping(json.loads(raw), where="config.json")
+    return model_structure_metadata.checkpoint_structure_document(config, config.get("text_config") or config)
+
+
 def _checkpoint_encoder(root, spec):
     if spec is not None:
         return spec
-    path = root / "config.json"
-    try:
-        path.lstat()
-    except FileNotFoundError:
-        return None
-    config = _CHECK.mapping(json.loads(path.read_bytes()), where="config.json")
-    doc = model_structure_metadata.checkpoint_structure_document(config, config.get("text_config") or config)
+    doc = _checkpoint_profile(root)
     if doc is not None and "prompt_encoder" in doc:
         return _CHECK.mapping(doc["prompt_encoder"], where="prompt_encoder")
     return None
@@ -38,42 +46,69 @@ def _member(root, name):
     path = Path(_CHECK.string(name, where="path"))
     if not path.parts or path.is_absolute() or ".." in path.parts or "\\" in name or PureWindowsPath(name).drive:
         _CHECK.fail(f"expected a relative path inside the model directory, got {name!r}")
-    target = (root / path).resolve(strict=True)
-    if root not in target.parents:
-        _CHECK.fail(f"{name!r} escapes the model directory")
+    target = root
+    for part in path.parts:
+        target /= part
+        _CHECK.require(not stat.S_ISLNK(target.lstat().st_mode), f"{name!r} contains a symlink (escapes model directory)")
+    if path.suffix.lower() == ".py":
+        _CHECK.require(not any(Path(entry).resolve() in target.parents for entry in sys.path if isinstance(entry, str)),
+                       "checkpoint Python must stay outside the import path")
     return target
 
 
-def checkpoint_reference_impl_files(directory, config=None):
+def _read_member(root, name):
+    fd = os.open(_member(root, name), os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        _CHECK.require(stat.S_ISREG(os.fstat(fd).st_mode), f"expected a regular file at {name}")
+    except BaseException:
+        os.close(fd)
+        raise
+    with os.fdopen(fd, "rb") as stream:
+        return stream.read()
+
+
+def read_inert_source_py(root, name, expected_sha256, profile_id: str = "deepseek_v41") -> bytes:
+    """Read one approved Python file for identity or export. Never import it."""
+    _CHECK.sha256(expected_sha256, where="source pin")
+    _CHECK.require(_CHECK.string(name, where="path").lower().endswith(".py"), "expected a Python source file")
+    source = _read_member(Path(root).resolve(strict=True), name)
+    verify_inert_source_py_bytes(CampaignTrustPolicy.audited_profile(profile_id), source,
+                                 expected_sha256=expected_sha256, source_on_import_path=False)
+    return source
+
+
+def checkpoint_reference_impl_files(directory, config=None, *, expected=None):
     """Hash the declared reference files without importing checkpoint code."""
     root = Path(directory).resolve(strict=True)
     if config is None:
-        config = json.loads((root / "config.json").read_bytes())
+        config = json.loads(_read_member(root, "config.json"))
     files = {}
     spec = model_structure_metadata.checkpoint_capabilities(config)
     for name in spec.reference_impl_files:
-        path = _member(root, name)
-        _CHECK.require(path.is_file(), f"invalid reference implementation file {name!r}")
-        files[name] = bytes_sha256hex(path.read_bytes())
+        if expected is not None and name.lower().endswith(".py"):
+            read_inert_source_py(root, name, expected.get(name))
+            files[name] = expected[name]
+            continue
+        files[name] = bytes_sha256hex(_read_member(root, name))
     return files
 
 
 def _identity_files(root, names):
-    """Keep the declared names, including aliases, but check every link before descent."""
-    def visit(name, ancestors):
+    """Reject symbolic links before descent."""
+    def visit(name):
         path = _member(root, name)
         name = Path(name).as_posix()
         if path.is_file():
             yield name
-        elif path.is_dir() and path not in ancestors:
+        elif path.is_dir():
             for child in sorted(path.iterdir()):
                 if durable_package_path(Path(child.name)):
-                    yield from visit(f"{name}/{child.name}", ancestors | {path})
+                    yield from visit(f"{name}/{child.name}")
         else:
-            _CHECK.fail(f"invalid or cyclic identity path {name!r}")
+            _CHECK.fail(f"invalid identity path {name!r}")
 
     _CHECK.require(isinstance(names, (list, tuple)), "identity paths must be an array")
-    return tuple(name for entry in names for name in visit(entry, set()))
+    return tuple(name for entry in names for name in visit(entry))
 
 
 def _module_files(root, spec):
@@ -86,44 +121,52 @@ def _module_files(root, spec):
     _CHECK.require(spec["default_thinking_mode"] != spec["enabled_thinking_mode"], "thinking modes must differ")
     _CHECK.integer(spec["default_reasoning_effort"], where="default_reasoning_effort", minimum=1, maximum=100)
     _CHECK.require(type(spec["require_completions_backend"]) is bool, "require_completions_backend must be boolean")
-    module = _member(root, spec["module_path"])
-    _CHECK.require(module.is_file(), "module_path must name a regular file")
     names = spec["identity_paths"]
     _CHECK.require(isinstance(names, list) and names, "identity_paths must be a non-empty array")
     files = _identity_files(root, names)
-    _CHECK.require(Path(spec["module_path"]).as_posix() in files, "identity_paths must include module_path")
-    return module, files
+    module = _CHECK.string(spec["module_path"], where="module_path")
+    _CHECK.require(module in files, "identity_paths must include module_path")
+    return files
 
 
 def resolve_tokenizer_extra_paths(model_dir, *, prompt_encoder=None, extra_paths=()):
     """Return checkpoint-relative file names without executing checkpoint code."""
     root = Path(model_dir).resolve(strict=True)
     spec = _checkpoint_encoder(root, prompt_encoder)
-    files = () if spec is None else _module_files(root, spec)[1]
+    files = () if spec is None else _module_files(root, spec)
     return files + _identity_files(root, extra_paths)
 
 
 def resolve_prompt_encoder(model_dir, *, prompt_encoder=None):
-    spec = _checkpoint_encoder(Path(model_dir), prompt_encoder)
+    spec = _checkpoint_encoder(Path(model_dir).resolve(strict=True), prompt_encoder)
     return None if spec is None else ModuleTokenizePromptEncoder(model_dir, spec)
 
 
 class ModuleTokenizePromptEncoder:
-    """Load a trusted checkpoint module once. Keep its prompt object intact until tokenization."""
+    """Use only the reviewed package module. Keep the prompt intact until tokenization."""
 
     def __init__(self, model_dir, spec):
-        path, _ = _module_files(Path(model_dir).resolve(strict=True), spec)
-        self.spec = dict(spec, module_path=Path(spec["module_path"]).as_posix())
+        root = Path(model_dir).resolve(strict=True)
+        _module_files(root, spec)
+        profile = _checkpoint_profile(root)
+        _CHECK.require(profile is not None and exact_json_equals(profile.get("prompt_encoder"), spec),
+                       "prompt encoder has no matching audited profile")
+        pin = model_structure_metadata.vendored_prompt_encoder_pin(profile)
+        module = validate_vendored_prompt_encoder_pin(
+            pin, policy=CampaignTrustPolicy.audited_profile(profile["id"]),
+            upstream_relpath=spec["module_path"], upstream_source=_read_member(root, spec["module_path"]),
+            vendored_source=Path(__file__).with_name("deepseek_v41_prompt_encoding.py").read_bytes(),
+            source_on_import_path=False)
+        _CHECK.require(module == "prismaquant.deepseek_v41_prompt_encoding"
+                       and spec["encode_function"] == "encode_messages" and spec["tokenize_function"] == "tokenize_prompt",
+                       "unapproved prompt encoder")
+        from .deepseek_v41_prompt_encoding import encode_messages, tokenize_prompt
+
+        self.spec = dict(spec)
         self.require_completions_backend = spec["require_completions_backend"]
-        source = path.read_bytes()
-        self.module_sha256 = bytes_sha256hex(source)
-        module = ModuleType(path.stem)
-        module.__file__ = str(path)
-        exec(compile(source.decode("utf-8"), str(path), "exec", dont_inherit=True), vars(module))
-        self._encode = getattr(module, spec["encode_function"], None)
-        self._tokenize = getattr(module, spec["tokenize_function"], None)
-        _CHECK.require(callable(self._encode) and callable(self._tokenize),
-                       "encode_function and tokenize_function must be callable")
+        self.module_sha256 = pin.upstream_sha256
+        self._encode = encode_messages
+        self._tokenize = tokenize_prompt
 
     def _options(self, template_kwargs):
         options = dict(template_kwargs)

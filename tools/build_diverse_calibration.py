@@ -380,7 +380,7 @@ def main(argv: list[str] | None = None) -> int:
     local_only = Path(args.tokenizer).exists()
     tokenizer = AutoTokenizer.from_pretrained(
         args.tokenizer,
-        trust_remote_code=True,
+        trust_remote_code=False,
         local_files_only=local_only,
     )
     records = build_records(

@@ -1,0 +1,38 @@
+<boinc>
+  <!-- Publish code_sign_public SHA-256 = REPLACE_WITH_OFFLINE_FINGERPRINT before attachment.
+       cs_scheduler.cpp:825 uses trust on first use (TOFU). Verify the fingerprint independently.
+       Sign only the static pq_routed_encode binary offline with crypt_prog. Install its signature with update_versions. -->
+  <config>
+    <long_name>PrismaQuant routed encode</long_name>
+    <host>pqboinc</host>
+    <db_host>mysql</db_host>
+    <db_name>pqboinc</db_name>
+    <db_user>pqboinc</db_user>
+    <db_passwd>REPLACE_WITH_PROJECT_DB_PASSWORD</db_passwd>
+    <master_url>https://boinc.example.org/pqboinc/</master_url>
+    <download_url>https://boinc.example.org/pqboinc/download</download_url>
+    <upload_url>https://boinc.example.org/pqboinc_cgi/file_upload_handler</upload_url>
+    <upload_dir>/home/boincadm/project/upload</upload_dir>
+    <download_dir>/home/boincadm/project/download</download_dir>
+    <app_dir>/home/boincadm/project/apps</app_dir>
+    <log_dir>/home/boincadm/project/log_pqboinc</log_dir>
+    <key_dir>/run/boinc/keys</key_dir>
+    <shmem_key>1347506755</shmem_key>
+    <uldl_dir_fanout>1024</uldl_dir_fanout>
+    <dont_generate_upload_certificates>0</dont_generate_upload_certificates>
+    <ignore_upload_certificates>0</ignore_upload_certificates>
+    <disable_account_creation>1</disable_account_creation>
+    <disable_account_creation_rpc>1</disable_account_creation_rpc>
+    <no_web_account_creation>1</no_web_account_creation>
+    <send_result_abort>1</send_result_abort>
+    <show_results>0</show_results>
+  </config>
+  <!-- The input template limits each workunit to one result. Only the controller replaces an offer. -->
+  <daemons>
+    <daemon><cmd>feeder -d 3</cmd></daemon>
+    <daemon><cmd>transitioner -d 3</cmd></daemon>
+    <daemon><cmd>sample_trivial_validator -app pq_routed_encode -d 3</cmd></daemon>
+    <daemon><cmd>sample_dummy_assimilator -app pq_routed_encode -d 3</cmd></daemon>
+    <daemon><cmd>file_deleter -d 3</cmd></daemon>
+  </daemons>
+</boinc>

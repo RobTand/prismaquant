@@ -68,12 +68,12 @@ _BASE_FILES = {
             "sha256": "f5c9523a57a72fb1cebcb8e03e344197fb7eaebcd7c92f05c0f77cabe0e13f8a",
         },
         "full_kl_teacher_payload.py": {
-            "bytes": 58965,
-            "sha256": "c94302e61534b9afecf099f4e85c388f3eaf9c34bc2f70a26454f658134bb865",
+            "bytes": 58972,
+            "sha256": "6f73fe015bf7e6a568170805a8b4f5a52dd00db5a37632fcaaf3042dbabdd47b",
         },
         "gold_engine_options.py": {
-            "bytes": 20912,
-            "sha256": "ef83274a607932b74f538370b59fa439f584299eacfb96455714d8807b7bcb05",
+            "bytes": 21196,
+            "sha256": "ff8353adbd7f3e8d8694e1848aabe3954db626874bdf55f10e7441f0b095b12b",
         },
         "gold_measurement_fidelity.py": {
             "bytes": 5199,
@@ -84,8 +84,8 @@ _BASE_FILES = {
             "sha256": "9ea4e7cbc25c08a6e15a971ea5a29f82283799bbf0e13fb0a37216cb0ae32c65",
         },
         "prepare_dsv4_wikitext_inputs.py": {
-            "bytes": 8205,
-            "sha256": "17575d0ed58795ff970816aad8025276ca964b20985c3008f0773857e8e8e79e",
+            "bytes": 8238,
+            "sha256": "bb06d867f52bddf9a815e87f48ad11fcfd14192a9d6204a359b61189121ff344",
         },
         "prismaquant_source_bootstrap.py": {
             "bytes": 8458,

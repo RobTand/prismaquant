@@ -317,11 +317,14 @@ def verify_pin(root, record):
         return path
 
 
-def pinned_bytes(root, record, *, allow_size_only=False):
+def pinned_bytes(root, record, *, allow_size_only=False, profile_id: str = "deepseek_v41"):
     """Read the bytes of a digest pin and hash them.
 
     Only an internal stage that names the field passes ``allow_size_only``; it then also reads an internal pin.
     """
+    if isinstance(record, Mapping) and str(record.get("path", "")).lower().endswith(".py"):
+        from .prompt_encoder import read_inert_source_py
+        return read_inert_source_py(root, record["path"], record.get("sha256"), profile_id=profile_id)
     if not isinstance(record, Mapping) or "sha256" not in record:
         require(allow_size_only, f"pin names no SHA-256 digest: {record!r}")
         with _internal_pin(root, record) as (path, stream, size):
@@ -428,10 +431,11 @@ def campaign_case_inputs(spec, case, *, schedule, receipt=None, scope=None, repl
 
 
 def checkpoint_reference_paths(model, config):
-    """The checkpoint-relative reference implementation and prompt-encoder files that the profile names."""
-    from .prompt_encoder import checkpoint_reference_impl_files, resolve_tokenizer_extra_paths
+    """List the declared names for staging without reading any checkpoint code."""
+    from .model_structure_metadata import checkpoint_capabilities
+    from .prompt_encoder import resolve_tokenizer_extra_paths
 
-    return (*checkpoint_reference_impl_files(model, config), *resolve_tokenizer_extra_paths(model))
+    return resolve_tokenizer_extra_paths(model, extra_paths=checkpoint_capabilities(config).reference_impl_files)
 
 
 def source_model_accounting(plan):
@@ -798,7 +802,11 @@ def require_trace_pair(spec, base, *, plan=None, fit=None, gate=None, fit_mask=U
                 unmounted = pinned is not None and not os.lstat(plan["model"])
             except FileNotFoundError:
                 unmounted = True
-            identity = pinned if unmounted else build_tokenizer_identity(plan["model"])["content_sha256"]
+            if unmounted:
+                identity = pinned
+            else:
+                tokenizer = build_tokenizer_identity(plan["model"])
+                identity = tokenizer["content_sha256"]
         except (KeyError, OSError, ValueError) as error:
             raise TraceDisjointnessError("tokenizer_sha256", f"campaign tokenizer unreadable: {error}") from error
         if pinned not in (None, identity):
@@ -806,13 +814,16 @@ def require_trace_pair(spec, base, *, plan=None, fit=None, gate=None, fit_mask=U
         if identity != fit_m["tokenizer_sha256"]:
             raise TraceDisjointnessError("tokenizer_sha256", "differs from the campaign model's tokenizer identity")
         if not unmounted:
-            from .prompt_encoder import checkpoint_reference_impl_files
+            from .prompt_encoder import checkpoint_reference_impl_files, read_inert_source_py
+            extras = {k: v for k, v in files.items() if k not in ("config.json", INDEX) and not k.endswith(".safetensors")}
             try:
-                references = checkpoint_reference_impl_files(plan["model"])
+                for name, entry in tokenizer["files"].items():
+                    if name.lower().endswith(".py"):
+                        read_inert_source_py(plan["model"], name, entry["sha256"])
+                references = checkpoint_reference_impl_files(plan["model"], expected=extras)
             except (OSError, ValueError) as error:
                 raise TraceDisjointnessError("checkpoint", f"cannot read reference implementation: {error}") from error
-            extras = {k: v for k, v in files.items() if k not in ("config.json", INDEX) and not k.endswith(".safetensors")}
-            if references != extras:
+            if references != extras or references != plan.get("reference_impl_files", extras):
                 raise TraceDisjointnessError("checkpoint", "reference implementation differs from sampled checkpoint")
     return fit_m, gate_m
 
@@ -1066,7 +1077,9 @@ def measured_environment(plan, spec, lane, *, capture_only=False, launcher=True,
     """
     import os
     from importlib.metadata import version
+    from .trust_policy_env import apply_offline_hf_env
 
+    apply_offline_hf_env()
     images = wire_producer_images(plan.get("environment"), spec.get("environment"))
     if plan.get("environment") is None:
         return

@@ -480,7 +480,7 @@ def main():
             from .source_load_contract import require_complete_pretrained_load
 
             model, loading = AutoModelForCausalLM.from_pretrained(
-                staged, torch_dtype=torch.bfloat16, device_map="cuda", trust_remote_code=True,
+                staged, torch_dtype=torch.bfloat16, device_map="cuda", trust_remote_code=False,
                 key_mapping=staged_causal_lm_key_mapping(source_root, staged),
                 output_loading_info=True,
             )
@@ -488,7 +488,7 @@ def main():
             return model
 
         model = load_model()
-        tokenizer = AutoTokenizer.from_pretrained(staged, trust_remote_code=True)
+        tokenizer = AutoTokenizer.from_pretrained(staged, trust_remote_code=False)
         device = next(model.parameters()).device
         from prismaquant.model_profiles import (
             DeadVendoredOverrideError,

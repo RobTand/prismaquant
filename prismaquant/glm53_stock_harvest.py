@@ -306,7 +306,7 @@ def run_harvest(args: argparse.Namespace) -> dict[str, object]:
             "this harvest is checkpoint-specific on purpose"
         )
     tokenizer = AutoTokenizer.from_pretrained(
-        staged, trust_remote_code=True,
+        staged, trust_remote_code=False,
         local_files_only=Path(staged).exists(),
     )
     calibration = load_calibration(

@@ -384,7 +384,7 @@ def _compute_metrics(
     tokenizer = AutoTokenizer.from_pretrained(
         loading_path,
         cache_dir=str(cache_dir / "hf"),
-        trust_remote_code=True,
+        trust_remote_code=False,
     )
     if tokenizer.pad_token_id is None and tokenizer.eos_token is not None:
         tokenizer.pad_token = tokenizer.eos_token
@@ -403,7 +403,7 @@ def _compute_metrics(
             loading_path,
             cache_dir=str(cache_dir / "hf"),
             torch_dtype=torch_dtype,
-            trust_remote_code=True,
+            trust_remote_code=False,
         )
         model.to(torch_device)
     model.eval()

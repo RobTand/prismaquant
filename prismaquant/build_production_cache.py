@@ -311,7 +311,7 @@ def _run_streaming(args, formats, levers, dtype) -> int:
     local_only = Path(args.model).exists()
     tokenizer = AutoTokenizer.from_pretrained(
         args.model,
-        trust_remote_code=True,
+        trust_remote_code=False,
         local_files_only=local_only,
     )
     calib_ids = _load_cache_calibration(tokenizer, args)
@@ -740,13 +740,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         local_only = Path(staged).exists()
         tokenizer = AutoTokenizer.from_pretrained(
-            staged, trust_remote_code=True, local_files_only=local_only,
+            staged, trust_remote_code=False, local_files_only=local_only,
         )
         calib_ids = _load_cache_calibration(tokenizer, args)
         load_kwargs = {
             "torch_dtype": dtype,
             "key_mapping": staged_causal_lm_key_mapping(args.model, staged),
-            "trust_remote_code": True,
+            "trust_remote_code": False,
             "local_files_only": local_only,
             "output_loading_info": True,
         }

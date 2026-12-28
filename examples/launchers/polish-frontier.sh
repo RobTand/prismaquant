@@ -107,10 +107,10 @@ work_root = Path(tempfile.mkdtemp(prefix="prismaquant_pf_"))
 results = []
 try:
     local_only = Path(staged).exists()
-    tokenizer = AutoTokenizer.from_pretrained(staged, trust_remote_code=True, local_files_only=local_only)
+    tokenizer = AutoTokenizer.from_pretrained(staged, trust_remote_code=False, local_files_only=local_only)
     calib_ids = load_wikitext_calibration_windowed(tokenizer, n_calib, seqlen, split=split, seed=seed)
     model = AutoModelForCausalLM.from_pretrained(
-        staged, torch_dtype=dtype, trust_remote_code=True, local_files_only=local_only,
+        staged, torch_dtype=dtype, trust_remote_code=False, local_files_only=local_only,
         device_map="cuda",
     )
     model.eval()

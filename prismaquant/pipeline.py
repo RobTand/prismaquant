@@ -468,7 +468,7 @@ def held_out_calibration_skip(
 def _calibration_tokenizer(model: str):
     from transformers import AutoTokenizer
     return AutoTokenizer.from_pretrained(
-        model, trust_remote_code=True, local_files_only=Path(model).exists())
+        model, trust_remote_code=False, local_files_only=Path(model).exists())
 
 
 def calibration_draw_digest(

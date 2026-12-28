@@ -36,7 +36,8 @@ def main(argv=None):
     from prismaquant.streamed_model_identity import build_source_checkpoint_identity
     from prismaquant.production_weight_cache import ProductionWeightCache, _cb_cache_tensor_identity, render_production_weight
     tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=False)
-    model = AutoModelForCausalLM.from_pretrained(model_path, dtype=torch.bfloat16, attn_implementation="eager").eval()
+    model = AutoModelForCausalLM.from_pretrained(
+        model_path, dtype=torch.bfloat16, attn_implementation="eager", trust_remote_code=False).eval()
     texts = ["The capital of France is Paris. The capital of Spain is Madrid. "*8,
              "Water is made of hydrogen and oxygen. Ice is frozen water. "*8]
     windows, arrays = [], []

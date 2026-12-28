@@ -11,6 +11,7 @@ import re
 from typing import Any
 
 from .contract_checks import Contract, _optional_str
+from .vendored_pin_contract import VendoredPromptEncoderPin
 
 _SPEC_DIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), "model_profiles/specs")
 _DEFAULT_SPEC_DIR = _SPEC_DIR
@@ -55,6 +56,14 @@ _default_documents = cache(_load_documents)
 
 def _documents():
     return _default_documents() if os.fspath(_SPEC_DIR) == _DEFAULT_SPEC_DIR else _load_documents()
+
+
+def vendored_prompt_encoder_pin(document: Mapping[str, Any]) -> VendoredPromptEncoderPin:
+    """Only the installed profile can supply a source pin."""
+    check = Contract(prefix="vendored_prompt_encoder: ")
+    pin = check.exact_mapping(document.get("vendored_prompt_encoder"), where="pin",
+                              keys={"vendored_module_path", "upstream_sha256"})
+    return VendoredPromptEncoderPin(document["id"], document["prompt_encoder"]["module_path"], **pin)
 
 
 def structure_match(profile_name):

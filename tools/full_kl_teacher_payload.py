@@ -916,7 +916,7 @@ def build_calibration_contract(
         },
         "tokenizer": {
             "identity_sha256": tokenizer_sha,
-            "trust_remote_code": True,
+            "trust_remote_code": False,
             "add_special_tokens": False,
         },
         "window_seed": WINDOW_SEED,
@@ -978,7 +978,7 @@ def validate_calibration_contract(
     tokenizer = contract.get("tokenizer")
     if not isinstance(tokenizer, Mapping) or set(tokenizer) != {
         "identity_sha256", "trust_remote_code", "add_special_tokens"
-    } or tokenizer.get("trust_remote_code") is not True or tokenizer.get(
+    } or type(tokenizer.get("trust_remote_code")) is not bool or tokenizer.get(
         "add_special_tokens"
     ) is not False:
         raise TeacherPayloadError("calibration tokenizer contract differs")

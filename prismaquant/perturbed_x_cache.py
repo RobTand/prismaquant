@@ -2869,7 +2869,7 @@ def load_text_model_under_work_root(
         "torch_dtype": dtype,
         "device_map": load_device_map,
         "low_cpu_mem_usage": False,
-        "trust_remote_code": profile.trust_remote_code,
+        "trust_remote_code": False,
     }
     try:
         model = AutoModelForCausalLM.from_pretrained(staged, **load_kwargs)

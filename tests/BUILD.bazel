@@ -2497,6 +2497,27 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "test_volunteer_runtime_signing_lib",
+    srcs = [
+        "test_volunteer_runtime_signing.py",
+    ],
+    data = [
+        "//:.github/workflows/release.yml",
+        "//:files/docker",
+        "test_volunteer_runtime_signing.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/boinc_app_signing",
+        "//:prismaquant/dag_federated_protocol",
+        "//:prismaquant/digests",
+        "//:prismaquant/wire_producer_contract",
+        "@pq_pip//pytest",
+        "@pq_pip//pyyaml",
+    ],
+)
+
+pq_py_library(
     name = "test_streaming_source_pages_lib",
     srcs = [
         "test_streaming_source_pages.py",
@@ -2756,6 +2777,44 @@ pq_py_test(
         ":conftest",
     ],
     timeout = "moderate",
+)
+
+pq_py_library(
+    name = "test_dag_federated_v2_wiring_lib",
+    srcs = [
+        "test_dag_federated_v2_wiring.py",
+    ],
+    data = [
+        ":files/dag_fixtures",
+        "test_dag_federated_v2_wiring.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/artifact_store",
+        "//:prismaquant/campaign_registry",
+        "//:prismaquant/dag_boinc_adapter",
+        "//:prismaquant/dag_federated_backend",
+        "//:prismaquant/dag_federated_contracts",
+        "//:prismaquant/dag_federated_protocol",
+        "//:prismaquant/dag_federated_relay",
+        "//:prismaquant/dag_federated_verify_v2",
+        "//:prismaquant/dag_flux_backend",
+        "//:prismaquant/dag_graph",
+        "//:prismaquant/dag_protocol",
+        "//:prismaquant/digests",
+        "//:prismaquant/flux_jobs",
+        "//:prismaquant/pact_campaign_reconcile",
+        "//:prismaquant/pact_campaign_wire",
+        "//:prismaquant/pqx_b2_pool",
+        "//:prismaquant/pqx_dsv41_dag",
+        "//:prismaquant/pqx_dsv41_federated_unit",
+        "//:prismaquant/pqx_export",
+        "//:prismaquant/pqx_pool",
+        "//:prismaquant/urtq_names",
+        ":dag_fixtures/__init__",
+        ":dag_fixtures/dag_federated",
+        "@pq_pip//pytest",
+    ],
 )
 
 pq_py_test(
@@ -3720,6 +3779,19 @@ pq_py_library(
         "//:prismaquant/model_profiles/__init__",
         "//:prismaquant/model_profiles/registry",
         "//:prismaquant/model_profiles/structure/__init__",
+        "@pq_pip//pytest",
+    ],
+)
+
+pq_py_library(
+    name = "test_federated_release_contracts_lib",
+    srcs = [
+        "test_federated_release_contracts.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/digests",
+        "//:prismaquant/federated_release_contracts",
         "@pq_pip//pytest",
     ],
 )
@@ -5653,6 +5725,21 @@ pq_py_test(
 )
 
 pq_py_library(
+    name = "test_dag_federated_contracts_lib",
+    srcs = [
+        "test_dag_federated_contracts.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/dag_federated_contracts",
+        "//:prismaquant/digests",
+        "@pq_pip//numpy",
+        "@pq_pip//pytest",
+        "@pq_pip//safetensors",
+    ],
+)
+
+pq_py_library(
     name = "test_body_fisher_sweep_lib",
     srcs = [
         "test_body_fisher_sweep.py",
@@ -6937,6 +7024,34 @@ pq_py_test(
     timeout = "moderate",
 )
 
+pq_py_library(
+    name = "test_dag_federated_enrollment_and_edge_lib",
+    srcs = [
+        "test_dag_federated_enrollment_and_edge.py",
+    ],
+    data = [
+        "//:files/deploy/cloudflare",
+        "dag_fixtures/dag_federated_v2_golden.json",
+        "test_dag_federated_enrollment_and_edge.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/artifact_store",
+        "//:prismaquant/campaign_registry",
+        "//:prismaquant/dag_federated_backend",
+        "//:prismaquant/dag_federated_enrollment",
+        "//:prismaquant/dag_federated_prep",
+        "//:prismaquant/dag_federated_protocol",
+        "//:prismaquant/dag_federated_r2_meter",
+        "//:prismaquant/dag_federated_relay",
+        "//:prismaquant/dag_protocol",
+        "//:prismaquant/digests",
+        "//:prismaquant/pq_worker_daemon_v2",
+        "//:prismaquant/pq_worker_sandbox",
+        "@pq_pip//pytest",
+    ],
+)
+
 pq_py_test(
     name = "test_fisher_guard",
     path = "tests/test_fisher_guard.py",
@@ -7951,6 +8066,37 @@ pq_py_test(
     timeout = "moderate",
 )
 
+pq_py_library(
+    name = "test_campaign_disk_governor_and_publish_lib",
+    srcs = [
+        "test_campaign_disk_governor_and_publish.py",
+    ],
+    data = [
+        "//:LICENSE",
+        "//:README.md",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/campaign_disk_governor",
+        "//:prismaquant/dag_federated_contracts",
+        "//:prismaquant/dag_federated_protocol",
+        "//:prismaquant/dag_protocol",
+        "//:prismaquant/dag_reconciler",
+        "//:prismaquant/digests",
+        "//:prismaquant/federated_catalog_verify",
+        "//:prismaquant/federated_release_contracts",
+        "//:prismaquant/pact_checkpoint_catalog",
+        "//:prismaquant/pact_checkpoint_reuse",
+        "//:prismaquant/shipcard",
+        "//:tools/__init__",
+        "//:tools/publish_artifact",
+        ":publish_hub_fixtures",
+        "@pq_pip//numpy",
+        "@pq_pip//pytest",
+        "@pq_pip//safetensors",
+    ],
+)
+
 pq_py_test(
     name = "test_pact_qad",
     path = "tests/test_pact_qad.py",
@@ -8745,6 +8891,16 @@ pq_py_library(
         "//:prismaquant/serving_profiles",
         "@pq_pip//pytest",
     ],
+)
+
+pq_py_test(
+    name = "test_federated_release_contracts",
+    path = "tests/test_federated_release_contracts.py",
+    library = ":test_federated_release_contracts_lib",
+    deps = [
+        ":conftest",
+    ],
+    timeout = "moderate",
 )
 
 pq_py_test(
@@ -10700,6 +10856,22 @@ pq_py_test(
 )
 
 pq_py_test(
+    name = "test_dag_federated_enrollment_and_edge",
+    path = "tests/test_dag_federated_enrollment_and_edge.py",
+    library = ":test_dag_federated_enrollment_and_edge_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:prismaquant/kernels/__init__",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
     name = "test_pending_gpu_1921_doc",
     path = "tests/test_pending_gpu_1921_doc.py",
     library = ":test_pending_gpu_1921_doc_lib",
@@ -11606,6 +11778,23 @@ pq_py_test(
     path = "tests/test_cost_stage_checkpoint_manifest.py",
     library = ":test_cost_stage_checkpoint_manifest_lib",
     deps = [
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
+    name = "test_dag_federated_v2_wiring",
+    path = "tests/test_dag_federated_v2_wiring.py",
+    library = ":test_dag_federated_v2_wiring_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:prismaquant/pact_campaign_container",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_host_stage",
         ":conftest",
     ],
     timeout = "moderate",
@@ -12752,6 +12941,46 @@ pq_py_test(
     ],
     shard_count = 8,
     timeout = "long",
+)
+
+pq_py_library(
+    name = "test_federated_chaos_and_security_acceptance_lib",
+    srcs = [
+        "test_federated_chaos_and_security_acceptance.py",
+    ],
+    data = [
+        "//:README.md",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/artifact_store",
+        "//:prismaquant/campaign_disk_governor",
+        "//:prismaquant/campaign_registry",
+        "//:prismaquant/dag_boinc_adapter",
+        "//:prismaquant/dag_federated_backend",
+        "//:prismaquant/dag_federated_compute_entry",
+        "//:prismaquant/dag_federated_contracts",
+        "//:prismaquant/dag_federated_enrollment",
+        "//:prismaquant/dag_federated_prep",
+        "//:prismaquant/dag_federated_protocol",
+        "//:prismaquant/dag_federated_r2_meter",
+        "//:prismaquant/dag_federated_relay",
+        "//:prismaquant/dag_federated_verify_v2",
+        "//:prismaquant/dag_protocol",
+        "//:prismaquant/dag_reconciler",
+        "//:prismaquant/digests",
+        "//:prismaquant/federated_release_contracts",
+        "//:prismaquant/pact_campaign_reconcile",
+        "//:prismaquant/pq_worker_daemon_v2",
+        "//:prismaquant/pq_worker_sandbox",
+        "//:prismaquant/shipcard",
+        "//:prismaquant/shipcard_slots",
+        "//:prismaquant/urtq_names",
+        "@pq_pip//numpy",
+        "@pq_pip//pytest",
+        "@pq_pip//safetensors",
+        "@pq_pip//torch",
+    ],
 )
 
 pq_py_test(
@@ -14000,6 +14229,16 @@ pq_py_test(
     timeout = "moderate",
 )
 
+pq_py_test(
+    name = "test_pq_worker_sandbox",
+    path = "tests/test_pq_worker_sandbox.py",
+    library = ":test_pq_worker_sandbox_lib",
+    deps = [
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
 pq_py_library(
     name = "own_process_samples/sample_shared",
     srcs = [
@@ -15022,6 +15261,16 @@ pq_py_test(
 )
 
 pq_py_test(
+    name = "test_dag_federated_relay_v2",
+    path = "tests/test_dag_federated_relay_v2.py",
+    library = ":test_dag_federated_relay_v2_lib",
+    deps = [
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
     name = "test_small_cycles_acyclic",
     path = "tests/test_small_cycles_acyclic.py",
     library = ":test_small_cycles_acyclic_lib",
@@ -15281,6 +15530,16 @@ pq_py_library(
         "@pq_pip//safetensors",
         "@pq_pip//torch",
     ],
+)
+
+pq_py_test(
+    name = "test_dag_boinc_adapter",
+    path = "tests/test_dag_boinc_adapter.py",
+    library = ":test_dag_boinc_adapter_lib",
+    deps = [
+        ":conftest",
+    ],
+    timeout = "moderate",
 )
 
 pq_py_library(
@@ -15683,6 +15942,25 @@ pq_py_library(
     ],
 )
 
+pq_py_library(
+    name = "test_dag_federated_verify_v2_lib",
+    srcs = [
+        "test_dag_federated_verify_v2.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/dag_federated_contracts",
+        "//:prismaquant/dag_federated_protocol",
+        "//:prismaquant/dag_federated_verify_v2",
+        "//:prismaquant/digests",
+        "//:prismaquant/urtq_spec",
+        "@pq_pip//numpy",
+        "@pq_pip//pytest",
+        "@pq_pip//safetensors",
+        "@pq_pip//torch",
+    ],
+)
+
 pq_py_test(
     name = "test_tensor_digest_owner_recipes_2638",
     path = "tests/test_tensor_digest_owner_recipes_2638.py",
@@ -15754,6 +16032,27 @@ pq_py_test(
         ":conftest",
     ],
     timeout = "moderate",
+)
+
+pq_py_library(
+    name = "test_dag_boinc_adapter_lib",
+    srcs = [
+        "test_dag_boinc_adapter.py",
+    ],
+    data = [
+        "//:files",
+        "//tools/bazel:files",
+        ":files",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/dag_boinc_adapter",
+        "//:prismaquant/dag_federated_backend",
+        "//:prismaquant/dag_federated_protocol",
+        "//:prismaquant/digests",
+        "@pq_pip//pytest",
+        "@pq_pip//pyyaml",
+    ],
 )
 
 pq_py_test(
@@ -15945,6 +16244,7 @@ pq_py_test(
         "//:prismaquant/aura_checkpoint_journal.py",
         "//:prismaquant/aura_cost.py",
         "//:prismaquant/aura_provenance.py",
+        "//:prismaquant/boinc_app_signing.py",
         "//:prismaquant/bound_checkpoint.py",
         "//:prismaquant/boundary_control.py",
         "//:prismaquant/build_production_cache.py",
@@ -15953,6 +16253,8 @@ pq_py_test(
         "//:prismaquant/calibration_cli.py",
         "//:prismaquant/calibration_forward.py",
         "//:prismaquant/calibration_requests.py",
+        "//:prismaquant/campaign_disk_governor.py",
+        "//:prismaquant/campaign_registry.py",
         "//:prismaquant/campaign_rows.py",
         "//:prismaquant/capture_layer_chain.py",
         "//:prismaquant/chain_range_split.py",
@@ -15962,6 +16264,9 @@ pq_py_test(
         "//:prismaquant/compressed_route_sweep.py",
         "//:prismaquant/cost_currency.py",
         "//:prismaquant/cost_streaming.py",
+        "//:prismaquant/dag_boinc_adapter.py",
+        "//:prismaquant/dag_federated_compute_entry.py",
+        "//:prismaquant/dag_federated_prep.py",
         "//:prismaquant/day0_model_intake.py",
         "//:prismaquant/decision_units.py",
         "//:prismaquant/emu_forward_kl.py",
@@ -15976,6 +16281,8 @@ pq_py_test(
         "//:prismaquant/export_native_compressed.py",
         "//:prismaquant/export_partition.py",
         "//:prismaquant/export_structure.py",
+        "//:prismaquant/federated_catalog_verify.py",
+        "//:prismaquant/federated_publish_receipts.py",
         "//:prismaquant/fixed_head.py",
         "//:prismaquant/fleet_interpreters.json",
         "//:prismaquant/full_engine_resource_report.py",
@@ -16050,6 +16357,8 @@ pq_py_test(
         "//:prismaquant/pipeline.py",
         "//:prismaquant/plan_view.py",
         "//:prismaquant/pq_worker_daemon.py",
+        "//:prismaquant/pq_worker_daemon_v2.py",
+        "//:prismaquant/pq_worker_sandbox.py",
         "//:prismaquant/pqx_a8_fake_quant.py",
         "//:prismaquant/pqx_b2_pool.py",
         "//:prismaquant/pqx_cache.py",
@@ -16109,6 +16418,7 @@ pq_py_test(
         "//:prismaquant/streaming_production_cache.py",
         "//:prismaquant/task_suite.py",
         "//:prismaquant/tokenizer_identity.py",
+        "//:prismaquant/trust_policy.py",
         "//:prismaquant/union_production_cache.py",
         "//:prismaquant/unit_topology_restamp.py",
         "//:prismaquant/urtq_dual_gn.py",
@@ -16277,6 +16587,25 @@ pq_py_test(
 )
 
 pq_py_library(
+    name = "test_dag_federated_relay_v2_lib",
+    srcs = [
+        "test_dag_federated_relay_v2.py",
+    ],
+    data = [
+        "//:files/deploy/cloudflare",
+        "dag_fixtures/dag_federated_v2_golden.json",
+        "test_dag_federated_relay_v2.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/dag_federated_protocol",
+        "//:prismaquant/dag_federated_r2_meter",
+        "//:prismaquant/dag_federated_relay",
+        "@pq_pip//pytest",
+    ],
+)
+
+pq_py_library(
     name = "test_memory_management_lib",
     srcs = [
         "test_memory_management.py",
@@ -16422,6 +16751,16 @@ pq_py_test(
     name = "test_parallel_05",
     path = "tests/test_parallel_05.py",
     library = ":test_parallel_05_lib",
+    deps = [
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
+    name = "test_dag_federated_prep",
+    path = "tests/test_dag_federated_prep.py",
+    library = ":test_dag_federated_prep_lib",
     deps = [
         ":conftest",
     ],
@@ -16945,6 +17284,20 @@ pq_py_library(
         "//:experiments/alloc_lead_asd/analyze_menu_inversion_bank",
         "@pq_pip//pytest",
     ],
+)
+
+pq_py_test(
+    name = "test_campaign_disk_governor_and_publish",
+    path = "tests/test_campaign_disk_governor_and_publish.py",
+    library = ":test_campaign_disk_governor_and_publish_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
 )
 
 pq_py_test(
@@ -18849,6 +19202,16 @@ pq_py_library(
     ],
 )
 
+pq_py_test(
+    name = "test_dag_federated_verify_v2",
+    path = "tests/test_dag_federated_verify_v2.py",
+    library = ":test_dag_federated_verify_v2_lib",
+    deps = [
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
 pq_py_library(
     name = "container_inspection_fixture",
     srcs = [
@@ -19771,7 +20134,7 @@ pq_py_library(
     ],
     deps = [
         "//:prismaquant/__init__",
-        "//:prismaquant/model_structure_metadata",
+        "//:prismaquant/deepseek_v41_prompt_encoding",
         "//:prismaquant/on_policy_prompts",
         "//:prismaquant/on_policy_sampling",
         "//:prismaquant/prompt_encoder",
@@ -20122,6 +20485,23 @@ pq_py_library(
     ],
     deps = [
         "//:tools/glm_offline/patch_start_for_offline",
+        "@pq_pip//pytest",
+    ],
+)
+
+pq_py_library(
+    name = "test_dag_federated_prep_lib",
+    srcs = [
+        "test_dag_federated_prep.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/dag_federated_compute_entry",
+        "//:prismaquant/dag_federated_contracts",
+        "//:prismaquant/dag_federated_prep",
+        "//:prismaquant/dag_federated_protocol",
+        "//:prismaquant/urtq_names",
+        "@pq_pip//numpy",
         "@pq_pip//pytest",
     ],
 )
@@ -21991,6 +22371,16 @@ pq_py_library(
     ],
 )
 
+pq_py_test(
+    name = "test_dag_federated_protocol_v2",
+    path = "tests/test_dag_federated_protocol_v2.py",
+    library = ":test_dag_federated_protocol_v2_lib",
+    deps = [
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
 pq_py_library(
     name = "test_alloc_mtp_selection_cost_sha_lib",
     srcs = [
@@ -22757,6 +23147,69 @@ pq_py_library(
         "//:prismaquant/__init__",
         "//:prismaquant/artifact_completeness",
         "@pq_pip//pytest",
+    ],
+)
+
+pq_py_library(
+    name = "test_campaign_registry_and_rce_guard_lib",
+    srcs = [
+        "test_campaign_registry_and_rce_guard.py",
+    ],
+    data = [
+        "//:files",
+        "//tools/bazel:files",
+        ":files",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/build_production_cache",
+        "//:prismaquant/campaign_container_spec",
+        "//:prismaquant/campaign_registry",
+        "//:prismaquant/dag_federated_contracts",
+        "//:prismaquant/dag_federated_protocol",
+        "//:prismaquant/deepseek_v41_prompt_encoding",
+        "//:prismaquant/digests",
+        "//:prismaquant/fla_config_pin",
+        "//:prismaquant/joint_projection_backend",
+        "//:prismaquant/lane_spec",
+        "//:prismaquant/model_profiles/__init__",
+        "//:prismaquant/model_profiles/registry",
+        "//:prismaquant/model_profiles/structure/__init__",
+        "//:prismaquant/model_profiles/validate",
+        "//:prismaquant/model_profiles/vllm_registry",
+        "//:prismaquant/model_runtime",
+        "//:prismaquant/model_walk",
+        "//:prismaquant/pact_campaign_io",
+        "//:prismaquant/perturbed_x_cache",
+        "//:prismaquant/pqx_dsv41_workers",
+        "//:prismaquant/prompt_encoder",
+        "//:prismaquant/serving_profiles",
+        "//:prismaquant/streaming_skeleton",
+        "//:prismaquant/trust_policy",
+        "//:prismaquant/validate_assignments_kl",
+        "//:prismaquant/vendored/__init__",
+        "//:prismaquant/vendored/registration",
+        "//:scripts/cold_expert_atlas",
+        "//:tools/build_glm_derivative_image",
+        "//:tools/build_platform_wheel",
+        "//:tools/ci/bazel_artifacts",
+        "//:tools/ci/bazel_parity",
+        "//:tools/ci/bbrun",
+        "//:tools/ci/gate_actions",
+        "//:tools/ci/gate_replay",
+        "//:tools/ci/gate_select",
+        "//:tools/ci/graph_impact_imports",
+        "//:tools/gold_engine_options",
+        "//:tools/gold_headless_peer",
+        "//:tools/pact_host_stage",
+        "//:tools/pq_profile_records",
+        "//:tools/prepare_dsv4_wikitext_inputs",
+        "//:tools/prismaquant_runtime_snapshot",
+        "//:tools/prismaquant_source_bootstrap",
+        "//:tools/refresh_hosted_migration_pins",
+        "//:tools/serve_fingerprint",
+        "@pq_pip//pytest",
+        "@pq_pip//transformers",
     ],
 )
 
@@ -24962,6 +25415,16 @@ pq_py_test(
 )
 
 pq_py_test(
+    name = "test_dag_federated_contracts",
+    path = "tests/test_dag_federated_contracts.py",
+    library = ":test_dag_federated_contracts_lib",
+    deps = [
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
     name = "test_five_leaf_modules_acyclic",
     path = "tests/test_five_leaf_modules_acyclic.py",
     library = ":test_five_leaf_modules_acyclic_lib",
@@ -25359,6 +25822,21 @@ pq_py_test(
 )
 
 pq_py_library(
+    name = "test_shipcard_federated_evidence_lib",
+    srcs = [
+        "test_shipcard_federated_evidence.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/dag_federated_protocol",
+        "//:prismaquant/federated_release_contracts",
+        "//:prismaquant/shipcard",
+        "//:prismaquant/shipcard_slots",
+        "@pq_pip//pytest",
+    ],
+)
+
+pq_py_library(
     name = "test_json_profile_route_2651_cli_status_reports_lib",
     srcs = [
         "test_json_profile_route_2651_cli_status_reports.py",
@@ -25716,6 +26194,23 @@ pq_py_library(
         "//:prismaquant/allocator",
         "//:prismaquant/footprint",
         "//:prismaquant/format_registry",
+        "@pq_pip//pytest",
+    ],
+)
+
+pq_py_library(
+    name = "test_dag_federated_protocol_v2_lib",
+    srcs = [
+        "test_dag_federated_protocol_v2.py",
+    ],
+    data = [
+        ":files/dag_fixtures",
+        "test_dag_federated_protocol_v2.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/dag_federated_protocol",
+        "//:prismaquant/urtq_names",
         "@pq_pip//pytest",
     ],
 )
@@ -26107,6 +26602,23 @@ pq_py_test(
 )
 
 pq_py_test(
+    name = "test_federated_chaos_and_security_acceptance",
+    path = "tests/test_federated_chaos_and_security_acceptance.py",
+    library = ":test_federated_chaos_and_security_acceptance_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:prismaquant/pact_campaign_container",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_host_stage",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
     name = "test_body_fisher_sweep",
     path = "tests/test_body_fisher_sweep.py",
     library = ":test_body_fisher_sweep_lib",
@@ -26281,6 +26793,16 @@ pq_py_library(
 )
 
 pq_py_test(
+    name = "test_volunteer_runtime_signing",
+    path = "tests/test_volunteer_runtime_signing.py",
+    library = ":test_volunteer_runtime_signing_lib",
+    deps = [
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
     name = "test_native_export_kl_pins",
     path = "tests/test_native_export_kl_pins.py",
     library = ":test_native_export_kl_pins_lib",
@@ -26401,9 +26923,6 @@ pq_py_test(
     deps = [
         ":conftest",
     ],
-    data = [
-        "//:files/prismaquant/model_profiles/specs",
-    ],
     timeout = "moderate",
 )
 
@@ -26454,6 +26973,21 @@ pq_py_library(
         ":container_admission",
         "@pq_pip//pytest",
     ],
+)
+
+pq_py_test(
+    name = "test_shipcard_federated_evidence",
+    path = "tests/test_shipcard_federated_evidence.py",
+    library = ":test_shipcard_federated_evidence_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
 )
 
 pq_py_test(
@@ -28108,6 +28642,472 @@ pq_py_test(
     library = ":test_pact_v2_mixed_domain_lib",
     deps = [
         ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
+    name = "test_campaign_registry_and_rce_guard",
+    path = "tests/test_campaign_registry_and_rce_guard.py",
+    library = ":test_campaign_registry_and_rce_guard_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:prismaquant/allocator",
+        "//:prismaquant/aura_additivity_gate",
+        "//:prismaquant/aura_cost",
+        "//:prismaquant/expert_empirical_cost",
+        "//:prismaquant/export_gguf",
+        "//:prismaquant/export_native_compressed",
+        "//:prismaquant/glm53_stock_harvest",
+        "//:prismaquant/glm53_stock_reprice",
+        "//:prismaquant/incremental_measure_quant_cost",
+        "//:prismaquant/incremental_probe",
+        "//:prismaquant/lane_shipcard",
+        "//:prismaquant/pipeline",
+        "//:prismaquant/prepriced_cost",
+        "//:prismaquant/production_recache",
+        "//:prismaquant/serve_checkpoint",
+        "//:prismaquant/shipcard_cli",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        ":conftest",
+    ],
+    data = [
+        "//:.bazelignore",
+        "//:.bazelrc",
+        "//:.bazelversion",
+        "//:.github/ci-constraints.txt",
+        "//:.github/pull_request_template.md",
+        "//:.github/scripts/check_installed.py",
+        "//:.gitignore",
+        "//:.mergify.yml",
+        "//:AGENTS.md",
+        "//:CHANGELOG.md",
+        "//:CLAUDE.md",
+        "//:LICENSE",
+        "//:MODULE.bazel",
+        "//:MODULE.bazel.lock",
+        "//:NOTICE",
+        "//:README.md",
+        "//:files/.github/workflows",
+        "//:files/archive",
+        "//:files/atlas-out",
+        "//:files/calib-study",
+        "//:files/deploy",
+        "//:files/docker",
+        "//:files/docs",
+        "//:files/examples",
+        "//:files/experiments",
+        "//:files/paper",
+        "//:files/pqtel",
+        "//:files/prismaquant/data",
+        "//:files/prismaquant/fla_configs",
+        "//:files/prismaquant/lane_specs",
+        "//:files/prismaquant/model_profiles/specs",
+        "//:files/prismaquant/serving_profile_specs",
+        "//:files/prismaquant/serving_runtime_patches",
+        "//:files/prismaquant/vendored/transformers_deepseek_v41",
+        "//:files/reports",
+        "//:files/research-alloc",
+        "//:files/rotpilot-out",
+        "//:files/rust",
+        "//:files/tier2-out",
+        "//:files/tools/flux",
+        "//:files/tools/g3job",
+        "//:fullstack-real-pq-report.md",
+        "//:licenses/PRISMAQUANT-WEIGHTS-LICENSE-1.0.md",
+        "//:native_prefill_cpu_fixture.py",
+        "//:prismaquant/README.md",
+        "//:prismaquant/adaptive_anchored_shape.py",
+        "//:prismaquant/allocator.py",
+        "//:prismaquant/anchored_cost.py",
+        "//:prismaquant/anchored_cost_rs.py",
+        "//:prismaquant/anchored_fit.py",
+        "//:prismaquant/anchored_shape.py",
+        "//:prismaquant/artifact_collection.py",
+        "//:prismaquant/artifact_collection_legacy.py",
+        "//:prismaquant/artifact_completeness.py",
+        "//:prismaquant/artifact_envelope.py",
+        "//:prismaquant/artifact_registry.py",
+        "//:prismaquant/artifact_store.py",
+        "//:prismaquant/assignment_space.py",
+        "//:prismaquant/aura_additivity_gate.py",
+        "//:prismaquant/aura_checkpoint_journal.py",
+        "//:prismaquant/aura_cost.py",
+        "//:prismaquant/boinc_app_signing.py",
+        "//:prismaquant/boundary_control.py",
+        "//:prismaquant/calibration_capture.py",
+        "//:prismaquant/calibration_census.py",
+        "//:prismaquant/calibration_cli.py",
+        "//:prismaquant/calibration_forward.py",
+        "//:prismaquant/calibration_replicas.py",
+        "//:prismaquant/calibration_requests.py",
+        "//:prismaquant/campaign_disk_governor.py",
+        "//:prismaquant/campaign_rows.py",
+        "//:prismaquant/campaign_tier_store.py",
+        "//:prismaquant/capture_layer_chain.py",
+        "//:prismaquant/catalog_rs.py",
+        "//:prismaquant/cluster_campaign.py",
+        "//:prismaquant/companion_ple.py",
+        "//:prismaquant/compressed_route_sweep.py",
+        "//:prismaquant/cost_currency.py",
+        "//:prismaquant/cost_streaming.py",
+        "//:prismaquant/dag_boinc_adapter.py",
+        "//:prismaquant/dag_federated_backend.py",
+        "//:prismaquant/dag_federated_compute_entry.py",
+        "//:prismaquant/dag_federated_enrollment.py",
+        "//:prismaquant/dag_federated_prep.py",
+        "//:prismaquant/dag_federated_r2_meter.py",
+        "//:prismaquant/dag_federated_relay.py",
+        "//:prismaquant/dag_federated_verify.py",
+        "//:prismaquant/dag_federated_verify_v2.py",
+        "//:prismaquant/dag_reconciler.py",
+        "//:prismaquant/day0_model_intake.py",
+        "//:prismaquant/emu_forward_kl.py",
+        "//:prismaquant/exact_mckp.py",
+        "//:prismaquant/exl3_encode.py",
+        "//:prismaquant/exl3_eval.py",
+        "//:prismaquant/expert_empirical_cost.py",
+        "//:prismaquant/expert_projection.py",
+        "//:prismaquant/export_gguf.py",
+        "//:prismaquant/export_gguf_direct.py",
+        "//:prismaquant/export_native_compressed.py",
+        "//:prismaquant/export_partition.py",
+        "//:prismaquant/export_structure.py",
+        "//:prismaquant/federated_b2_pin.py",
+        "//:prismaquant/federated_catalog_verify.py",
+        "//:prismaquant/federated_publish_receipts.py",
+        "//:prismaquant/fixed_head.py",
+        "//:prismaquant/fleet_interpreters.json",
+        "//:prismaquant/fold_alias.py",
+        "//:prismaquant/full_engine_resource_report.py",
+        "//:prismaquant/g3_activation.py",
+        "//:prismaquant/g3_dag.py",
+        "//:prismaquant/g3_dag_workers.py",
+        "//:prismaquant/g3_exl3.py",
+        "//:prismaquant/g3_numerics.py",
+        "//:prismaquant/g3_v2.py",
+        "//:prismaquant/gguf_gptq.py",
+        "//:prismaquant/gguf_kl_evaluator.py",
+        "//:prismaquant/glm53_stock_harvest.py",
+        "//:prismaquant/glm53_stock_reprice.py",
+        "//:prismaquant/glm_census_inputs.py",
+        "//:prismaquant/glm_mtp.py",
+        "//:prismaquant/glm_mtp_capture.py",
+        "//:prismaquant/glm_mtp_final_hidden.py",
+        "//:prismaquant/glm_mtp_selection.py",
+        "//:prismaquant/glm_routing_capture.py",
+        "//:prismaquant/glm_routing_replay.py",
+        "//:prismaquant/grouped_experts.py",
+        "//:prismaquant/hardware_tiers.py",
+        "//:prismaquant/ieee_matmul.py",
+        "//:prismaquant/incremental_measure_quant_cost.py",
+        "//:prismaquant/incremental_probe.py",
+        "//:prismaquant/joint_checkpoint_records.py",
+        "//:prismaquant/joint_eval_observation.py",
+        "//:prismaquant/joint_price_step.py",
+        "//:prismaquant/joint_quanta_rs.py",
+        "//:prismaquant/joint_run_progress.py",
+        "//:prismaquant/kernels/cuda_allocator_state.cpp",
+        "//:prismaquant/kernels/cuda_allocator_state.py",
+        "//:prismaquant/kernels/joint_projection_reduce.cpp",
+        "//:prismaquant/kernels/joint_projection_reduce.cu",
+        "//:prismaquant/kernels/joint_projection_reduce_qualification.json",
+        "//:prismaquant/kernels/triton_grouped.py",
+        "//:prismaquant/lane_shipcard.py",
+        "//:prismaquant/layer_major.py",
+        "//:prismaquant/measurement_fidelity.py",
+        "//:prismaquant/moe_hessian_streaming.py",
+        "//:prismaquant/moe_imatrix.py",
+        "//:prismaquant/mtp_draft.py",
+        "//:prismaquant/mtp_rung_selection.py",
+        "//:prismaquant/mul1_ring_encode.py",
+        "//:prismaquant/native_execution_contract.py",
+        "//:prismaquant/native_moe_panel.py",
+        "//:prismaquant/native_results.py",
+        "//:prismaquant/native_row_admission.py",
+        "//:prismaquant/on_policy_sampling.py",
+        "//:prismaquant/on_policy_traces.py",
+        "//:prismaquant/original_diagnostic_inputs.py",
+        "//:prismaquant/pact_act_contract_guard.py",
+        "//:prismaquant/pact_activation_modes.py",
+        "//:prismaquant/pact_b2_rows.py",
+        "//:prismaquant/pact_baseline.py",
+        "//:prismaquant/pact_campaign.py",
+        "//:prismaquant/pact_campaign_container.py",
+        "//:prismaquant/pact_campaign_control.py",
+        "//:prismaquant/pact_campaign_fisher.py",
+        "//:prismaquant/pact_campaign_gold.py",
+        "//:prismaquant/pact_campaign_hessian.py",
+        "//:prismaquant/pact_campaign_jobs.py",
+        "//:prismaquant/pact_campaign_mixed.py",
+        "//:prismaquant/pact_campaign_offload.py",
+        "//:prismaquant/pact_campaign_package.py",
+        "//:prismaquant/pact_campaign_plan.py",
+        "//:prismaquant/pact_campaign_prices.py",
+        "//:prismaquant/pact_campaign_probe.py",
+        "//:prismaquant/pact_campaign_ranks.py",
+        "//:prismaquant/pact_campaign_receipt.py",
+        "//:prismaquant/pact_campaign_reconcile.py",
+        "//:prismaquant/pact_campaign_report.py",
+        "//:prismaquant/pact_campaign_select.py",
+        "//:prismaquant/pact_campaign_wire.py",
+        "//:prismaquant/pact_campaign_workspace.py",
+        "//:prismaquant/pact_checkpoint_catalog.py",
+        "//:prismaquant/pact_checkpoint_files.py",
+        "//:prismaquant/pact_checkpoint_reuse.py",
+        "//:prismaquant/pact_cpu_placement.py",
+        "//:prismaquant/pact_frontier_acquisition.py",
+        "//:prismaquant/pact_frontier_profile.py",
+        "//:prismaquant/pact_hull.py",
+        "//:prismaquant/pact_mtp.py",
+        "//:prismaquant/pact_planning_contracts.py",
+        "//:prismaquant/pact_qad.py",
+        "//:prismaquant/pact_qad_diag_sv.py",
+        "//:prismaquant/pact_qad_mtp.py",
+        "//:prismaquant/pact_rco.py",
+        "//:prismaquant/pact_rco_runner.py",
+        "//:prismaquant/pact_release_master.py",
+        "//:prismaquant/pact_release_schedule.py",
+        "//:prismaquant/pact_release_sharing.py",
+        "//:prismaquant/pact_routed_tiered_dp.py",
+        "//:prismaquant/pact_scale_projection.py",
+        "//:prismaquant/pact_shard_planner.py",
+        "//:prismaquant/pact_shared_expert_fit.py",
+        "//:prismaquant/pact_stage1b.py",
+        "//:prismaquant/pact_stage1b_run.py",
+        "//:prismaquant/pact_stage2_affine.py",
+        "//:prismaquant/pact_v2_cli.py",
+        "//:prismaquant/pact_v2_schedule_builder.py",
+        "//:prismaquant/pipeline.py",
+        "//:prismaquant/plan_view.py",
+        "//:prismaquant/pq_worker_daemon.py",
+        "//:prismaquant/pq_worker_daemon_v2.py",
+        "//:prismaquant/pq_worker_sandbox.py",
+        "//:prismaquant/pqx_a8_fake_quant.py",
+        "//:prismaquant/pqx_b2_pool.py",
+        "//:prismaquant/pqx_cache.py",
+        "//:prismaquant/pqx_checkpoint.py",
+        "//:prismaquant/pqx_checkpoint_stage.py",
+        "//:prismaquant/pqx_compile.py",
+        "//:prismaquant/pqx_crossterm_damping.py",
+        "//:prismaquant/pqx_dsv41_federated_unit.py",
+        "//:prismaquant/pqx_embed_ple_pricing.py",
+        "//:prismaquant/pqx_export.py",
+        "//:prismaquant/pqx_qad.py",
+        "//:prismaquant/pqx_release_compiler.py",
+        "//:prismaquant/pqx_svhqad_v2.py",
+        "//:prismaquant/pqx_tiered_solve.py",
+        "//:prismaquant/prefill_frontier.py",
+        "//:prismaquant/prepriced_cost.py",
+        "//:prismaquant/probe_statistics.py",
+        "//:prismaquant/production_cache_stripes.py",
+        "//:prismaquant/production_recache.py",
+        "//:prismaquant/production_scalar_solve.py",
+        "//:prismaquant/qnames.py",
+        "//:prismaquant/quality_prefill_coverage.py",
+        "//:prismaquant/quality_prefill_records.py",
+        "//:prismaquant/quality_prefill_screen.py",
+        "//:prismaquant/quality_replay.py",
+        "//:prismaquant/quality_stage.py",
+        "//:prismaquant/release_receipts.py",
+        "//:prismaquant/research_cost_acceptance.py",
+        "//:prismaquant/resource_report_rs.py",
+        "//:prismaquant/row_dispersion.py",
+        "//:prismaquant/run-pipeline.sh",
+        "//:prismaquant/runtime_provenance.py",
+        "//:prismaquant/rust_bins_manifests.json",
+        "//:prismaquant/rust_env.py",
+        "//:prismaquant/sequence_group_plan.py",
+        "//:prismaquant/sequence_group_sharding.py",
+        "//:prismaquant/serve_checkpoint.py",
+        "//:prismaquant/serve_constraints.py",
+        "//:prismaquant/serve_dispatch_table.py",
+        "//:prismaquant/served_task_witness.py",
+        "//:prismaquant/served_task_witness_core.py",
+        "//:prismaquant/serving_runtime_patch_set.py",
+        "//:prismaquant/shape_runtime_prices.py",
+        "//:prismaquant/sharded_catalog.py",
+        "//:prismaquant/ship_gates.py",
+        "//:prismaquant/shipcard_cli.py",
+        "//:prismaquant/source_generation.py",
+        "//:prismaquant/stage_a_diagnostic_context.py",
+        "//:prismaquant/stock_anchored_cost.py",
+        "//:prismaquant/streamed_boundary_artifacts.py",
+        "//:prismaquant/task_suite.py",
+        "//:prismaquant/union_production_cache.py",
+        "//:prismaquant/unit_topology_restamp.py",
+        "//:prismaquant/urtq_dual_gn.py",
+        "//:prismaquant/urtq_encode_fast.py",
+        "//:prismaquant/validate_native_export.py",
+        "//:prismaquant/validation_harness.py",
+        "//:prismaquant/vendored/tautology.py",
+        "//:prismaquant/vendored/transformers_deepseek_v4/__init__.pyi",
+        "//:prismaquant/vendored/transformers_deepseek_v4/modular_deepseek_v4.py",
+        "//:pyproject.toml",
+        "//:pytest.ini",
+        "//:scripts/claude_gpu_guard.sh",
+        "//:scripts/claude_vitals.sh",
+        "//:scripts/cold_expert_miner.py",
+        "//:scripts/gen_iq_grids.py",
+        "//:scripts/knee_analysis.py",
+        "//:scripts/lib/serve_manifest.sh",
+        "//:scripts/reshard_safetensors.py",
+        "//:scripts/tier3_row_dispersion_pilot.py",
+        "//:tools/bench_exposed_wait_overhead.py",
+        "//:tools/benchmarks/joint_validation_pair.py",
+        "//:tools/build_diverse_calibration.py",
+        "//:tools/build_rust_engines.py",
+        "//:tools/build_sensitivity_ablation_assignments.py",
+        "//:tools/build_streamed_full_kl_teacher.py",
+        "//:tools/capture_glm_routed_layers.py",
+        "//:tools/ci/bazel_gate.py",
+        "//:tools/ci/bazel_generated.py",
+        "//:tools/ci/bazel_selection.py",
+        "//:tools/ci/check_no_secret_leak.sha256",
+        "//:tools/ci/gate_budget.json",
+        "//:tools/ci/gate_budget_migrations.json",
+        "//:tools/ci/gate_collect.py",
+        "//:tools/ci/gate_durations.json",
+        "//:tools/ci/gate_evidence.py",
+        "//:tools/ci/gate_run.py",
+        "//:tools/ci/graph_impact.py",
+        "//:tools/ci/graph_impact.sha256",
+        "//:tools/ci/graph_impact_bazel.py",
+        "//:tools/ci/graph_impact_pq.py",
+        "//:tools/ci/prequeue.py",
+        "//:tools/ci/prequeue_hosted.sh",
+        "//:tools/ci/record_durations.py",
+        "//:tools/ci/remote_gate.py",
+        "//:tools/ci/static_checks.sh",
+        "//:tools/ci/test_growth.py",
+        "//:tools/collect_row_netdata.py",
+        "//:tools/cost_layer0_identity_gate.py",
+        "//:tools/coverage_containment.py",
+        "//:tools/day0_model_intake.py",
+        "//:tools/device_envelope_probe.py",
+        "//:tools/dispatch_capture_chain.py",
+        "//:tools/duplication_inventory.py",
+        "//:tools/exl3_grouped_down_replay.py",
+        "//:tools/freeze_refactor_checkout.py",
+        "//:tools/glm_mtp_capture.py",
+        "//:tools/glm_offline/patch_start_for_offline.py",
+        "//:tools/gold_measurement_fidelity.py",
+        "//:tools/inspect_prepared_cache.py",
+        "//:tools/kl_ab.py",
+        "//:tools/make_uniform_assignment.py",
+        "//:tools/materialize_wikitext_corpus.py",
+        "//:tools/measure_boundary_control.py",
+        "//:tools/measure_served_gold.py",
+        "//:tools/measure_vllm_full_kl.py",
+        "//:tools/measure_vllm_wikitext_ppl.py",
+        "//:tools/measure_wire_rehash_readers.py",
+        "//:tools/nvfp4_served_qdq_bench.py",
+        "//:tools/operating_point.py",
+        "//:tools/pact_campaign_container.py",
+        "//:tools/pact_campaign_namespace.py",
+        "//:tools/pact_masked_replay.py",
+        "//:tools/pact_runtime_live.py",
+        "//:tools/pact_runtime_measure.py",
+        "//:tools/pact_runtime_prices.py",
+        "//:tools/pact_runtime_rank_frames.py",
+        "//:tools/pact_runtime_scales.py",
+        "//:tools/paired_trade_report_proof.py",
+        "//:tools/pq2286_target_config.json",
+        "//:tools/pq_admitted_profile.py",
+        "//:tools/pq_profile_artifact.py",
+        "//:tools/pq_profile_child.py",
+        "//:tools/pq_row_profile_observer.py",
+        "//:tools/publish_artifact.py",
+        "//:tools/quality_cpu_parity.py",
+        "//:tools/quality_cpu_smoke.py",
+        "//:tools/render_identity.py",
+        "//:tools/reselect_mtp_fixed.py",
+        "//:tools/run_glm53_stock_harvest.sh",
+        "//:tools/run_glm53_stock_reprice.sh",
+        "//:tools/run_namespace_1986_cpu.sh",
+        "//:tools/run_with_scratch_dirs.py",
+        "//:tools/smoke_graph_memory.py",
+        "//:tools/spec_decode_guard.py",
+        "//:tools/staged_read_stream_ab.py",
+        "//:tools/tp2_budget_plan.py",
+        "//:tools/tp_decode_feasibility.py",
+        "//:tools/vllm_prompt_smoke.py",
+        "//:uv.lock",
+        "//tools/bazel:files",
+        ":files/boundary_allowlists",
+        ":files/dag_fixtures",
+        ":files/fixture-data",
+        ":files/fixtures",
+        ":files/g3job",
+        ":files/own_process_samples",
+        ":test_files",
+        "allocator_expert_projection_fixtures.py",
+        "bazel_runner_runtime.py",
+        "bazel_scan_runtime.py",
+        "boundary_gate.py",
+        "calibration_capture_fixtures.py",
+        "canonical_quality_fixtures.py",
+        "capture_row_stream_fixtures.py",
+        "cgroup_readings.py",
+        "container_admission.py",
+        "container_inspection_fixture.py",
+        "cpu_staged_fixtures.py",
+        "cuda_sync_sites.py",
+        "deepseek_v41_fixtures.py",
+        "delegation_recording.py",
+        "descriptor_observers.py",
+        "expert_projection_fixtures.py",
+        "fake_podman.py",
+        "fleet_acceptance_matrix.json",
+        "fleet_data_samples/sample_fleet_data.py",
+        "full_engine_report_fixtures.py",
+        "full_engine_resource_report_fixtures.py",
+        "full_model_b2.py",
+        "golden_table.py",
+        "graph_lane_fixtures.py",
+        "graph_receipt_fixtures.py",
+        "handoff_emitter_stub.py",
+        "joint_aura_diagnostics_fixtures.py",
+        "joint_aura_streamed_fixtures.py",
+        "legacy_capture_fixtures.py",
+        "native_dispatch_fixture.py",
+        "native_export_fixtures.py",
+        "native_original_fixtures.py",
+        "native_runtime_fixtures.py",
+        "native_runtime_observer.py",
+        "native_source_contract_fixtures.py",
+        "nvfp4_served_qdq_fixtures.py",
+        "pact_campaign_checkout.py",
+        "pact_container_fixtures.py",
+        "pact_export_fixtures.py",
+        "pact_mixed_fixtures.py",
+        "pact_shared_fixtures.py",
+        "pact_signed_row_fixtures.py",
+        "pact_timing_fixtures.py",
+        "pact_v2_fixtures.py",
+        "pq1317_bindings.py",
+        "pqx_dsv41_fixtures.py",
+        "pqx_release_fixtures.py",
+        "pqx_svhqad_fixtures.py",
+        "priced_model_screen.py",
+        "prismabuild_scan.py",
+        "publish_hub_fixtures.py",
+        "publish_license_fixtures.py",
+        "readset_oracles.py",
+        "runtime_fixed_admission_fixtures.py",
+        "runtime_provenance_fixtures.py",
+        "selected_source_auth_fixtures.py",
+        "served_task_fixtures.py",
+        "serving_scope_fixtures.py",
+        "source_framing_recording.py",
+        "source_identity_validate_fixtures.py",
+        "stage_a_source_wait_fixtures.py",
+        "staged_native_fixtures.py",
+        "streamed_cost_checkpoints_fixtures.py",
+        "verify_m3_parity.py",
+        "verify_pqx_v11.py",
     ],
     timeout = "moderate",
 )
@@ -29859,6 +30859,24 @@ pq_py_test(
         ":conftest",
     ],
     timeout = "moderate",
+)
+
+pq_py_library(
+    name = "test_pq_worker_sandbox_lib",
+    srcs = [
+        "test_pq_worker_sandbox.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/dag_federated_prep",
+        "//:prismaquant/dag_federated_protocol",
+        "//:prismaquant/digests",
+        "//:prismaquant/pq_worker_daemon_v2",
+        "//:prismaquant/pq_worker_sandbox",
+        "//:prismaquant/urtq_names",
+        "@pq_pip//pytest",
+        "@pq_pip//urllib3",
+    ],
 )
 
 pq_py_test(

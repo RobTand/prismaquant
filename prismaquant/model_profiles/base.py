@@ -33,6 +33,7 @@ import torch.nn as nn
 from .source_scope import SourceScope
 from ..incremental_shards import build_layer_shard_regexes
 from ..recipe_names import recipe_owner_name, strip_weight_leaf
+from ..trust_policy_env import resolve_trust_remote_code
 
 
 def _read_config_value(config, name):
@@ -110,7 +111,7 @@ class ModelProfile(ABC):
     #: preserving that function's documented insert-at-front contract.
     priority: int = 0
 
-    trust_remote_code = True
+    trust_remote_code = resolve_trust_remote_code()
     file_backed_embedding = None
 
     def __init__(self) -> None:
@@ -122,7 +123,7 @@ class ModelProfile(ABC):
         self._name_remapper = None
         self._structure_spec = None
         self._structure_spec_loaded = False
-        # What the checkpoint itself declared. Set by `registry._resolve`
+        # What the checkpoint itself declared. Set by `registry.resolve_profile`
         # right after construction; empty for a hand-built profile, which
         # keeps every profile's pre-declaration behavior byte-identical.
         self._declared_model_type: str | None = None

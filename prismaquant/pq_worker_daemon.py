@@ -148,10 +148,13 @@ class RocmSmiProbe:
                          tuple(processes), driver)
 
 
+_MAX_TEMP_C, _MAX_POWER_WATTS = 75, 140
+
+
 class IdleGuard:
     """Quiet hours are a half-open UTC interval. Equal endpoints permit all hours."""
 
-    def __init__(self, probe: GpuProbe, *, user_reserve_gib=1, max_temp_c=75, max_power_watts=140,
+    def __init__(self, probe: GpuProbe, *, user_reserve_gib=1, max_temp_c=_MAX_TEMP_C, max_power_watts=_MAX_POWER_WATTS,
                  run_max_temp_c=None, run_max_power_watts=None, power_envelope_w=0,
                  quiet_hours=(0, 0), compositors=(), clock=time.time):
         self.probe, self.clock = probe, clock
