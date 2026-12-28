@@ -513,3 +513,56 @@ def test_select_routing_reference_format_and_replay_menu_verification(tmp_path):
     dropped["row_collapse_escapes"] = {target_unit: {R3: dict(rel_frob=0.9, max_row_rel_frob=3.0, reasons=["rel_frob"])}}
     with pytest.raises(ValueError, match="row_collapse_escapes differs from pinned sensitivity"):
         verify_pqx_routing_prior(dropped, prices["inputs"], tmp_path)
+
+    # Split-shard routing_evidence: non-routed shard carrying routing_evidence and cross-shard stack placement fail closed.
+    dense_name = "model.layers.0.self_attn.q_proj"
+    mixed_units = units | {dense_name: dict(structure="dense", in_features=128, out_features=128)}
+    dense_clean = dict(per_unit={dense_name: {R2: _row(1.0), R3: _row(0.5)}})
+    p_routed = write(tmp_path / "split_ok", "routed.json", codec.encoded(doc))
+    p_dense = write(tmp_path / "split_ok", "dense.json", codec.encoded(dense_clean))
+    ok_ref = assemble_pqx_prices(dict(units=mixed_units, sensitivity=[p_dense, p_routed], **POLICY),
+                                 tmp_path / "split_ok", tmp_path / "split_ok")
+    ok_prices = json.loads((tmp_path / "split_ok" / ok_ref["path"]).read_bytes())
+    ok_sched = json.loads((tmp_path / "split_ok" / ok_prices["schedule"]["path"]).read_bytes())
+    verify_pqx_routing_prior(ok_sched, ok_prices["inputs"], tmp_path / "split_ok")
+
+    routed_no_stacks = copy.deepcopy(doc)
+    routed_no_stacks["routing_evidence"]["stacks"] = {}
+    dense_with_ev = dict(
+        per_unit={dense_name: {R2: _row(1.0), R3: _row(0.5)}},
+        routing_evidence=dict(
+            schema=ROUTING_EVIDENCE_SCHEMA,
+            evidence_kind=ROUTING_EVIDENCE_KIND,
+            unit_exposure={},
+            stacks={STACK: copy.deepcopy(doc["routing_evidence"]["stacks"][STACK]) | dict(spans=[[0, 4], [4, 8]])},
+        ),
+    )
+    p_r_empty = write(tmp_path / "split_bad", "routed.json", codec.encoded(routed_no_stacks))
+    p_d_ev = write(tmp_path / "split_bad", "dense.json", codec.encoded(dense_with_ev))
+    with pytest.raises(ValueError, match="non-routed sensitivity document must not carry routing_evidence"):
+        assemble_pqx_prices(dict(units=mixed_units, sensitivity=[p_d_ev, p_r_empty], **POLICY),
+                            tmp_path / "split_bad", tmp_path / "split_bad")
+    bad_inputs = copy.deepcopy(ok_prices["inputs"])
+    bad_inputs["sensitivity"] = [p_d_ev, p_r_empty]
+    with pytest.raises(ValueError, match="non-routed sensitivity document must not carry routing_evidence"):
+        verify_pqx_routing_prior(ok_sched, bad_inputs, tmp_path / "split_bad")
+
+    # Cross-shard stack evidence: a routed shard for stack 1 cannot carry stack 0's evidence.
+    stack1 = "model.layers.1.mlp.experts"
+    units1 = {
+        f"{stack1}.{e}.{p}": dict(structure="routed_moe", in_features=128, out_features=128, moe_role=[stack1, e, p])
+        for e in range(3) for p in PROJS
+    }
+    doc1 = copy.deepcopy(doc)
+    doc1["per_unit"] = {k.replace(STACK, stack1): v for k, v in doc["per_unit"].items()}
+    doc1["sequences_with_gradient"] = {k.replace(STACK, stack1): v for k, v in doc["sequences_with_gradient"].items()}
+    doc1["routing_evidence"]["unit_exposure"] = {k.replace(STACK, stack1): v for k, v in doc["routing_evidence"]["unit_exposure"].items()}
+    doc1["routing_evidence"]["stacks"] = {
+        stack1: copy.deepcopy(doc["routing_evidence"]["stacks"][STACK]),
+        STACK: copy.deepcopy(doc["routing_evidence"]["stacks"][STACK]),
+    }
+    p_s0 = write(tmp_path / "split_xstack", "s0.json", codec.encoded(routed_no_stacks))
+    p_s1 = write(tmp_path / "split_xstack", "s1.json", codec.encoded(doc1))
+    with pytest.raises(ValueError, match="routing_evidence.stacks names stacks absent from this document"):
+        assemble_pqx_prices(dict(units=units | units1, sensitivity=[p_s0, p_s1], **POLICY),
+                            tmp_path / "split_xstack", tmp_path / "split_xstack")

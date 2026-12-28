@@ -250,9 +250,10 @@ _ROUTING_STACK_EVIDENCE_KEYS = frozenset({
 _FORBIDDEN_RAW_ROW_PRIOR_KEYS = ("zero_visit_prior", "routing_prior")
 
 
-def _validate_doc_routing_evidence(doc, doc_routed_names):
+def _validate_doc_routing_evidence(doc, doc_routed_names, units):
     """Validate one sensitivity document's ``routing_evidence`` against its per-unit visits and draw metadata."""
     from .pact_routed_tiered_dp import ROUTING_EVIDENCE_KIND, ROUTING_EVIDENCE_SCHEMA
+    from .pqx_spec import resolve_moe_expert_role
 
     ev = doc["routing_evidence"]
     require(isinstance(ev, dict) and set(ev.keys()) == _ROUTING_EVIDENCE_KEYS,
@@ -265,6 +266,13 @@ def _validate_doc_routing_evidence(doc, doc_routed_names):
             "routing_evidence unit_exposure and stacks must be dicts")
     require(set(ev["unit_exposure"].keys()) == set(doc_routed_names),
             "routing_evidence.unit_exposure does not match the document's routed_moe units")
+    doc_stacks = set()
+    for unit in doc_routed_names:
+        role = resolve_moe_expert_role(unit, units[unit])
+        require(role is not None, f"{unit}: routed_moe unit cannot resolve MoE expert role")
+        doc_stacks.add(role[0])
+    require(set(ev["stacks"].keys()) <= doc_stacks,
+            "routing_evidence.stacks names stacks absent from this document")
 
     swg = doc.get("sequences_with_gradient")
     require(isinstance(swg, dict),
@@ -346,7 +354,7 @@ def _merge_routing_evidence(evidence_docs):
     )
 
 
-def _parse_pqx_unit_menu(name, unit, menu, *, compat_profile, tokens, v11, unified_memory=None, validate_lookup=True):
+def _parse_pqx_unit_menu(name, unit, menu, *, compat_profile, tokens, v11, unified_memory=None):
     """Parse one unit's raw PQX sensitivity menu into ``(admitted_costs, escapes)`` with uniform fail-closed rules."""
     from .pact_continuous_surface import require_b2_measurement
     from .pact_v2_binder import extended_assignment_rate, unit_allows_half_bits
@@ -360,7 +368,7 @@ def _parse_pqx_unit_menu(name, unit, menu, *, compat_profile, tokens, v11, unifi
     for fmt, row in menu.items():
         for bad_key in _FORBIDDEN_RAW_ROW_PRIOR_KEYS:
             require(bad_key not in row, f"{name}/{fmt}: raw sensitivity row must not carry {bad_key}")
-        if lookup and validate_lookup:
+        if lookup:
             layout = pqx_lookup_bytes(name, unit, fmt, unified_memory, require=require)
         native = is_urtq_format_name(fmt)
         rate = (None if lookup or fmt in NATIVE_LEAF_FORMATS else parse_urtq_format_name(fmt, allow_v11=v11) if native
@@ -379,7 +387,7 @@ def _parse_pqx_unit_menu(name, unit, menu, *, compat_profile, tokens, v11, unifi
             continue
         require_b2_measurement(row)
         b2 = row.get("b2")
-        if lookup and validate_lookup:
+        if lookup:
             require(row.get("shape") == shape and all(type(n) is int for n in row["shape"])
                     and (fmt not in ("BF16", HOST_BF16_FORMAT) or b2 == 0)
                     and row.get("pricing_basis") in (None, "lossless", "hessian", "diag_fisher", "measured_kl")
@@ -567,12 +575,15 @@ def verify_pqx_routing_prior(schedule, prices_inputs, root):
         doc_routed = [n for n in doc["per_unit"] if n in routed_units]
         if doc_routed:
             require("routing_evidence" in doc, "pinned sensitivity document lacks routing_evidence")
-            evidence_docs.append(_validate_doc_routing_evidence(doc, doc_routed))
+            evidence_docs.append(_validate_doc_routing_evidence(doc, doc_routed, units))
+        else:
+            require("routing_evidence" not in doc,
+                    "non-routed sensitivity document must not carry routing_evidence")
         for name in doc_routed:
             require(name not in raw_costs, f"duplicate B2 unit {name}")
             unit_costs, unit_escapes = _parse_pqx_unit_menu(
                 name, units[name], doc["per_unit"][name],
-                compat_profile=compat_profile, tokens=tokens, v11=v11, validate_lookup=False,
+                compat_profile=compat_profile, tokens=tokens, v11=v11,
             )
             raw_costs[name] = unit_costs
             if unit_escapes:
@@ -697,10 +708,8 @@ def assemble_pqx_prices(spec, base, output, *, gate_estimator=GATE_ESTIMATOR):
                     require(type(swg[n]) is int and swg[n] >= 0, f"invalid sequences_with_gradient at {n}")
                     recorded_visits[n] = swg[n]
         if "routing_evidence" in doc:
-            if doc_routed:
-                evidence_docs.append(_validate_doc_routing_evidence(doc, doc_routed))
-            else:
-                evidence_docs.append(doc["routing_evidence"])
+            require(bool(doc_routed), "non-routed sensitivity document must not carry routing_evidence")
+            evidence_docs.append(_validate_doc_routing_evidence(doc, doc_routed, units))
         elif doc_routed:
             routed_docs_without_evidence = True
         for name, menu in doc["per_unit"].items():
@@ -708,7 +717,7 @@ def assemble_pqx_prices(spec, base, output, *, gate_estimator=GATE_ESTIMATOR):
             unit_costs, unit_escapes = _parse_pqx_unit_menu(
                 name, units[name], menu,
                 compat_profile=compat_profile, tokens=tokens, v11=v11,
-                unified_memory=fixed.get("unified_memory"), validate_lookup=True,
+                unified_memory=fixed.get("unified_memory"),
             )
             costs[name] = unit_costs
             if unit_escapes:
