@@ -14939,6 +14939,27 @@ This path needs no `paired_l2`. The decision checks the capture digest, generati
 `evidence.bound.manifest_sha256` identifies the earlier encoder. `evidence.b2.writer_sha256` must identify the current B2 code.
 Without the pin, the graph uses the plan and pool from its own capture and encode nodes.
 
+**Incremental PQX 1.1 extension (`#6621`).** On the same single-DAG controller, `encode.allow_v11: true` with pinned
+`encode.base_pool` and `encode.base_depth` emits a `dsv41.dag.v5` delta plan that appends disjoint routed-only delta units
+(`L<layer>-e<lo>-<hi>-v11`, carrying only the new routed rates such as `[0.5, 0.75, 1.25, 1.75, 4, 4.5]`) without
+re-encoding dense, head or base routed cells. Split `pins.producer_hosts` / `runtime.producer_wheels` / `runtime.producer_images`
+let encode and parity use the v1.1 producer runtime (`PQ_DSV41_CHECKOUT_EXTRA`) while B2 retains the original capture pins
+so teacher sweeps remain bit-identical. `dsv41_depth_gate` emits `dsv41.depth.v5` over all five routed depth layers on both
+families (requiring live MoE coverage of every planned delta rate), all producer pilots and the pinned `dsv41.depth.v4`
+`base_depth` receipt. `seal_pool` leaves the base pool untouched on disk (verified by SHA-256 before and after), hashes
+every base and delta tensor payload (`preload=True`), refuses federated delta units, hard-links base and delta payloads
+into one new merged `POOL_MANIFEST.json` with `base_pool` provenance (`manifest_sha256`, `plan_sha256`, `code_sha256`,
+`delta_code_sha256`, `depth_receipt_sha256`) and per-unit `code_sha256`, and validates every layer through `Pool.layer`.
+The Triton B2 delta renderer uses a unified 18-rate ring schedule (`0.5..8` bpw, including zero-shift repeat rotation at
+`0.5` and `0.75` bpw) matching `urtq_spec.render_urtq1 - source` bit-for-bit. Incremental B2 (`b2.routed_formats_filter`,
+required non-empty `b2.pilot_check_formats`, `b2.base_decision`, `b2.base_receipts` and `prismaquant.pqx_release_decision.v2`)
+binds `base_decision` to the merged pool's `base_pool` provenance, derives the delta format partition from the sealed units,
+scores only the new routed cells (plus pilot replay cells on the pilot cut), verifies exact `contributing` parity and
+dtype-derived replay parity (`rtol = 2^-24`, zero matching only `+0.0`) inside `dsv41_b2_pilot` before releasing remaining
+cuts and shards, and joins within each shard into standard `prismaquant.pqx_b2_pool.v2` receipts and `B2_MANIFEST.json`
+(`base_decision_sha256`) that `pqx_b2_pool` and downstream solve/export stages consume unchanged.
+
+
 Each encode unit uses `cache_group=dsv41_source:L<layer>` with a two-digit layer number, or `dsv41_source:head`.
 The scheduler can send ready units of the same layer to several eligible GPUs in one tick.
 Each `dsv41_b2[preload-L<lo>_<hi>]` node reads the sealed pool once for all shards of that cut.

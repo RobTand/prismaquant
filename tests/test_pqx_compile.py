@@ -10,7 +10,7 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
-from prismaquant.urtq_spec import URTQ1_MARKER, validate_pqx_1_0
+from prismaquant.urtq_spec import URTQ1_MARKER, URTQ1_QUARTER_RATES_TOKEN, leaf_descriptor, urtq_rate, validate_pqx_1_0, validate_pqx_1_1
 from prismaquant.pqx_cache import PqxCache
 from prismaquant.pqx_compile import (plane_sha256, compile_pqx_checkpoint, compile_pqx_release, pqx_leaf,
                                       read_checkpoint_headers, scan_provenance)
@@ -38,6 +38,36 @@ def test_pure_urtq1_release_matches_the_wire_contract(tmp_path):
     begin = starts["model.safetensors"] + tensors[f"{Q}.urtq1"]["data_offsets"][0]
     assert URTQ1_MARKER == 0x31515455 and raw[begin:begin + 4] == URTQ1_MARKER.to_bytes(4, "little") == markers[f"{Q}.urtq1"]
     assert validate_pqx_1_0(cfg, sidecar, shards, markers) == ["custom_rotation", "urtq1"]
+
+
+def test_compile_pqx_release_emits_quarter_rates_token_only_when_effective(tmp_path):
+    """#6621: a stray caller quarter-rate token is stripped when no effective quarter-rate leaf exists, and emitted iff one does."""
+    (tmp_path / "v10").mkdir()
+    (tmp_path / "v11").mkdir()
+    out_v10, cfg_v10, sidecar_v10, shards_v10, markers_v10, _ = release(
+        tmp_path / "v10", {Q: urtq(4), K: urtq(1.5)}, tokens=[URTQ1_QUARTER_RATES_TOKEN], allow_v11=True
+    )
+    summary_v10 = cfg_v10["quantization_config"]
+    assert summary_v10["compat_profile"] == "pqx-1.0" and summary_v10["format_version"] == "1.0"
+    assert URTQ1_QUARTER_RATES_TOKEN not in summary_v10["must_understand"]
+    assert validate_pqx_1_0(cfg_v10, sidecar_v10, shards_v10, markers_v10) == summary_v10["must_understand"]
+
+    k_in, n_out = 32, 16
+    words = urtq_rate(0.75, allow_v11=True).words
+    q_tensors = {
+        "ext.trellis": torch.randint(-2 ** 15, 2 ** 15, (k_in // 16, n_out // 16, words), generator=GEN, dtype=torch.int16),
+        "urtq1": torch.tensor(URTQ1_MARKER, dtype=torch.int32),
+        "su": (torch.rand(k_in, generator=GEN) + 0.5).to(torch.float16),
+        "sv": (torch.rand(n_out, generator=GEN) + 0.5).to(torch.float16),
+    }
+    q_leaf = pinned_leaf(leaf_descriptor(0.75, "fp16", allow_v11=True), q_tensors, k_in * n_out)
+    out_v11, cfg_v11, sidecar_v11, shards_v11, markers_v11, _ = release(
+        tmp_path / "v11", {Q: urtq(4), K: q_leaf}, allow_v11=True
+    )
+    summary_v11 = cfg_v11["quantization_config"]
+    assert summary_v11["compat_profile"] == "pqx-1.1" and summary_v11["format_version"] == "1.1"
+    assert URTQ1_QUARTER_RATES_TOKEN in summary_v11["must_understand"]
+    assert validate_pqx_1_1(cfg_v11, sidecar_v11, shards_v11, markers_v11) == summary_v11["must_understand"]
 
 
 def test_hybrid_bf16_scale_and_bf16_leaf_releases_derive_their_tokens(tmp_path):

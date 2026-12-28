@@ -18,11 +18,11 @@ from .contract_checks import Contract
 from .dag_federated_contracts import (
     Dsv41CellPlane, compute_dsv41_cell_wire_sha256, verify_dsv41_stage8_render_rebind,
 )
-from .digests import IncrementalSha256, bytes_sha256hex, is_sha256hex
+from .digests import DIRECT_ASCII_STRICT, IncrementalSha256, bytes_sha256hex, is_sha256hex
 from .io_engine import ordered_process_map
 from .pact_campaign_io import pinned_bytes, read_pin
 from .pact_routed_tiered_dp import DEFAULT_MIN_RUNG_Q256, ROUTING_EVIDENCE_KIND, ROUTING_EVIDENCE_SCHEMA
-from .pqx_dsv41_contract import check_method, measured, rejections
+from .pqx_dsv41_contract import DECISION_SCHEMA_V2, check_decision_v2_agreement, check_method, measured, rejections
 from .pqx_release_compiler import STREAM_BLOCK_BYTES, _OPEN, _disk_gate_for, _hash_pipeline
 from .pqx_spec import TORCH_TO_WIRE_DTYPE, resolve_moe_expert_role
 from .safetensors_header import read_descriptor_header, safetensors_header_spans
@@ -30,7 +30,10 @@ from .urtq_names import allows_v11
 from .urtq_spec import (COLLAPSE_REL_FROB, COLLAPSE_ROW_MIN_REL_FROB, COLLAPSE_ROW_REL_FROB, check_urtq_tensors, collapse_reasons,
                         parse_urtq_format_name, select_routing_reference_format)
 
-DECISION_SCHEMA, SCHEMA = "prismaquant.pqx_release_decision.v1", "prismaquant.pqx_b2_pool.v2"
+DECISION_SCHEMA, SCHEMA = (
+    "prismaquant.pqx_release_decision.v1",
+    "prismaquant.pqx_b2_pool.v2",
+)
 #: The render, the difference to the FP32 source and the product are FP32. The loss sums the products of a window before it squares.
 CONTRACT = "fp32_render_and_delta"
 POOL_GATE_ESTIMATOR = "linear_pool_v1"
@@ -44,6 +47,21 @@ _BOUND = {"manifest_sha256", "capture_manifest_sha256", "plan_sha256", "depth_re
 _METHOD = {"contract", "writer_sha256", "draw_sha256", "mask_sha256", "draw_role", "seed", "probes", "seq_len", "probe_distribution", "temperature"}
 
 
+def _validate_evidence(evidence):
+    check.require(isinstance(evidence, dict) and evidence.keys() == {*_DIGESTS, "bound", "guard", "b2"}
+                  and isinstance(evidence["bound"], dict) and evidence["bound"].keys() == _BOUND
+                  and isinstance(evidence["b2"], dict) and evidence["b2"].keys() == _METHOD,
+                  "decision evidence fields")
+    method, guard = evidence["b2"], evidence["guard"]
+    check.require(all(is_sha256hex(d[k]) for d in (evidence, evidence["bound"], method) for k in d if k.endswith("_sha256")), "decision digests")
+    check.require(method["contract"] == CONTRACT, "B2 method")
+    check_method(method)
+    check.require(isinstance(guard, dict) and guard.keys() == {"version", "max_row_rel_frob", "base"}
+                  and measured(guard["max_row_rel_frob"]) and isinstance(guard["base"], dict) and [guard["base"].get(k) for k in (
+                      "rel_frob", "row_rel_frob", "row_min_rel_frob")] == [COLLAPSE_REL_FROB, COLLAPSE_ROW_REL_FROB, COLLAPSE_ROW_MIN_REL_FROB],
+                  "guard policy")
+
+
 def pool_leaves(plan):
     """``{leaf name in the pool: unit}``. The pool names a leaf by its source tensor, and a group by its own name."""
     return {unit if unit in plan.get("source_rows", ()) else key.removesuffix(".weight"): unit
@@ -54,17 +72,20 @@ def read_decision(base, ref, plan, plan_sha256):
     """The evidence of the pinned decision record, after it approves this plan document for its topology."""
     check.require(ref.keys() == {"path", "sha256"} and is_sha256hex(ref["sha256"]), "decision needs a SHA-256 pin")
     doc = read_pin(base, ref)
-    check.require(doc.keys() == {"schema", "plans", "evidence"} and doc["schema"] == DECISION_SCHEMA, "decision record fields or schema")
+    schema = doc.get("schema")
+    if schema == DECISION_SCHEMA:
+        check.require(doc.keys() == {"schema", "plans", "evidence"}, "decision record fields or schema")
+    elif schema == DECISION_SCHEMA_V2:
+        check.require(doc.keys() == {"schema", "plans", "evidence", "base_evidence", "base_decision_sha256"}
+                      and is_sha256hex(doc["base_decision_sha256"]), "decision v2 record fields or schema")
+    else:
+        raise ValueError("PQX B2 pool: decision record fields or schema")
     check.require(doc["plans"].get(plan.get("release_topology")) == plan_sha256, "the decision does not approve this plan for its topology")
     evidence = doc["evidence"]
-    check.require(evidence.keys() == {*_DIGESTS, "bound", "guard", "b2"} and evidence["bound"].keys() == _BOUND and evidence["b2"].keys() == _METHOD,
-                  "decision evidence fields")
-    method, guard = evidence["b2"], evidence["guard"]
-    check.require(all(is_sha256hex(d[k]) for d in (evidence, evidence["bound"], method) for k in d if k.endswith("_sha256")), "decision digests")
-    check.require(method["contract"] == CONTRACT, "B2 method")
-    check_method(method)
-    check.require(guard.keys() == {"version", "max_row_rel_frob", "base"} and measured(guard["max_row_rel_frob"]) and [guard["base"].get(k) for k in (
-        "rel_frob", "row_rel_frob", "row_min_rel_frob")] == [COLLAPSE_REL_FROB, COLLAPSE_ROW_REL_FROB, COLLAPSE_ROW_MIN_REL_FROB], "guard policy")
+    _validate_evidence(evidence)
+    if schema == DECISION_SCHEMA_V2:
+        _validate_evidence(doc["base_evidence"])
+        check_decision_v2_agreement(evidence, doc["base_evidence"], check.require)
     check.require(all(evidence[k] == plan[k] for k in ("config_sha256", "index_sha256", "roster_sha256")), "the decision is for another checkpoint or roster")
     return evidence
 
@@ -214,13 +235,16 @@ def pool_tensor_digests(path, tensors_sha256, names, stage8=None, *, observed_ce
     return out
 
 
-def read_unit(root, evidence, part, digest, *, federated=False, allow_v11=False):
+def read_unit(root, evidence, part, digest, *, federated=False, allow_v11=False, base_pool=None):
     """``[(marker row, file, tensor digest)]`` of one work unit. ``file`` is relative to the pool."""
     here, cells, seen = Path(root) / part, [], []
     held = sorted(here.rglob("*"))
     check.require(not any(p.is_symlink() for p in (here, *held)), f"{part}: a symbolic link in the pool")
     record = read_pin(here, dict(path=RECORD, sha256=digest))
     check.require(federated or "verified" not in record, f"{part}: volunteer candidate in a release unit")
+    if base_pool is not None:
+        expected_code = base_pool["delta_code_sha256"] if part.endswith("-v11") else base_pool["code_sha256"]
+        check.require(record.get("code_sha256") == expected_code, f"{part}: merged pool unit code_sha256 mismatch")
     bind, files = record["bind"], record["files"]
     check.require(record["schema"] == "dsv41.pool_unit.v2" and type(bind.get("claim")) is str and bind["claim"].strip()
                   and bind == evidence["bound"] | dict(unit=part, claim=bind["claim"]), f"{part}: another decision, or no claim")
@@ -242,8 +266,8 @@ def read_unit(root, evidence, part, digest, *, federated=False, allow_v11=False)
     return cells
 
 
-def _read_item(root, evidence, federated, allow_v11, item):
-    return read_unit(root, evidence, *item, federated=federated, allow_v11=allow_v11)
+def _read_item(root, evidence, federated, allow_v11, base_pool, item):
+    return read_unit(root, evidence, *item, federated=federated, allow_v11=allow_v11, base_pool=base_pool)
 
 
 def read_pool(root, plan, evidence, workers=None):
@@ -253,9 +277,19 @@ def read_pool(root, plan, evidence, workers=None):
     manifest = read_pin(root, dict(path=MANIFEST, sha256=evidence["pool_manifest_sha256"]))
     check.require(manifest["schema"] == "dsv41.pool_manifest.v1" and manifest["bound"] == evidence["bound"] and manifest["native_fallback"] == [],
                   "the pool manifest is of another decision, or has a native fallback without a B2")
+    base_pool = manifest.get("base_pool")
+    if base_pool is not None:
+        check.require(isinstance(base_pool, dict)
+                      and base_pool.keys() == {"manifest_sha256", "plan_sha256", "code_sha256", "delta_code_sha256", "depth_receipt_sha256"}
+                      and all(is_sha256hex(v) for v in base_pool.values())
+                      and evidence["bound"]["manifest_sha256"] == DIRECT_ASCII_STRICT.sha256(dict(
+                          base_code_sha256=base_pool["code_sha256"],
+                          base_pool_manifest_sha256=base_pool["manifest_sha256"],
+                          delta_code_sha256=base_pool["delta_code_sha256"])),
+                      "invalid merged pool base_pool provenance")
     check.require({p.name for p in root.iterdir()} == manifest["units"].keys() | {MANIFEST}, "missing or extra pool units")
     federated = manifest.get("federated_candidate") is True
-    for part in ordered_process_map(partial(_read_item, str(root), evidence, federated, allows_v11(plan)), sorted(manifest["units"].items()), max_workers=workers):
+    for part in ordered_process_map(partial(_read_item, str(root), evidence, federated, allows_v11(plan), base_pool), sorted(manifest["units"].items()), max_workers=workers):
         for row, data, digest in part:
             unit, fmt = leaves.get(row["leaf"]), row["format"]
             check.require(unit is not None and (unit, fmt) not in cells, f"{data}: unknown or duplicate cell {row['leaf']}|{fmt}")

@@ -129,18 +129,20 @@ def shape_of(leaf):
     return [16, 32] if leaf.endswith("w2") else [32, 16]
 
 
-def unit_files(output, unit, plan, digests, bind, refuse=(), shapes=None, renderer=None):
+def unit_files(output, unit, plan, digests, bind, refuse=(), shapes=None, renderer=None, *, allow_v11=False):
     """Use small headers for controller tests and optional real planes for release tests."""
     render = renderer() if shapes and renderer else None
+    v11 = bool(allow_v11 or D.plan_allows_v11(plan))
+    v11_kw = dict(allow_v11=True) if v11 else {}
     groups = {}
     for x in D.leaves_of(unit, plan):
         groups.setdefault((x.endswith("w2"), ".shared_experts." in x), []).append(x)
     for i, leaves in enumerate(groups.values()):
         rows, tensors = [], {}
         for x in leaves:
-            for rate in D.menu_of(x, plan["menus"]):
+            for rate in D.unit_rates(x, unit, plan["menus"]):
                 n, k = shapes[x] if shapes else shape_of(x)
-                lay, name = urtq_linear_bytes(k, n, rate), format_urtq_name(rate)
+                lay, name = urtq_linear_bytes(k, n, rate, **v11_kw), format_urtq_name(rate, **v11_kw)
                 if render:
                     tensors |= {f"{x}|{name}.{p}": t for p, t in render.planes(k, n, rate).items()}
                 else:
@@ -159,9 +161,10 @@ def unit_files(output, unit, plan, digests, bind, refuse=(), shapes=None, render
 
 def fake_encode(spec, output, env, refuse=(), shapes=None, renderer=None):
     unit, plan = spec["unit"], spec["plan_doc"]
+    allow_v11 = D.spec_allows_v11(spec)
     bind = dict(unit=unit["id"], claim=f"{output.parent.parent.name}.{output.parent.name}")
-    unit_files(output, unit, plan, spec["digests"], bind, refuse, shapes, renderer)
-    got = D.check_unit_files(output, unit, plan, GUARD, spec["digests"], bind)
+    unit_files(output, unit, plan, spec["digests"], bind, refuse, shapes, renderer, allow_v11=allow_v11)
+    got = D.check_unit_files(output, unit, plan, GUARD, spec["digests"], bind, allow_v11=allow_v11)
     host = env["WSC_HOST"]
     budget = spec.get("budget", D.booking(True, **bounds(16, 20)))
     put(output / "unit.json", dict(got, budget=budget, **sample(budget["booked_gib"], host in SPARKS), schema="dsv41.encode_unit.v1", unit=unit, bind=bind, host=host, job=dict(exit=0, job=env["WSC_JOB"]), read_back=len(got["files"]), capture=spec["capture"], env=env, code_sha256=spec.get("code_sha256", A), peak_bytes=(5 if host in SPARKS else 1) << 30, wall_s=100.0,
@@ -189,11 +192,14 @@ def fake_b2(spec, output, env):
     part, e, files = spec["part"], spec["evidence_doc"], {}
     expected = D.read(spec["expected"]["path"])
     tokens = (part["rows"][1] - part["rows"][0]) * e["b2"]["seq_len"]
+    use_pilot = bool(part.get("pilot_check"))
     for l in range(*part["layers"] or (0, 0)):
         layers = ([-1] if l == spec["layers"] - 1 else []) + [l]
         menu, renders = {}, {}
         for x in layers:
-            menu, renders = menu | expected[str(x)]["menu"], renders | expected[str(x)]["renders"]
+            entry = expected[str(x)]
+            mk, rk = ("pilot_menu", "pilot_renders") if (use_pilot and "pilot_menu" in entry) else ("menu", "renders")
+            menu, renders = menu | entry[mk], renders | entry[rk]
         # Each token goes to two experts of the 32: the first two.
         visits = {x: tokens if ".experts." not in x or int(x.split(".")[4]) < 2 else 0 for x in menu}
         doc = dict(layers=layers, b2={x: {f: 0.25 if visits[x] else 0.0 for f in fs} for x, fs in menu.items()}, contributing=visits, visits=visits, renders=renders)
