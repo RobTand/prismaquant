@@ -503,7 +503,7 @@ def test_unvisited_expert_does_not_collapse_to_minimum_rate_under_binding_cap(tm
             name = f"{STACK}.{e}.{p}"
             if e == 0:
                 span_exp[name] = [5, 5]
-                span_b2[name] = {R2: [0.55, 0.55], R3: [0.50, 0.50]}
+                span_b2[name] = {R2: [0.40, 0.40], R3: [0.16, 0.16]}
             elif e in (1, 2):
                 span_exp[name] = [5, 5]
                 span_b2[name] = {R2: [9.0, 11.0], R3: [3.6, 4.4]}
