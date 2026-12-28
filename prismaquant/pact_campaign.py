@@ -338,7 +338,7 @@ def main(argv=None, *, stage1=None):
     parser.add_argument("stage", choices=("wire-shard", "wire-mtp", "wire-embedding", "capture-routes", "capture-hessians",
                                           "capture-mtp-hessians", "placements", "jobs",
                                           "join-stage1", "join-stage2", "stage1", "stage2", "stage4", "plan",
-                                          "export-plan", "export-arm", "body-source", "body-view", "arm-view", "price", "report",
+                                          "export-plan", "export-arm", "export-arms", "body-source", "body-view", "arm-view", "price", "report",
                                           "solve", "rco", "join-solve", "select", "replay", "compare-variants", "package"))
     parser.add_argument("spec", type=Path)
     parser.add_argument("output", type=Path)
@@ -433,6 +433,11 @@ def main(argv=None, *, stage1=None):
                 export_pqx_arm(spec, base, staged)
             elif args.stage == "export-arm":
                 raise ValueError("use pqx_compile.compile_pqx_checkpoint to export a PQX allocation")
+            elif args.stage == "export-arms" and spec.get("lane") == "pqx":
+                from .pqx_export import export_pqx_arms
+                export_pqx_arms(spec, base, staged)
+            elif args.stage == "export-arms":
+                raise ValueError("export-arms requires lane: 'pqx'")
             elif args.stage == "export-plan":
                 _stage_attr("export_plan")(spec, base, staged)
             elif args.stage == "body-source":

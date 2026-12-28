@@ -14,6 +14,7 @@ import stat
 PACT_LANES = frozenset(("pqx",))
 PACT_LANE_ENV = "PACT_LANE"
 PACT_HOST_STAGES = frozenset(("wire-embedding", "export-arm"))
+PACT_HOST_LAUNCHER_STAGES = PACT_HOST_STAGES | frozenset(("export-arms",))
 PACT_PRODUCER_STAGES = PACT_HOST_STAGES | {"capture-routes", "capture-hessians", "capture-mtp-hessians", "stage1", "wire-shard", "wire-mtp"}
 PACT_SERVING_STAGES = frozenset(("stage2", "stage4"))
 PACT_CAPTURE_STAGES = frozenset(("capture-routes", "capture-hessians", "capture-mtp-hessians", "stage1"))

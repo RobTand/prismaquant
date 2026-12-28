@@ -152,19 +152,13 @@ def _same_filesystem(info, directory):
 
 
 def _kernel_copy(source, target, size):
-    """``copy_file_range`` shares blocks where the file system can (ZFS block cloning). ``sendfile`` crosses file systems."""
-    done, clone = 0, getattr(os, "copy_file_range", None)
-    while done < size:
-        try:
-            count = clone(source, target, size - done, done, done) if clone else os.sendfile(target, source, done, size - done)
-        except OSError as exc:
-            if not clone or exc.errno not in (errno.EXDEV, errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP):
-                raise
-            clone = None
-            os.lseek(target, done, os.SEEK_SET)
-            continue
-        require(count > 0, "short checkpoint copy")
-        done += count
+    """Copy ``size`` bytes from descriptor ``source`` to ``target`` via the shared ``io_engine`` helper."""
+    from .io_engine import clone_or_copy_file
+
+    try:
+        clone_or_copy_file(source, target, size)
+    except ValueError as exc:
+        raise ValueError("short checkpoint copy") from exc
 
 
 def _seal_file(target):

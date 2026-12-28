@@ -19842,31 +19842,31 @@ pinned vllm-pqx contract publishes these tokens and the group names, and a test 
 profile. The export stage reads the block. Tests compare the bytes of each rank with the audited
 budget of vllm-pqx 0.3.1.
 
-**Export of a solved PQX arm.** `pact_campaign export-arm` with `lane: "pqx"`
-(`prismaquant/pqx_export.py`) writes one arm of `tiered_frontier.json` as a release. Its
+**Export of solved PQX arms.** `pact_campaign export-arm` and `pact_campaign export-arms` (also accepted by `tools/pact_host_stage.py`) with `lane: "pqx"`
+(`prismaquant/pqx_export.py`) write one or more solved arms of `tiered_frontier.json` as releases; the legacy v1 PACT DAG `export-arm` path is retired, and DSV4.1 DAG solve/batch-export nodes are tracked separately from `pqx_dsv41_dag.py` (which currently ends at `dsv41_b2`). Each
 spec pins that file and repeats the digest that a person approved (`approved_solve_sha256`). The
-exporter then derives the arm again from the priced schedule (`pqx_tiered_solve.verify_arm`): the plan of the arms, the schedule, a
+exporter then derives each arm again from the priced schedule (`pqx_tiered_solve.verify_arm`): the plan of the arms, the schedule, a
 fresh solve, the assignment, the replay proposal, the use and the bytes. A summary that says something else is refused, also under a new pin.
 A solve without the pinned runtime never exports. Each other input has a digest from there.
 Both the exporter and `compile_pqx_checkpoint` pin the exact source header bytes at planning time.
-`pqx_pool.hash_safetensors_fd` derives the tensor offsets from the same bytes that enter the shard hash.
+`pqx_pool.hash_safetensors_fd` and `_hash_source_shard_stream` derive the tensor offsets from the same bytes that enter the shard hash.
 A different header, even a swap of two equal-size tensor spans, stops the operation. The writer verifies the
 source pins for plain copies, native weights and biases. Widening checks both weight and scale planes. The exporter reads the
-pool records again and requires the files that the solver priced. A worker thread takes one shard
+pool records again and requires the files that the solver priced. Pool files whose tensors tile the payload sequentially are hashed in bounded 16 MiB sequential reads; per-file bulk streams on rotational storage (including ZFS pools keyed by pool name across datasets) are bounded via `io_engine.DiskStreamGate`, and multi-hasher OpenSSL SHA-256 updates are pipelined across chunks via `io_engine.HashGroup`/`HashPipeline`. A worker thread takes one shard
 at a time: it hashes each pool file against its marker, copies the selected byte ranges with
-`write_aligned_shard`, and reads the shard back against the pins. No tensor is loaded, so the memory does not
+`write_aligned_shard(..., verify_pins=pins)` (validating full header span geometry in `_build_aligned_header` and verifying every pinned span during the streaming write pass), and reads the written regular file back sequentially against its exact size, EOF, and whole-file SHA-256 (`_verify_written_file`, issuing `POSIX_FADV_DONTNEED` for Linux page-cache filesystems; OpenZFS uses ARC and ignores `DONTNEED`). No tensor is loaded, so the memory does not
 depend on the size of the release. A shard has tensors of one layer, all leaves of one pool file are
 in one shard, and the input embedding has a shard of its own. Each file-backed table goes to the file
 that the profile names (`release.table_files`): `engram/L1.safetensors` and
-`engram/L14.safetensors`, with the two planes of the source. The runtime finds them, and every
-other file, through `SHA256SUMS`. A scaled 8-bit tensor is widened to BF16 in bounded row chunks, and
+`engram/L14.safetensors`, with the two planes of the source; when a table's planes come sequentially from one source shard, `_extract_fused_table_and_hash_shard` authenticates the source shard and streams the aligned table file in a single sequential pass. The runtime finds them, and every
+other file, through `SHA256SUMS`. Multi-arm batch export (`pact_campaign export-arms`, schema `prismaquant.pqx_export_batch.v1`) pins the output parent directory via `io_buffers.open_nofollow_directory` (rejecting symlink ancestors, `..` traversals, and reserved/overlapping outputs), validates all arms and planned `wire_bytes` up front, authenticates source shards and widens FP8 tensors once, propagates identical file-backed tables via `io_engine.clone_or_copy_file` (returning `"clone"` only on explicit `FICLONE` success and conservatively classifying all `copy_file_range`/`sendfile`/`pread`-`pwrite` transfers as `"copy"`, using gated copy-and-verify one member at a time so each copy is verified while hot in cache and recording transfer modes in `batch_export.json`), and streams pool files layer-by-layer in lockstep so each pool file is authenticated once across all arms while assembling all per-arm `release/` trees, `export.json` records (bit-for-bit identical to independent `export-arm` runs), and `batch_export.json` inside descriptor-relative private sibling staging directories published atomically via `io_buffers.rename_new_at` (for absent destinations) or identity-verified `renameat` (for pre-created empty destinations). A scaled 8-bit tensor is widened to BF16 in bounded row chunks, and
 a value that BF16 cannot hold exactly stops the export. The decoder hashes the weight and scale bytes that it uses, and they
 must be those of the checked shard. The digest of the BF16 bytes that it makes is the pin of the tensor in the release. The map `source_sha256` has the digest of each
 source shard and of each other file that the release copies. It must be the map of the approved solve. A null, malformed, missing or extra
 digest is refused. Each shard is hashed, and its plain tensors are pinned in the release too. The
 tokenizer and the prompt encoder files that the profile names must be there. The last step computes the stored
 bytes and the resident bytes of each rank from the tensor records on disk. Both must equal the solved
-arm with a difference of 0 B. One rename publishes the result, and `export.json` beside the release records the
+arm with a difference of 0 B. One rename publishes the result, and `export.json` beside each release records the
 digests, the bytes, the runtime identity, the conditions (context, sequences, KV cache, available memory, dense mix) and the settings to
 serve: the environment and the arguments of `vllm serve`. The table settings are the names that `vllm-pqx` reads (`resident`, `host_ram`,
 `nvme`, `rdma`), and all Engram tables need one tier. The arguments include `--enforce-eager`, the KV cache, `--gpu-memory-utilization`

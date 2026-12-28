@@ -12,6 +12,7 @@ from functools import partial
 from math import inf
 import os
 from pathlib import Path
+import stat
 
 from .contract_checks import Contract
 from .dag_federated_contracts import (
@@ -21,7 +22,7 @@ from .digests import IncrementalSha256, bytes_sha256hex, is_sha256hex
 from .io_engine import ordered_process_map
 from .pact_campaign_io import pinned_bytes, read_pin
 from .pqx_dsv41_contract import check_method, measured, rejections
-from .pqx_pool import _hash_span
+from .pqx_release_compiler import STREAM_BLOCK_BYTES, _OPEN, _disk_gate_for, _hash_pipeline
 from .pqx_spec import TORCH_TO_WIRE_DTYPE
 from .safetensors_header import read_descriptor_header, safetensors_header_spans
 from .urtq_names import allows_v11
@@ -128,28 +129,76 @@ def pool_tensor_digests(path, tensors_sha256, names, stage8=None, *, observed_ce
 
     That digest covers the name, the type, the shape and the bytes of each tensor, in name order."""
     header, start = pool_file_header(path)
+    ordered = sorted(header)
     whole, out, cells, planes = IncrementalSha256(), {}, {}, []
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    fd = os.open(path, _OPEN)
     try:
-        for name in sorted(header):
-            row, one = header[name], IncrementalSha256() if name in names else None
-            whole.update(f"{name}|{_TORCH_NAME[row['dtype']]}|{tuple(row['shape'])}|".encode())
-            lo, hi = (start + b for b in row["data_offsets"])
+        check.require(stat.S_ISREG(os.fstat(fd).st_mode), f"{path} is not a regular file")
+        with _disk_gate_for(path):
             if stage8 is None and observed_cells is None:
-                _hash_span(fd, lo, hi, whole, path, one)
-                if one is not None:
-                    out[name] = one.hexdigest()
+                contiguous, cursor = True, 0
+                for name in ordered:
+                    a, b = header[name]["data_offsets"]
+                    if a != cursor or b < a:
+                        contiguous = False
+                        break
+                    cursor = b
+                with _hash_pipeline() as hpipe:
+                    if contiguous:
+                        total_end = start + cursor
+                        buf, view, buf_start, buf_end = b"", memoryview(b""), start, start
+                        for name in ordered:
+                            row = header[name]
+                            one = IncrementalSha256() if name in names else None
+                            hpipe.sync()
+                            whole.update(f"{name}|{_TORCH_NAME[row['dtype']]}|{tuple(row['shape'])}|".encode())
+                            pos, end = start + row["data_offsets"][0], start + row["data_offsets"][1]
+                            while pos < end:
+                                if pos >= buf_end:
+                                    take = min(STREAM_BLOCK_BYTES, total_end - pos)
+                                    buf = os.pread(fd, take, pos)
+                                    check.require(bool(buf), f"{path}: truncated file")
+                                    buf_start, buf_end = pos, pos + len(buf)
+                                    view = memoryview(buf)
+                                take = min(end, buf_end) - pos
+                                chunk = view[pos - buf_start:pos - buf_start + take]
+                                hpipe.submit((whole, one), chunk)
+                                pos += take
+                            if one is not None:
+                                hpipe.sync()
+                                out[name] = one.hexdigest()
+                    else:
+                        for name in ordered:
+                            row = header[name]
+                            one = IncrementalSha256() if name in names else None
+                            hpipe.sync()
+                            whole.update(f"{name}|{_TORCH_NAME[row['dtype']]}|{tuple(row['shape'])}|".encode())
+                            pos, end = start + row["data_offsets"][0], start + row["data_offsets"][1]
+                            while pos < end:
+                                take = min(STREAM_BLOCK_BYTES, end - pos)
+                                chunk = os.pread(fd, take, pos)
+                                check.require(bool(chunk), f"{path}: truncated file")
+                                hpipe.submit((whole, one), chunk)
+                                pos += len(chunk)
+                            if one is not None:
+                                hpipe.sync()
+                                out[name] = one.hexdigest()
+                    hpipe.sync()
             else:
-                raw = os.pread(fd, hi - lo, lo)
-                check.require(len(raw) == hi - lo, f"{path}: truncated plane")
-                whole.update(raw)
-                if one is not None:
-                    out[name] = bytes_sha256hex(raw)
-                planes.append(Dsv41CellPlane(name, row["dtype"], tuple(row["shape"]), raw))
-                if len(planes) == len(PLANES):
-                    leaf, _, tail = name.partition("|")
-                    cells[f"{leaf}|{tail.partition('.')[0]}"] = compute_dsv41_cell_wire_sha256(planes)
-                    planes.clear()
+                for name in ordered:
+                    row, one = header[name], IncrementalSha256() if name in names else None
+                    whole.update(f"{name}|{_TORCH_NAME[row['dtype']]}|{tuple(row['shape'])}|".encode())
+                    lo, hi = (start + b for b in row["data_offsets"])
+                    raw = os.pread(fd, hi - lo, lo)
+                    check.require(len(raw) == hi - lo, f"{path}: truncated plane")
+                    whole.update(raw)
+                    if one is not None:
+                        out[name] = bytes_sha256hex(raw)
+                    planes.append(Dsv41CellPlane(name, row["dtype"], tuple(row["shape"]), raw))
+                    if len(planes) == len(PLANES):
+                        leaf, _, tail = name.partition("|")
+                        cells[f"{leaf}|{tail.partition('.')[0]}"] = compute_dsv41_cell_wire_sha256(planes)
+                        planes.clear()
     finally:
         os.close(fd)
     check.require(whole.hexdigest() == tensors_sha256 and out.keys() == names, f"{path}: the bytes differ from the digest of the marker")

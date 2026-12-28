@@ -153,3 +153,22 @@ def test_e2e_pinned_pool_b2_to_vllm_pqx_export_arm(world, broker):
     assert record["resident_by_rank"] == arm["resident_by_rank"] and record["stored_bytes"] == arm["wire_bytes"]
     assert record["must_understand"] == ["custom_rotation", "moe_reference_boundaries", "per_expert_mixed_k", "urtq1"]
     check_release(out / "release")
+
+
+def test_host_stage_launcher_accepts_export_arms_without_widening_container_host_stages():
+    from prismaquant import campaign_container_spec
+    from tools import pact_host_stage
+
+    assert "export-arms" not in campaign_container_spec.PACT_HOST_STAGES
+    assert "export-arms" in campaign_container_spec.PACT_HOST_LAUNCHER_STAGES
+    argv, env = pact_host_stage.host_stage_command(
+        "export-arms", ["/tmp/batch.json", "/tmp/out"], environ={"PATH": "/usr/bin"}, executable="/usr/bin/python3",
+    )
+    assert argv == ["/usr/bin/python3", "-B", "-m", "prismaquant.pact_campaign", "export-arms", "/tmp/batch.json", "/tmp/out"]
+    assert env["PYTHONPATH"] == str(pact_host_stage.CHECKOUT)
+    assert env[campaign_container_spec.SAFE_PATH_ENV] == "1"
+    assert int(env["PACT_SOLVE_THREADS"]) >= 1 and int(env["RAYON_NUM_THREADS"]) >= 1
+    with pytest.raises(SystemExit):
+        pact_host_stage.host_stage_command("export-arms", ["/tmp/only-one"], environ={}, executable="/usr/bin/python3")
+    with pytest.raises(SystemExit):
+        pact_host_stage.host_stage_command("unknown-stage", ["/tmp/a", "/tmp/b"], environ={}, executable="/usr/bin/python3")
