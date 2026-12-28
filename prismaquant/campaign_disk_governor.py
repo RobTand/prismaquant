@@ -127,7 +127,7 @@ def _path(path):
     return path
 
 
-def _snapshot(name):
+def _disk_snapshot(name):
     dataset, _, suffix = _check.string(name, where="snapshot").partition("@")
     _require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]*", suffix) and ".." not in suffix, "invalid snapshot")
     return _dataset(dataset)
@@ -168,7 +168,7 @@ def default_findmnt_probe(path):
 
 
 def default_zfs_snapshot_exists(snapshot_name):
-    _snapshot(snapshot_name)
+    _disk_snapshot(snapshot_name)
     return _output(["zfs", "list", "-H", "-t", "snapshot", "-o", "name", snapshot_name]).splitlines() == [snapshot_name]
 
 
@@ -563,7 +563,7 @@ class CampaignLifecycleController:
                                 (codec.text(dict(manifest=asdict(plan), identities=identities)),
                                  codec.text(root), self.campaign_id))
                 self._save(State.PRUNE_PENDING)
-            _require(plan.campaign_id == self.campaign_id and _snapshot(plan.grace_snapshot_name) == self.dataset,
+            _require(plan.campaign_id == self.campaign_id and _disk_snapshot(plan.grace_snapshot_name) == self.dataset,
                      "wrong grace snapshot dataset")
             raw, ready, saved = self._read("plan,snapshot_ready,root_identity")
             if json.loads(saved) != root:

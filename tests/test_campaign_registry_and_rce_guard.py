@@ -11,13 +11,13 @@ import re
 import pytest
 
 from prismaquant import dag_federated_protocol as wire
-from prismaquant.campaign_registry import CampaignRegistry, CampaignStatus, source_weight_identity
+from prismaquant.campaign_registry import CampaignRegistry, CampaignStatus, campaign_source_weight_identity
 from prismaquant.dag_federated_contracts import CampaignTrustPolicy
 from prismaquant.digests import bytes_sha256hex
 from prismaquant.model_profiles.registry import profile_from_config
 from prismaquant.pact_campaign_io import pinned_bytes
 from prismaquant.prompt_encoder import read_inert_source_py, resolve_prompt_encoder
-from prismaquant.trust_policy import apply_offline_hf_env, resolve_trust_remote_code, scan_repo_manifest_for_rce_risks
+from prismaquant.trust_policy import apply_offline_hf_env, resolve_trust_remote_code, verify_campaign_manifest_rce_safety
 from prismaquant.vendored import deepseek_v41_encoding
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -28,7 +28,7 @@ TREE = (
     {"path": "b.safetensors", "size": 32, "lfs": {"oid": PIN}},
     {"path": "a.safetensors", "size": 16, "lfs": {"oid": "a" * 64}},
 )
-SOURCE = source_weight_identity("lab/Model", TREE)
+SOURCE = campaign_source_weight_identity("lab/Model", TREE)
 COMPUTATION = wire.ComputationIdentity(SOURCE.sha256, "pqx", PIN, "urtq-1", PIN, (2.5, 3), PIN, PIN)
 FIRST = wire.ReleaseIdentity(COMPUTATION.sha256, 2.5, ("sm120",), PIN, PIN, PIN)
 SECOND = replace(FIRST, target_bpp=3)
@@ -58,7 +58,7 @@ def work(proposal):
 def test_indexless_source_and_multi_budget_extensions(registry):
     assert SOURCE.weight_files == (wire.WeightFileEntry("a.safetensors", 16, "a" * 64),
                                   wire.WeightFileEntry("b.safetensors", 32, PIN))
-    assert source_weight_identity("lab/Model", reversed(TREE)) == SOURCE
+    assert campaign_source_weight_identity("lab/Model", reversed(TREE)) == SOURCE
     first = propose(registry)
     again = propose(registry, releases=[SECOND, FIRST, FIRST])
     readme = propose(registry, file_inventory=(*TREE[1:], {"path": "README.md", "size": 50}),
@@ -208,7 +208,7 @@ def test_audited_dsv41_snapshot_pins_all_nine_python_files(registry, monkeypatch
 @pytest.mark.parametrize("suffix", ["PiCkLe", "JOBLIB", "dill"])
 def test_shared_scan_refuses_pickle_formats(suffix):
     with pytest.raises(ValueError, match="pickle"):
-        scan_repo_manifest_for_rce_risks([f"weights.{suffix}"], {}, CampaignTrustPolicy.audited_profile("deepseek_v41"))
+        verify_campaign_manifest_rce_safety([f"weights.{suffix}"], {}, CampaignTrustPolicy.audited_profile("deepseek_v41"))
 
 
 def test_controller_threads_share_registry(registry):

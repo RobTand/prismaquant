@@ -465,7 +465,7 @@ def verify_inert_source_py_bytes(
     _check.require(policy.allow_repo_py_files and source_on_import_path is False and type(source) is bytes,
                    "checkpoint Python must remain inert and outside the import path")
     _check.sha256(expected_sha256, where="source pin")
-    _check.require(bytes_sha256hex(source) == expected_sha256, "checkpoint source digest differs")
+    _check.require(bytes_sha256hex(source) == expected_sha256, "checkpoint source digest SHA-256 mismatch")
 
 
 @dataclass(frozen=True)

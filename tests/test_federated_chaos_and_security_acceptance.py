@@ -25,7 +25,7 @@ from prismaquant import dag_federated_verify as verify, federated_release_contra
 from prismaquant import pact_campaign_reconcile as campaign, pq_worker_daemon as daemon
 from prismaquant import pq_worker_sandbox as sandbox, shipcard, shipcard_slots
 from prismaquant.artifact_store import publish_atomic
-from prismaquant.campaign_registry import CampaignRegistry, CampaignStatus, source_weight_identity
+from prismaquant.campaign_registry import CampaignRegistry, CampaignStatus, campaign_source_weight_identity
 from prismaquant.dag_federated_contracts import PoolStorageSnapshot, VolunteerEventKind
 from prismaquant.dag_protocol import FailureClass, JobSpec, JobState
 from prismaquant.dag_reconciler import ControllerLedger
@@ -82,7 +82,7 @@ def pilot(tmp_path, monkeypatch):
     model.write_bytes(save(weights))
     inventory = [dict(path="config.json"), dict(path=model.name, size=model.stat().st_size,
                                                lfs=dict(oid=digest(model.read_bytes())))]
-    source = source_weight_identity(SOURCE, inventory)
+    source = campaign_source_weight_identity(SOURCE, inventory)
     slices = [prep.safetensors_weight_slice(model, name, key, k=16, n=16)
               for name, key in zip(weights, prep.WEIGHT_ROLES, strict=True)]
     gram = np.eye(16, dtype=np.float32)

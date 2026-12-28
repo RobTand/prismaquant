@@ -29,7 +29,7 @@ import re
 import shutil
 
 from .contract_checks import Contract, strict_json_loads
-from .dag_federated_contracts import DagModelFamily, validate_dag_stage_order
+from .dag_federated_contracts import DagModelFamily
 from .dag_graph import CampaignGraph, Node, stage_of
 from .dag_protocol import ResourceReq
 from .digests import DIRECT_ASCII_INDENT1_STRICT, DIRECT_ASCII_STRICT as codec, IncrementalSha256, bytes_sha256hex, file_sha256hex
@@ -647,8 +647,7 @@ def depth_gate(spec, output):
 # ---- the sealed pool -----------------------------------------------------------------------------------------------------
 
 
-def validate_federated_stages(parents):
-    validate_dag_stage_order(DagModelFamily.DSV41_UNIT_JSON, parents)
+FEDERATED_DAG_FAMILY = DagModelFamily.DSV41_UNIT_JSON
 
 
 def unit_wire_digests(output, unit):

@@ -13,7 +13,7 @@ from prismaquant.artifact_store import publish_atomic
 from prismaquant.campaign_registry import CampaignRegistry, CampaignStatus
 from prismaquant.dag_federated_contracts import (
     DagModelFamily, Dsv41CellPlane, FederatedDagStage, TrustedPoolSealContract, VolunteerEventKind as Event,
-    compute_dsv41_cell_wire_sha256, resolve_mode_a_cell,
+    compute_dsv41_cell_wire_sha256, resolve_mode_a_cell, validate_dag_stage_order,
 )
 from prismaquant.dag_graph import CampaignGraph, Node
 from prismaquant.dag_protocol import FailureClass, JobSpec, JobState, JobStatus
@@ -612,7 +612,7 @@ def test_real_graph_orders_the_pilots_seal_and_release(ctx, tmp_path, family):
     stages = list(FederatedDagStage)
     stages[1], stages[3] = stages[3], stages[1]
     with pytest.raises(ValueError):
-        (dsv if deep else catalog).validate_federated_stages(stages)
+        validate_dag_stage_order((dsv if deep else catalog).FEDERATED_DAG_FAMILY, stages)
     with pytest.raises(ValueError, match="pilot"):
         campaign.federated_pilot_graph(base, replace(spec, experts={pilot: ctx.manifest}))
 

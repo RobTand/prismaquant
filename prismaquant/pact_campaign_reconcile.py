@@ -30,7 +30,7 @@ from .io_buffers import rename_new_at
 from .cost_stage_checkpoint import atomic_write_bytes
 from .dag_federated_contracts import (
     CandidateCellRecord, DagModelFamily, FederatedDagStage, TrustedPoolSealContract,
-    VolunteerEventKind as Event, VolunteerRoute,
+    VolunteerEventKind as Event, VolunteerRoute, validate_dag_stage_order,
 )
 from .dag_federated_protocol import (
     ComputeInputManifestV2, EXPERT_ROLE_ORDER, ServerVerifiedReceipt, TrustClass, WorkManifestV2, WorkerClaimEnvelope,
@@ -1246,7 +1246,7 @@ def federated_pilot_graph(base, pilot, *, controller=None, max_failures=3, max_r
             if stage_of(name) in ("export-stage4", "stage4", "package", "verify"):
                 depend(name, "mode_a")
                 groups[name] = stages[8]
-    family.validate_federated_stages({stage: {groups[parent] for name, s in groups.items() if s == stage
+    validate_dag_stage_order(family.FEDERATED_DAG_FAMILY, {stage: {groups[parent] for name, s in groups.items() if s == stage
         for parent in nodes[name].after if parent in groups and groups[parent] != stage
         and not (stage_of(name) == "federated_collect" and stage_of(parent) == "verify_queue")}
         for stage in set(groups.values())})

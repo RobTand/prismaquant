@@ -7,7 +7,7 @@ import sqlite3
 import threading
 
 from .contract_checks import Contract
-from .trust_policy import CampaignTrustPolicy, scan_repo_manifest_for_rce_risks
+from .trust_policy import CampaignTrustPolicy, verify_campaign_manifest_rce_safety
 from .dag_federated_protocol import (
     CampaignPublisherSpec, ComputationIdentity, PublicCampaignBinding, ReleaseIdentity,
     SourceWeightIdentity, WeightFileEntry, WorkManifestV2, loads,
@@ -45,7 +45,7 @@ class CampaignProposal:
         return CampaignStatus.APPROVED if self.approved_by else CampaignStatus.PENDING_APPROVAL
 
 
-def source_weight_identity(repo_id: str, file_inventory: Iterable[Mapping]) -> SourceWeightIdentity:
+def campaign_source_weight_identity(repo_id: str, file_inventory: Iterable[Mapping]) -> SourceWeightIdentity:
     """Use the canonical HF model ID and its complete tree at the pinned commit."""
     weights = []
     for entry in file_inventory:
@@ -121,9 +121,9 @@ class CampaignRegistry:
         _check.mapping(json_contents_by_path, where="repository JSON files")
         policy = (CampaignTrustPolicy.public_default() if profile_id is None
                   else CampaignTrustPolicy.audited_profile(profile_id))
-        scan_repo_manifest_for_rce_risks(inventory, json_contents_by_path, policy,
-                                         python_contents_by_path=python_contents_by_path)
-        source = source_weight_identity(repo_id, inventory)
+        verify_campaign_manifest_rce_safety(inventory, json_contents_by_path, policy,
+                                            python_contents_by_path=python_contents_by_path)
+        source = campaign_source_weight_identity(repo_id, inventory)
         config = json_contents_by_path.get("config.json")
         if isinstance(config, (bytes, str)):
             config = loads(config)

@@ -24,8 +24,8 @@ _DSV41_REFERENCE_PINS = {
 }
 
 
-def scan_repo_manifest_for_rce_risks(file_inventory, json_contents_by_path, policy, *,
-                                     python_contents_by_path: Mapping[str, bytes] | None = None):
+def verify_campaign_manifest_rce_safety(file_inventory, json_contents_by_path, policy, *,
+                                        python_contents_by_path: Mapping[str, bytes] | None = None):
     """Check every source file against installed pins. Never accept a digest from the proposal."""
     def paths():
         for entry in file_inventory:

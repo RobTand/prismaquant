@@ -305,7 +305,7 @@ _SIDECARS = {wire.InputRole.GRAM_H13, wire.InputRole.GRAM_H2, wire.InputRole.PRI
 _MAX_METADATA = 16 * 1024
 
 
-def _metadata(doc):
+def _relay_metadata(doc):
     raw = codec.text(doc)
     check.require(len(raw) <= _MAX_METADATA and "/storage_pool" not in raw and "PRIVATE KEY" not in raw
                   and not re.search(r"(?i)base64|(?:^|[^a-z0-9])hf_[a-z0-9]{20,}", raw), "invalid relay metadata")
@@ -394,7 +394,7 @@ class KeylessRelayV2:
         return self.worker_public_keys.get(worker)
 
     def _verify(self, kind, doc):
-        _metadata(doc)
+        _relay_metadata(doc)
         cls = (_PUBLISHED if kind in _PUBLISHED else _INBOX)[kind]
         record = cls.parse(doc)
         public = (self.controller_public_key if kind in _PUBLISHED
@@ -516,7 +516,7 @@ class KeylessRelayV2:
             return self._enqueue(self.db, kind, doc, worker)
 
     def _enqueue(self, db, kind, doc, worker):
-        raw = _metadata(doc)
+        raw = _relay_metadata(doc)
         digest = codec.sha256(doc)
         self._prune(db)
         if db.execute("SELECT 1 FROM inbox WHERE id=?", (digest,)).fetchone():

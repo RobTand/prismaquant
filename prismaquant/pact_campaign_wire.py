@@ -10,7 +10,7 @@ from concurrent.futures import wait
 from itertools import batched
 from .activation_operators import ACTIVATION_OPERATORS, resolve_activation_contract
 from .dag_federated_contracts import (
-    DagModelFamily, TrustedPoolSealContract, resolve_mode_a_cell, validate_dag_stage_order,
+    DagModelFamily, TrustedPoolSealContract, resolve_mode_a_cell,
     verify_b2_digest_pin, verify_rejection_payload_contract,
 )
 from .fold_alias import base_format, is_fold
@@ -196,8 +196,7 @@ def _pqx_wire_pools(spec, base, shard, root):
     return pools
 
 
-def validate_federated_stages(parents):
-    validate_dag_stage_order(DagModelFamily.QWEN4_WIRE_CATALOG, parents)
+FEDERATED_DAG_FAMILY = DagModelFamily.QWEN4_WIRE_CATALOG
 
 
 def cache_wire_sha256(pool, leaf, fmt, record):

@@ -697,7 +697,7 @@ class Reconciler:
                 return None
         return claims
 
-    def _ready(self, result, capacities, waves):
+    def _ready(self, result, capacities, waves=None):
         durations = {name: node.resource_req.estimated_duration_s or node.resource_req.walltime_s
                      for name, node in self.graph.nodes.items()}
         weights = _critical_path_weights(self.graph, durations)
@@ -741,7 +741,7 @@ class Reconciler:
         def priority(row):
             # Drain local state first. Group peers even when two equally large waves start in this tick.
             fresh, order, group, _, hosts = row
-            peers = waves.get(group, ())
+            peers = (waves or {}).get(group, ())
             active = len(peers) if len(hosts) > 1 else len(set(peers).difference(hosts))
             return fresh, -active, -counts.get(group, 1), leaders.get(group, order), order
 
