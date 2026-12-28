@@ -70,13 +70,13 @@
       "engine": {"allocator": "expandable_segments:True", "gpu_memory_utilization": 0.9, "max_num_batched_tokens": 2048},
       "envelopes": {
         "tp1": {
-          "receipt_sha256": "5f2ef214b458e264ead4ad2e7fa7b7e1942f483d9036897a28417907cf81ef5c",
+          "receipt_sha256": "c076ca56bdb15e47e829d2299f317b960a560ea91660a8a3ba056f0615c4a325",
           "sequences": 1,
           "runtime_buffer_bytes": 537716544,
           "contexts": [
-            {"tokens": 8192, "kv_bytes": 123943680, "reserve_bytes": 7953770432, "basis": "MEASURED", "measured_q256": [346, 371], "max_routed_q256": 371, "control_q256": 384},
-            {"tokens": 131072, "kv_bytes": 348445440, "reserve_bytes": 9915301312, "basis": "MEASURED", "measured_q256": [346], "max_routed_q256": 371},
-            {"tokens": 1048576, "kv_bytes": 2024725248, "reserve_bytes": 12020527467, "basis": "PROJECTED", "measured_q256": [], "max_routed_q256": 346}
+            {"tokens": 8192, "kv_bytes": 124060608, "reserve_bytes": 7953770432, "basis": "MEASURED", "measured_q256": [346, 371], "max_routed_q256": 371, "control_q256": 384},
+            {"tokens": 131072, "kv_bytes": 348562368, "reserve_bytes": 9915301312, "basis": "MEASURED", "measured_q256": [346], "max_routed_q256": 371},
+            {"tokens": 1048576, "kv_bytes": 2024842176, "reserve_bytes": 12020527467, "basis": "PROJECTED", "measured_q256": [], "max_routed_q256": 346}
           ]
         }
       }
