@@ -9186,6 +9186,9 @@ pq_py_library(
     srcs = [
         "prismaquant/io_engine.py",
     ],
+    data = [
+        ":files/prismaquant/data",
+    ],
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/digests",
