@@ -239,23 +239,27 @@ def _planned_objective(routing_mass, b2_raw, config, available=None, *, skip_una
 _LIMB_BITS = 62
 
 
-def _objective_limbs(objective):
-    """``(exact fractions, int64 limbs [experts, rungs, n])``, low limb first. All cells share one integer scale, and ``n`` limbs hold the
-    largest possible sum over the experts, so no addition or comparison rounds or overflows."""
+def _objective_limbs_scaled(objective):
+    """``(exact fractions, scale, unit, int64 limbs [experts, rungs, n])``, low limb first. All cells share one integer
+    scale, and ``n`` limbs hold the largest possible sum over the experts, so no addition or comparison rounds or overflows."""
     exact = [[Fraction(v) for v in row] for row in objective]
     scale = math.lcm(*{v.denominator for row in exact for v in row})
     whole = [[v.numerator * (scale // v.denominator) for v in row] for row in exact]
     unit = math.gcd(*(v for row in whole for v in row)) or 1
     n = (len(whole) * max(map(max, whole)) // unit).bit_length() // _LIMB_BITS + 1
     mask = (1 << _LIMB_BITS) - 1
-    return exact, np.array([[[v // unit >> _LIMB_BITS * i & mask for i in range(n)] for v in row] for row in whole], dtype=np.int64)
+    return exact, scale, unit, np.array([[[v // unit >> _LIMB_BITS * i & mask for i in range(n)] for v in row] for row in whole], dtype=np.int64)
 
 
-def _exact_dp(objective, costs, totals, available=None, *, skip_unreachable=False):
-    """``[(choice, exact loss)]`` that spends exactly each slot count of ``totals``, from one forward table. On equal objective the
-    lower tier index wins. The comparison is exact. A choice outside ``available`` does not exist."""
-    exact, limbs = _objective_limbs(objective)
-    experts, slots, n = len(limbs), max(totals), limbs.shape[2]
+def _objective_limbs(objective):
+    exact, _, _, limbs = _objective_limbs_scaled(objective)
+    return exact, limbs
+
+
+def _exact_dp_table(objective, costs, slots, available=None):
+    """Run one exact multi-limb forward DP pass up to ``slots``. On equal objective the lower tier index wins."""
+    exact, scale, unit, limbs = _objective_limbs_scaled(objective)
+    experts, n = len(limbs), limbs.shape[2]
     dp = np.zeros((n, slots + 1), dtype=np.int64)
     reach = np.zeros(slots + 1, dtype=bool)
     reach[0] = True
@@ -279,18 +283,36 @@ def _exact_dp(objective, costs, totals, available=None, *, skip_unreachable=Fals
             back[e, here][better] = k
             live[here] |= source
         dp, reach = current, live
+    return exact, scale, unit, dp, reach, back
+
+
+def _backtrack_dp(back, exact, costs, total):
+    choice, u = [0] * len(exact), total
+    for e in range(len(exact) - 1, -1, -1):
+        choice[e] = int(back[e, u])
+        u -= costs[choice[e]]
+    check.require(u == 0, "tiered DP backtrack lost slots")
+    return choice, sum(exact[e][k] for e, k in enumerate(choice))
+
+
+def _limbs_fraction(col, unit, scale):
+    val = 0
+    for i in range(len(col) - 1, -1, -1):
+        val = (val << _LIMB_BITS) + int(col[i])
+    return Fraction(val * unit, scale)
+
+
+def _exact_dp(objective, costs, totals, available=None, *, skip_unreachable=False):
+    """``[(choice, exact loss)]`` that spends exactly each slot count of ``totals``, from one forward table. On equal objective the
+    lower tier index wins. The comparison is exact. A choice outside ``available`` does not exist."""
+    exact, _, _, _, reach, back = _exact_dp_table(objective, costs, max(totals), available)
     out = []
     for total in totals:
         if skip_unreachable and not reach[total]:
             out.append(None)
             continue
         check.require(reach[total], "target is not reachable with these tier rungs")
-        choice, u = [0] * experts, total
-        for e in range(experts - 1, -1, -1):
-            choice[e] = int(back[e, u])
-            u -= costs[choice[e]]
-        check.require(u == 0, "tiered DP backtrack lost slots")
-        out.append((choice, sum(exact[e][k] for e, k in enumerate(choice))))
+        out.append(_backtrack_dp(back, exact, costs, total))
     return out
 
 
@@ -300,6 +322,67 @@ def _target_slots(experts, target_q256, rungs):
              and (experts * (target_q256 - rungs[0])) % step == 0,
              f"target R{target_q256} is not an exact slot total of {rungs} over {experts} experts")
     return experts * (target_q256 - rungs[0]) // step, costs
+
+
+class OwnerTierTables:
+    """Reusable exact per-owner routed DP tables supporting both Pareto curve extraction and exact backtracking."""
+
+    def __init__(self, owners, rungs, costs, tables):
+        self._owners = owners
+        self._rungs = rungs
+        self._costs = costs
+        self._tables = tables
+
+    def curve(self, owner, u_hi, u_floor=-1):
+        """Exact Pareto-undominated ``((u, exact_loss), ...)`` up to ``u_hi``, collapsing ``u <= u_floor`` to its optimum."""
+        _, _, scale, unit, dp, reach, _ = self._tables[owner]
+        check.require(type(u_hi) is int and 0 <= u_hi < len(reach), f"owner {owner}: u_hi {u_hi} out of DP range")
+        out, best_floor, best_loss = [], None, None
+        for u in range(u_hi + 1):
+            if not reach[u]:
+                continue
+            loss_f = _limbs_fraction(dp[:, u], unit, scale)
+            if u <= u_floor:
+                if best_floor is None or loss_f < best_floor[1]:
+                    best_floor = (u, loss_f)
+            else:
+                if best_floor is not None and not out:
+                    out.append(best_floor)
+                    best_loss = best_floor[1]
+                if best_loss is None or loss_f < best_loss:
+                    best_loss = loss_f
+                    out.append((u, loss_f))
+        if best_floor is not None and not out:
+            out.append(best_floor)
+        return tuple(out)
+
+    def backtrack(self, chosen_u):
+        """Reconstruct ``(rung_per_expert, exact_total_loss)`` for one slot total per owner."""
+        picks, total = [0] * len(self._owners), Fraction(0)
+        for owner, (rows, exact, scale, unit, dp, reach, back) in self._tables.items():
+            u = chosen_u[owner]
+            check.require(type(u) is int and 0 <= u < len(reach) and reach[u], f"owner {owner}: slot {u} is unreachable")
+            choice, loss = _backtrack_dp(back, exact, self._costs, u)
+            check.require(loss == _limbs_fraction(dp[:, u], unit, scale), f"owner {owner}: DP loss mismatch at slot {u}")
+            total += loss
+            for e, k in zip(rows, choice):
+                picks[e] = self._rungs[k]
+        return tuple(picks), total
+
+
+def build_owner_tier_tables(losses, available, owners, max_slots_by_owner, config) -> OwnerTierTables:
+    """Compute one exact DP table per owner up to ``max_slots_by_owner[owner]`` for joint dense+routed solves."""
+    check.require(len(losses) == len(available) == len(owners), "owner tier tables need one owner per expert")
+    rungs = config.tier_rungs
+    _, costs = _tier_slots(rungs)
+    tables = {}
+    for owner in sorted(set(owners)):
+        rows = [e for e, o in enumerate(owners) if o == owner]
+        u_hi = max_slots_by_owner[owner]
+        check.require(type(u_hi) is int and u_hi >= 0, f"owner {owner}: max_slots must be a non-negative integer")
+        exact, scale, unit, dp, reach, back = _exact_dp_table(losses[rows], costs, u_hi, available[rows])
+        tables[owner] = (rows, exact, scale, unit, dp, reach, back)
+    return OwnerTierTables(owners, rungs, costs, tables)
 
 
 def solve_owner_tiers(losses, available, owners, target_rungs, config):

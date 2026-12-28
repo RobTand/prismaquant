@@ -457,9 +457,9 @@ def test_solve_stage_publishes_tiers_and_controls_for_each_topology(tmp_path, to
             mine = [b for u, b in bits.items() if plan["units"][u].get("rank") == rank]
             assert sum(mine) / len(mine) == rung / 256
         assert all(bits[u] == bits[u[:-1] + "1"] for u in routed)  # One rung for w1, w2 and w3.
-        # The caps are loose, so each dense unit takes its best rate. One Spark has the locked rates of its envelope.
+        # The caps are loose, so PACT gives each dense unit its lowest-loss rate on every topology.
         dense = {(u, f) for u, f in assignment.items() if u not in routed and u != "lm_head"}
-        assert all(f == (MENU[-1] if one and ".shared_experts." in u else FOUR) for u, f in dense) and arm["dense_mix"] == ("envelope" if one else "other")
+        assert all(f == FOUR for _, f in dense) and arm["dense_mix"] == "pact"
         assert all(a <= b for a, b in zip(arm["resident_by_rank"], out["resident_caps"])) and arm["routed_mean_bpw"] == str(Fraction(rung, 256))
         assert Fraction(arm["bpp"]) == Fraction(8 * (arm["wire_bytes"] - out_fixed_wire(tmp_path)), plan["quantizable_params"])
         assert arm["use"] == ("release" if name.startswith("tier") else "control")
@@ -505,7 +505,7 @@ def test_expert_parallel_owners_are_equal_ranges_in_rank_order(tmp_path):
 def test_solve_stage_avoids_escapes_and_records_refused_and_infeasible_arms(tmp_path):
     escaped = {("layers.1.ffn.experts.2.w2", MENU[1]), ("layers.1.ffn.experts.2.w1", MENU[0]), ("layers.0.attn.wo_a.g1", FOUR)}
     plan, docs = campaign(tmp_path, escaped=escaped)
-    whole = solve(tmp_path, docs, experimental_dense_mix=True)
+    whole = solve(tmp_path, docs)
     assert whole["arms"]["uniform-384"] == dict(status="refused_escaped_cells", experts=[["layers.1.ffn.experts", 2]])
     assert whole["escaped_expert_rungs"] == {"256": 1, "384": 1, "512": 0, "640": 0, "768": 0, "896": 0}
     chosen = assignment_of(tmp_path, whole["arms"]["tier-368"])
@@ -516,7 +516,7 @@ def test_solve_stage_avoids_escapes_and_records_refused_and_infeasible_arms(tmp_
     low, high = (whole["arms"][k]["resident_by_rank"][0] for k in ("tier-336", "tier-368"))
     assert plan["fixed_resident"][0] < low < high
     (tmp_path / "solved").rename(tmp_path / "first")
-    tight = solve(tmp_path, docs, experimental_dense_mix=True, admission_limit_bytes=low + whole["bytes_outside_weights"][0] - FLOOR)
+    tight = solve(tmp_path, docs, admission_limit_bytes=low + whole["bytes_outside_weights"][0] - FLOOR)
     assert tight["resident_caps"] == [low] and tight["arms"]["tier-336"]["resident_by_rank"] == [low]
     assert tight["arms"]["tier-336"]["required_mem_available_bytes"] == [low + whole["bytes_outside_weights"][0]]
 
@@ -605,29 +605,137 @@ def test_the_envelope_limits_the_routed_rates(memory, tmp_path, capsys):
     assert capsys.readouterr().err.count("envelope") == 3
 
 
-def test_one_spark_locks_the_measured_dense_mix_and_another_mix_is_an_experiment(tmp_path, capsys):
-    """The plan and its pool keep the full menus. The solve takes 3.5 for the shared experts, 4 for the attention and 6 for the head, or says that it is an experiment."""
+def test_pact_controls_dense_on_one_spark_and_rejects_legacy_flag(tmp_path, capsys):
+    """PACT controls dense allocation on one Spark without any locked dense_bits envelope or experimental flag."""
     _, docs = campaign(tmp_path)
     out = solve(tmp_path, docs)
-    rates = {u: parse_urtq_format_name(f) for u, f in assignment_of(tmp_path, out["arms"]["tier-368"]).items() if ".ffn.experts." not in u}
-    assert all(q == (6 if u == "lm_head" else 3.5 if ".shared_experts." in u else 4) for u, q in rates.items())
-    assert {a["dense_mix"] for a in out["arms"].values()} == {"envelope"} and out["envelope"]["contexts"][0]["tokens"] == 8192
-    (tmp_path / "solved").rename(tmp_path / "locked")
-    free = solve(tmp_path, docs, experimental_dense_mix=True)["arms"]
-    assert {a["use"] for a in free.values()} == {"experiment"} and {a["dense_mix"] for a in free.values()} == {"other"}
-    assert set(assignment_of(tmp_path, free["tier-368"]).values()) >= {FOUR} and Fraction(free["tier-368"]["loss"]) / Fraction(free["tier-368"]["loss_scale"]) < Fraction(
-        out["arms"]["tier-368"]["loss"]) / Fraction(out["arms"]["tier-368"]["loss_scale"])
+    assert "dense_bits" not in out["envelope"] and out["envelope"]["contexts"][0]["tokens"] == 8192
+    assert {a["dense_mix"] for a in out["arms"].values()} == {"pact"}
+    assert out["arms"]["tier-368"]["use"] == "release"
+    chosen = assignment_of(tmp_path, out["arms"]["tier-368"])
+    shared_rates = {parse_urtq_format_name(f) for u, f in chosen.items() if ".shared_experts." in u}
+    assert shared_rates == {4.0}
+    with pytest.raises(SystemExit):
+        solve(tmp_path, docs, experimental_dense_mix=True)
+    assert "unsupported PQX solve fields ['experimental_dense_mix']" in capsys.readouterr().err
 
 
-def test_the_locked_mix_needs_its_admitted_cells(tmp_path, capsys):
-    _, docs = campaign(tmp_path, escaped={("layers.0.attn.wo_a.g1", FOUR)})
-    with pytest.raises(SystemExit):
-        solve(tmp_path, docs)
-    assert "layers.0.attn.wo_a.g1: no admitted cell has the locked dense rate" in capsys.readouterr().err
-    _, docs = campaign(tmp_path / "two", "tp2")
-    with pytest.raises(SystemExit):
-        solve(tmp_path / "two", docs, experimental_dense_mix=True)
-    assert "no envelope locks a dense mix" in capsys.readouterr().err
+def _brute_joint_optimum(schedule, cap_by_rank):
+    """Independent brute-force exact optimum over all (dense, routed-expert) combinations under cap_by_rank."""
+    from prismaquant.pqx_schedule import pqx_schedule_info, urtq1_moe_plan_tables
+    info = pqx_schedule_info(schedule)
+    tables = urtq1_moe_plan_tables(info.units, info.roles, info.gated, info.degree, info.runtime, must_understand=info.must_understand)
+    fixed = [info.fixed_resident[r] + sum(v[1][r] for t in tables.values() for v in t.values()) for r in range(info.degree)]
+    expert_menus = {}
+    dense_blocks = []
+    for menu in schedule["blocks"]:
+        first = next(iter(menu[0]["assignment"]))
+        if first in info.roles:
+            expert_menus.setdefault(info.roles[first][:2], []).append(menu)
+        else:
+            dense_blocks.append(menu)
+    # Build per-expert common-rung options (same format across gate/up/down).
+    routed_blocks = []
+    for exp_key in sorted(expert_menus):
+        parts = expert_menus[exp_key]
+        fmts = sorted({next(iter(o["assignment"].values())) for o in parts[0]})
+        opts = []
+        for fmt in fmts:
+            matched = [next((o for o in m if set(o["assignment"].values()) == {fmt}), None) for m in parts]
+            if all(o is not None for o in matched):
+                opts.append((sum(Fraction(o["loss"]) for o in matched),
+                             tuple(sum(o["resident_bytes"][r] for o in matched) for r in range(info.degree))))
+        routed_blocks.append(opts)
+    # Optimize routed experts per owner first (exact DP over brute-force combinations is fast on 8 experts), then combine with dense.
+    dense_opts = [[(Fraction(o["loss"]), tuple(o["resident_bytes"])) for o in m] for m in dense_blocks]
+    # Use exact subset DP by resident-byte vector over dense_opts, then combine with routed_blocks (exact enumeration over all states).
+    dp = {tuple(fixed): Fraction(0)}
+    for block in dense_opts + routed_blocks:
+        nxt = {}
+        for res, loss in dp.items():
+            for opt_loss, opt_res in block:
+                tot = tuple(a + b for a, b in zip(res, opt_res))
+                if all(t <= c for t, c in zip(tot, cap_by_rank)):
+                    cand = loss + opt_loss
+                    if tot not in nxt or cand < nxt[tot]:
+                        nxt[tot] = cand
+        dp = nxt
+    return min(dp.values()) if dp else None
+
+
+@pytest.mark.parametrize("topology", ["tp1", "tp2", "ep2", "pp2"])
+def test_joint_pact_target_resident_bytes_matches_exact_optimum(tmp_path, topology):
+    """Joint PACT (`target_resident_bytes`) allocates dense and routed experts together to exact Fraction optimality across all topologies."""
+    root = tmp_path / topology
+    plan, docs = campaign(root, topology)
+    # Amplify a dense shared_expert unit's sensitivity gap so trading routed bits for dense bits is strictly optimal under a tight cap.
+    target_dense = "layers.0.ffn.shared_experts.w2"
+    for doc in docs:
+        for fmt in MENU[-2:]:
+            doc["b2"][target_dense][fmt] = 50.0
+        doc["b2"][target_dense][FOUR] = 0.001
+    # First solve a baseline to discover exact resident byte range on this topology.
+    base = solve(root, docs)
+    low_res = max(base["arms"]["tier-336" if topology == "tp1" else "tier-384"]["resident_by_rank"])
+    high_res = max(base["arms"]["tier-368" if topology == "tp1" else "tier-640"]["resident_by_rank"])
+    mid_cap = (low_res + high_res) // 2
+    (root / "solved").rename(root / "base")
+
+    # Solve with target_resident_bytes only (no target_rungs required) at both an integer cap and full cap, plus infeasible tiny cap.
+    tiny_cap = plan["fixed_resident"][0]
+    joint = solve(root, docs, target_rungs=[], uniform_rungs=[], target_resident_bytes=["cap", mid_cap, tiny_cap])
+    assert set(joint["arms"]) == {"pact-cap", f"pact-{mid_cap}", f"pact-{tiny_cap}"}
+    assert joint["arms"][f"pact-{tiny_cap}"]["status"] == "infeasible"
+
+    from prismaquant.pqx_tiered_solve import verify_arm
+    schedule = json.loads((root / "solved/schedule.json").read_bytes())
+    for name, cap_vec in (("pact-cap", tuple(joint["resident_caps"])), (f"pact-{mid_cap}", (mid_cap,) * len(joint["resident_caps"]))):
+        arm = joint["arms"][name]
+        assert arm["status"] == "complete" and arm["use"] == "release" and arm["dense_mix"] == "pact"
+        assert all(a <= c for a, c in zip(arm["resident_by_rank"], cap_vec))
+        got_loss = Fraction(arm["loss"]) / Fraction(arm["loss_scale"])
+        want_loss = _brute_joint_optimum(schedule, cap_vec)
+        assert got_loss == want_loss
+        # verify_arm must accept unmodified arm and refuse tampering with loss or schedule.
+        verified_row, verified_assignment = verify_arm(joint, root / "solved", plan, name)
+        assert verified_row == arm and verified_assignment[target_dense] == FOUR
+        tampered = copy.deepcopy(joint)
+        tampered["arms"][name]["loss"] = str(int(arm["loss"]) + 1)
+        with pytest.raises(ValueError, match="summary row differs"):
+            verify_arm(tampered, root / "solved", plan, name)
+    # At mid_cap, joint PACT must strictly beat any fixed tier arm that fits mid_cap.
+    joint_mid_loss = Fraction(joint["arms"][f"pact-{mid_cap}"]["loss"]) / Fraction(joint["arms"][f"pact-{mid_cap}"]["loss_scale"])
+    low_arm_name = "tier-336" if topology == "tp1" else "tier-384"
+    low_arm_loss = Fraction(base["arms"][low_arm_name]["loss"]) / Fraction(base["arms"][low_arm_name]["loss_scale"])
+    assert joint_mid_loss < low_arm_loss
+
+
+def test_zero_visit_prior_beta_is_validated_forwarded_and_verified(tmp_path, capsys):
+    """Specifying zero_visit_prior_beta forwards to assemble_pqx_prices, raises zero-visit expert rungs under a tight cap, and rejects invalid values."""
+    plan, docs = campaign(tmp_path)
+    # Give expert 0 of layer 0 zero visits so beta controls its prior weight.
+    for doc in docs:
+        for role in ("w1", "w2", "w3"):
+            u = f"layers.0.ffn.experts.0.{role}"
+            doc["contributing"][u] = 0
+            doc["b2"][u] = dict.fromkeys(MENU, 0.0)
+    base = solve(tmp_path, docs)
+    tight_cap = base["arms"]["tier-336"]["resident_by_rank"][0]
+    (tmp_path / "solved").rename(tmp_path / "base")
+    out_lo = solve(tmp_path, docs, target_rungs=[], uniform_rungs=[], target_resident_bytes=[tight_cap], zero_visit_prior_beta=0.01)
+    loss_lo = Fraction(out_lo["arms"][f"pact-{tight_cap}"]["loss"]) / Fraction(out_lo["arms"][f"pact-{tight_cap}"]["loss_scale"])
+    rung_lo = parse_urtq_format_name(assignment_of(tmp_path, out_lo["arms"][f"pact-{tight_cap}"])["layers.0.ffn.experts.0.w2"])
+    (tmp_path / "solved").rename(tmp_path / "beta_lo")
+    out_hi = solve(tmp_path, docs, target_rungs=[], uniform_rungs=[], target_resident_bytes=[tight_cap], zero_visit_prior_beta=0.90)
+    loss_hi = Fraction(out_hi["arms"][f"pact-{tight_cap}"]["loss"]) / Fraction(out_hi["arms"][f"pact-{tight_cap}"]["loss_scale"])
+    rung_hi = parse_urtq_format_name(assignment_of(tmp_path, out_hi["arms"][f"pact-{tight_cap}"])["layers.0.ffn.experts.0.w2"])
+    assert out_hi["inputs"]["zero_visit_prior_beta"] == 0.90 and loss_hi != loss_lo and rung_hi >= rung_lo
+    from prismaquant.pqx_tiered_solve import verify_arm
+    verify_arm(out_hi, tmp_path / "solved", plan, f"pact-{tight_cap}")
+    for bad in (0, 0.0, 1, 1.0, -0.1, True, "0.5"):
+        with pytest.raises(SystemExit):
+            solve(tmp_path, docs, zero_visit_prior_beta=bad)
+        assert "zero_visit_prior_beta must lie in (0, 1)" in capsys.readouterr().err
 
 
 def test_the_configured_kv_cache_is_charged_once_and_reaches_the_engine(memory, tmp_path, capsys):
@@ -674,9 +782,10 @@ def test_a_repair_above_the_control_rate_stays_a_proposal(tmp_path):
 def test_the_use_of_an_arm_follows_from_its_kind_and_the_policy(memory):
     row = memory["envelopes"]["tp1"]["contexts"][0]
     use = lambda name, mean, row=row, experimental=False, runtime=dict(commit="x"): arm_use(name, mean, row, experimental=experimental, runtime=runtime)
-    assert [use("tier-371", 371), use("tier-384", 384), use("uniform-371", 371), use("tier-640", 640, None), use("uniform-640-repaired", 640, None)] == ["release", "control", "control", "release", "control"]
-    assert {use(n, 256, experimental=True) for n in ("tier-256", "uniform-256")} == {"experiment"}
-    assert {use(n, 256, r, runtime=None) for n in ("tier-256", "uniform-256") for r in (row, None)} == {"estimate"}
+    assert [use("tier-371", 371), use("tier-384", 384), use("uniform-371", 371), use("tier-640", 640, None), use("uniform-640-repaired", 640, None),
+            use("pact-cap", 384), use("pact-1000", 384)] == ["release", "control", "control", "release", "control", "release", "release"]
+    assert {use(n, 256, experimental=True) for n in ("tier-256", "uniform-256", "pact-cap")} == {"experiment"}
+    assert {use(n, 256, r, runtime=None) for n in ("tier-256", "uniform-256", "pact-cap") for r in (row, None)} == {"estimate"}
 
 
 def test_a_solve_without_the_runtime_is_an_estimate(tmp_path):

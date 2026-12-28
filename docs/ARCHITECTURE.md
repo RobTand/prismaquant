@@ -19440,11 +19440,7 @@ each leaf must cover each row of the draw once, before a visit or a loss counts.
 active targets of a span come from the pinned completion mask, and a span without a
 contribution has a zero loss. The reader compares digests and tensor headers. It does
 not read the pool payload.
-A `tier-<q256>` arm gives each expert one rung for gate, up and down. The DP of
-`solve_owner_tiers` spans all layers, and the experts of each rank have the target as
-their mean rate. Its losses are exact fractions on one integer scale, so a comparison
-never rounds. The exact solver then spends the rest of each rank cap on the dense
-units and reconciles all bytes. A `uniform-<q256>` arm is a control. The summary records a control that needs an
+A `pact-cap` or `pact-<bytes>` arm jointly optimizes routed experts and dense/lookup units under its per-rank resident byte cap via exact per-owner routed DP tables (`pact_routed_tiered_dp.build_owner_tier_tables`) coupled with `solve_pact_v2`. A `tier-<q256>` arm gives each expert one rung for gate, up and down at a target routed mean via `solve_owner_tiers`, and `solve_pact_v2` optimizes dense units across their full admitted menus within the remaining rank cap. All losses are exact fractions on one integer scale, so a comparison never rounds. Optional `zero_visit_prior_beta` in `(0, 1)` forwards directly to `assemble_pqx_prices` and is cryptographically pinned in `tiered_frontier.json`. A `uniform-<q256>` arm is a control. The summary records a control that needs an
 escaped cell as `refused_escaped_cells`, and an arm that does not fit as `infeasible`.
 With `uniform_repair_next_rung`, a separate arm `uniform-<q256>-repaired` gives each escaped
 expert its lowest admitted rung above the uniform one, and lists the experts and the cells. The strict arm
@@ -19454,19 +19450,17 @@ proposal.
 The cap of a rank is the available memory of the host, less a free floor of 6 GiB, the KV cache and
 the reserve. Each spec states `kv_cache_bytes`, the cache that the engine allocates on each rank. It
 must hold the requests of the spec, and the budget charges all of it. The `memory` block of the profile `release` holds the measured envelope of
-one Spark: the KV of one request, the reserve and the runtime buffers at 8K, 128K and 1M tokens, the dense rates and the
-highest routed mean of a release. The reserve includes the MoE workspace and leaves out the KV cache. At 1M it is a projection. A solve for one Spark takes
-these values and refuses another reserve, context or rate. It gives the dense units the locked rates, 3.5 bits for the
-shared experts, 4 for the attention and 6 for the head. The plan and its pool keep their full menus. `experimental_dense_mix`
-opens the menus. For `tp2`, `ep2` and `pp2`, supply the minimum available memory across hosts and a reserve per rank.
+one Spark: the KV of one request, the reserve and the runtime buffers at 8K, 128K and 1M tokens, and the
+highest fixed routed mean of a `tier-*` release. The reserve includes the MoE workspace and leaves out the KV cache. At 1M it is a projection. A solve for one Spark takes
+its reserve and runtime buffers from this envelope and refuses another reserve or context; dense rates are always controlled by PACT from B2 sensitivity across the full admitted pool menus (`dense_mix: "pact"`). For `tp2`, `ep2` and `pp2`, supply the minimum available memory across hosts and a reserve per rank.
 A runtime solve requires at least the TP1 reserve for the first context that covers the request, plus the TP1
 runtime buffers (8,491,486,976 B at 8K). This floor is a proxy. The two-Spark basis remains `UNMEASURED`.
 The solve and export record `reserve_bytes`, `reserve_floor_bytes`, `reserve_basis` and `mem_available_basis`.
 The exporter repeats the check from the pinned inputs.
-The use of an arm follows from its kind and this policy (`pqx_tiered_solve.arm_use`). A tier arm is a
-`release` when it is priced with `runtime: "vllm-pqx"`. Other arms are a `control`. An open dense mix on one Spark is an
+The use of an arm follows from its kind and this policy (`pqx_tiered_solve.arm_use`). A `pact-*` joint-budget arm or an envelope-admitted `tier-*` arm is a
+`release` when it is priced with `runtime: "vllm-pqx"`. Other arms are a `control`. A lookup-component plan is an
 `experiment`, and an arm without the bytes of the runtime is an `estimate`. Each arm also records its exact `bpp`, the
-available memory that it needs, whether its dense mix is that of the envelope, and if a run at its rate or a higher one was measured
+available memory that it needs, `dense_mix: "pact"`, and if a run at its rate or a higher one was measured
 (`memory_basis`). The summary records the identity of the runtime and the `deployment`: the engine arguments and the allocator setting that the
 budget assumes. The work units of the pool and the arms run on `workers` spawned
 processes, by default one for each CPU (`io_engine.ordered_process_map`). The output
