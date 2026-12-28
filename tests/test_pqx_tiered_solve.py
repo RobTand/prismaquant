@@ -742,11 +742,13 @@ def test_routing_prior_beta_is_validated_forwarded_and_verified(tmp_path, capsys
                 doc["b2"][ue] = {fmt: scale / (2 ** idx) for idx, fmt in enumerate(MENU)}
     base = solve(tmp_path, docs)
     base_sched = json.loads((tmp_path / "solved/schedule.json").read_bytes())
-    assert base_sched["routing_prior"]["schema"] == "prismaquant.pqx_routing_prior.v1"
-    assert base_sched["routing_prior"]["source"] == "buhlmann_straub_pooled"
+    assert base_sched["routing_prior"]["schema"] == "prismaquant.pqx_routing_prior.v2"
+    assert base_sched["routing_prior"]["source"] == "buhlmann_straub_rate_shape"
     assert base_sched["routing_prior"]["evidence_kind"] == "contributing_row_probe"
     assert set(base_sched["routing_prior"]["stacks"]) == {"layers.0.ffn.experts", "layers.1.ffn.experts"}
     assert base_sched["routing_prior"]["stacks"]["layers.0.ffn.experts"]["zero_exposure_experts"] == 1
+    assert base_sched["routing_prior"]["stacks"]["layers.0.ffn.experts"]["monotonicity_inversions"] == 0
+    assert len(base_sched["routing_prior"]["stacks"]["layers.0.ffn.experts"]["cells"]) == 3 * len(MENU)
     assert base_sched["routing_prior"]["stacks"]["layers.1.ffn.experts"]["zero_exposure_experts"] == 0
 
     tight_cap = base["arms"]["tier-336"]["resident_by_rank"][0]

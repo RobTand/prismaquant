@@ -460,12 +460,17 @@ def planned_arms(spec, plan, memory, schedule):
             and isinstance(prior["stacks"], dict)
             and prior["stacks"].keys() == routed_stacks,
             "schedule routing_prior is missing, incomplete, or disagrees with solve inputs")
-    stack_keys = {"reference_format", "experts", "active_experts", "zero_exposure_experts", "spans", "df_w", "total_exposure", "mode", "k", "w", "t"}
+    stack_keys = {
+        "cells", "experts", "active_experts", "zero_exposure_experts", "spans", "df_w",
+        "total_exposure", "mode", "k", "w", "t", "monotonicity_inversions",
+    }
     for stack, srec in prior["stacks"].items():
         require(isinstance(srec, dict) and srec.keys() == stack_keys
-                and isinstance(srec["reference_format"], str) and bool(srec["reference_format"])
-                and all(type(srec[f]) is int for f in ("experts", "active_experts", "zero_exposure_experts", "spans", "df_w"))
+                and isinstance(srec["cells"], list) and bool(srec["cells"])
+                and all(isinstance(c, list) and len(c) == 2 and all(isinstance(x, str) and bool(x) for x in c) for c in srec["cells"])
+                and all(type(srec[f]) is int for f in ("experts", "active_experts", "zero_exposure_experts", "spans", "df_w", "monotonicity_inversions"))
                 and srec["experts"] >= 2 and srec["active_experts"] >= 2 and srec["spans"] >= 2 and srec["df_w"] > 0
+                and srec["monotonicity_inversions"] >= 0
                 and srec["active_experts"] + srec["zero_exposure_experts"] == srec["experts"]
                 and type(srec["total_exposure"]) in (int, float) and math.isfinite(srec["total_exposure"]) and srec["total_exposure"] > 0
                 and srec["mode"] in ("eb", "full_pool")
