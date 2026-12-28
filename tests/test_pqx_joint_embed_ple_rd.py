@@ -540,7 +540,7 @@ def test_linear_only_baseline(tmp_path):
     assert point["point_id"] == "029cb0050ef9d2aa18ef181fb7e00f6646349b832b5fa9039d793000b43751d9"
     result = tier.arm_result(doc, dict(units=units, quantizable_params=16384), dict(envelope=None, bytes_outside_weights=[0]))
     assert result == dict(status="complete", loss=1, loss_scale=8, wire_bytes=16640, resident_by_rank=[16640],
-                          bpp="65/8", payload_bpp=8.125, dense_mix="other", required_mem_available_bytes=[16640])
+                          bpp="65/8", payload_bpp=8.125, dense_mix="pact", required_mem_available_bytes=[16640])
 
 
 def _mutate_plan_files(tmp_path, plan, topology, decision, docs):
@@ -579,7 +579,7 @@ def test_approved_pool_plus_lookup_prices_and_verified_arm(tmp_path, monkeypatch
     summary = solve(tmp_path, docs, target_rungs=[336], uniform_rungs=[])
     arm, assignment = tier.verify_arm(summary, tmp_path / "solved", plan, "tier-336")
     assert arm["embed_tokens"] == {"embed": K6} and arm["ple"] == {name: K6}
-    assert assignment[name] == assignment["embed"] == K6 and arm["dense_mix"] == "envelope"
+    assert assignment[name] == assignment["embed"] == K6 and arm["dense_mix"] == "pact"
     assert arm["use"] == "experiment"
     # export-arm / build_physical_owner_map fails closed on lookup plans.
     with pytest.raises(ValueError, match="invalid PQX plan"):
