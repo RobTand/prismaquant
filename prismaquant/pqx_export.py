@@ -29,15 +29,12 @@ from .io_engine import BoundedAsyncWriter, advise_dontneed_fd, ordered_process_m
 from .model_profiles import detect_profile
 from .pact_campaign_io import pin, read_pin, require, write
 from .prompt_encoder import read_inert_source_py
-from .pqx_b2_pool import (
-    PLANES, _TORCH_NAME, pool_file_header, pool_leaves,
-    pool_tensor_digests as _b2_pool_tensor_digests, read_decision, read_pool,
-)
+from .pqx_b2_pool import PLANES, pool_file_header, pool_leaves, pool_tensor_digests, read_decision, read_pool
 from .pqx_dsv41_mode_a import verify_mode_a_pool
 from .pqx_pool import _check_sha256_pin, _verify_digest
 from .pqx_release_compiler import (
     ALIGN_4K, PqxLeaf, Plane, STREAM_BLOCK_BYTES, _OPEN, _PrewrittenTables, _build_aligned_header,
-    _disk_gate_for, _disk_gate_for_paths, _finalize_pqx_release, _fsync_dir, _hash_pipeline,
+    _disk_gate_for_paths, _finalize_pqx_release, _fsync_dir, _hash_pipeline,
     _hash_source_shard_stream, _place_table_copy, _plan_release_shards, _read_regular, _regular_handle,
     _shard_plan, _stream_io_context, _validate_pqx_release_inputs, _verify_written_file,
     _write_all_fd, build_physical_owner_map, compile_pqx_release, read_checkpoint_headers,
@@ -72,76 +69,6 @@ def pool_file_planes(item):
     header, start = pool_file_header(path)
     require(names <= header.keys(), f"{path}: the pool file lacks {sorted(names - header.keys())[:1]}")
     return {n: Plane(header[n]["dtype"], tuple(header[n]["shape"]), path, *(start + b for b in header[n]["data_offsets"])) for n in sorted(names)}
-
-
-def pool_tensor_digests(path, tensors_sha256, names, stage8=None, *, observed_cells=None):
-    """``{tensor name: SHA-256}`` of the named tensors of a pool file, after one pass over all its bytes gives the digest of its marker.
-
-    That digest covers the name, the type, the shape and the bytes of each tensor, in name order."""
-    if stage8 is not None or observed_cells is not None:
-        with _disk_gate_for(path):
-            return _b2_pool_tensor_digests(path, tensors_sha256, names, stage8, observed_cells=observed_cells)
-    header, start = pool_file_header(path)
-    ordered = sorted(header)
-    contiguous, cursor = True, 0
-    for name in ordered:
-        a, b = header[name]["data_offsets"]
-        if a != cursor or b < a:
-            contiguous = False
-            break
-        cursor = b
-    whole, out = IncrementalSha256(), {}
-    fd = os.open(path, _OPEN)
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise ValueError(f"{path} is not a regular file")
-        with _disk_gate_for(path), _hash_pipeline() as hpipe:
-            if contiguous:
-                total_end = start + cursor
-                buf, view, buf_start, buf_end = b"", memoryview(b""), start, start
-                for name in ordered:
-                    row = header[name]
-                    one = IncrementalSha256() if name in names else None
-                    hpipe.sync()
-                    whole.update(f"{name}|{_TORCH_NAME[row['dtype']]}|{tuple(row['shape'])}|".encode())
-                    pos, end = start + row["data_offsets"][0], start + row["data_offsets"][1]
-                    while pos < end:
-                        if pos >= buf_end:
-                            take = min(STREAM_BLOCK_BYTES, total_end - pos)
-                            buf = os.pread(fd, take, pos)
-                            if not buf:
-                                raise ValueError(f"{path}: truncated file")
-                            buf_start, buf_end = pos, pos + len(buf)
-                            view = memoryview(buf)
-                        take = min(end, buf_end) - pos
-                        chunk = view[pos - buf_start:pos - buf_start + take]
-                        hpipe.submit((whole, one), chunk)
-                        pos += take
-                    if one is not None:
-                        hpipe.sync()
-                        out[name] = one.hexdigest()
-            else:
-                for name in ordered:
-                    row = header[name]
-                    one = IncrementalSha256() if name in names else None
-                    hpipe.sync()
-                    whole.update(f"{name}|{_TORCH_NAME[row['dtype']]}|{tuple(row['shape'])}|".encode())
-                    pos, end = start + row["data_offsets"][0], start + row["data_offsets"][1]
-                    while pos < end:
-                        take = min(STREAM_BLOCK_BYTES, end - pos)
-                        chunk = os.pread(fd, take, pos)
-                        if not chunk:
-                            raise ValueError(f"{path}: truncated file")
-                        hpipe.submit((whole, one), chunk)
-                        pos += len(chunk)
-                    if one is not None:
-                        hpipe.sync()
-                        out[name] = one.hexdigest()
-            hpipe.sync()
-    finally:
-        os.close(fd)
-    require(whole.hexdigest() == tensors_sha256 and out.keys() == names, f"{path}: the bytes differ from the digest of the marker")
-    return out
 
 
 def _source_shard_digests(path, size, start, shard, want, keys=None):
