@@ -21,14 +21,14 @@ from .dag_federated_contracts import (
 from .digests import DIRECT_ASCII_STRICT, IncrementalSha256, bytes_sha256hex, is_sha256hex
 from .io_engine import ordered_process_map
 from .pact_campaign_io import pinned_bytes, read_pin
-from .pact_routed_tiered_dp import DEFAULT_MIN_RUNG_Q256, ROUTING_EVIDENCE_KIND, ROUTING_EVIDENCE_SCHEMA
+from .pact_routed_tiered_dp import ROUTING_EVIDENCE_KIND, ROUTING_EVIDENCE_SCHEMA
 from .pqx_dsv41_contract import DECISION_SCHEMA_V2, check_decision_v2_agreement, check_method, measured, rejections
 from .pqx_release_compiler import STREAM_BLOCK_BYTES, _OPEN, _disk_gate_for, _hash_pipeline
 from .pqx_spec import TORCH_TO_WIRE_DTYPE, resolve_moe_expert_role
 from .safetensors_header import read_descriptor_header, safetensors_header_spans
 from .urtq_names import allows_v11
 from .urtq_spec import (COLLAPSE_REL_FROB, COLLAPSE_ROW_MIN_REL_FROB, COLLAPSE_ROW_REL_FROB, check_urtq_tensors, collapse_reasons,
-                        parse_urtq_format_name, select_routing_reference_format)
+                        parse_urtq_format_name)
 
 DECISION_SCHEMA, SCHEMA = (
     "prismaquant.pqx_release_decision.v1",
@@ -361,7 +361,6 @@ def pool_cost_document(plan, plan_sha256, root, receipts, evidence, targets, wor
             check.require(proj not in stacks_map[stack][expert_id], f"{unit}: duplicate MoE role {role}")
             stacks_map[stack][expert_id][proj] = unit
         routing_stacks = {}
-        allow_v11 = allows_v11(plan)
         for stack, by_expert in sorted(stacks_map.items()):
             experts = sorted(by_expert)
             check.require(len(experts) >= 2, f"{stack}: routing evidence needs at least two experts")
@@ -373,16 +372,31 @@ def pool_cost_document(plan, plan_sha256, root, receipts, evidence, targets, wor
             check.require(len(span_partitions) == 1, f"{stack}: routed units have differing receipt span partitions")
             stack_spans = list(next(iter(span_partitions)))
             check.require(len(stack_spans) >= 2, f"{stack}: routing evidence requires at least two spans (got {len(stack_spans)})")
-            common_fmts = set.intersection(*(admitted[u] for u in stack_units))
-            ref_fmt = select_routing_reference_format(common_fmts, allow_v11=allow_v11, min_rung_q256=DEFAULT_MIN_RUNG_Q256)
+            span_exposure = [
+                [[seen[by_expert[e][p]][s] for e in experts] for s in stack_spans]
+                for p in projections
+            ]
+            cells = []
+            for p in projections:
+                active_e = [e for e in experts if visits[by_expert[e][p]] > 0]
+                check.require(bool(active_e), f"{stack}.{p}: routing evidence has no active routed expert")
+                common_p = sorted(set.intersection(*({f for f in admitted[by_expert[e][p]] if f != "BF16"} for e in active_e)))
+                for fmt in common_p:
+                    if any(per_unit[by_expert[e][p]][fmt]["b2"] > 0 for e in active_e):
+                        cells.append([p, fmt])
+            check.require(bool(cells), f"{stack}: routing evidence has no common admitted positive-B2 quantized cell")
+            span_cell_b2 = [
+                [[scores[by_expert[e][p], fmt][s] if visits[by_expert[e][p]] > 0 else 0.0 for e in experts] for s in stack_spans]
+                for p, fmt in cells
+            ]
             routing_stacks[stack] = dict(
-                reference_format=ref_fmt,
                 projections=projections,
                 experts=experts,
                 spans=[list(s) for s in stack_spans],
                 span_weights=[weights[s] for s in stack_spans],
-                span_exposure_sum=[[sum(seen[by_expert[e][p]][s] for p in projections) for e in experts] for s in stack_spans],
-                span_b2=[[float(sum(Fraction(scores[by_expert[e][p], ref_fmt][s]) for p in projections)) for e in experts] for s in stack_spans],
+                span_exposure=span_exposure,
+                cells=cells,
+                span_cell_b2=span_cell_b2,
             )
         doc["routing_evidence"] = dict(
             schema=ROUTING_EVIDENCE_SCHEMA,

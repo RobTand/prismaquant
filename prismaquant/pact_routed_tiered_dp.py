@@ -17,9 +17,9 @@ from .contract_checks import Contract
 DEFAULT_TIER_RUNGS = (512, 640, 768)
 DEFAULT_MIN_RUNG_Q256 = 512
 DEFAULT_ROUTING_PRIOR_BETA = 0.15
-ROUTING_PRIOR_SCHEMA = "prismaquant.pqx_routing_prior.v1"
-ROUTING_PRIOR_SOURCE = "buhlmann_straub_pooled"
-ROUTING_EVIDENCE_SCHEMA = "prismaquant.pqx_routing_evidence.v1"
+ROUTING_PRIOR_SCHEMA = "prismaquant.pqx_routing_prior.v2"
+ROUTING_PRIOR_SOURCE = "buhlmann_straub_rate_shape"
+ROUTING_EVIDENCE_SCHEMA = "prismaquant.pqx_routing_evidence.v2"
 ROUTING_EVIDENCE_KIND = "contributing_row_probe"
 
 
@@ -75,19 +75,14 @@ def _numeric_array(values, ndim, name, *, strictly_positive=False):
     return value.astype(np.float64)
 
 
-def _exact_buhlmann_straub_moments(
-    span_exposure, span_b2, span_weights, exposure_divisor: int,
-    experts: int, e_act: int, n_spans: int, df_w: int,
+def _moments_from_exact_fractions(
+    v_f, b_f, experts: int, e_act: int, n_spans: int, df_w: int,
 ) -> BuhlmannStraubMoments:
-    """Exact rational Bühlmann–Straub boundary evaluator (zero roundoff on constant-rate or near-cancellation stacks)."""
-    w_f = [Fraction(x) for x in span_weights]
-    total_w_f = sum(w_f)
-    v_f = [[Fraction(span_exposure[r][e]) / exposure_divisor for e in range(experts)] for r in range(n_spans)]
-    b_f = [[(w_f[r] / total_w_f) * Fraction(span_b2[r][e]) for e in range(experts)] for r in range(n_spans)]
-    v_e_f = [sum(v_f[r][e] for r in range(n_spans)) for e in range(experts)]
-    b_e_f = [sum(b_f[r][e] for r in range(n_spans)) for e in range(experts)]
-    total_v_f = sum(v_e_f)
-    total_b_f = sum(b_e_f)
+    """Compute exact rational Bühlmann–Straub moments from weighted span totals ``b_f`` and exposures ``v_f``."""
+    v_e_f = [sum((v_f[r][e] for r in range(n_spans)), Fraction(0)) for e in range(experts)]
+    b_e_f = [sum((b_f[r][e] for r in range(n_spans)), Fraction(0)) for e in range(experts)]
+    total_v_f = sum(v_e_f, Fraction(0))
+    total_b_f = sum(b_e_f, Fraction(0))
     m_f = total_b_f / total_v_f
     s_e_f = [b_e_f[e] / v_e_f[e] if v_e_f[e] > 0 else Fraction(0) for e in range(experts)]
 
@@ -129,21 +124,46 @@ def _exact_buhlmann_straub_moments(
     )
 
 
-def buhlmann_straub_stack_moments(
-    span_exposure, span_b2, span_weights, *, exposure_divisor: int = 1,
+def _exact_buhlmann_straub_moments(
+    span_exposure, span_b2, span_weights, exposure_divisor: int,
+    experts: int, e_act: int, n_spans: int, df_w: int,
 ) -> BuhlmannStraubMoments:
-    """Closed-form Bühlmann–Straub Empirical-Bayes shrinkage constant ``k = w / t`` for one routed MoE stack.
+    """Exact rational Bühlmann–Straub boundary evaluator (zero roundoff on constant-rate or near-cancellation stacks)."""
+    w_f = [Fraction(x) for x in span_weights]
+    total_w_f = sum(w_f)
+    v_f = [[Fraction(span_exposure[r][e]) / exposure_divisor for e in range(experts)] for r in range(n_spans)]
+    b_f = [[(w_f[r] / total_w_f) * Fraction(span_b2[r][e]) for e in range(experts)] for r in range(n_spans)]
+    return _moments_from_exact_fractions(v_f, b_f, experts, e_act, n_spans, df_w)
 
-    Applies span weights ``W_r / sum(W)`` once to ``span_b2`` while keeping ``span_exposure`` unweighted so the
-    weighted span sum equals the pooled stack B2 and ``k`` lives in exposure units. When ``t <= 0`` or ``w / t``
-    overflows, returns ``mode="full_pool", k=None``. Near zero-variance or sign-flip boundaries, resolves exact
-    rational moments via ``Fraction`` so floating-point roundoff cannot fabricate ``k = 0``.
-    """
-    check.require(type(exposure_divisor) is int and exposure_divisor >= 1, "exposure_divisor must be a positive integer")
-    raw_v = _numeric_array(span_exposure, 2, "span_exposure")
+
+def _exact_rate_shape_moments(
+    cell_span_exposure, cell_span_b2, span_weights,
+    n_cells: int, experts: int, e_act: int, n_spans: int, df_w: int,
+) -> BuhlmannStraubMoments:
+    """Recompute rate-shape normalization ``P_c``, ``Y_{se}``, ``v_bar_{se}`` and moments from original rational inputs."""
+    w_f = [Fraction(x) for x in span_weights]
+    total_w_f = sum(w_f)
+    a_f = [wf / total_w_f for wf in w_f]
+    v_cse = [[[Fraction(cell_span_exposure[c][r][e]) for e in range(experts)] for r in range(n_spans)] for c in range(n_cells)]
+    b_cse = [[[Fraction(cell_span_b2[c][r][e]) for e in range(experts)] for r in range(n_spans)] for c in range(n_cells)]
+    p_f = []
+    for c in range(n_cells):
+        num = sum((a_f[r] * b_cse[c][r][e] for r in range(n_spans) for e in range(experts)), Fraction(0))
+        den = sum((v_cse[c][r][e] for r in range(n_spans) for e in range(experts)), Fraction(0))
+        check.require(den > 0 and num > 0, f"cell {c}: non-positive exact exposure or pooled B2")
+        p_f.append(num / den)
+    v_f = [[sum((v_cse[c][r][e] for c in range(n_cells)), Fraction(0)) / n_cells for e in range(experts)] for r in range(n_spans)]
+    b_f = [
+        [a_f[r] * sum((b_cse[c][r][e] / p_f[c] for c in range(n_cells)), Fraction(0)) / n_cells for e in range(experts)]
+        for r in range(n_spans)
+    ]
+    return _moments_from_exact_fractions(v_f, b_f, experts, e_act, n_spans, df_w)
+
+
+def _buhlmann_straub_moments_impl(
+    raw_v: np.ndarray, raw_b2: np.ndarray, weights: np.ndarray, exposure_divisor: int, exact_fallback,
+) -> BuhlmannStraubMoments:
     v = raw_v / float(exposure_divisor) if exposure_divisor != 1 else raw_v
-    raw_b2 = _numeric_array(span_b2, 2, "span_b2")
-    weights = _numeric_array(span_weights, 1, "span_weights", strictly_positive=True)
     n_spans, experts = v.shape
     check.require(raw_b2.shape == v.shape and weights.shape == (n_spans,),
                   "span_exposure, span_b2 and span_weights shapes disagree")
@@ -206,12 +226,7 @@ def buhlmann_straub_stack_moments(
 
     scale_q = max(q_b_hat, (e_act - 1) * w_hat, float(np.sum(v_e_n[act] * s_e_hat[act] ** 2)))
     if w_hat <= 1e-12 * scale_q or q_b_hat <= 1e-12 * scale_q or abs(t_hat * c_denom_n) <= 1e-10 * scale_q:
-        return _exact_buhlmann_straub_moments(
-            raw_v.tolist() if isinstance(span_exposure, np.ndarray) else span_exposure,
-            raw_b2.tolist() if isinstance(span_b2, np.ndarray) else span_b2,
-            weights.tolist() if isinstance(span_weights, np.ndarray) else span_weights,
-            exposure_divisor, experts, e_act, n_spans, df_w,
-        )
+        return exact_fallback(experts, e_act, n_spans, df_w)
 
     with np.errstate(over="ignore", under="ignore"):
         s_scale = (b_max / v_scale) * s_n_max
@@ -232,6 +247,79 @@ def buhlmann_straub_stack_moments(
     return BuhlmannStraubMoments(
         experts=experts, active_experts=e_act, zero_exposure_experts=experts - e_act,
         spans=n_spans, df_w=df_w, total_exposure=total_v, mode=mode, k=k, w=w_raw, t=t_raw,
+    )
+
+
+def buhlmann_straub_stack_moments(
+    span_exposure, span_b2, span_weights, *, exposure_divisor: int = 1,
+) -> BuhlmannStraubMoments:
+    """Closed-form Bühlmann–Straub Empirical-Bayes shrinkage constant ``k = w / t`` for one routed MoE stack.
+
+    Applies span weights ``W_r / sum(W)`` once to ``span_b2`` while keeping ``span_exposure`` unweighted so the
+    weighted span sum equals the pooled stack B2 and ``k`` lives in exposure units. When ``t <= 0`` or ``w / t``
+    overflows, returns ``mode="full_pool", k=None``. Near zero-variance or sign-flip boundaries, resolves exact
+    rational moments via ``Fraction`` so floating-point roundoff cannot fabricate ``k = 0``.
+    """
+    check.require(type(exposure_divisor) is int and exposure_divisor >= 1, "exposure_divisor must be a positive integer")
+    raw_v = _numeric_array(span_exposure, 2, "span_exposure")
+    raw_b2 = _numeric_array(span_b2, 2, "span_b2")
+    weights = _numeric_array(span_weights, 1, "span_weights", strictly_positive=True)
+    orig_v = raw_v.tolist() if isinstance(span_exposure, np.ndarray) else span_exposure
+    orig_b = raw_b2.tolist() if isinstance(span_b2, np.ndarray) else span_b2
+    orig_w = weights.tolist() if isinstance(span_weights, np.ndarray) else span_weights
+    return _buhlmann_straub_moments_impl(
+        raw_v, raw_b2, weights, exposure_divisor,
+        lambda experts, e_act, n_spans, df_w: _exact_buhlmann_straub_moments(
+            orig_v, orig_b, orig_w, exposure_divisor, experts, e_act, n_spans, df_w,
+        ),
+    )
+
+
+def buhlmann_straub_rate_shape_moments(
+    cell_span_exposure, cell_span_b2, span_weights,
+) -> BuhlmannStraubMoments:
+    """Closed-form rate-shape Bühlmann–Straub moments across common admitted positive-pool cells ``C``.
+
+    Normalizes each common cell ``c`` by its pooled sensitivity ``P_c = sum_{s, e} a_s B_{c, s, e} / sum_{s, e} v_{c, s, e}``
+    into visit-unit span totals ``Y_{s, e} = mean_c(B_{c, s, e} / P_c)`` paired with matching unweighted cell-mean
+    exposures ``v_bar_{s, e} = mean_c(v_{c, s, e})``. At near-zero variance or sign-flip cancellation boundaries,
+    recomputes ``P_c``, ``Y_{s, e}``, ``v_bar_{s, e}`` and moments from the original raw inputs in exact ``Fraction``
+    arithmetic so floating-point normalization roundoff cannot corrupt ``k`` or ``mode``.
+    """
+    raw_v = _numeric_array(cell_span_exposure, 3, "cell_span_exposure")
+    raw_b = _numeric_array(cell_span_b2, 3, "cell_span_b2")
+    weights = _numeric_array(span_weights, 1, "span_weights", strictly_positive=True)
+    n_cells, n_spans, experts = raw_v.shape
+    check.require(raw_b.shape == raw_v.shape and weights.shape == (n_spans,),
+                  "cell_span_exposure, cell_span_b2 and span_weights shapes disagree")
+    check.require(n_cells >= 1, "rate-shape Bühlmann-Straub requires at least 1 common cell")
+    check.require(n_spans >= 2, f"Bühlmann-Straub requires at least 2 spans (got {n_spans})")
+    check.require(experts >= 2, f"Bühlmann-Straub requires at least 2 experts (got {experts})")
+    check.require(not np.any((raw_v == 0.0) & (raw_b > 0.0)), "zero-exposure span cell has nonzero B2")
+
+    a = weights / float(weights.sum())
+    y_se = np.zeros((n_spans, experts), dtype=np.float64)
+    for c in range(n_cells):
+        v_c_sum = float(raw_v[c].sum())
+        check.require(math.isfinite(v_c_sum) and v_c_sum > 0.0, f"cell {c}: zero total exposure")
+        b_c_max = float(raw_b[c].max())
+        check.require(b_c_max > 0.0, f"cell {c}: non-positive pooled B2 cannot normalize rate shape")
+        b_c_norm = raw_b[c] / b_c_max
+        p_c_norm = float(np.sum(a[:, None] * b_c_norm)) / v_c_sum
+        check.require(math.isfinite(p_c_norm) and p_c_norm > 0.0,
+                      f"cell {c}: pooled sensitivity overflows or underflows float64")
+        y_se += b_c_norm / p_c_norm
+    y_se /= float(n_cells)
+    check.require(np.isfinite(y_se).all(), "normalized rate-shape span totals overflow float64")
+    v_sum_se = raw_v.sum(axis=0)
+    orig_v = raw_v.tolist() if isinstance(cell_span_exposure, np.ndarray) else cell_span_exposure
+    orig_b = raw_b.tolist() if isinstance(cell_span_b2, np.ndarray) else cell_span_b2
+    orig_w = weights.tolist() if isinstance(span_weights, np.ndarray) else span_weights
+    return _buhlmann_straub_moments_impl(
+        v_sum_se, y_se, weights, n_cells,
+        lambda e_cnt, e_act, s_cnt, df_w: _exact_rate_shape_moments(
+            orig_v, orig_b, orig_w, n_cells, e_cnt, e_act, s_cnt, df_w,
+        ),
     )
 
 
@@ -308,6 +396,116 @@ def apply_buhlmann_straub_prior(
 
     check.require(np.isfinite(s_eb).all() and np.isfinite(planned).all(), "planned routing prior B2 overflows float64")
     return pf, s_pool, s_eb, planned
+
+
+def apply_buhlmann_straub_rate_shape_prior(
+    proj_exposure,
+    cell_b2_raw,
+    cell_proj_index,
+    common_cell_indices,
+    *,
+    k: float | None,
+    beta: float = DEFAULT_ROUTING_PRIOR_BETA,
+    available_mask=None,
+):
+    """Apply the 2-level rate-shape Bühlmann–Straub Empirical-Bayes prior across all cells of one MoE stack.
+
+    1. Fit one shared scalar expert sensitivity ``theta[e]`` over common admitted positive-pool cells ``C`` by passing
+       visit-unit totals ``Y[e] = mean_{c in C}(B[c, e] / P_c)`` and matching exposures ``v_bar[e] = mean_{c in C}(v[p(c), e])``
+       into ``apply_buhlmann_straub_prior(..., k=k, beta=beta)`` (pooled sensitivity ``= 1``; unseen experts ``theta[e] = 1``).
+    2. Reconstruct each cell's guard-escape-unbiased rate shape over active offering experts ``A_c``:
+           s_pool[c]      = sum_{e in A_c} B[c, e] / sum_{e in A_c} (v[p(c), e] * theta[e])
+           planned[c, e]  = ((1 - beta) * v[p(c), e] + beta * N_{p(c)} / E) * theta[e] * s_pool[c]
+
+    Returns ``(theta, s_pool, planned)``. Preserves individual ``available_mask`` entries and never clips non-monotone steps.
+    """
+    check.require(type(beta) in (int, float) and math.isfinite(beta) and 0.0 <= beta <= 1.0,
+                  "routing_prior_beta must lie in [0, 1]")
+    check.require(k is None or (type(k) in (int, float) and math.isfinite(k) and k >= 0.0),
+                  "Bühlmann-Straub k must be None or a finite non-negative number")
+    v_pe = _numeric_array(proj_exposure, 2, "proj_exposure")
+    n_proj, experts = v_pe.shape
+    check.require(n_proj >= 1 and experts >= 2, "proj_exposure needs at least 1 projection and 2 experts")
+    b2 = _numeric_array(cell_b2_raw, 2, "cell_b2_raw")
+    n_cells, b2_experts = b2.shape
+    check.require(n_cells >= 1 and b2_experts == experts, "cell_b2_raw must be cells x experts")
+    check.require(isinstance(cell_proj_index, (list, tuple)) and len(cell_proj_index) == n_cells
+                  and all(type(p) is int and 0 <= p < n_proj for p in cell_proj_index),
+                  "cell_proj_index must hold one valid projection index per cell")
+    check.require(isinstance(common_cell_indices, (list, tuple)) and bool(common_cell_indices)
+                  and all(type(c) is int and 0 <= c < n_cells for c in common_cell_indices)
+                  and len(set(common_cell_indices)) == len(common_cell_indices),
+                  "common_cell_indices must be non-empty unique cell indices")
+    if available_mask is None:
+        avail = np.ones(b2.shape, dtype=bool)
+    else:
+        try:
+            mask_cells = np.asarray(available_mask, dtype=object)
+            avail = np.asarray(available_mask)
+        except ValueError as error:
+            raise ValueError("available_mask must be a rectangular boolean array") from error
+        check.require(avail.shape == b2.shape and all(isinstance(x, (bool, np.bool_)) for x in mask_cells.flat),
+                      "available_mask must be a boolean array matching cell_b2_raw shape")
+        avail = avail.astype(bool)
+
+    for c in range(n_cells):
+        p = cell_proj_index[c]
+        active_p = v_pe[p] > 0.0
+        check.require(not np.any((~active_p) & avail[c] & (b2[c] > 0.0)),
+                      f"zero-exposure routed expert has nonzero B2 at cell {c}")
+        check.require(bool((active_p & avail[c]).any()), f"no active routed expert offers cell {c}")
+
+    y_e = np.zeros(experts, dtype=np.float64)
+    v_bar_e = np.zeros(experts, dtype=np.float64)
+    for c in common_cell_indices:
+        p = cell_proj_index[c]
+        active_p = v_pe[p] > 0.0
+        check.require(bool(avail[c, active_p].all()), f"common cell {c} is not admitted by all active experts")
+        b_c_max = float(b2[c, active_p].max())
+        check.require(b_c_max > 0.0, f"common cell {c} has zero pooled B2")
+        b_c_norm = b2[c] / b_c_max
+        p_c_norm = float(b_c_norm[active_p].sum()) / float(v_pe[p, active_p].sum())
+        check.require(math.isfinite(p_c_norm) and p_c_norm > 0.0,
+                      f"common cell {c}: pooled sensitivity overflows or underflows float64")
+        y_e += np.where(active_p, b_c_norm / p_c_norm, 0.0)
+        v_bar_e += v_pe[p]
+    y_e /= float(len(common_cell_indices))
+    v_bar_e /= float(len(common_cell_indices))
+    check.require(np.isfinite(y_e).all() and np.isfinite(v_bar_e).all(),
+                  "normalized rate-shape totals overflow float64")
+    check.require(bool(np.array_equal(v_bar_e > 0.0, np.any(v_pe > 0.0, axis=0))),
+                  "active routed expert has zero exposure on common rate-shape cells")
+
+    _, s_pool_y, s_eb_y, _ = apply_buhlmann_straub_prior(v_bar_e, y_e[:, None], k=k, beta=beta)
+    check.require(math.isclose(float(s_pool_y[0]), 1.0, rel_tol=1e-11, abs_tol=1e-11),
+                  f"normalized rate-shape pooled sensitivity must equal 1 (got {s_pool_y[0]})")
+    theta = s_eb_y[:, 0]
+
+    s_pool = np.zeros(n_cells, dtype=np.float64)
+    planned = np.zeros_like(b2)
+    plan_v_by_proj = [(1.0 - beta) * v_pe[p] + beta * (float(v_pe[p].sum()) / experts) for p in range(n_proj)]
+    for c in range(n_cells):
+        p = cell_proj_index[c]
+        avail_c = avail[c]
+        active_c = (v_pe[p] > 0.0) & avail_c
+        unseen_c = (v_pe[p] == 0.0) & avail_c
+        numer = float(b2[c, active_c].sum())
+        check.require(math.isfinite(numer), f"cell {c}: pooled B2 overflows float64")
+        if numer == 0.0:
+            check.require(not bool(unseen_c.any()),
+                          f"cannot derive nonzero routing prior at cell {c} when all active siblings have zero B2")
+            continue
+        denom = float(np.sum(v_pe[p, active_c] * theta[active_c]))
+        check.require(math.isfinite(denom) and denom > 0.0,
+                      f"cell {c}: non-positive theta-weighted exposure")
+        sp = numer / denom
+        check.require(math.isfinite(sp), f"pooled rate shape overflows float64 at cell {c}")
+        s_pool[c] = sp
+        planned[c, avail_c] = plan_v_by_proj[p][avail_c] * theta[avail_c] * sp
+
+    check.require(np.isfinite(theta).all() and np.isfinite(s_pool).all() and np.isfinite(planned).all(),
+                  "planned rate-shape routing prior B2 overflows float64")
+    return theta, s_pool, planned
 
 
 def tier_table(cells, experts, tier_rungs, roles):
