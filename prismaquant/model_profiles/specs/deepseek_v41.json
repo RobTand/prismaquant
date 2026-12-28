@@ -70,7 +70,7 @@
       "engine": {"allocator": "expandable_segments:True", "gpu_memory_utilization": 0.9, "max_num_batched_tokens": 2048},
       "envelopes": {
         "tp1": {
-          "receipt_sha256": "5f2ef214b458e264ead4ad2e7fa7b7e1942f483d9036897a28417907cf81ef5c",
+          "receipt_sha256": "c076ca56bdb15e47e829d2299f317b960a560ea91660a8a3ba056f0615c4a325",
           "sequences": 1,
           "runtime_buffer_bytes": 537716544,
           "contexts": [

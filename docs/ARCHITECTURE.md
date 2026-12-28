@@ -19451,7 +19451,7 @@ control rate of the envelope (1.5 at 8K on one Spark). If it is, the arm is `ref
 proposal.
 The cap of a rank is the available memory of the host, less a free floor of 6 GiB, the KV cache and
 the reserve. Each spec states `kv_cache_bytes`, the cache that the engine allocates on each rank. It
-must hold the requests of the spec (including vLLM V1's 1 mandatory null KV block; for DeepSeek-V4.1 TP1, `116,928 * (933 + ceil(tokens / 64))` = `124,060,608` at 8K, `348,562,368` at 128K, and `2,024,842,176` at 1M, `#6612`), and the budget charges all of it. The `memory` block of the profile `release` holds the measured envelope of
+must hold the requests of the spec (including vLLM V1's 1 mandatory null KV block; for DeepSeek-V4.1 TP1, `116,928 * (933 + ceil(tokens / 64))` = `124,060,608` at 8K, `348,562,368` at 128K, and `2,024,842,176` at 1M, verified by Flux job `fB1X84jpm1y` on vLLM `0.36.0rc1.dev564+gfc6955592` with `enable_prefix_caching=False` and recorded in `WAVE3B_1SPARK_MEMORY_RECEIPT_V2.json` `c076ca56...`, `#6612`), and the budget charges all of it. The `memory` block of the profile `release` holds the measured envelope of
 one Spark: the KV of one request, the reserve and the runtime buffers at 8K, 128K and 1M tokens, and the
 highest fixed routed mean of a `tier-*` release. The reserve includes the MoE workspace and leaves out the KV cache. At 1M it is a projection. A solve for one Spark takes
 its reserve and runtime buffers from this envelope and refuses another reserve or context; dense rates are always controlled by PACT from B2 sensitivity across the full admitted pool menus (`dense_mix: "pact"`). For `tp2`, `ep2` and `pp2`, supply the minimum available memory across hosts and a reserve per rank.

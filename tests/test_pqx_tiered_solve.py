@@ -562,7 +562,7 @@ PLANS = {t: dict(release_topology=t, kv=dict(bytes_per_context_token=[1790] * n,
 @pytest.mark.parametrize("context,cap,top", [(8192, 107_394_538_816, 371), (131072, 105_208_506_176, 371), (1048576, 101_427_000_213, 346)])
 def test_the_one_spark_budget_takes_each_measured_term_once(memory, context, cap, top):
     """The caps are those of the R1 audit adjusted for vLLM V1's mandatory 1-null-block KV reservation (+116,928 B; #6612). The two measured mixes give weights below them only where the receipt says that they fit."""
-    kv = {8192: 124_060_608, 131072: 348_562_368, 1048576: 2_024_842_176}[context]  # Exact vLLM V1 minimum: 116,928 * (933 + tokens // 64), including 1 null block (#6612).
+    kv = {8192: 124_060_608, 131072: 348_562_368, 1048576: 2_024_842_176}[context]  # Exact vLLM V1 minimum: 116,928 * (933 + ceil(tokens / 64)), including 1 null block (#6612).
     budget = dict(mem_available_bytes=IDLE, context_tokens=context, sequences=1, kv_cache_bytes=kv)
     (got,), (outside,), row = rank_budget(budget, PLANS["tp1"], memory)
     assert (got, row["max_routed_q256"]) == (cap, top) and got + outside + FLOOR == IDLE
@@ -576,13 +576,17 @@ def test_the_one_spark_budget_takes_each_measured_term_once(memory, context, cap
 def test_dsv41_one_spark_kv_bytes_includes_vllm_v1_null_block(memory):
     """Regression for #6612: each DeepSeek-V4.1 TP1 context kv_bytes covers full-attention blocks plus vLLM V1's 1 mandatory null block."""
     # DeepSeek-V4.1 hybrid KV layout on vLLM V1 (block_size=64, 116,928 B/block):
-    # 932 fixed sliding-window/indexer blocks + ceil(tokens / 64) context blocks + 1 mandatory vLLM V1 null block = 933 + ceil(tokens / 64).
+    # 932 fixed blocks (7 * 133 sliding-window + 1 compressor-state) + ceil(tokens / 64) context blocks + 1 mandatory vLLM V1 null block = 933 + ceil(tokens / 64).
     block_bytes = 116_928
     base_blocks_incl_null = 933
-    rows = {r["tokens"]: r for r in memory["envelopes"]["tp1"]["contexts"]}
+    tp1 = memory["envelopes"]["tp1"]
+    assert tp1["receipt_sha256"] == "c076ca56bdb15e47e829d2299f317b960a560ea91660a8a3ba056f0615c4a325"
+    rows = {r["tokens"]: r for r in tp1["contexts"]}
     for tokens in (8192, 131072, 1048576):
         need_blocks = base_blocks_incl_null + ((tokens + 63) // 64)
         assert rows[tokens]["kv_bytes"] == block_bytes * need_blocks, (tokens, rows[tokens]["kv_bytes"])
+        with pytest.raises(ValueError, match="does not hold 1 sequences"):
+            rank_budget(dict(mem_available_bytes=IDLE, context_tokens=tokens, sequences=1, kv_cache_bytes=rows[tokens]["kv_bytes"] - 1), PLANS["tp1"], memory)
 
 
 @pytest.mark.parametrize("topology,change,pattern", [
