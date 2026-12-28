@@ -801,7 +801,7 @@ def test_selective_encode_manifest_packing_fill_and_fail_closed_validation():
     u1["cells_by_kind"]["winner"] = sorted([*u1["cells_by_kind"].get("winner", []), *added_pairs])
     u1["cell_counts_by_kind"]["winner"] = len(u1["cells_by_kind"]["winner"])
     u1["expert_rungs"] = len(u1["experts"]) * len(u1["rates_q256"])
-    u1["leaf_cells"] = u1["expert_rungs"] * w1_overlap["projection_multiplier"]
+    u1["leaf_cells"] = u1["expert_rungs"] * w1_overlap["projections_per_expert"]
     with pytest.raises(ValueError, match="overlaps Wave-0"):
         validate_selective_encode_manifest(w1_overlap)
 
