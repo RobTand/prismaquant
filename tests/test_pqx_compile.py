@@ -41,11 +41,14 @@ def test_pure_urtq1_release_matches_the_wire_contract(tmp_path):
 
 
 def test_compile_pqx_release_emits_quarter_rates_token_only_when_effective(tmp_path):
-    """#6621: a stray caller quarter-rate token is stripped when no effective quarter-rate leaf exists, and emitted iff one does."""
+    """#6621/#6627: allow_v11 emits pqx-1.1 iff an effective quarter-rate leaf exists; stray caller token fails closed."""
+    (tmp_path / "v10_bad").mkdir()
     (tmp_path / "v10").mkdir()
     (tmp_path / "v11").mkdir()
+    with pytest.raises(ValueError, match="unsupported must_understand"):
+        release(tmp_path / "v10_bad", {Q: urtq(4), K: urtq(1.5)}, tokens=[URTQ1_QUARTER_RATES_TOKEN], allow_v11=True)
     out_v10, cfg_v10, sidecar_v10, shards_v10, markers_v10, _ = release(
-        tmp_path / "v10", {Q: urtq(4), K: urtq(1.5)}, tokens=[URTQ1_QUARTER_RATES_TOKEN], allow_v11=True
+        tmp_path / "v10", {Q: urtq(4), K: urtq(1.5)}, allow_v11=True
     )
     summary_v10 = cfg_v10["quantization_config"]
     assert summary_v10["compat_profile"] == "pqx-1.0" and summary_v10["format_version"] == "1.0"
