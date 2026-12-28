@@ -743,7 +743,7 @@ def main(argv: list[str] | None = None) -> int:
         )
     tokenizer = AutoTokenizer.from_pretrained(
         args.model,
-        trust_remote_code=True,
+        trust_remote_code=False,
         local_files_only=Path(args.model).exists(),
     )
     calib_ids = load_calibration(

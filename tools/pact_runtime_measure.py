@@ -14,6 +14,7 @@ from prismaquant.pact_campaign_plan import (
 from prismaquant.pact_campaign_io import captured_trace, plan_serving_image, readonly_files, require_export_image
 from prismaquant.pact_campaign_io import require_spark_host, runtime_result, serve_runtime_request
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec
+from prismaquant.trust_policy_env import apply_offline_hf_env
 from prismaquant.pact_campaign_io import measured_environment, read_pin, require, source_model_config, write
 from prismaquant.pact_campaign_roles import validate_serving_targets
 from prismaquant.pact_campaign_ranks import campaign_rank_count, require_collective_bytes, require_expert_ranks
@@ -251,6 +252,7 @@ def _vllm_apply_model_serialization():
 
 
 def measure_arm(stage, spec, base, output):
+    apply_offline_hf_env()
     if stage == "stage4" and spec.get("kind") == "teacher":
         from prismaquant.pact_campaign_gold import TEACHER_REFERENCE_STREAMED, _reference_mode, streamed_teacher_arm
         # A streamed teacher reads the source layer by layer and starts no vLLM engine.

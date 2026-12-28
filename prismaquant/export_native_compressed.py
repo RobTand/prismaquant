@@ -4194,8 +4194,7 @@ def _export_resume_fingerprint(
       consumes, and of the non-shard files it reads from the checkpoint root:
       ``config.json`` (the skeleton the payloads were quantized against),
       ``model.safetensors.index.json`` (which shard each tensor comes from)
-      and every root ``*.py``, which a ``trust_remote_code`` checkpoint is
-      built through (all of them, not only the ones ``auto_map`` names).
+      and every root ``*.py`` as inert source metadata.
       See `build_source_checkpoint_identity`. Content, not path: a relocated
       checkpoint still resumes, a same-size value edit does not.
     * ``requested_dtype`` -- the parameter dtype the source read narrows to.
@@ -5172,7 +5171,7 @@ def _export(argv, resources):
         args.model, out_dir, config_assignment, config_bf16_passthrough,
         extra_ignore=extra_ignore,
         transform_config=None)
-    _copy_tokenizer(original_model, out_dir, code_root=args.model)
+    _copy_tokenizer(original_model, out_dir)
 
     with open(out_dir / "mixed_native_manifest.json", "w") as f:
         f.write(INSERTION_ASCII_INDENT2_LAX.text({
@@ -5673,7 +5672,7 @@ def _apply_visual_recipe_quant(
     return out
 
 
-def _copy_tokenizer(src_model: str, out_dir: Path, *, code_root: str | None = None) -> None:
+def _copy_tokenizer(src_model: str, out_dir: Path) -> None:
     src = Path(src_model)
     for name in (
         "tokenizer_config.json", "tokenizer.json", "chat_template.jinja",
@@ -5689,26 +5688,6 @@ def _copy_tokenizer(src_model: str, out_dir: Path, *, code_root: str | None = No
         p = src / name
         if p.exists():
             shutil.copy2(p, out_dir / name)
-    # Custom architecture modules (trust_remote_code). MiniMax-M2 ships
-    # `configuration_minimax_m2.py` + `modeling_minimax_m2.py`;
-    # DeepSeek-V3 and similar use the same pattern. vLLM's config loader
-    # re-reads these via `get_class_from_dynamic_module` when the
-    # exported config's `auto_map` still references them, so they must
-    # travel with the checkpoint. Copy every `.py` at the source root
-    # (there's only ever a handful — the custom modules and occasionally
-    # a `modular_*.py` generator; the autogen header warns not to ship
-    # both but copying is harmless).
-    code_root = Path(code_root or src_model)
-    owner = bound_checkpoint_for(code_root / "config.json")
-    if owner is None:
-        for py in code_root.glob("*.py"):
-            shutil.copy2(py, out_dir / py.name)
-    else:
-        for name, raw in owner.metadata.items():
-            if name.endswith(".py"):
-                (out_dir / name).write_bytes(raw)
-
-
 
 def _source_has_prefixed_weights(src_model: str, prefix: str) -> bool:
     """Return True when the source safetensors index contains any key

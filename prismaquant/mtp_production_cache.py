@@ -116,7 +116,7 @@ def _load_exact_mtp_wrapper(
     local_only = Path(model_path).exists()
     cfg = AutoConfig.from_pretrained(
         model_path,
-        trust_remote_code=True,
+        trust_remote_code=False,
         local_files_only=local_only,
     )
     text_config = getattr(cfg, "text_config", cfg)

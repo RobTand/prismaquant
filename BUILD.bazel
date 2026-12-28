@@ -123,6 +123,16 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/deepseek_v41_prompt_encoding",
+    srcs = [
+        "prismaquant/deepseek_v41_prompt_encoding.py",
+    ],
+    data = [
+        ":files/prismaquant/data",
+    ],
+)
+
+pq_py_library(
     name = "tools/nvfp4_served_qdq_bench",
     srcs = [
         "tools/nvfp4_served_qdq_bench.py",
@@ -202,6 +212,7 @@ pq_py_library(
         ":prismaquant/model_profiles/structure/__init__",
         ":prismaquant/model_profiles/vllm_registry",
         ":prismaquant/recipe_names",
+        ":prismaquant/trust_policy_env",
         ":prismaquant/visual_linears",
         ":prismaquant/walk_claims",
         "@pq_pip//torch",
@@ -1137,6 +1148,26 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/dag_federated_compute_entry",
+    srcs = [
+        "prismaquant/dag_federated_compute_entry.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/dag_federated_contracts",
+        ":prismaquant/dag_federated_prep",
+        ":prismaquant/dag_federated_protocol",
+        ":prismaquant/digests",
+        ":prismaquant/io_engine",
+        ":prismaquant/staged_manifest",
+        ":prismaquant/urtq_encode_fast",
+        ":prismaquant/urtq_spec",
+        "@pq_pip//numpy",
+        "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
     name = "archive/refactor_2026-10-16/tools/verify_refactor_unit",
     srcs = [
         "archive/refactor_2026-10-16/tools/verify_refactor_unit.py",
@@ -1564,6 +1595,18 @@ pq_py_library(
     ],
 )
 
+pq_py_library(
+    name = "prismaquant/dag_federated_enrollment",
+    srcs = [
+        "prismaquant/dag_federated_enrollment.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/dag_federated_protocol",
+        ":prismaquant/digests",
+    ],
+)
+
 filegroup(
     name = "files/archive/production_render_staged_2026-07-30",
     srcs = glob(["archive/production_render_staged_2026-07-30/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
@@ -1639,7 +1682,9 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/dag_federated_enrollment",
         ":prismaquant/dag_federated_protocol",
+        ":prismaquant/dag_federated_r2_meter",
         ":prismaquant/digests",
         ":prismaquant/file_identity",
         ":prismaquant/staged_manifest",
@@ -2124,6 +2169,38 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/campaign_disk_governor",
+    srcs = [
+        "prismaquant/campaign_disk_governor.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/contract_checks",
+        ":prismaquant/dag_federated_contracts",
+        ":prismaquant/dag_reconciler",
+        ":prismaquant/digests",
+        ":prismaquant/federated_publish_receipts",
+        ":prismaquant/federated_release_contracts",
+        ":prismaquant/io_buffers",
+        ":prismaquant/mount_facts",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/dag_federated_contracts",
+    srcs = [
+        "prismaquant/dag_federated_contracts.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/contract_checks",
+        ":prismaquant/digests",
+        ":prismaquant/trust_policy_env",
+        ":prismaquant/vendored_pin_contract",
+    ],
+)
+
+pq_py_library(
     name = "prismaquant/runtime_price_primitives",
     srcs = [
         "prismaquant/runtime_price_primitives.py",
@@ -2549,6 +2626,25 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/pq_worker_sandbox",
+    srcs = [
+        "prismaquant/pq_worker_sandbox.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/dag_federated_compute_entry",
+        ":prismaquant/dag_federated_enrollment",
+        ":prismaquant/dag_federated_prep",
+        ":prismaquant/dag_federated_protocol",
+        ":prismaquant/digests",
+        ":prismaquant/io_engine",
+        ":prismaquant/staged_manifest",
+        ":prismaquant/urtq_names",
+        "@pq_pip//urllib3",
+    ],
+)
+
+pq_py_library(
     name = "experiments/build_glm_tr3_teacher",
     srcs = [
         "experiments/build_glm_tr3_teacher.py",
@@ -2726,6 +2822,23 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/federated_catalog_verify",
+    srcs = [
+        "prismaquant/federated_catalog_verify.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/contract_checks",
+        ":prismaquant/digests",
+        ":prismaquant/federated_release_contracts",
+        ":prismaquant/pact_campaign_report",
+        ":prismaquant/pact_checkpoint_catalog",
+        ":prismaquant/pact_checkpoint_files",
+        ":prismaquant/pact_checkpoint_reuse",
+    ],
+)
+
+pq_py_library(
     name = "archive/respinquant_2026-05-13/tools/create_residual_adapter_variant",
     srcs = [
         "archive/respinquant_2026-05-13/tools/create_residual_adapter_variant.py",
@@ -2772,6 +2885,11 @@ pq_py_library(
         ":prismaquant/source_read_plan",
         "@pq_pip//transformers",
     ],
+)
+
+filegroup(
+    name = "files/research-alloc",
+    srcs = glob(["research-alloc/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
 )
 
 pq_py_library(
@@ -2981,6 +3099,20 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/federated_publish_receipts",
+    srcs = [
+        "prismaquant/federated_publish_receipts.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/contract_checks",
+        ":prismaquant/digests",
+        ":prismaquant/federated_release_contracts",
+        "@pq_pip//huggingface_hub",
     ],
 )
 
@@ -3437,6 +3569,7 @@ pq_py_library(
         ":prismaquant/catalog_rs",
         ":prismaquant/contract_checks",
         ":prismaquant/digests",
+        ":prismaquant/federated_release_contracts",
         ":prismaquant/model_structure_metadata",
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pact_campaign_roles",
@@ -3645,9 +3778,12 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/checkpoint_identity",
+        ":prismaquant/contract_checks",
         ":prismaquant/cost_stage_checkpoint",
+        ":prismaquant/dag_federated_protocol_v2",
         ":prismaquant/digests",
         ":prismaquant/export_output_safety",
+        ":prismaquant/federated_release_contracts",
         ":prismaquant/lane_declarations",
         ":prismaquant/layer_config",
         ":prismaquant/mount_facts",
@@ -3979,6 +4115,21 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/async_prefetcher",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/pqx_dsv41_mode_a",
+    srcs = [
+        "prismaquant/pqx_dsv41_mode_a.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/contract_checks",
+        ":prismaquant/dag_federated_contracts",
+        ":prismaquant/dag_federated_protocol_v2",
+        ":prismaquant/digests",
+        ":prismaquant/io_engine",
     ],
 )
 
@@ -5001,6 +5152,17 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/vendored_pin_contract",
+    srcs = [
+        "prismaquant/vendored_pin_contract.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/contract_checks",
+    ],
+)
+
+pq_py_library(
     name = "prismaquant/glm_mtp_selection",
     srcs = [
         "prismaquant/glm_mtp_selection.py",
@@ -5200,6 +5362,20 @@ pq_py_library(
         ":prismaquant/streamed_identity_cache",
         ":prismaquant/streaming_model",
         "@pq_pip//huggingface_hub",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/trust_policy",
+    srcs = [
+        "prismaquant/trust_policy.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/contract_checks",
+        ":prismaquant/dag_federated_contracts",
+        ":prismaquant/model_structure_metadata",
+        ":prismaquant/trust_policy_env",
     ],
 )
 
@@ -5750,12 +5926,39 @@ pq_py_library(
     ],
 )
 
+filegroup(
+    name = "files/docker",
+    srcs = glob(["docker/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
+)
+
 pq_py_library(
     name = "archive/reap_2026-05-15/prismaquant/observers/expert_saliency",
     srcs = [
         "archive/reap_2026-05-15/prismaquant/observers/expert_saliency.py",
     ],
     deps = [
+        "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/dag_federated_verify_v2",
+    srcs = [
+        "prismaquant/dag_federated_verify_v2.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/dag_federated_contracts",
+        ":prismaquant/dag_federated_protocol",
+        ":prismaquant/dag_federated_verify",
+        ":prismaquant/digests",
+        ":prismaquant/federated_b2_pin",
+        ":prismaquant/io_engine",
+        ":prismaquant/pqx_dsv41_contract",
+        ":prismaquant/urtq_encode_fast",
+        ":prismaquant/urtq_names",
+        ":prismaquant/urtq_spec",
+        "@pq_pip//numpy",
         "@pq_pip//torch",
     ],
 )
@@ -5831,6 +6034,13 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/trust_policy_env",
+    srcs = [
+        "prismaquant/trust_policy_env.py",
+    ],
+)
+
+pq_py_library(
     name = "prismaquant/producer_identity",
     srcs = [
         "prismaquant/producer_identity.py",
@@ -5870,6 +6080,18 @@ pq_py_library(
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pact_campaign_reconcile",
         ":prismaquant/quality_stage",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/federated_release_contracts",
+    srcs = [
+        "prismaquant/federated_release_contracts.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/contract_checks",
+        ":prismaquant/digests",
     ],
 )
 
@@ -6623,6 +6845,7 @@ pq_py_library(
         ":prismaquant/compressed_route_sweep_gate",
         ":prismaquant/dev_mode",
         ":prismaquant/digests",
+        ":prismaquant/federated_release_contracts",
         ":prismaquant/lane_declarations",
         ":prismaquant/lane_spec",
         ":prismaquant/schemas",
@@ -6725,6 +6948,11 @@ pq_py_library(
     ],
 )
 
+filegroup(
+    name = "files/rotpilot-out",
+    srcs = glob(["rotpilot-out/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
+)
+
 pq_py_library(
     name = "prismaquant/dag_federated_protocol",
     srcs = [
@@ -6733,6 +6961,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/contract_checks",
+        ":prismaquant/dag_federated_protocol_v2",
         ":prismaquant/digests",
     ],
 )
@@ -6863,6 +7092,23 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/campaign_registry",
+    srcs = [
+        "prismaquant/campaign_registry.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/contract_checks",
+        ":prismaquant/dag_federated_contracts",
+        ":prismaquant/dag_federated_protocol",
+        ":prismaquant/digests",
+        ":prismaquant/model_profiles/__init__",
+        ":prismaquant/model_profiles/registry",
+        ":prismaquant/trust_policy",
+    ],
+)
+
+pq_py_library(
     name = "prismaquant/serving_runtime_patches/glm53_kpool_tail_slot_mapping/selfcheck_kpool_tail_slot_mapping",
     srcs = [
         "prismaquant/serving_runtime_patches/glm53_kpool_tail_slot_mapping/selfcheck_kpool_tail_slot_mapping.py",
@@ -6964,6 +7210,7 @@ pq_py_library(
         ":prismaquant/model_profiles/registry",
         ":prismaquant/model_runtime",
         ":prismaquant/probe_inventory",
+        ":prismaquant/trust_policy_env",
         ":prismaquant/walk_claims",
         "@pq_pip//torch",
         "@pq_pip//transformers",
@@ -7162,6 +7409,11 @@ pq_py_library(
     ],
 )
 
+filegroup(
+    name = "files/examples/launchers",
+    srcs = glob(["examples/launchers/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
+)
+
 pq_py_library(
     name = "prismaquant/trace_disjointness",
     srcs = [
@@ -7195,6 +7447,11 @@ pq_py_library(
     ],
 )
 
+filegroup(
+    name = "files/pqtel",
+    srcs = glob(["pqtel/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
+)
+
 pq_py_library(
     name = "tools/build_platform_wheel",
     srcs = [
@@ -7216,6 +7473,19 @@ pq_py_library(
     name = "experiments/glm_expandable_analysis",
     srcs = [
         "experiments/glm_expandable_analysis.py",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/dag_federated_protocol_v2",
+    srcs = [
+        "prismaquant/dag_federated_protocol_v2.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/contract_checks",
+        ":prismaquant/dag_federated_contracts",
+        ":prismaquant/digests",
     ],
 )
 
@@ -7314,6 +7584,24 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/pq_worker_daemon_v2",
+    srcs = [
+        "prismaquant/pq_worker_daemon_v2.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/artifact_store",
+        ":prismaquant/dag_boinc_adapter",
+        ":prismaquant/dag_federated_enrollment",
+        ":prismaquant/dag_federated_protocol",
+        ":prismaquant/pq_worker_daemon",
+        ":prismaquant/pq_worker_sandbox",
+        ":prismaquant/staged_manifest",
+        ":prismaquant/urtq_names",
+    ],
+)
+
+pq_py_library(
     name = "archive/halo_2026-05-15/prismaquant/halo",
     srcs = [
         "archive/halo_2026-05-15/prismaquant/halo.py",
@@ -7339,6 +7627,11 @@ pq_py_library(
 filegroup(
     name = "files/prismaquant/vendored/transformers_deepseek_v41",
     srcs = glob(["prismaquant/vendored/transformers_deepseek_v41/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
+)
+
+filegroup(
+    name = "files/tier2-out",
+    srcs = glob(["tier2-out/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
 )
 
 filegroup(
@@ -7395,6 +7688,11 @@ pq_py_library(
         "@pq_pip//torch",
         "@pq_pip//transformers",
     ],
+)
+
+filegroup(
+    name = "files/calib-study",
+    srcs = glob(["calib-study/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
 )
 
 pq_py_library(
@@ -7745,10 +8043,13 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/contract_checks",
+        ":prismaquant/dag_federated_contracts",
         ":prismaquant/digests",
         ":prismaquant/io_engine",
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pqx_dsv41_contract",
+        ":prismaquant/pqx_pool",
+        ":prismaquant/pqx_spec",
         ":prismaquant/safetensors_header",
         ":prismaquant/urtq_names",
         ":prismaquant/urtq_spec",
@@ -8233,6 +8534,7 @@ pq_py_library(
         ":prismaquant/digests",
         ":prismaquant/fleet_defaults",
         ":prismaquant/hessian_capture",
+        ":prismaquant/model_structure_metadata",
         ":prismaquant/on_policy_prompts",
         ":prismaquant/on_policy_verify",
         ":prismaquant/pact_embedding",
@@ -8244,6 +8546,7 @@ pq_py_library(
         ":prismaquant/streamed_model_identity",
         ":prismaquant/tensor_digests",
         ":prismaquant/tokenizer_files",
+        ":prismaquant/trust_policy_env",
         ":prismaquant/wire_producer_contract",
         "@pq_pip//safetensors",
         "@pq_pip//torch",
@@ -8601,6 +8904,25 @@ filegroup(
     srcs = glob(["prismaquant/data/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
 )
 
+filegroup(
+    name = "files/atlas-out",
+    srcs = glob(["atlas-out/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
+)
+
+pq_py_library(
+    name = "prismaquant/boinc_app_signing",
+    srcs = [
+        "prismaquant/boinc_app_signing.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/dag_federated_protocol",
+        ":prismaquant/digests",
+        ":prismaquant/wire_producer_contract",
+        "@pq_pip//packaging",
+    ],
+)
+
 pq_py_library(
     name = "archive/hdq_2026-05-14/tests/test_joint_hadamard_format_search",
     srcs = [
@@ -8612,6 +8934,11 @@ pq_py_library(
         "@pq_pip//safetensors",
         "@pq_pip//torch",
     ],
+)
+
+filegroup(
+    name = "files/paper",
+    srcs = glob(["paper/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
 )
 
 pq_py_library(
@@ -8668,6 +8995,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/dag_federated_contracts",
         ":prismaquant/digests",
         ":prismaquant/fp8_block_decode",
         ":prismaquant/io_engine",
@@ -8675,13 +9003,14 @@ pq_py_library(
         ":prismaquant/model_profiles/registry",
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pqx_b2_pool",
-        ":prismaquant/pqx_pool",
+        ":prismaquant/pqx_dsv41_mode_a",
         ":prismaquant/pqx_release_compiler",
         ":prismaquant/pqx_runtime",
         ":prismaquant/pqx_schedule",
         ":prismaquant/pqx_spec",
         ":prismaquant/pqx_tiered_solve",
         ":prismaquant/pqx_topology",
+        ":prismaquant/prompt_encoder",
         ":prismaquant/safetensors_header",
         ":prismaquant/source_read_plan",
         ":prismaquant/urtq_names",
@@ -9165,7 +9494,10 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/artifact_store",
         ":prismaquant/campaign_container_spec",
+        ":prismaquant/dag_federated_contracts",
+        ":prismaquant/dag_federated_enrollment",
         ":prismaquant/dag_federated_protocol",
+        ":prismaquant/dag_federated_r2_meter",
         ":prismaquant/dag_federated_verify",
         ":prismaquant/dag_graph",
         ":prismaquant/dag_protocol",
@@ -9549,6 +9881,7 @@ pq_py_library(
         ":prismaquant/pact_checkpoint_files",
         ":prismaquant/pqx_runtime",
         ":prismaquant/streamed_model_identity",
+        ":prismaquant/trust_policy_env",
         ":tools/__init__",
         ":tools/pact_runtime_live",
         ":tools/pact_runtime_scales",
@@ -9601,6 +9934,11 @@ pq_py_library(
         ":prismaquant/digests",
         "@pq_pip//datasets",
     ],
+)
+
+filegroup(
+    name = "files/deploy/cloudflare",
+    srcs = glob(["deploy/cloudflare/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
 )
 
 pq_py_library(
@@ -9713,6 +10051,11 @@ pq_py_library(
         ":prismaquant/__init__",
         "@pq_pip//pytest",
     ],
+)
+
+filegroup(
+    name = "files/deploy",
+    srcs = glob(["deploy/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
 )
 
 pq_py_library(
@@ -10131,9 +10474,15 @@ pq_py_library(
     srcs = [
         "prismaquant/prompt_encoder.py",
     ],
+    data = [
+        "prismaquant/deepseek_v41_prompt_encoding.py",
+        "prismaquant/prompt_encoder.py",
+    ],
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/contract_checks",
+        ":prismaquant/dag_federated_contracts",
+        ":prismaquant/deepseek_v41_prompt_encoding",
         ":prismaquant/digests",
         ":prismaquant/file_identity",
         ":prismaquant/model_structure_metadata",
@@ -10178,6 +10527,11 @@ pq_py_library(
     ],
 )
 
+filegroup(
+    name = "files/examples",
+    srcs = glob(["examples/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
+)
+
 pq_py_library(
     name = "experiments/pq323_provenance_artifact_checks",
     srcs = [
@@ -10189,6 +10543,26 @@ pq_py_library(
         ":prismaquant/runtime_provenance",
         "@pq_pip//pytest",
     ],
+)
+
+pq_py_library(
+    name = "prismaquant/federated_b2_pin",
+    srcs = [
+        "prismaquant/federated_b2_pin.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/dag_federated_protocol_v2",
+        ":prismaquant/digests",
+        ":prismaquant/safetensors_header",
+        ":prismaquant/staged_manifest",
+        ":prismaquant/urtq_spec",
+    ],
+)
+
+filegroup(
+    name = "files/tools/flux",
+    srcs = glob(["tools/flux/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
 )
 
 filegroup(
@@ -10229,6 +10603,11 @@ pq_py_library(
         ":prismaquant/stock_formats",
         ":prismaquant/urtq_names",
     ],
+)
+
+filegroup(
+    name = "files/rust",
+    srcs = glob(["rust/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
 )
 
 pq_py_library(
@@ -10444,7 +10823,11 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/contract_checks",
+        ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/digests",
+        ":prismaquant/federated_publish_receipts",
+        ":prismaquant/federated_release_contracts",
         ":prismaquant/shipcard",
         ":prismaquant/shipcard_slots",
         "@pq_pip//huggingface_hub",
@@ -10677,8 +11060,11 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/activation_operators",
         ":prismaquant/checkpoint_identity",
+        ":prismaquant/dag_federated_contracts",
+        ":prismaquant/dag_federated_protocol_v2",
         ":prismaquant/digests",
         ":prismaquant/exl3_lane",
+        ":prismaquant/federated_b2_pin",
         ":prismaquant/fold_alias",
         ":prismaquant/io_engine",
         ":prismaquant/memory_management",
@@ -11381,9 +11767,11 @@ pq_py_library(
         ":prismaquant/commingling_receipt",
         ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/dag_federated_backend",
+        ":prismaquant/dag_federated_contracts",
         ":prismaquant/dag_federated_protocol",
         ":prismaquant/dag_federated_relay",
         ":prismaquant/dag_federated_verify",
+        ":prismaquant/dag_federated_verify_v2",
         ":prismaquant/dag_flux_backend",
         ":prismaquant/dag_graph",
         ":prismaquant/dag_protocol",
@@ -11401,11 +11789,13 @@ pq_py_library(
         ":prismaquant/pact_campaign_plan",
         ":prismaquant/pact_campaign_ranks",
         ":prismaquant/pact_campaign_report",
+        ":prismaquant/pact_campaign_wire",
         ":prismaquant/pact_checkpoint_catalog",
         ":prismaquant/pact_checkpoint_files",
         ":prismaquant/pact_embedding",
         ":prismaquant/pact_v2_binder",
         ":prismaquant/pqx_dsv41_dag",
+        ":prismaquant/pqx_dsv41_federated_unit",
         ":prismaquant/pqx_dsv41_workers",
         ":prismaquant/pqx_runtime",
         ":prismaquant/shipcard",
@@ -11771,6 +12161,24 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/dag_federated_prep",
+    srcs = [
+        "prismaquant/dag_federated_prep.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/artifact_store",
+        ":prismaquant/dag_federated_contracts",
+        ":prismaquant/dag_federated_protocol",
+        ":prismaquant/digests",
+        ":prismaquant/safetensors_header",
+        ":prismaquant/urtq_names",
+        ":prismaquant/urtq_spec",
+        "@pq_pip//numpy",
+    ],
+)
+
+pq_py_library(
     name = "prismaquant/calibration_cli",
     srcs = [
         "prismaquant/calibration_cli.py",
@@ -11923,6 +12331,20 @@ pq_py_library(
         ":tools/__init__",
         ":tools/measure_served_gold",
         ":tools/serve_fingerprint",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/dag_boinc_adapter",
+    srcs = [
+        "prismaquant/dag_boinc_adapter.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/contract_checks",
+        ":prismaquant/dag_federated_protocol",
+        ":prismaquant/digests",
+        ":prismaquant/staged_manifest",
     ],
 )
 
@@ -12454,6 +12876,20 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/pqx_dsv41_federated_unit",
+    srcs = [
+        "prismaquant/pqx_dsv41_federated_unit.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/dag_federated_contracts",
+        ":prismaquant/digests",
+        ":prismaquant/pqx_dsv41_dag",
+        ":prismaquant/safetensors_header",
+    ],
+)
+
+pq_py_library(
     name = "prismaquant/pact_rco",
     srcs = [
         "prismaquant/pact_rco.py",
@@ -12522,6 +12958,11 @@ pq_py_library(
     ],
 )
 
+filegroup(
+    name = "files/reports",
+    srcs = glob(["reports/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
+)
+
 pq_py_library(
     name = "prismaquant/fused_tuple_pruner",
     srcs = [
@@ -12588,7 +13029,6 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/checkpoint_read_scope",
         ":prismaquant/model_profiles/__init__",
-        ":prismaquant/model_profiles/registry",
         ":prismaquant/model_profiles/structure/__init__",
         ":prismaquant/model_runtime",
         ":prismaquant/recipe_names",
@@ -12669,6 +13109,18 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/dag_federated_r2_meter",
+    srcs = [
+        "prismaquant/dag_federated_r2_meter.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/dag_federated_protocol",
+        ":prismaquant/digests",
+    ],
+)
+
+pq_py_library(
     name = "archive/foldscale_orthog_2026-05-13/prismaquant/block_rotation",
     srcs = [
         "archive/foldscale_orthog_2026-05-13/prismaquant/block_rotation.py",
@@ -12728,6 +13180,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/contract_checks",
+        ":prismaquant/vendored_pin_contract",
     ],
 )
 
@@ -12781,6 +13234,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/contract_checks",
         ":prismaquant/cost_stage_checkpoint",
+        ":prismaquant/dag_federated_contracts",
         ":prismaquant/dag_flux_backend",
         ":prismaquant/dag_graph",
         ":prismaquant/dag_protocol",
@@ -12788,6 +13242,7 @@ pq_py_library(
         ":prismaquant/fleet_defaults",
         ":prismaquant/io_engine",
         ":prismaquant/pqx_dsv41_contract",
+        ":prismaquant/pqx_dsv41_mode_a",
         ":prismaquant/pqx_pool",
         ":prismaquant/urtq_names",
         ":prismaquant/urtq_spec",

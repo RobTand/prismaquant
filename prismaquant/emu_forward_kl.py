@@ -348,10 +348,10 @@ def measure_emulated_kl(
     dev = torch.device(device)
 
     tok = AutoTokenizer.from_pretrained(
-        model_path, trust_remote_code=True,
+        model_path, trust_remote_code=False,
         **({"cache_dir": cache_dir} if cache_dir else {}))
     model = AutoModelForCausalLM.from_pretrained(
-        model_path, torch_dtype=torch.bfloat16, trust_remote_code=True,
+        model_path, torch_dtype=torch.bfloat16, trust_remote_code=False,
         **({"cache_dir": cache_dir} if cache_dir else {}))
     checkpoint_sha256 = _checkpoint_sha256(model)
     model.to(dev).eval()
@@ -547,7 +547,7 @@ def main(argv: list[str] | None = None) -> int:
         # Need the model to enumerate Linears for a uniform map.
         from transformers import AutoModelForCausalLM
         model = AutoModelForCausalLM.from_pretrained(
-            args.model, torch_dtype=torch.bfloat16, trust_remote_code=True)
+            args.model, torch_dtype=torch.bfloat16, trust_remote_code=False)
         format_map = _expand_uniform(model, args.uniform_format, col_weights)
         del model
     else:

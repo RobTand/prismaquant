@@ -29,6 +29,7 @@ import re
 import shutil
 
 from .contract_checks import Contract, strict_json_loads
+from .dag_federated_contracts import DagModelFamily
 from .dag_graph import CampaignGraph, Node, stage_of
 from .dag_protocol import ResourceReq
 from .digests import DIRECT_ASCII_INDENT1_STRICT, DIRECT_ASCII_STRICT as codec, IncrementalSha256, bytes_sha256hex, file_sha256hex
@@ -646,6 +647,9 @@ def depth_gate(spec, output):
 # ---- the sealed pool -----------------------------------------------------------------------------------------------------
 
 
+FEDERATED_DAG_FAMILY = DagModelFamily.DSV41_UNIT_JSON
+
+
 def seal_pool(spec, output):
     """Link the files of each accepted unit into one pool directory, and bind each marker to the whole campaign. No payload byte is copied.
 
@@ -672,12 +676,21 @@ def seal_pool(spec, output):
             raw = encode_dsv41_json(m | dict(bind=bind))
             (here / marker).write_bytes(raw)
             markers[marker] = bytes_sha256hex(raw)
-        raw = encode_dsv41_json(dict(schema="dsv41.pool_unit.v2", bind=bind, host=r["host"], job=r["job"], files=r["files"], markers=markers, cells=r["cells"], rejected=sum(not ok for *_, ok in r["cells"]), without_rate=[], unit_price_leaves=r["unit_price_leaves"],
-                        peak_bytes=r["peak_bytes"], wall_s=r["wall_s"], unit_record_sha256=spec["units"][name]["sha256"]))
+        origin = (dict(verified=r["verified"], candidate_receipts=r["candidate_receipts"])
+                  if r.get("schema") == "dsv41.federated_unit.v2" else
+                  {k: r[k] for k in ("host", "job", "peak_bytes", "wall_s")})
+        ref = spec.get("fallback_receipts", {}).get(spec["units"][name]["sha256"])
+        if ref and "verified" not in origin:
+            receipts, _ = load_dsv41_json(ref["path"], ref["sha256"])
+            origin["candidate_receipts"] = {f"{v['leaf_id']}|{v['rate_label']}": v for v in receipts}
+        raw = encode_dsv41_json(dict(schema="dsv41.pool_unit.v2", bind=bind, **origin, files=r["files"], markers=markers, cells=r["cells"], rejected=sum(not ok for *_, ok in r["cells"]), without_rate=[], unit_price_leaves=r["unit_price_leaves"],
+                        unit_record_sha256=spec["units"][name]["sha256"]))
         (here / "COMPLETE.json").write_bytes(raw)
         return name, bytes_sha256hex(raw)
 
-    write_dsv41_json(pool / "POOL_MANIFEST.json", dict(schema="dsv41.pool_manifest.v1", bound=bound, native_fallback=[], units=dict(ordered_thread_map(seal, records.items(), max_workers=8))))
+    federated = spec.get("fallback_receipts") or any(r.get("schema") == "dsv41.federated_unit.v2" for r in records.values())
+    origin = dict(federated_candidate=True) if federated else {}
+    write_dsv41_json(pool / "POOL_MANIFEST.json", dict(schema="dsv41.pool_manifest.v1", bound=bound, native_fallback=[], **origin, units=dict(ordered_thread_map(seal, records.items(), max_workers=8))))
 
 
 def _pool_file(path):
@@ -687,6 +700,9 @@ def _pool_file(path):
     need(all(not d.is_symlink() and d.is_dir() for d in reversed(p.parents))
          and not p.is_symlink() and p.is_file() and p.resolve() == canonical, f"missing or linked pool input {p}")
     return canonical
+
+
+from .pqx_dsv41_mode_a import verify_mode_a_pool
 
 
 class Pool:
@@ -702,6 +718,7 @@ class Pool:
              and m["bound"].get("pool") == str(self.root) and m.get("native_fallback") == [] and isinstance(m.get("units"), dict),
              f"{root}: the pool is of another place, or has a native fallback without a B2")
         self.bound, self.records, self.units = m["bound"], m["units"], {u["id"]: u for u in plan["units"]}
+        self.federated = m.get("federated_candidate") is True
         have = {p.name for p in self.root.iterdir()} - {"POOL_MANIFEST.json"}
         need(set(self.records) == set(self.units) == have, f"{root}: missing or foreign units {sorted(have ^ set(self.units))[:4]}")
 
@@ -710,13 +727,22 @@ class Pool:
         sha = self.records[u["id"]]
         need(is_digest(sha), f"{u['id']}: missing unit digest")
         d, _ = load_dsv41_json(_pool_file(here / "COMPLETE.json"), sha)
-        need(d["bind"] == bind | dict(claim=d["bind"]["claim"]) and d["job"]["exit"] == 0, f"{u['id']}: foreign unit")
+        if self.federated and "verified" in d:
+            need(u["kind"] == "experts" and not {"host", "job", "peak_bytes", "wall_s"} & d.keys()
+                 and isinstance(d["verified"], dict) and all(map(is_digest, d["verified"].values())),
+                 "invalid federated unit record")
+        else:
+            need("verified" not in d and d["job"]["exit"] == 0, "failed native job or volunteer marker")
+        need(d["bind"] == bind | dict(claim=d["bind"]["claim"]), f"{u['id']}: foreign unit")
         return d
 
     def check_files(self, u, d, *, rows=None, preload=False):
         here = self.root / u["id"]
-        need(not any(p.is_symlink() for p in here.rglob("*")), f"{u['id']}: a symbolic link in the pool")
+        need(not any(p.is_symlink() for p in (here, *here.rglob("*"))), f"{u['id']}: a symbolic link in the pool")
         got = check_unit_files(here, u, self.plan, self.guard, self.digests, d["bind"], rows=rows, preload=preload)
+        if self.federated and "verified" in d:
+            need(d["verified"].keys() == {f"{leaf}|{format_urtq_name(rate)}" for leaf, rate, _ in got["cells"]},
+                 "invalid federated unit record")
         need(all(got[k] == d[k] for k in ("files", "markers", "cells")), f"{u['id']}: the record is not that of its files")
 
     def unit(self, u):

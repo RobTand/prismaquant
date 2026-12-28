@@ -249,14 +249,10 @@ def load_bound_causal_lm(config, config_root, **kwargs):
     """Resolve the HF model class, then load only the supplied state dict."""
     initialize_model_runtime()
     from transformers import AutoModelForCausalLM
-    from transformers.dynamic_module_utils import get_class_from_dynamic_module
     from transformers.models.auto.auto_factory import _get_model_class
 
     models = AutoModelForCausalLM._model_mapping
     model_class = _get_model_class(config, models) if type(config) in models else None
-    reference = (getattr(config, "auto_map", None) or {}).get("AutoModelForCausalLM")
-    if reference and (model_class is None or model_class.__module__.startswith("transformers.")):
-        model_class = get_class_from_dynamic_module(reference, config_root, local_files_only=True)
     if model_class is None:
         raise ValueError(f"{config_root}: no CausalLM class for {type(config).__name__}")
     text_config_class = config.sub_configs.get("text_config")
@@ -280,7 +276,7 @@ def registered_model_buffers(model, config):
 
         hf_config = AutoConfig.from_pretrained(model, local_files_only=True, trust_remote_code=False)
         with torch.device("meta"):
-            meta_model = AutoModelForCausalLM.from_config(hf_config)
+            meta_model = AutoModelForCausalLM.from_config(hf_config, trust_remote_code=False)
         params = {name for name, _ in meta_model.named_parameters()}
         buffers = {name for name, _ in meta_model.named_buffers()}
         in_emb = meta_model.get_input_embeddings()

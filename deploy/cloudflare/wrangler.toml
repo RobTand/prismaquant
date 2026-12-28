@@ -1,0 +1,35 @@
+name = "prismaquant-r2-upload-meter"
+main = "r2_upload_meter_worker.js"
+compatibility_date = "2026-05-01"
+workers_dev = false
+preview_urls = false
+
+[[r2_buckets]]
+binding = "R2_STAGING"
+bucket_name = "prismaquant-staging"
+
+[[durable_objects.bindings]]
+name = "R2_SPEND_METER"
+class_name = "R2SpendMeterDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["R2SpendMeterDO"]
+
+[triggers]
+crons = ["* * * * *"]
+
+[vars]
+# Configure R2_CONTROLLER_PUBLIC_KEY_HEX with wrangler secret put before use.
+MAX_DAILY_UPLOAD_BYTES = "1099511627776"
+MAX_DAILY_CLASS_A_OPS = "250000"
+MAX_DAILY_CLASS_B_OPS = "1000000"
+MAX_DAILY_SPEND_USD = "5"
+MAX_CAMPAIGN_DAILY_BYTES = "68719476736"
+MAX_CAMPAIGN_DAILY_CLASS_A_OPS = "50000"
+MAX_CAMPAIGN_DAILY_SPEND_USD = "1"
+MAX_SINGLE_UPLOAD_BYTES = "104857600"
+MAX_UNREAPED_STAGED_BYTES = "274877906944"
+STAGING_TTL_S = "86400"
+MAX_UPLOAD_ATTEMPTS = "3"
+MAX_READS_PER_OBJECT = "16"

@@ -1,4 +1,5 @@
 """Image and source pins shared by the wire launcher, encoder and reader."""
+from dataclasses import dataclass
 import re
 
 
@@ -41,3 +42,43 @@ def probed_wire_gpu_arch(torch_module) -> str:
         return token
     major, minor = torch_module.cuda.get_device_capability(0)
     return f"sm_{major}{minor}"
+
+
+# Discovery is separate from encoder qualification. A device also needs a qualified kernel.
+VOLUNTEER_GPU_ARCH_FAMILIES = {
+    "cuda": frozenset("sm_75 sm_80 sm_86 sm_87 sm_89 sm_90 sm_90a sm_100 sm_100a sm_103 sm_103a "
+                      "sm_110 sm_110a sm_120 sm_120a sm_121 sm_121a".split()),
+    "rocm": frozenset("gfx90a gfx942 gfx1030 gfx1031 gfx1032 gfx1033 gfx1034 gfx1035 gfx1036 "
+                      "gfx1100 gfx1101 gfx1102 gfx1103 gfx1150 gfx1151 gfx1152 gfx1153 gfx1200 gfx1201".split()),
+}
+
+# pqx-ext==0.4.1 ships and enables encoder kernels only for these ISAs.
+QUALIFIED_VOLUNTEER_ENCODER_ISAS = {
+    "cuda": frozenset(("sm_120", "sm_120a", "sm_121", "sm_121a")),
+    "rocm": frozenset(("gfx1100", "gfx1151", "gfx1201")),
+}
+
+
+def validate_volunteer_gpu_isa(isa: str) -> str:
+    if type(isa) is not str or not any(isa in family for family in VOLUNTEER_GPU_ARCH_FAMILIES.values()):
+        raise ValueError("unsupported volunteer GPU ISA")
+    return isa
+
+
+def validate_volunteer_encoder_isa(isa: str, *, encoding: bool = True) -> str:
+    validate_volunteer_gpu_isa(isa)
+    if encoding and not any(isa in family for family in QUALIFIED_VOLUNTEER_ENCODER_ISAS.values()):
+        raise ValueError("volunteer GPU ISA lacks a qualified pqx-ext encoder kernel")
+    return isa
+
+
+@dataclass(frozen=True)
+class ReleaseSigningPolicy:
+    """Use independent pins from the verified release, never from the worker claim."""
+
+    cosign_oidc_issuer: str
+    cosign_oidc_identity: str
+    slsa_v1_1_dsse_sha256: str
+    image_or_wheel_sha256: str
+    min_tuf_metadata_version: int
+    min_client_version: str
