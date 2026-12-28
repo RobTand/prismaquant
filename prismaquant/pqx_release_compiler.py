@@ -795,9 +795,8 @@ def _finalize_pqx_release(
     storage = compact_leaf_storage(storage)
     derived, codecs = derive_pqx_tokens(storage, shards, markers, allow_v11=allow_v11)
     v11 = URTQ1_QUARTER_RATES_TOKEN in derived
-    extra = [t for t in tokens if t != URTQ1_QUARTER_RATES_TOKEN]
     summary = dict(PQX_V11_SUMMARY if v11 else PQX_SUMMARY, bits=8 * payload / sum(e.params for e in leaves.values()),
-                   codebook=summary_codebook(codecs), must_understand=sorted({*derived, *extra}))
+                   codebook=summary_codebook(codecs), must_understand=sorted({*derived, *tokens}))
     cfg["quantization_config"] = summary
     qcfg = summary | storage
     validate = validate_pqx_1_1 if v11 else validate_pqx_1_0
