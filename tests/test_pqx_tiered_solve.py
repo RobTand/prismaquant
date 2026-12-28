@@ -696,13 +696,17 @@ def test_joint_pact_target_resident_bytes_matches_exact_optimum(tmp_path, topolo
         got_loss = Fraction(arm["loss"]) / Fraction(arm["loss_scale"])
         want_loss = _brute_joint_optimum(schedule, cap_vec)
         assert got_loss == want_loss
-        # verify_arm must accept unmodified arm and refuse tampering with loss or schedule.
+        # verify_arm must accept unmodified arm and refuse changes to loss or schedule pin.
         verified_row, verified_assignment = verify_arm(joint, root / "solved", plan, name)
         assert verified_row == arm and verified_assignment[target_dense] == FOUR
         tampered = copy.deepcopy(joint)
-        tampered["arms"][name]["loss"] = str(int(arm["loss"]) + 1)
+        tampered["arms"][name]["loss"] = arm["loss"] + 1
         with pytest.raises(ValueError, match="summary row differs"):
             verify_arm(tampered, root / "solved", plan, name)
+        tampered_sched = copy.deepcopy(joint)
+        tampered_sched["arms"][name]["schedule"]["sha256"] = "0" * 64
+        with pytest.raises(ValueError, match="another schedule than the planned one"):
+            verify_arm(tampered_sched, root / "solved", plan, name)
     # At mid_cap, joint PACT must strictly beat any fixed tier arm that fits mid_cap.
     joint_mid_loss = Fraction(joint["arms"][f"pact-{mid_cap}"]["loss"]) / Fraction(joint["arms"][f"pact-{mid_cap}"]["loss_scale"])
     low_arm_name = "tier-336" if topology == "tp1" else "tier-384"
@@ -711,17 +715,27 @@ def test_joint_pact_target_resident_bytes_matches_exact_optimum(tmp_path, topolo
 
 
 def test_zero_visit_prior_beta_is_validated_forwarded_and_verified(tmp_path, capsys):
-    """Specifying zero_visit_prior_beta forwards to assemble_pqx_prices, raises zero-visit expert rungs under a tight cap, and rejects invalid values."""
+    """Specifying zero_visit_prior_beta forwards to assemble_pqx_prices, raises zero-visit expert rungs under a tight cap, and is verified against prices.json."""
     plan, docs = campaign(tmp_path)
-    # Give expert 0 of layer 0 zero visits so beta controls its prior weight.
+    # Give expert 0 of layer 0 zero visits, and give active experts moderate sensitivity so high beta strictly elevates expert 0.
     for doc in docs:
         for role in ("w1", "w2", "w3"):
-            u = f"layers.0.ffn.experts.0.{role}"
-            doc["contributing"][u] = 0
-            doc["b2"][u] = dict.fromkeys(MENU, 0.0)
+            u0 = f"layers.0.ffn.experts.0.{role}"
+            doc["contributing"][u0] = 0
+            doc["b2"][u0] = dict.fromkeys(MENU, 0.0)
+            for e in (1, 2, 3):
+                ue = f"layers.0.ffn.experts.{e}.{role}"
+                doc["b2"][ue] = {fmt: 1.0 / (2 ** idx) for idx, fmt in enumerate(MENU)}
     base = solve(tmp_path, docs)
     tight_cap = base["arms"]["tier-336"]["resident_by_rank"][0]
+    from prismaquant.pqx_tiered_solve import verify_arm
+    # Adding zero_visit_prior_beta to a summary priced without it must fail verify_arm.
+    added_beta = copy.deepcopy(base)
+    added_beta["inputs"]["zero_visit_prior_beta"] = 0.15
+    with pytest.raises(ValueError, match="summary inputs\\['zero_visit_prior_beta'\\] differs from priced inputs"):
+        verify_arm(added_beta, tmp_path / "solved", plan, "tier-336")
     (tmp_path / "solved").rename(tmp_path / "base")
+
     out_lo = solve(tmp_path, docs, target_rungs=[], uniform_rungs=[], target_resident_bytes=[tight_cap], zero_visit_prior_beta=0.01)
     loss_lo = Fraction(out_lo["arms"][f"pact-{tight_cap}"]["loss"]) / Fraction(out_lo["arms"][f"pact-{tight_cap}"]["loss_scale"])
     rung_lo = parse_urtq_format_name(assignment_of(tmp_path, out_lo["arms"][f"pact-{tight_cap}"])["layers.0.ffn.experts.0.w2"])
@@ -729,13 +743,183 @@ def test_zero_visit_prior_beta_is_validated_forwarded_and_verified(tmp_path, cap
     out_hi = solve(tmp_path, docs, target_rungs=[], uniform_rungs=[], target_resident_bytes=[tight_cap], zero_visit_prior_beta=0.90)
     loss_hi = Fraction(out_hi["arms"][f"pact-{tight_cap}"]["loss"]) / Fraction(out_hi["arms"][f"pact-{tight_cap}"]["loss_scale"])
     rung_hi = parse_urtq_format_name(assignment_of(tmp_path, out_hi["arms"][f"pact-{tight_cap}"])["layers.0.ffn.experts.0.w2"])
-    assert out_hi["inputs"]["zero_visit_prior_beta"] == 0.90 and loss_hi != loss_lo and rung_hi >= rung_lo
-    from prismaquant.pqx_tiered_solve import verify_arm
+    assert out_hi["inputs"]["zero_visit_prior_beta"] == 0.90 and loss_hi != loss_lo and rung_hi > rung_lo
     verify_arm(out_hi, tmp_path / "solved", plan, f"pact-{tight_cap}")
+    # Changing or removing zero_visit_prior_beta under a re-pinned summary must fail verify_arm.
+    for mutate in (lambda d: d["inputs"].update(zero_visit_prior_beta=0.10), lambda d: d["inputs"].pop("zero_visit_prior_beta")):
+        changed = copy.deepcopy(out_hi)
+        mutate(changed)
+        with pytest.raises(ValueError, match="summary inputs\\['zero_visit_prior_beta'\\] differs from priced inputs"):
+            verify_arm(changed, tmp_path / "solved", plan, f"pact-{tight_cap}")
     for bad in (0, 0.0, 1, 1.0, -0.1, True, "0.5"):
         with pytest.raises(SystemExit):
             solve(tmp_path, docs, zero_visit_prior_beta=bad)
         assert "zero_visit_prior_beta must lie in (0, 1)" in capsys.readouterr().err
+
+
+def test_joint_pact_fails_closed_on_incomplete_search(tmp_path, monkeypatch):
+    """Incomplete or limit-reached joint PACT subproblems raise fail-closed instead of falling back to min_picks."""
+    from prismaquant import pqx_tiered_solve as ts
+    from prismaquant.pact_exact_v2 import Limits, SolveResult
+
+    plan, docs = campaign(tmp_path, "tp1")
+    out = solve(tmp_path, docs, target_rungs=[], uniform_rungs=[], target_resident_bytes=["cap"])
+    schedule = json.loads((tmp_path / "solved/schedule.json").read_bytes())
+    memory = ts.release_memory(plan)
+
+    # 1) Tight Rust Limits(max_transitions=1) must raise ValueError cleanly.
+    real_solve = ts.solve_pact_v2
+    monkeypatch.setattr(ts, "solve_pact_v2", lambda problem, **kw: real_solve(problem, **(kw | dict(limits=Limits(max_transitions=1)))))
+    with pytest.raises(ValueError, match="joint PACT subproblem did not complete cleanly"):
+        ts.planned_arms(out["inputs"], plan, memory, schedule)
+
+    # 2) Non-complete search_limit with empty points must NOT fall back to min_picks.
+    empty_limit = SolveResult("search_limit", False, (), 10, 5, 0, 0, "transition_limit", 0, 0)
+    monkeypatch.setattr(ts, "solve_pact_v2", lambda problem, **kw: empty_limit)
+    with pytest.raises(ValueError, match="joint PACT subproblem did not complete cleanly"):
+        ts.planned_arms(out["inputs"], plan, memory, schedule)
+
+    # 3) Non-complete search_limit with a partial incumbent point must NOT be accepted.
+    monkeypatch.setattr(ts, "solve_pact_v2", lambda problem, **kw: real_solve(problem, **kw))
+    captured = []
+    def _capture(problem, **kw):
+        res = real_solve(problem, **kw)
+        captured.append(res)
+        return SolveResult("search_limit", False, res.points, res.transitions, res.peak_states, 0, 0, "transition_limit", 0, 0)
+    monkeypatch.setattr(ts, "solve_pact_v2", _capture)
+    with pytest.raises(ValueError, match="joint PACT subproblem did not complete cleanly"):
+        ts.planned_arms(out["inputs"], plan, memory, schedule)
+    assert captured and captured[0].points
+
+
+def test_joint_pact_covers_escaped_cells_and_multirank_fallback_paths(tmp_path):
+    """Joint PACT matches exact brute-force optimum with escaped cells and on both multi-rank non-symmetric projection branches."""
+    from prismaquant.pact_routed_tiered_dp import TieredDPConfig, tier_table
+    from prismaquant.pqx_schedule import pqx_schedule_info
+    from prismaquant.pqx_tiered_solve import _plan_joint_arms, pin_routed_rungs, routed_menus, verify_arm
+
+    # 1) Escaped routed cells on tp1 with tight mid cap.
+    esc_root = tmp_path / "escaped"
+    plan, docs = campaign(esc_root, "tp1", escaped={(UNIT, MENU[0]), ("layers.1.ffn.experts.0.w2", MENU[1])})
+    base = solve(esc_root, docs, target_rungs=[368], uniform_rungs=[])
+    mid_cap = base["arms"]["tier-368"]["resident_by_rank"][0]
+    (esc_root / "solved").rename(esc_root / "base")
+    joint = solve(esc_root, docs, target_rungs=[], uniform_rungs=[], target_resident_bytes=["cap", mid_cap])
+    schedule = json.loads((esc_root / "solved/schedule.json").read_bytes())
+    for name, cap_vec in (("pact-cap", tuple(joint["resident_caps"])), (f"pact-{mid_cap}", (mid_cap,))):
+        arm = joint["arms"][name]
+        assert arm["status"] == "complete"
+        assert Fraction(arm["loss"]) / Fraction(arm["loss_scale"]) == _brute_joint_optimum(schedule, cap_vec)
+        verify_arm(joint, esc_root / "solved", plan, name)
+
+    # 2) Single-owner multi-rank non-symmetric dense (len(owner_list) == 1, asymmetric dense across 2 ranks)
+    #    AND general multi-owner multi-rank fallback (2 disjoint owners + dense block with asymmetric positive bytes on both ranks).
+    from prismaquant.pqx_schedule import urtq1_moe_plan_tables
+    for label, topo in (("single_owner_asym", "tp2"), ("general_multi_owner_asym", "ep2")):
+        root = tmp_path / label
+        _, tdocs = campaign(root, topo)
+        out_topo = solve(root, tdocs, target_rungs=[384], uniform_rungs=[])
+        sched = json.loads((root / "solved/schedule.json").read_bytes())
+        # Make one dense block asymmetric with positive bytes on both ranks so neither symmetric_dense nor single_rank_dense holds.
+        for block in sched["blocks"]:
+            first = next(iter(block[0]["assignment"]))
+            if ".experts." not in first:
+                n_opt = len(block)
+                for k, opt in enumerate(block):
+                    b0 = opt["resident_bytes"][0]
+                    opt["resident_bytes"] = [b0 + 1024 * k, b0 + 1024 * (n_opt - 1 - k)]
+                break
+        info = pqx_schedule_info(sched)
+        tables = urtq1_moe_plan_tables(info.units, info.roles, info.gated, info.degree, info.runtime, must_understand=info.must_understand)
+        fixed = [info.fixed_resident[r] + sum(v[1][r] for t in tables.values() for v in t.values()) for r in range(2)]
+        rungs = tuple(out_topo["inputs"]["tier_rungs"])
+        config = TieredDPConfig(rungs, min_rung_q256=rungs[0], prior_beta=0)
+        experts, owners, menus, cells = routed_menus(sched, info, config.tier_rungs)
+        losses, available = tier_table(cells, len(experts), config.tier_rungs, ("gate", "up", "down"))
+        # Pick an asymmetric tight cap between min and max resident totals (including MoE plan tables).
+        min_res = [fixed[r] + sum(min(o["resident_bytes"][r] for o in m) for m in sched["blocks"]) for r in range(2)]
+        max_res = [fixed[r] + sum(max(o["resident_bytes"][r] for o in m) for m in sched["blocks"]) for r in range(2)]
+        cap_vec = ((min_res[0] + max_res[0]) // 2 + 2048, (min_res[1] + max_res[1]) // 2)
+        picks = _plan_joint_arms([("pact-test", cap_vec)], sched, info, experts, owners, menus, losses, available, config)["pact-test"]
+        pinned = pin_routed_rungs(sched, experts, menus, picks)
+        # Exact DP over pinned["blocks"] (each routed stack is already collapsed to its 1-option pinned block).
+        dp = {tuple(fixed): Fraction(0)}
+        for block in pinned["blocks"]:
+            nxt = {}
+            for res, loss in dp.items():
+                for opt in block:
+                    tot = tuple(a + b for a, b in zip(res, opt["resident_bytes"]))
+                    if all(t <= c for t, c in zip(tot, cap_vec)):
+                        cand = loss + Fraction(opt["loss"])
+                        if tot not in nxt or cand < nxt[tot]:
+                            nxt[tot] = cand
+            dp = nxt
+        got_loss = min(dp.values()) if dp else None
+        want_loss = _brute_joint_optimum(sched, cap_vec)
+        assert got_loss is not None and got_loss == want_loss
+
+
+def test_owner_tier_tables_curve_matches_brute_enumeration():
+    """Seeded randomized verification of OwnerTierTables.curve (with u_floor collapse, ties, and escapes) vs brute force."""
+    import itertools
+    import random
+    import numpy as np
+    from prismaquant.pact_routed_tiered_dp import TieredDPConfig, _tier_slots, build_owner_tier_tables
+
+    rng = random.Random(20261228)
+    rungs = (256, 384, 512, 768)
+    _, costs = _tier_slots(rungs)
+    config = TieredDPConfig(rungs, min_rung_q256=256, prior_beta=0)
+    E = 5
+    owners = [(0,)] * E
+    for _ in range(15):
+        losses = np.empty((E, len(rungs)), dtype=object)
+        available = np.ones((E, len(rungs)), dtype=bool)
+        for e in range(E):
+            # Generate weakly decreasing losses with occasional exact ties and random escapes (leaving >= 1 admitted rung).
+            vals = sorted([Fraction(rng.randint(0, 12), rng.choice((1, 2, 3, 4))) for _ in range(len(rungs))], reverse=True)
+            for k in range(len(rungs)):
+                losses[e, k] = vals[k]
+            if rng.random() < 0.6:
+                available[e, rng.randrange(len(rungs))] = False
+            if not available[e].any():
+                available[e, 0] = True
+        max_u = sum(max(costs[k] for k in range(len(rungs)) if available[e, k]) for e in range(E))
+        min_u = sum(min(costs[k] for k in range(len(rungs)) if available[e, k]) for e in range(E))
+        tables = build_owner_tier_tables(losses, available, owners, {(0,): max_u}, config)
+        # Exact brute-force best loss per reachable slot total.
+        best_by_u = {}
+        for combo in itertools.product(range(len(rungs)), repeat=E):
+            if not all(available[e, k] for e, k in enumerate(combo)):
+                continue
+            u = sum(costs[k] for k in combo)
+            loss = sum((losses[e, k] for e, k in enumerate(combo)), Fraction(0))
+            if u not in best_by_u or loss < best_by_u[u]:
+                best_by_u[u] = loss
+        for u_hi in (min_u, (min_u + max_u) // 2, max_u):
+            for u_floor in (-1, min_u, (min_u + u_hi) // 2, u_hi):
+                got = tables.curve((0,), u_hi, u_floor)
+                # Verify against brute force: every reachable slot <= u_hi is dominated by an entry in got.
+                expected = []
+                best_fl, best_loss = None, None
+                for u in sorted(u0 for u0 in best_by_u if u0 <= u_hi):
+                    lf = best_by_u[u]
+                    if u <= u_floor:
+                        if best_fl is None or lf < best_fl[1]:
+                            best_fl = (u, lf)
+                    else:
+                        if best_fl is not None and not expected:
+                            expected.append(best_fl)
+                            best_loss = best_fl[1]
+                        if best_loss is None or lf < best_loss:
+                            best_loss = lf
+                            expected.append((u, lf))
+                if best_fl is not None and not expected:
+                    expected.append(best_fl)
+                assert got == tuple(expected)
+                for u, lf in got:
+                    picks, bt_loss = tables.backtrack({(0,): u})
+                    assert bt_loss == lf and sum(costs[rungs.index(q)] for q in picks) == u
 
 
 def test_the_configured_kv_cache_is_charged_once_and_reaches_the_engine(memory, tmp_path, capsys):

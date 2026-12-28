@@ -463,6 +463,7 @@ def test_a_forged_summary_or_file_of_a_solve_is_refused(solved, capsys):
         (lambda d: d.update(resident_caps=[1 << 40] * 2), tier, "the summary differs from the arms that its inputs plan"),
         (lambda d: d["deployment"]["args"].remove("--enforce-eager"), tier, "the summary differs from the arms that its inputs plan"),
         (lambda d: d["inputs"].update(kv_cache_bytes=2 * KV), tier, "the summary differs from the arms that its inputs plan"),
+        (lambda d: d["inputs"].update(zero_visit_prior_beta=0.5), tier, "summary inputs\\['zero_visit_prior_beta'\\] differs from priced inputs"),
         (lambda d: d["runtime"].update(commit="0" * 40), tier, "priced with the pinned runtime"),
         (lambda d: d["inputs"].pop("runtime"), tier, "priced with the pinned runtime"),
         (lambda d: d["decision"].update(sha256=sha(b"other")), tier, "the decision record does not approve these prices"),
@@ -492,6 +493,9 @@ def test_an_estimate_never_exports_and_joint_pact_exports_as_release(tmp_path, c
     rough = json.loads((tmp_path / "solved/tiered_frontier.json").read_bytes())["arms"]["tier-368"]
     for word in ({}, dict(control=True), dict(experiment=True)):
         _refused(capsys, tmp_path, "priced with the pinned runtime", "tier-368", **word)
+    # Re-pinning an estimate summary to claim runtime="vllm-pqx" must fail closed against prices.json.
+    _forge(tmp_path, lambda d: (d["inputs"].update(runtime="vllm-pqx"), d.update(runtime=pqx_runtime.identity())))
+    _refused(capsys, tmp_path, "summary inputs\\['runtime'\\] differs from priced inputs", "tier-368")
     (tmp_path / "solved").rename(tmp_path / "estimate")
     exact = solve(tmp_path, docs, target_resident_bytes=["cap"])
     assert exact["arms"]["tier-368"]["wire_bytes"] == rough["wire_bytes"] and exact["arms"]["tier-368"]["resident_by_rank"][0] > rough["resident_by_rank"][0]

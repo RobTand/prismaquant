@@ -22,11 +22,13 @@ from .pact_campaign_prices import assemble_pqx_prices
 from .pact_exact_v2 import (
     Caps, EdgeFactor, Limits, PactV2Problem, PlacementRule, PricedBlockOption, PricedExecutionPlan, exact_column, solve_pact_v2,
 )
-from .pact_routed_tiered_dp import TieredDPConfig, _tier_slots, build_owner_tier_tables, solve_owner_tiers, tier_table
+from .pact_routed_tiered_dp import (
+    DEFAULT_PRIOR_BETA, TieredDPConfig, _tier_slots, build_owner_tier_tables, solve_owner_tiers, tier_table,
+)
 from .pact_v2_binder import WorkloadCaps, decode_workload, replay_pareto_v2, solve_and_publish_v2
 from .pact_v2_cli import replay_proposal_bytes
 from .pqx_b2_pool import POOL_GATE_ESTIMATOR, pool_prices
-from .pqx_schedule import PQX_RUNTIME, pqx_schedule_info, urtq1_moe_plan_tables
+from .pqx_schedule import PQX_RUNTIME, _mixed_native_layers, pqx_schedule_info, urtq1_moe_plan_tables
 from .pqx_spec import EMBEDDING_LOOKUP_OWNERS, HOST_BF16_FORMAT, LOOKUP_STRUCTURES, pqx_lookup_bytes, pqx_owner_ranks
 from .pqx_topology import TOPOLOGIES, check_roster
 from .urtq_names import allows_v11, format_urtq_name
@@ -182,22 +184,23 @@ def _owner_rung_bytes(owner, rows, experts, menus, rungs, costs, schedule, degre
     require(by_slot, f"owner {owner}: no admitted routed option")
     slots = sorted(by_slot)
     if len(slots) == 1:
-        return by_slot[slots[0]], (0,) * degree
-    c0, c1 = slots[0], slots[1]
-    res0, res1, dc = by_slot[c0], by_slot[c1], c1 - c0
-    require(all((res1[r] - res0[r]) % dc == 0 for r in range(degree)), f"owner {owner}: routed resident bytes are not linear in tier slots")
-    step_res = tuple((res1[r] - res0[r]) // dc for r in range(degree))
-    base_res = tuple(res0[r] - c0 * step_res[r] for r in range(degree))
-    for slot, res in by_slot.items():
-        want = tuple(base_res[r] + slot * step_res[r] for r in range(degree))
-        require(res == want, f"owner {owner}: routed resident bytes are non-affine at slot {slot}")
+        base_res, step_res = by_slot[slots[0]], (0,) * degree
+    else:
+        c0, c1 = slots[0], slots[1]
+        res0, res1, dc = by_slot[c0], by_slot[c1], c1 - c0
+        require(all((res1[r] - res0[r]) % dc == 0 for r in range(degree)), f"owner {owner}: routed resident bytes are not linear in tier slots")
+        step_res = tuple((res1[r] - res0[r]) // dc for r in range(degree))
+        base_res = tuple(res0[r] - c0 * step_res[r] for r in range(degree))
+        for slot, res in by_slot.items():
+            want = tuple(base_res[r] + slot * step_res[r] for r in range(degree))
+            require(res == want, f"owner {owner}: routed resident bytes are non-affine at slot {slot}")
     require(all(step_res[r] >= 0 for r in range(degree))
             and all(base_res[r] == 0 and step_res[r] == 0 for r in range(degree) if r not in owner),
             f"owner {owner}: unexpected routed byte step {step_res} or base {base_res}")
     return base_res, step_res
 
 
-def _solve_joint_subproblem(dense_blocks, routed_blocks, fixed_res, arm_caps, scope_digest):
+def _solve_joint_subproblem(dense_blocks, routed_blocks, fixed_res, arm_caps, scope_digest, *, limits=None):
     """Solve exact minimum-loss joint dense+routed assignment under ``arm_caps`` via Rust ``solve_pact_v2``."""
     degree = len(arm_caps)
     all_losses = [Fraction(o["loss"]) for m in dense_blocks for o in m] + [loss_f for _, opts in routed_blocks for _, loss_f, _ in opts]
@@ -220,12 +223,25 @@ def _solve_joint_subproblem(dense_blocks, routed_blocks, fixed_res, arm_caps, sc
     edges = tuple(EdgeFactor(0, str(i), i, i + 1, {}, True) for i in range(len(pblocks) - 1))
     plan = PricedExecutionPlan(tuple(pblocks), edges, frozenset(), {}, {frozenset(): (0,)}, 0, tuple(fixed_res),
                                PlacementRule(zero_rank), (Fraction(1),), scope_digest)
-    result = solve_pact_v2(PactV2Problem(plan, Caps(0, tuple(arm_caps), None, 0), loss_scale, 1), goal="optimum", limits=Limits(), backend="rust")
-    return dict(result.points[0].assignment) if result.points else None
+    result = solve_pact_v2(
+        PactV2Problem(plan, Caps(0, tuple(arm_caps), None, 0), loss_scale, 1),
+        goal="optimum",
+        limits=Limits() if limits is None else limits,
+        backend="rust",
+    )
+    if result.status == "infeasible":
+        require(result.complete and not result.points,
+                f"inconsistent infeasible joint PACT result: complete={result.complete} points={len(result.points)}")
+        return None
+    require(result.status == "complete" and result.complete and len(result.points) == 1,
+            f"joint PACT subproblem did not complete cleanly: status={result.status!r} complete={result.complete} "
+            f"points={len(result.points)} refusal={result.first_refusal!r}")
+    return dict(result.points[0].assignment)
 
 
 def _plan_joint_arms(joint_specs, schedule, info, experts, owners, menus, losses, available, config):
     """Exact joint dense+routed allocations ``{arm_name: expert_rungs}`` sharing one per-owner routed DP pass."""
+    require(not _mixed_native_layers(info.menus, info.roles), "joint PACT requires pure-trellis routed MoE layers")
     rungs, degree = config.tier_rungs, info.degree
     _, costs = _tier_slots(rungs)
     routed_units = {m for menu in menus.values() for members, _ in menu for m in members}
@@ -431,6 +447,11 @@ def planned_arms(spec, plan, memory, schedule):
     topology = plan["release_topology"]
     info, envelope = pqx_schedule_info(schedule), memory["envelopes"].get(topology)
     require(allows_v11(plan) == allows_v11(schedule), "quarter-rate capability differs from the plan")
+    require(info.runtime == spec.get("runtime"), "schedule runtime differs from solve inputs")
+    if "zero_visit_prior" in schedule:
+        expected_beta = float(spec.get("zero_visit_prior_beta", DEFAULT_PRIOR_BETA))
+        require(float(schedule["zero_visit_prior"]["beta"]) == expected_beta,
+                "schedule zero_visit_prior.beta differs from solve inputs")
     runtime = (pqx_runtime.identity_v2() if allows_v11(plan) else pqx_runtime.identity()) if spec.get("runtime") else None
     if row is None:
         # No two-Spark measurement exists. Charge at least the corresponding TP1 reserve and runtime buffers per rank.
@@ -569,7 +590,16 @@ def verify_arm(summary, root, plan, name):
 
     The arms are planned again, the schedule of the arm must be the planned one, a fresh solve must give the frontier document, and the assignment and the replay
     proposal must be those of its one point. So a summary, an assignment or a use that differs from the solve is refused, also under a new pin."""
-    want, rows, arm_schedule = planned_arms(summary["inputs"], plan, release_memory(plan), read_pin(root, read_pin(root, summary["prices"])["schedule"]))
+    prices = read_pin(root, summary["prices"])
+    prices_inputs, schedule = prices["inputs"], read_pin(root, prices["schedule"])
+    spec_inputs = summary["inputs"]
+    for key in ("runtime", "zero_visit_prior_beta"):
+        require((key in prices_inputs) == (key in spec_inputs) and prices_inputs.get(key) == spec_inputs.get(key),
+                f"summary inputs[{key!r}] differs from priced inputs")
+    if "topology" in spec_inputs and "topology" in prices_inputs:
+        require(prices_inputs["topology"]["sha256"] == spec_inputs["topology"]["sha256"],
+                "summary topology differs from priced topology")
+    want, rows, arm_schedule = planned_arms(spec_inputs, plan, release_memory(plan), schedule)
     plain = lambda doc: campaign_json(codec.encoded(doc))
     require(all(summary.get(k) == v for k, v in plain(want).items() if k != "arms"), "the summary differs from the arms that its inputs plan")
     arm = summary["arms"][name]
