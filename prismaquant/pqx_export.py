@@ -10,16 +10,20 @@ resident bytes from the tensor records of the written files. Both must equal the
 from collections import Counter, defaultdict
 from contextlib import suppress
 from dataclasses import dataclass
+import errno
 from math import inf
 import os
 from pathlib import Path, PurePosixPath
 import re
+import secrets
+import shutil
 import stat
 from tempfile import TemporaryDirectory
 from threading import Lock
 
 from . import pqx_release_compiler as _compiler, pqx_runtime
 from .digests import DIRECT_ASCII_STRICT as codec, IncrementalSha256, bytes_sha256hex, is_sha256hex
+from .io_buffers import open_nofollow_directory, rename_new_at
 from .io_engine import BoundedAsyncWriter, drop_page_cache, ordered_process_map, ordered_thread_map
 from .model_profiles import detect_profile
 from .pact_campaign_io import pin, read_pin, require, write
@@ -703,16 +707,152 @@ def _validated_arm_output(value, seen_parts):
     return value
 
 
-def _refuse_symlink_path(path):
-    """Reject symlinks on ``path`` or any existing ancestor without resolving through them."""
-    path = Path(os.path.abspath(path))
-    for ancestor in (*reversed(path.parents), path):
+def _fsync_file(path):
+    fd = os.open(path, _OPEN)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+class _BatchOutputTarget:
+    """Descriptor-pinned, symlink-proof staging and atomic publication target for ``export_pqx_arms``.
+
+    Pins the output parent directory via ``open_nofollow_directory`` so no concurrent ancestor rename or
+    symlink swap can redirect staging or publication, creates private sibling ``batch`` and ``work``
+    directories directly inside ``parent_fd``, and publishes atomically via ``rename_new_at`` (for
+    absent targets) or identity-verified ``renameat`` (for pre-created empty directories such as CLI
+    private staging roots).
+    """
+
+    def __init__(self, output):
+        raw = Path(output)
+        require(".." not in raw.parts, f"batch output path must not contain '..': {output}")
+        self.output = Path(os.path.abspath(raw))
+        require(self.output.parent != self.output, f"invalid batch output root: {self.output}")
+        self.output_name = self.output.name
+        self.parent_fd = None
+        self.existing_fd = None
+        self.existing_id = None
+        self.batch_name = None
+        self.scratch_name = None
+        self.staged_fd = None
+        self.scratch_fd = None
+        self.staged_root = None
+        self.scratch_root = None
+        self.published = False
+
+    def __enter__(self):
         try:
-            info = ancestor.lstat()
-        except FileNotFoundError:
-            continue
-        require(not stat.S_ISLNK(info.st_mode), f"batch output path contains a symlink: {ancestor}")
-        require(stat.S_ISDIR(info.st_mode), f"batch output path ancestor is not a directory: {ancestor}")
+            self.parent_fd = open_nofollow_directory(str(self.output.parent))
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise ValueError(f"batch output path contains a symlink or non-directory ancestor: {self.output}") from exc
+            if exc.errno == errno.ENOENT:
+                raise ValueError(f"batch output parent does not exist: {self.output.parent}") from exc
+            raise
+        try:
+            try:
+                self.existing_fd = os.open(
+                    self.output_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=self.parent_fd,
+                )
+            except FileNotFoundError:
+                self.existing_fd = None
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise ValueError(f"batch output path contains a symlink or is not a directory: {self.output}") from exc
+                raise
+            else:
+                require(not os.listdir(self.existing_fd), f"batch output directory {self.output} must be empty")
+                info = os.fstat(self.existing_fd)
+                self.existing_id = (info.st_dev, info.st_ino)
+        except BaseException:
+            self.close()
+            raise
+        return self
+
+    def pinned_validation_root(self):
+        if self.existing_fd is not None:
+            return Path(f"/proc/self/fd/{self.existing_fd}")
+        return Path(f"/proc/self/fd/{self.parent_fd}") / self.output_name
+
+    def open_staging(self):
+        for _ in range(32):
+            token = secrets.token_hex(8)
+            batch_name = f".{self.output_name}-{token}-batch"
+            scratch_name = f".{self.output_name}-{token}-work"
+            try:
+                os.mkdir(batch_name, mode=0o700, dir_fd=self.parent_fd)
+            except FileExistsError:
+                continue
+            try:
+                os.mkdir(scratch_name, mode=0o700, dir_fd=self.parent_fd)
+            except FileExistsError:
+                with suppress(OSError):
+                    os.rmdir(batch_name, dir_fd=self.parent_fd)
+                continue
+            self.batch_name, self.scratch_name = batch_name, scratch_name
+            self.staged_fd = os.open(
+                batch_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=self.parent_fd,
+            )
+            self.scratch_fd = os.open(
+                scratch_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=self.parent_fd,
+            )
+            self.staged_root = Path(f"/proc/self/fd/{self.staged_fd}")
+            self.scratch_root = Path(f"/proc/self/fd/{self.scratch_fd}")
+            return self.staged_root, self.scratch_root
+        raise RuntimeError(f"could not allocate private staging directories in {self.output.parent}")
+
+    def publish(self):
+        os.fsync(self.staged_fd)
+        if self.existing_id is None:
+            rename_new_at(self.parent_fd, self.batch_name, self.output_name)
+        else:
+            try:
+                current_fd = os.open(
+                    self.output_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=self.parent_fd,
+                )
+            except FileNotFoundError as exc:
+                raise ValueError(f"batch output directory disappeared during export: {self.output}") from exc
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise ValueError(f"batch output path was replaced during export: {self.output}") from exc
+                raise
+            try:
+                info = os.fstat(current_fd)
+                require(
+                    (info.st_dev, info.st_ino) == self.existing_id,
+                    f"batch output directory identity changed during export: {self.output}",
+                )
+                require(not os.listdir(current_fd), f"batch output directory {self.output} is no longer empty")
+            finally:
+                os.close(current_fd)
+            os.rename(self.batch_name, self.output_name, src_dir_fd=self.parent_fd, dst_dir_fd=self.parent_fd)
+        self.published = True
+        os.fsync(self.parent_fd)
+
+    def close(self):
+        for attr in ("staged_fd", "scratch_fd", "existing_fd"):
+            fd = getattr(self, attr)
+            if fd is not None:
+                setattr(self, attr, None)
+                with suppress(OSError):
+                    os.close(fd)
+        if self.parent_fd is not None:
+            if self.scratch_name is not None:
+                with suppress(FileNotFoundError):
+                    shutil.rmtree(self.scratch_name, dir_fd=self.parent_fd)
+                self.scratch_name = None
+            if self.batch_name is not None and not self.published:
+                with suppress(FileNotFoundError):
+                    shutil.rmtree(self.batch_name, dir_fd=self.parent_fd)
+                self.batch_name = None
+            parent_fd, self.parent_fd = self.parent_fd, None
+            with suppress(OSError):
+                os.close(parent_fd)
+
+    def __exit__(self, *_exc):
+        self.close()
 
 
 def _drop_path_page_cache(path):
@@ -727,8 +867,10 @@ def _drop_path_page_cache(path):
 def export_pqx_arms(spec, base, output):
     """Export multiple solved PQX arms in one shared single-pass I/O sweep.
 
-    Assembles and verifies every arm plus ``batch_export.json`` inside one private staging tree
-    and publishes the complete batch atomically via one rename. Produces
+    Pins the parent directory via ``open_nofollow_directory``, assembles and verifies every arm plus
+    ``batch_export.json`` inside descriptor-relative private sibling staging directories, and
+    publishes the complete batch atomically via ``rename_new_at`` (absent destination) or
+    identity-verified ``renameat`` (pre-created empty destination). Produces
     ``output/<arm_output>/{release,export.json}`` bit-for-bit identical to independent
     ``export_pqx_arm`` runs plus ``output/batch_export.json``.
     """
@@ -739,336 +881,327 @@ def export_pqx_arms(spec, base, output):
     require(spec["lane"] == "pqx", "export-arms requires lane: 'pqx'")
     arm_items = spec["arms"]
     require(isinstance(arm_items, list) and arm_items, "export-arms requires a non-empty arms list")
-    output = Path(output)
-    require(output.parent != output, f"invalid batch output root: {output}")
-    existed = os.path.lexists(output)
-    if existed:
-        _refuse_symlink_path(output)
-        require(not any(output.iterdir()), f"batch output directory {output} must be empty")
-    else:
-        _refuse_symlink_path(output.parent)
-        require(output.parent.is_dir(), f"batch output parent does not exist: {output.parent}")
     workers = spec.get("workers")
 
-    # Phase 0: fail-closed validation of all arms before reading any payload bytes.
-    seen_outputs, seen_solved_arms, arm_outputs, arm_specs = [], set(), [], []
-    shared_defaults = {k: spec[k] for k in ("lane", "pool", "source_sha256", "model", "shard_size_mb", "workers") if k in spec}
-    for item in arm_items:
-        require(isinstance(item, dict) and item.keys() <= _BATCH_ARM_FIELDS and _BATCH_ARM_NEEDED <= item.keys(),
-                f"PQX batch arm fields {sorted(item.keys() ^ _BATCH_ARM_NEEDED) if isinstance(item, dict) else type(item).__name__}")
-        arm_outputs.append(_validated_arm_output(item["output"], seen_outputs))
-        solved_arm_key = (item["approved_solve_sha256"], item["arm"])
-        require(solved_arm_key not in seen_solved_arms, f"duplicate solved arm in batch: {item['arm']!r}")
-        seen_solved_arms.add(solved_arm_key)
-        arm_specs.append(shared_defaults | {k: v for k, v in item.items() if k != "output"})
+    with _BatchOutputTarget(output) as target:
+        # Phase 0: fail-closed validation of all arms before reading any payload bytes.
+        seen_outputs, seen_solved_arms, arm_outputs, arm_specs = [], set(), [], []
+        shared_defaults = {k: spec[k] for k in ("lane", "pool", "source_sha256", "model", "shard_size_mb", "workers") if k in spec}
+        for item in arm_items:
+            require(isinstance(item, dict) and item.keys() <= _BATCH_ARM_FIELDS and _BATCH_ARM_NEEDED <= item.keys(),
+                    f"PQX batch arm fields {sorted(item.keys() ^ _BATCH_ARM_NEEDED) if isinstance(item, dict) else type(item).__name__}")
+            arm_outputs.append(_validated_arm_output(item["output"], seen_outputs))
+            solved_arm_key = (item["approved_solve_sha256"], item["arm"])
+            require(solved_arm_key not in seen_solved_arms, f"duplicate solved arm in batch: {item['arm']!r}")
+            seen_solved_arms.add(solved_arm_key)
+            arm_specs.append(shared_defaults | {k: v for k, v in item.items() if k != "output"})
 
-    source_meta_cache, pool_cache = {}, {}
-    prepared_arms = [_prepare_arm(arm_spec, base, workers=workers, source_meta_cache=source_meta_cache, pool_cache=pool_cache)
-                     for arm_spec in arm_specs]
+        source_meta_cache, pool_cache = {}, {}
+        prepared_arms = [_prepare_arm(arm_spec, base, workers=workers, source_meta_cache=source_meta_cache, pool_cache=pool_cache)
+                         for arm_spec in arm_specs]
 
-    # Resolve headers for the union of all selected pool files ONCE across all arms.
-    union_wanted = defaultdict(set)
-    for prep in prepared_arms:
-        for path, names in prep.wanted.items():
-            union_wanted[path].update(names)
-    all_pool_planes = dict(zip(union_wanted, ordered_process_map(pool_file_planes, union_wanted.items(), max_workers=workers), strict=True))
+        # Resolve headers for the union of all selected pool files ONCE across all arms.
+        union_wanted = defaultdict(set)
+        for prep in prepared_arms:
+            for path, names in prep.wanted.items():
+                union_wanted[path].update(names)
+        all_pool_planes = dict(zip(union_wanted, ordered_process_map(pool_file_planes, union_wanted.items(), max_workers=workers), strict=True))
 
-    arm_states = []
-    for i, prep in enumerate(prepared_arms):
-        leaves, atoms, _, file_of, pool_key_of = _assemble_arm_leaves(prep, all_pool_planes)
-        ordered_sections = _build_arm_sections(prep, atoms)
-        artifact = prep.plan["artifact"]
-        # Pre-populate placeholder Planes for widened tensors (exact BF16 byte sizes) so shard planning & upfront size checks run before payload I/O.
-        planned_fixed = dict(prep.fixed)
-        for name, (weight, _) in prep.wide.items():
-            n, k = weight.shape
-            planned_fixed[name] = Plane("BF16", weight.shape, "", 0, 2 * n * k)
-        sidecar, tokens, planes, pins, storage, cfg = _validate_pqx_release_inputs(
-            output / arm_outputs[i] / "release", leaves, config=_deep(prep.config, artifact["config"]), private=prep.private,
-            passthrough=planned_fixed, tokens=[artifact["moe_boundary"]], files=prep.files, allow_v11=prep.v11,
-        )
-        planned_stored = (
-            sum(p.end - p.begin for p in planes.values())
-            + sum(p.end - p.begin for tbl in prep.files.values() for p in tbl.values())
-        )
-        require(
-            planned_stored == prep.arm["wire_bytes"],
-            f"{arm_outputs[i]}: planned stored bytes {planned_stored} differ from solved wire_bytes {prep.arm['wire_bytes']}",
-        )
-        # Compute exact per-section shard groups matching compile_pqx_release's _plan_release_shards.
-        sizes = {k: p.end - p.begin for k, p in planes.items()}
-        payload, groups, names, weight_map = _plan_release_shards(
-            planes, leaves, sections=[sec_groups for _, sec_groups in ordered_sections], shard_size_mb=prep.shard_size_mb,
-        )
-        section_shards = defaultdict(list)
-        shard_cursor = 0
-        for sec_key, sec_groups in ordered_sections:
-            planned_sec = _shard_plan([(g, sum(sizes[k] for k in g)) for g in sec_groups], prep.shard_size_mb << 20)
-            for grp in planned_sec:
-                section_shards[sec_key].append((names[shard_cursor], grp))
-                shard_cursor += 1
-        require(shard_cursor == len(names), "internal shard plan mismatch")
-        arm_states.append(dict(
-            prep=prep, out_rel=arm_outputs[i], leaves=leaves,
-            file_of=file_of, pool_key_of=pool_key_of, sidecar=sidecar, tokens=tokens, planes=planes,
-            storage=storage, cfg=cfg, payload=payload, names=names, weight_map=weight_map,
-            section_shards=dict(section_shards), files_written={},
-        ))
-
-    # Build union of needed source keys per distinct pinned source shard across all arms.
-    def shard_cache_key(prep, shard_name):
-        return (
-            str(prep.source.resolve()),
-            shard_name,
-            prep.sizes[shard_name],
-            prep.starts[shard_name],
-            prep.headers[shard_name].get("header_sha256"),
-            prep.sums[shard_name],
-        )
-
-    union_source_keys = defaultdict(set)
-    shard_meta = {}
-    for st in arm_states:
-        prep = st["prep"]
-        for k in prep.used:
-            sname = prep.shard_of[k]
-            ck = shard_cache_key(prep, sname)
-            union_source_keys[ck].add(k)
-            shard_meta[ck] = (prep.source / sname, prep.sizes[sname], prep.starts[sname], prep.headers[sname], prep.sums[sname])
-
-    source_locks, source_cache = {ck: Lock() for ck in union_source_keys}, {}
-
-    def get_source_digests(ck):
-        with source_locks[ck]:
-            if ck not in source_cache:
-                source_cache[ck] = _source_shard_digests(*shard_meta[ck], union_source_keys[ck])
-            return source_cache[ck]
-
-    with (
-        TemporaryDirectory(dir=output.parent, prefix=f".{output.name}-") as tmp_stage,
-        _stream_io_context(workers),
-    ):
-        staged_root = Path(tmp_stage, "batch")
-        tmp_wide = Path(tmp_stage, "wide")
-        tmp_work = Path(tmp_stage, "work")
-        staged_root.mkdir()
-        tmp_wide.mkdir()
-        tmp_work.mkdir()
-
-        arm_releases = []
-        for i in range(len(arm_states)):
-            rel_dir = tmp_work / f"arm-{i}"
-            rel_dir.mkdir()
-            arm_releases.append(rel_dir)
-
-        # Phase 1A: Dedicated file-backed tables (e.g. engram/L1.safetensors, L14.safetensors).
-        # Group identical tables across arms; verify the first write immediately while hot in ARC, then
-        # either O(1) clone (with parallel readback verification) or gated copy-and-verify one member
-        # at a time so each large table stays within the ARC budget instead of evicting before readback.
-        table_groups = defaultdict(list)
-        for i, st in enumerate(arm_states):
-            prep = st["prep"]
-            for relpath, table_planes in sorted(prep.files.items()):
-                pin_sig = tuple(sorted((k, shard_cache_key(prep, prep.shard_of[prep.fixed_of[k]])) for k in table_planes))
-                sig = (relpath, tuple(sorted((k, p.dtype, p.shape, p.path, p.begin, p.end) for k, p in table_planes.items())), pin_sig)
-                table_groups[sig].append((i, relpath, table_planes))
-
-        table_transfers = []
-        for _, members in sorted(table_groups.items(), key=lambda kv: kv[0][0]):
-            first_i, relpath, table_planes = members[0]
-            first_prep = arm_states[first_i]["prep"]
-            first_dst = arm_releases[first_i] / relpath
-            fused = _table_fusion_spec(
-                relpath, table_planes, first_prep.fixed_of, first_prep.shard_of,
-                first_prep.source, first_prep.headers, first_prep.starts, first_prep.sizes,
+        validation_root = target.pinned_validation_root()
+        arm_states = []
+        for i, prep in enumerate(prepared_arms):
+            leaves, atoms, _, file_of, pool_key_of = _assemble_arm_leaves(prep, all_pool_planes)
+            ordered_sections = _build_arm_sections(prep, atoms)
+            artifact = prep.plan["artifact"]
+            # Pre-populate placeholder Planes for widened tensors (exact BF16 byte sizes) so shard planning & upfront size checks run before payload I/O.
+            planned_fixed = dict(prep.fixed)
+            for name, (weight, _) in prep.wide.items():
+                n, k = weight.shape
+                planned_fixed[name] = Plane("BF16", weight.shape, "", 0, 2 * n * k)
+            sidecar, tokens, planes, pins, storage, cfg = _validate_pqx_release_inputs(
+                validation_root / arm_outputs[i] / "release", leaves, config=_deep(prep.config, artifact["config"]), private=prep.private,
+                passthrough=planned_fixed, tokens=[artifact["moe_boundary"]], files=prep.files, allow_v11=prep.v11,
             )
-            fused_ck = shard_cache_key(first_prep, fused[0]) if fused is not None else None
-            if fused is not None and fused_ck not in source_cache and all(
-                shard_cache_key(arm_states[idx]["prep"], fused[0]) == fused_ck for idx, _, _ in members
-            ):
-                sname, src_to_dst = fused
-                with source_locks[fused_ck]:
-                    digests_in_shard, written = _extract_fused_table_and_hash_shard(
-                        *shard_meta[fused_ck], union_source_keys[fused_ck], first_dst, table_planes, src_to_dst,
-                    )
-                    source_cache[fused_ck] = digests_in_shard
-            else:
-                table_pins = {}
-                for dst_name in table_planes:
-                    src_key = first_prep.fixed_of[dst_name]
-                    ck = shard_cache_key(first_prep, first_prep.shard_of[src_key])
-                    table_pins[dst_name] = get_source_digests(ck)[src_key]
-                first_dst.parent.mkdir(exist_ok=True)
-                _, _, _, written = write_aligned_shard(
-                    first_dst,
-                    {k: (dict(dtype=p.dtype, shape=list(p.shape)), (p.path, p.begin, p.end)) for k, p in table_planes.items()},
-                    verify_pins=table_pins,
+            planned_stored = (
+                sum(p.end - p.begin for p in planes.values())
+                + sum(p.end - p.begin for tbl in prep.files.values() for p in tbl.values())
+            )
+            require(
+                planned_stored == prep.arm["wire_bytes"],
+                f"{arm_outputs[i]}: planned stored bytes {planned_stored} differ from solved wire_bytes {prep.arm['wire_bytes']}",
+            )
+            # Compute exact per-section shard groups matching compile_pqx_release's _plan_release_shards.
+            sizes = {k: p.end - p.begin for k, p in planes.items()}
+            payload, groups, names, weight_map = _plan_release_shards(
+                planes, leaves, sections=[sec_groups for _, sec_groups in ordered_sections], shard_size_mb=prep.shard_size_mb,
+            )
+            section_shards = defaultdict(list)
+            shard_cursor = 0
+            for sec_key, sec_groups in ordered_sections:
+                planned_sec = _shard_plan([(g, sum(sizes[k] for k in g)) for g in sec_groups], prep.shard_size_mb << 20)
+                for grp in planned_sec:
+                    section_shards[sec_key].append((names[shard_cursor], grp))
+                    shard_cursor += 1
+            require(shard_cursor == len(names), "internal shard plan mismatch")
+            arm_states.append(dict(
+                prep=prep, out_rel=arm_outputs[i], leaves=leaves,
+                file_of=file_of, pool_key_of=pool_key_of, sidecar=sidecar, tokens=tokens, planes=planes,
+                storage=storage, cfg=cfg, payload=payload, names=names, weight_map=weight_map,
+                section_shards=dict(section_shards), files_written={},
+            ))
+
+        # Build union of needed source keys per distinct pinned source shard across all arms.
+        def shard_cache_key(prep, shard_name):
+            return (
+                str(prep.source.resolve()),
+                shard_name,
+                prep.sizes[shard_name],
+                prep.starts[shard_name],
+                prep.headers[shard_name].get("header_sha256"),
+                prep.sums[shard_name],
+            )
+
+        union_source_keys = defaultdict(set)
+        shard_meta = {}
+        for st in arm_states:
+            prep = st["prep"]
+            for k in prep.used:
+                sname = prep.shard_of[k]
+                ck = shard_cache_key(prep, sname)
+                union_source_keys[ck].add(k)
+                shard_meta[ck] = (prep.source / sname, prep.sizes[sname], prep.starts[sname], prep.headers[sname], prep.sums[sname])
+
+        source_locks, source_cache = {ck: Lock() for ck in union_source_keys}, {}
+
+        def get_source_digests(ck):
+            with source_locks[ck]:
+                if ck not in source_cache:
+                    source_cache[ck] = _source_shard_digests(*shard_meta[ck], union_source_keys[ck])
+                return source_cache[ck]
+
+        staged_root, scratch_root = target.open_staging()
+        with _stream_io_context(workers):
+            tmp_wide = scratch_root / "wide"
+            tmp_work = scratch_root / "work"
+            tmp_wide.mkdir()
+            tmp_work.mkdir()
+
+            arm_releases = []
+            for i in range(len(arm_states)):
+                rel_dir = tmp_work / f"arm-{i}"
+                rel_dir.mkdir()
+                arm_releases.append(rel_dir)
+
+            # Phase 1A: Dedicated file-backed tables (e.g. engram/L1.safetensors, L14.safetensors).
+            # Group identical tables across arms; verify the first write immediately while hot in ARC, then
+            # either O(1) clone (with parallel readback verification) or gated copy-and-verify one member
+            # at a time so each large table stays within the ARC budget instead of evicting before readback.
+            table_groups = defaultdict(list)
+            for i, st in enumerate(arm_states):
+                prep = st["prep"]
+                for relpath, table_planes in sorted(prep.files.items()):
+                    pin_sig = tuple(sorted((k, shard_cache_key(prep, prep.shard_of[prep.fixed_of[k]])) for k in table_planes))
+                    sig = (relpath, tuple(sorted((k, p.dtype, p.shape, p.path, p.begin, p.end) for k, p in table_planes.items())), pin_sig)
+                    table_groups[sig].append((i, relpath, table_planes))
+
+            table_transfers = []
+            for _, members in sorted(table_groups.items(), key=lambda kv: kv[0][0]):
+                first_i, relpath, table_planes = members[0]
+                first_prep = arm_states[first_i]["prep"]
+                first_dst = arm_releases[first_i] / relpath
+                fused = _table_fusion_spec(
+                    relpath, table_planes, first_prep.fixed_of, first_prep.shard_of,
+                    first_prep.source, first_prep.headers, first_prep.starts, first_prep.sizes,
                 )
-            # Verify the first arm's written table immediately while hot in cache; retain cache only if more arms follow.
-            arm_states[first_i]["files_written"][relpath] = _verify_written_file(
-                first_dst, written["bytes"], written["sha256"], drop_cache=(len(members) == 1),
-            )
-            member_modes = []
-            if len(members) > 1:
-                pending_clone_verify = []
-                prev_dst = first_dst
-                for pos, (idx, _, _) in enumerate(members[1:], start=1):
-                    dst = arm_releases[idx] / relpath
-                    mode = _place_table_copy(prev_dst, dst, written["bytes"])
-                    member_modes.append(mode)
-                    if mode == "clone":
-                        pending_clone_verify.append((idx, dst))
-                    else:
-                        # Flush any previously queued clones first, then verify this physical copy immediately while hot.
-                        if pending_clone_verify:
-                            for c_idx, rec in ordered_thread_map(
-                                lambda item: (item[0], _verify_written_file(item[1], written["bytes"], written["sha256"], drop_cache=False)),
-                                pending_clone_verify,
-                                max_workers=workers,
-                            ):
-                                arm_states[c_idx]["files_written"][relpath] = rec
-                            pending_clone_verify.clear()
-                        _drop_path_page_cache(prev_dst)
-                        arm_states[idx]["files_written"][relpath] = _verify_written_file(
-                            dst, written["bytes"], written["sha256"], drop_cache=(pos == len(members) - 1),
+                fused_ck = shard_cache_key(first_prep, fused[0]) if fused is not None else None
+                if fused is not None and fused_ck not in source_cache and all(
+                    shard_cache_key(arm_states[idx]["prep"], fused[0]) == fused_ck for idx, _, _ in members
+                ):
+                    sname, src_to_dst = fused
+                    with source_locks[fused_ck]:
+                        digests_in_shard, written = _extract_fused_table_and_hash_shard(
+                            *shard_meta[fused_ck], union_source_keys[fused_ck], first_dst, table_planes, src_to_dst,
                         )
-                        prev_dst = dst
-                if pending_clone_verify:
-                    for c_idx, rec in ordered_thread_map(
-                        lambda item: (item[0], _verify_written_file(item[1], written["bytes"], written["sha256"], drop_cache=True)),
-                        pending_clone_verify,
-                        max_workers=workers,
-                    ):
-                        arm_states[c_idx]["files_written"][relpath] = rec
-                _drop_path_page_cache(first_dst)
-            table_transfers.append(dict(
-                file=relpath,
-                arms=[arm_states[idx]["out_rel"] for idx, _, _ in members],
-                bytes=written["bytes"],
-                transfer_modes=member_modes,
-            ))
-
-        # Phase 1B: Shared FP8->BF16 widening (each unique widened tensor decoded ONCE across all arms).
-        wide_jobs = {}
-        arm_wide_keys = [{} for _ in arm_states]
-        for i, st in enumerate(arm_states):
-            prep = st["prep"]
-            for name, (w_plane, s_plane) in sorted(prep.wide.items()):
-                entry = prep.owners["fixed_tensors"][name]
-                w_ck = shard_cache_key(prep, prep.shard_of[entry["source"]])
-                s_ck = shard_cache_key(prep, prep.shard_of[entry["scale"]])
-                wkey = (w_plane, s_plane, prep.block, w_ck, entry["source"], s_ck, entry["scale"])
-                arm_wide_keys[i][name] = wkey
-                if wkey not in wide_jobs:
-                    wide_jobs[wkey] = len(wide_jobs)
-
-        def run_wide(item):
-            wkey, idx = item
-            w_plane, s_plane, block, w_ck, w_src, s_ck, s_src = wkey
-            pins = [get_source_digests(w_ck)[w_src], get_source_digests(s_ck)[s_src]]
-            return wkey, widen_plane(w_plane, s_plane, block, tmp_wide / str(idx), pins)
-
-        widened_shared = dict(ordered_thread_map(run_wide, wide_jobs.items(), max_workers=workers))
-        arm_widened_pins = [{} for _ in arm_states]
-        for i, st in enumerate(arm_states):
-            for name, wkey in arm_wide_keys[i].items():
-                plane, digest = widened_shared[wkey]
-                st["planes"][name] = plane
-                arm_widened_pins[i][name] = digest
-
-        # Phase 2: Layer-by-layer lockstep pool authentication & shard writing across all arms.
-        all_sections = sorted({sec for st in arm_states for sec in st["section_shards"]})
-        for sec in all_sections:
-            sec_pool_wanted = defaultdict(set)
-            sec_source_cks = set()
-            for i, st in enumerate(arm_states):
-                prep = st["prep"]
-                for _, grp in st["section_shards"].get(sec, ()):
-                    for k in grp:
-                        if k in st["file_of"]:
-                            path = st["file_of"][k]
-                            sec_pool_wanted[path, prep.digests[path]].update(prep.wanted[path])
-                        elif k in prep.fixed_of and k not in arm_widened_pins[i]:
-                            src_key = prep.fixed_of[k]
-                            ck = shard_cache_key(prep, prep.shard_of[src_key])
-                            if ck not in source_cache:
-                                sec_source_cks.add(ck)
-
-            # Authenticate each pool file and unhashed source shard of this section ONCE.
-            pool_items = sorted(sec_pool_wanted.items())
-            sec_pool_pins = dict(zip(
-                (key for key, _ in pool_items),
-                ordered_thread_map(lambda item: pool_tensor_digests(item[0][0], item[0][1], item[1]), pool_items, max_workers=workers),
-                strict=True,
-            ))
-            if sec_source_cks:
-                list(ordered_thread_map(get_source_digests, sorted(sec_source_cks), max_workers=workers))
-
-            # Write and verify all arms' shards for this section while its pool files are hot in cache.
-            shard_jobs = []
-            for i, st in enumerate(arm_states):
-                prep = st["prep"]
-                for shard_name, grp in st["section_shards"].get(sec, ()):
-                    shard_planes = {k: st["planes"][k] for k in grp}
-                    shard_pins = {}
-                    for k in grp:
-                        if k in st["file_of"]:
-                            path = st["file_of"][k]
-                            p_digests = sec_pool_pins[path, prep.digests[path]]
-                            shard_pins[k] = p_digests[st["pool_key_of"][k]]
-                        elif k in arm_widened_pins[i]:
-                            shard_pins[k] = arm_widened_pins[i][k]
-                        elif k in prep.fixed_of:
-                            src_key = prep.fixed_of[k]
-                            ck = shard_cache_key(prep, prep.shard_of[src_key])
-                            shard_pins[k] = source_cache[ck][src_key]
+                        source_cache[fused_ck] = digests_in_shard
+                else:
+                    table_pins = {}
+                    for dst_name in table_planes:
+                        src_key = first_prep.fixed_of[dst_name]
+                        ck = shard_cache_key(first_prep, first_prep.shard_of[src_key])
+                        table_pins[dst_name] = get_source_digests(ck)[src_key]
+                    first_dst.parent.mkdir(exist_ok=True)
+                    _, _, _, written = write_aligned_shard(
+                        first_dst,
+                        {k: (dict(dtype=p.dtype, shape=list(p.shape)), (p.path, p.begin, p.end)) for k, p in table_planes.items()},
+                        verify_pins=table_pins,
+                    )
+                # Verify the first arm's written table immediately while hot in cache; retain cache only if more arms follow.
+                arm_states[first_i]["files_written"][relpath] = _verify_written_file(
+                    first_dst, written["bytes"], written["sha256"], drop_cache=(len(members) == 1),
+                )
+                member_modes = []
+                if len(members) > 1:
+                    pending_clone_verify = []
+                    prev_dst = first_dst
+                    for pos, (idx, _, _) in enumerate(members[1:], start=1):
+                        dst = arm_releases[idx] / relpath
+                        mode = _place_table_copy(prev_dst, dst, written["bytes"])
+                        member_modes.append(mode)
+                        if mode == "clone":
+                            pending_clone_verify.append((idx, dst))
                         else:
-                            raise ValueError(f"{shard_name}: unpinned tensor {k!r}")
-                    require(shard_pins.keys() == set(grp), f"{shard_name}: missing pins for {sorted(set(grp) - shard_pins.keys())[:3]}")
-                    shard_jobs.append((i, shard_name, shard_planes, shard_pins))
+                            # Flush any previously queued clones first, then verify this physical copy immediately while hot.
+                            if pending_clone_verify:
+                                for c_idx, rec in ordered_thread_map(
+                                    lambda item: (item[0], _verify_written_file(item[1], written["bytes"], written["sha256"], drop_cache=False)),
+                                    pending_clone_verify,
+                                    max_workers=workers,
+                                ):
+                                    arm_states[c_idx]["files_written"][relpath] = rec
+                                pending_clone_verify.clear()
+                            _drop_path_page_cache(prev_dst)
+                            arm_states[idx]["files_written"][relpath] = _verify_written_file(
+                                dst, written["bytes"], written["sha256"], drop_cache=(pos == len(members) - 1),
+                            )
+                            prev_dst = dst
+                    if pending_clone_verify:
+                        for c_idx, rec in ordered_thread_map(
+                            lambda item: (item[0], _verify_written_file(item[1], written["bytes"], written["sha256"], drop_cache=True)),
+                            pending_clone_verify,
+                            max_workers=workers,
+                        ):
+                            arm_states[c_idx]["files_written"][relpath] = rec
+                    _drop_path_page_cache(first_dst)
+                table_transfers.append(dict(
+                    file=relpath,
+                    arms=[arm_states[idx]["out_rel"] for idx, _, _ in members],
+                    bytes=written["bytes"],
+                    transfer_modes=member_modes,
+                ))
 
-            def write_sec_shard(job):
-                idx, shard_name, shard_planes, shard_pins = job
-                return idx, shard_name, _compiler._write_planes(arm_releases[idx] / shard_name, shard_planes, shard_pins)
+            # Phase 1B: Shared FP8->BF16 widening (each unique widened tensor decoded ONCE across all arms).
+            wide_jobs = {}
+            arm_wide_keys = [{} for _ in arm_states]
+            for i, st in enumerate(arm_states):
+                prep = st["prep"]
+                for name, (w_plane, s_plane) in sorted(prep.wide.items()):
+                    entry = prep.owners["fixed_tensors"][name]
+                    w_ck = shard_cache_key(prep, prep.shard_of[entry["source"]])
+                    s_ck = shard_cache_key(prep, prep.shard_of[entry["scale"]])
+                    wkey = (w_plane, s_plane, prep.block, w_ck, entry["source"], s_ck, entry["scale"])
+                    arm_wide_keys[i][name] = wkey
+                    if wkey not in wide_jobs:
+                        wide_jobs[wkey] = len(wide_jobs)
 
-            for idx, shard_name, rec in ordered_thread_map(write_sec_shard, shard_jobs, max_workers=workers):
-                arm_states[idx]["files_written"][shard_name] = rec
+            def run_wide(item):
+                wkey, idx = item
+                w_plane, s_plane, block, w_ck, w_src, s_ck, s_src = wkey
+                pins = [get_source_digests(w_ck)[w_src], get_source_digests(s_ck)[s_src]]
+                return wkey, widen_plane(w_plane, s_plane, block, tmp_wide / str(idx), pins)
 
-            sec_pool_pins.clear()
-            for path in dict.fromkeys(p for p, _ in sec_pool_wanted):
-                _drop_path_page_cache(path)
+            widened_shared = dict(ordered_thread_map(run_wide, wide_jobs.items(), max_workers=workers))
+            arm_widened_pins = [{} for _ in arm_states]
+            for i, st in enumerate(arm_states):
+                for name, wkey in arm_wide_keys[i].items():
+                    plane, digest = widened_shared[wkey]
+                    st["planes"][name] = plane
+                    arm_widened_pins[i][name] = digest
 
-        # Phase 3: Finalize every arm and write batch_export.json inside staged_root, then publish atomically via one rename.
-        batch_arms = {}
-        for i, st in enumerate(arm_states):
-            prep = st["prep"]
-            arm_staged = staged_root / st["out_rel"]
-            arm_staged.mkdir(parents=True, exist_ok=True)
-            result = _finalize_pqx_release(
-                arm_releases[i], arm_staged / "release", files=st["files_written"], names=st["names"],
-                weight_map=st["weight_map"], storage=st["storage"], cfg=st["cfg"], leaves=st["leaves"],
-                payload=st["payload"], tokens=st["tokens"], sidecar=st["sidecar"], sidecar_compression="zstd",
-                assets=prep.assets, asset_sha256=prep.sums, private=prep.private, allow_v11=prep.v11,
+            # Phase 2: Layer-by-layer lockstep pool authentication & shard writing across all arms.
+            all_sections = sorted({sec for st in arm_states for sec in st["section_shards"]})
+            for sec in all_sections:
+                sec_pool_wanted = defaultdict(set)
+                sec_source_cks = set()
+                for i, st in enumerate(arm_states):
+                    prep = st["prep"]
+                    for _, grp in st["section_shards"].get(sec, ()):
+                        for k in grp:
+                            if k in st["file_of"]:
+                                path = st["file_of"][k]
+                                sec_pool_wanted[path, prep.digests[path]].update(prep.wanted[path])
+                            elif k in prep.fixed_of and k not in arm_widened_pins[i]:
+                                src_key = prep.fixed_of[k]
+                                ck = shard_cache_key(prep, prep.shard_of[src_key])
+                                if ck not in source_cache:
+                                    sec_source_cks.add(ck)
+
+                # Authenticate each pool file and unhashed source shard of this section ONCE.
+                pool_items = sorted(sec_pool_wanted.items())
+                sec_pool_pins = dict(zip(
+                    (key for key, _ in pool_items),
+                    ordered_thread_map(lambda item: pool_tensor_digests(item[0][0], item[0][1], item[1]), pool_items, max_workers=workers),
+                    strict=True,
+                ))
+                if sec_source_cks:
+                    list(ordered_thread_map(get_source_digests, sorted(sec_source_cks), max_workers=workers))
+
+                # Write and verify all arms' shards for this section while its pool files are hot in cache.
+                shard_jobs = []
+                for i, st in enumerate(arm_states):
+                    prep = st["prep"]
+                    for shard_name, grp in st["section_shards"].get(sec, ()):
+                        shard_planes = {k: st["planes"][k] for k in grp}
+                        shard_pins = {}
+                        for k in grp:
+                            if k in st["file_of"]:
+                                path = st["file_of"][k]
+                                p_digests = sec_pool_pins[path, prep.digests[path]]
+                                shard_pins[k] = p_digests[st["pool_key_of"][k]]
+                            elif k in arm_widened_pins[i]:
+                                shard_pins[k] = arm_widened_pins[i][k]
+                            elif k in prep.fixed_of:
+                                src_key = prep.fixed_of[k]
+                                ck = shard_cache_key(prep, prep.shard_of[src_key])
+                                shard_pins[k] = source_cache[ck][src_key]
+                            else:
+                                raise ValueError(f"{shard_name}: unpinned tensor {k!r}")
+                        require(shard_pins.keys() == set(grp), f"{shard_name}: missing pins for {sorted(set(grp) - shard_pins.keys())[:3]}")
+                        shard_jobs.append((i, shard_name, shard_planes, shard_pins))
+
+                def write_sec_shard(job):
+                    idx, shard_name, shard_planes, shard_pins = job
+                    return idx, shard_name, _compiler._write_planes(arm_releases[idx] / shard_name, shard_planes, shard_pins)
+
+                for idx, shard_name, rec in ordered_thread_map(write_sec_shard, shard_jobs, max_workers=workers):
+                    arm_states[idx]["files_written"][shard_name] = rec
+
+                sec_pool_pins.clear()
+                for path in dict.fromkeys(p for p, _ in sec_pool_wanted):
+                    _drop_path_page_cache(path)
+
+            # Phase 3: Finalize every arm and write batch_export.json inside staged_root, then publish atomically via parent_fd.
+            batch_arms = {}
+            synced_dirs = set()
+            for i, st in enumerate(arm_states):
+                prep = st["prep"]
+                arm_staged = staged_root / st["out_rel"]
+                arm_staged.mkdir(parents=True, exist_ok=True)
+                result = _finalize_pqx_release(
+                    arm_releases[i], arm_staged / "release", files=st["files_written"], names=st["names"],
+                    weight_map=st["weight_map"], storage=st["storage"], cfg=st["cfg"], leaves=st["leaves"],
+                    payload=st["payload"], tokens=st["tokens"], sidecar=st["sidecar"], sidecar_compression="zstd",
+                    assets=prep.assets, asset_sha256=prep.sums, private=prep.private, allow_v11=prep.v11,
+                )
+                export_rec = _finalize_arm_export(prep, result, arm_staged)
+                _fsync_file(arm_staged / "export.json")
+                cur = arm_staged
+                while cur != staged_root and cur not in synced_dirs:
+                    _fsync_dir(cur)
+                    synced_dirs.add(cur)
+                    cur = cur.parent
+                batch_arms[st["out_rel"]] = dict(
+                    arm=prep.spec["arm"],
+                    topology=prep.plan["release_topology"],
+                    export_json=dict(path=f"{st['out_rel']}/export.json", sha256=export_rec["sha256"]),
+                    release_sha256sums_sha256=result["sha256sums_sha256"],
+                    stored_bytes=prep.arm["wire_bytes"],
+                    resident_by_rank=prep.arm["resident_by_rank"],
+                )
+            batch_rec = write(
+                staged_root,
+                "batch_export.json",
+                codec.encoded(dict(schema=BATCH_SCHEMA, arms=batch_arms, table_transfers=table_transfers)),
             )
-            export_rec = _finalize_arm_export(prep, result, arm_staged)
-            batch_arms[st["out_rel"]] = dict(
-                arm=prep.spec["arm"],
-                topology=prep.plan["release_topology"],
-                export_json=dict(path=f"{st['out_rel']}/export.json", sha256=export_rec["sha256"]),
-                release_sha256sums_sha256=result["sha256sums_sha256"],
-                stored_bytes=prep.arm["wire_bytes"],
-                resident_by_rank=prep.arm["resident_by_rank"],
-            )
-        batch_rec = write(
-            staged_root,
-            "batch_export.json",
-            codec.encoded(dict(schema=BATCH_SCHEMA, arms=batch_arms, table_transfers=table_transfers)),
-        )
-        _fsync_dir(staged_root)
-        if not existed and os.path.lexists(output):
-            raise FileExistsError(f"{output} appeared during batch export")
-        if existed and os.path.islink(output):
-            raise ValueError(f"batch output path contains a symlink: {output}")
-        os.rename(staged_root, output)
-        _fsync_dir(output.parent)
+            _fsync_file(staged_root / "batch_export.json")
+            target.publish()
     return batch_rec

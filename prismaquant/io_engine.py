@@ -1993,7 +1993,7 @@ _ROTATIONAL_CACHE: dict[tuple[str, str | int], bool] = {}
 _FICLONE = 0x40049409
 _FICLONE_FALLBACK_ERRNOS = frozenset({
     errno.EXDEV, errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP, errno.EPERM,
-    errno.EBADF, errno.ENOTTY, errno.ETXTBSY, errno.EISDIR,
+    errno.EBADF, errno.ENOTTY, errno.ETXTBSY, errno.EISDIR, errno.EAGAIN,
 })
 _COPY_CLONE_FALLBACK_ERRNOS = frozenset({
     errno.EXDEV, errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP, errno.EPERM,
@@ -2003,7 +2003,6 @@ _SENDFILE_FALLBACK_ERRNOS = frozenset({
 })
 _PSEUDO_FS_TYPES = frozenset({b"tmpfs", b"ramfs", b"proc", b"sysfs", b"devtmpfs"})
 _ZFS_NON_DATA_SECTIONS = frozenset({"cache", "logs", "spares"})
-_ZFS_BCLONE_PARAM = Path("/sys/module/zfs/parameters/zfs_bclone_enabled")
 _MOUNT_OCTAL_ESCAPE = re.compile(rb"\\([0-3][0-7]{2})")
 
 
@@ -2287,42 +2286,19 @@ def _pwrite_all(fd: int, data: bytes | memoryview, offset: int) -> None:
         written += count
 
 
-def _zfs_bclone_confirmed(
-    src_path: str | os.PathLike | None,
-    dst_path: str | os.PathLike | None,
-    *,
-    mountinfo_path: str | os.PathLike = "/proc/self/mountinfo",
-    bclone_param: Path = _ZFS_BCLONE_PARAM,
-) -> bool:
-    if src_path is None or dst_path is None:
-        return False
-    try:
-        if bclone_param.read_text(encoding="ascii").strip() != "1":
-            return False
-    except OSError:
-        return False
-    src_key = storage_device_key(src_path, _mountinfo_path=mountinfo_path)
-    dst_key = storage_device_key(dst_path, _mountinfo_path=mountinfo_path)
-    return src_key is not None and src_key[0] == "zfs" and src_key == dst_key
-
-
 def clone_or_copy_file(
     src_fd: int,
     dst_fd: int,
     size: int,
     *,
-    src_path: str | os.PathLike | None = None,
-    dst_path: str | os.PathLike | None = None,
     chunk_bytes: int = 16 << 20,
-    _mountinfo_path: str | os.PathLike = "/proc/self/mountinfo",
-    _zfs_bclone_param: Path = _ZFS_BCLONE_PARAM,
 ) -> str:
     """Copy ``size`` bytes from ``src_fd`` to ``dst_fd`` as an independent inode.
 
-    Returns ``"clone"`` ONLY when zero-copy block sharing is positively confirmed — either via an
-    explicit ``FICLONE`` ioctl (XFS/Btrfs) or via ``os.copy_file_range`` between two files on the
-    same ZFS pool with ``zfs_bclone_enabled == 1``. Otherwise returns ``"copy"`` after transferring
-    via ``copy_file_range``, ``sendfile``, or chunked ``pread``/``pwrite``.
+    Returns ``"clone"`` ONLY after a successful explicit ``FICLONE`` ioctl, which guarantees
+    zero-copy block sharing. All remaining transfers (``copy_file_range``, ``sendfile``, or
+    chunked ``pread``/``pwrite``) conservatively return ``"copy"`` because ``copy_file_range``
+    can silently fall back to physical byte copying inside the filesystem (including OpenZFS).
     """
     if size < 0:
         raise ValueError(f"size must be non-negative, got {size}")
@@ -2339,7 +2315,7 @@ def clone_or_copy_file(
                 raise
     copy_range = getattr(os, "copy_file_range", None)
     sendfile = getattr(os, "sendfile", None)
-    done, used_copy_range = 0, copy_range is not None
+    done = 0
     max_step = 1 << 30
     while done < size:
         remaining = size - done
@@ -2350,7 +2326,6 @@ def clone_or_copy_file(
                 if exc.errno not in _COPY_CLONE_FALLBACK_ERRNOS:
                     raise
                 copy_range = None
-                used_copy_range = False
                 os.lseek(dst_fd, done, os.SEEK_SET)
                 continue
             if count <= 0:
@@ -2374,10 +2349,6 @@ def clone_or_copy_file(
             raise ValueError("short file copy")
         _pwrite_all(dst_fd, chunk, done)
         done += len(chunk)
-    if used_copy_range and _zfs_bclone_confirmed(
-        src_path, dst_path, mountinfo_path=_mountinfo_path, bclone_param=_zfs_bclone_param,
-    ):
-        return "clone"
     return "copy"
 
 

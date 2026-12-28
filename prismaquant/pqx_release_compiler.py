@@ -742,7 +742,7 @@ def _place_table_copy(source_path, destination, expected_bytes):
             raise ValueError(f"{source_path.name} is not a regular file of the expected size")
         with _disk_gate_for_paths(source_path, destination), open(destination, "xb") as output:
             dst_fd = output.fileno()
-            mode = clone_or_copy_file(src_fd, dst_fd, expected_bytes, src_path=source_path, dst_path=destination)
+            mode = clone_or_copy_file(src_fd, dst_fd, expected_bytes)
             os.fsync(dst_fd)
     finally:
         os.close(src_fd)

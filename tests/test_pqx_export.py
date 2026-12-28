@@ -851,12 +851,14 @@ def test_io_engine_rotational_detection_disk_gate_clone_and_hash_group(tmp_path,
 
     # 2) DiskStreamGate caps rotational concurrency at rotational_limit=2 under REAL concurrent threads with Events.
     gate = io_engine.DiskStreamGate(rotational_limit=2, is_rotational=lambda _: True)
-    two_in, allow_exit, third_trying, third_entered = threading.Event(), threading.Event(), threading.Event(), threading.Event()
+    two_in, third_trying, both_checked, allow_exit, third_entered = (
+        threading.Event(), threading.Event(), threading.Event(), threading.Event(), threading.Event(),
+    )
     lock = threading.Lock()
-    active, peak, inside = 0, 0, 0
+    active, peak, inside, checked = 0, 0, 0, 0
 
     def worker(idx):
-        nonlocal active, peak, inside
+        nonlocal active, peak, inside, checked
         if idx == 2:
             assert two_in.wait(10)
             third_trying.set()
@@ -870,6 +872,10 @@ def test_io_engine_rotational_detection_disk_gate_clone_and_hash_group(tmp_path,
             if idx < 2:
                 assert third_trying.wait(10)
                 assert not third_entered.is_set()
+                with lock:
+                    checked += 1
+                    if checked == 2:
+                        both_checked.set()
                 assert allow_exit.wait(10)
             else:
                 third_entered.set()
@@ -879,7 +885,7 @@ def test_io_engine_rotational_detection_disk_gate_clone_and_hash_group(tmp_path,
 
     def driver(idx):
         if idx == 3:
-            assert third_trying.wait(10)
+            assert both_checked.wait(10)
             # Confirm third thread cannot enter while first two hold both permits.
             sem = gate.for_path(tmp_path)
             assert not sem.acquire(blocking=False)
@@ -896,18 +902,13 @@ def test_io_engine_rotational_detection_disk_gate_clone_and_hash_group(tmp_path,
     with nvme_gate.for_path(tmp_path), nvme_gate.for_path(tmp_path):
         pass
 
-    # 3) clone_or_copy_file distinguishes confirmed clones ("clone") from ordinary copies ("copy") and handles fallbacks.
+    # 3) clone_or_copy_file returns "clone" ONLY after explicit FICLONE success and classifies all other paths as "copy".
     import random
     payload = random.Random(42).randbytes(3 * (1 << 20) + 17)
     src = tmp_path / "src.bin"
     src.write_bytes(payload)
-    bclone_off = tmp_path / "zfs_bclone_off"
-    bclone_off.write_text("0\n")
-    bclone_on = tmp_path / "zfs_bclone_on"
-    bclone_on.write_text("1\n")
 
-    # (a) copy_file_range with zfs_bclone_enabled=0 and FICLONE unsupported -> MUST report "copy" (NOT "clone").
-    for mode in ("cfr_copy_no_bclone", "exdev_sendfile", "pread_pwrite", "ficlone_confirmed", "zfs_bclone_confirmed"):
+    for mode in ("ficlone_confirmed", "ficlone_eagain_fallback", "cfr_copy", "exdev_sendfile", "pread_pwrite"):
         dst = tmp_path / f"dst_{mode}.bin"
         with pytest.MonkeyPatch.context() as mp:
             if mode == "ficlone_confirmed":
@@ -916,29 +917,26 @@ def test_io_engine_rotational_detection_disk_gate_clone_and_hash_group(tmp_path,
                     os.pwrite(dst_fd, os.pread(src_fd, len(payload), 0), 0)
                     return 0
                 mp.setattr(io_engine.fcntl, "ioctl", fake_ioctl)
+            elif mode == "ficlone_eagain_fallback":
+                mp.setattr(io_engine.fcntl, "ioctl", lambda *_a, **_k: (_ for _ in ()).throw(OSError(_errno.EAGAIN, "dirty")))
             else:
                 mp.setattr(io_engine.fcntl, "ioctl", lambda *_a, **_k: (_ for _ in ()).throw(OSError(_errno.EOPNOTSUPP, "no ficlone")))
-            if mode == "exdev_sendfile":
-                mp.setattr(os, "copy_file_range", lambda *_a, **_k: (_ for _ in ()).throw(OSError(_errno.EXDEV, "xdev")), raising=False)
-            elif mode == "pread_pwrite":
-                mp.setattr(os, "copy_file_range", lambda *_a, **_k: (_ for _ in ()).throw(OSError(_errno.ENOSYS, "nosys")), raising=False)
-                mp.setattr(os, "sendfile", lambda *_a, **_k: (_ for _ in ()).throw(OSError(_errno.ENOSYS, "nosys")), raising=False)
-            elif mode == "zfs_bclone_confirmed":
+            if mode in ("ficlone_eagain_fallback", "cfr_copy"):
                 def fake_cfr(sfd, dfd, count, soff, doff):
                     data = os.pread(sfd, count, soff)
                     os.pwrite(dfd, data, doff)
                     return len(data)
                 mp.setattr(os, "copy_file_range", fake_cfr, raising=False)
-                mp.setattr(io_engine, "storage_device_key", lambda *_a, **_k: ("zfs", "storage_pool"))
+            elif mode == "exdev_sendfile":
+                mp.setattr(os, "copy_file_range", lambda *_a, **_k: (_ for _ in ()).throw(OSError(_errno.EXDEV, "xdev")), raising=False)
+            elif mode == "pread_pwrite":
+                mp.setattr(os, "copy_file_range", lambda *_a, **_k: (_ for _ in ()).throw(OSError(_errno.ENOSYS, "nosys")), raising=False)
+                mp.setattr(os, "sendfile", lambda *_a, **_k: (_ for _ in ()).throw(OSError(_errno.ENOSYS, "nosys")), raising=False)
             with open(src, "rb") as sf, open(dst, "xb") as df:
-                transfer = io_engine.clone_or_copy_file(
-                    sf.fileno(), df.fileno(), len(payload),
-                    src_path=src, dst_path=dst, chunk_bytes=1 << 20,
-                    _zfs_bclone_param=bclone_on if mode == "zfs_bclone_confirmed" else bclone_off,
-                )
+                transfer = io_engine.clone_or_copy_file(sf.fileno(), df.fileno(), len(payload), chunk_bytes=1 << 20)
         assert dst.read_bytes() == payload
         assert dst.stat().st_ino != src.stat().st_ino and dst.stat().st_nlink == 1
-        assert transfer == ("clone" if mode in ("ficlone_confirmed", "zfs_bclone_confirmed") else "copy")
+        assert transfer == ("clone" if mode == "ficlone_confirmed" else "copy")
 
     # 4) HashGroup produces bit-identical digests for 1/2/3 hashers, joins all threads, and joins already-submitted
     # tasks even when a later submission fails mid-loop.
@@ -1409,7 +1407,7 @@ def test_export_arms_refuses_bad_specs_symlinks_partial_publish_and_tampering(tm
         "duplicate solved arm in batch",
     )
 
-    # 2) Direct Python API: reject symlink ancestors and pre-existing symlinked arm subdirs (Astra P0-2).
+    # 2) Direct Python API: reject symlink ancestors, symlink target, '..' traversal, and pre-existing non-empty dirs (Astra P0-2).
     outside = tmp_path / "outside"
     outside.mkdir()
     link_ancestor = tmp_path / "link_ancestor"
@@ -1417,6 +1415,11 @@ def test_export_arms_refuses_bad_specs_symlinks_partial_publish_and_tampering(tm
     with pytest.raises(ValueError, match="contains a symlink"):
         pqx_export.export_pqx_arms(base_spec, tmp_path, link_ancestor / "batch")
     assert list(outside.iterdir()) == []
+    with pytest.raises(ValueError, match="contains a symlink"):
+        pqx_export.export_pqx_arms(base_spec, tmp_path, link_ancestor)
+    assert list(outside.iterdir()) == []
+    with pytest.raises(ValueError, match="must not contain"):
+        pqx_export.export_pqx_arms(base_spec, tmp_path, link_ancestor / ".." / "escaped")
 
     linked_root = tmp_path / "linked_root"
     linked_root.mkdir()
@@ -1424,6 +1427,69 @@ def test_export_arms_refuses_bad_specs_symlinks_partial_publish_and_tampering(tm
     with pytest.raises(ValueError, match="must be empty"):
         pqx_export.export_pqx_arms(base_spec, tmp_path, linked_root)
     assert list(outside.iterdir()) == []
+
+    # 2a) Descriptor-pinned publication resists mid-export ancestor swaps, concurrent absent-target creation, and empty-dir inode swaps (Astra R2 P0).
+    real_finalize = pqx_export._finalize_arm_export
+    swap_parent = tmp_path / "swap_parent"
+    moved_parent = tmp_path / "moved_parent"
+    swap_parent.mkdir()
+    swapped = False
+
+    def swap_parent_mid_export(*args, **kwargs):
+        nonlocal swapped
+        out = real_finalize(*args, **kwargs)
+        if not swapped:
+            swapped = True
+            swap_parent.rename(moved_parent)
+            swap_parent.symlink_to(outside)
+        return out
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(pqx_export, "_finalize_arm_export", swap_parent_mid_export)
+        pqx_export.export_pqx_arms(base_spec, tmp_path, swap_parent / "published")
+    assert list(outside.iterdir()) == []
+    assert (moved_parent / "published" / "batch_export.json").is_file()
+    assert leftovers(moved_parent) == []
+
+    # Concurrent empty directory created at absent destination BEFORE publish -> rename_new_at refuses with FileExistsError.
+    race_absent = tmp_path / "race_absent"
+    raced = False
+
+    def create_absent_target_mid_export(*args, **kwargs):
+        nonlocal raced
+        out = real_finalize(*args, **kwargs)
+        if not raced:
+            raced = True
+            race_absent.mkdir()
+        return out
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(pqx_export, "_finalize_arm_export", create_absent_target_mid_export)
+        with pytest.raises(FileExistsError):
+            pqx_export.export_pqx_arms(base_spec, tmp_path, race_absent)
+    assert race_absent.is_dir() and list(race_absent.iterdir()) == []
+    assert leftovers(tmp_path) == []
+
+    # Concurrent replacement of pre-existing empty destination with a fresh directory -> identity check refuses.
+    race_existing = tmp_path / "race_existing"
+    race_existing.mkdir()
+    replaced = False
+
+    def replace_existing_target_mid_export(*args, **kwargs):
+        nonlocal replaced
+        out = real_finalize(*args, **kwargs)
+        if not replaced:
+            replaced = True
+            race_existing.rmdir()
+            race_existing.mkdir()
+        return out
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(pqx_export, "_finalize_arm_export", replace_existing_target_mid_export)
+        with pytest.raises(ValueError, match="identity changed during export"):
+            pqx_export.export_pqx_arms(base_spec, tmp_path, race_existing)
+    assert race_existing.is_dir() and list(race_existing.iterdir()) == []
+    assert leftovers(tmp_path) == []
 
     # 2b) Upfront Phase 0 wire_bytes mismatch fails BEFORE reading any source or pool payload (Claude P2-3).
     real_prep = pqx_export._prepare_arm
