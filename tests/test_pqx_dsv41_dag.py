@@ -3148,7 +3148,7 @@ print("OK")
                              env=env, capture_output=True, text=True, check=False)
         assert res.returncode == 0, f"extra={extra_env!r}: stdout={res.stdout} stderr={res.stderr}"
     # Host-side lazy exports still resolve cleanly in the full checkout.
-    assert D.FEDERATED_DAG_FAMILY.value == "dsv41_unit_json" and callable(D.verify_mode_a_pool)
+    assert D.FEDERATED_DAG_FAMILY.value == "DSV41_UNIT_JSON" and callable(D.verify_mode_a_pool)
 
 
 def _setup_v11_delta_env(world, broker):
