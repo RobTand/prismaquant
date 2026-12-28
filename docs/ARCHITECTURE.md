@@ -14383,8 +14383,6 @@ The pinned runtime cells independently limit serving.
 Stage 1 fits each source member in PACT v2 B2 units, one half of the Fisher quadratic form.
 The rate domain intersects the published WINDOW rule, activation operator, native layout, and the q256 grid at step 16.
 The grid spacing is 0.0625 payload bits per weight. The encoder and runtime gates decide eligibility for export and serving.
-`sparse_pact_anchors` includes both endpoints of the qualified grid. It probes R256, R384, R512, and R640 for the low-rate CHANNEL scale plane wherever the active cell admits them.
-BF16_K1 and E4M3_K1 also probe R640 and R896 (2.5 and 3.5 bpw), the fractional rungs of routed tiers (#6457).
 The routed E2M1 gate/up validator in the current pin refuses rates below R256.
 The register-direct FP8 T2 routed layout requires whole fragment rates.
 Each fitted surface stops at its outer measured anchors.

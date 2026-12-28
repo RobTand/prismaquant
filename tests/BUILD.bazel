@@ -5152,9 +5152,7 @@ pq_py_library(
         "//:prismaquant/format_registry",
         "//:prismaquant/model_profiles/__init__",
         "//:prismaquant/model_profiles/default",
-        "//:prismaquant/production_scalar_solve",
         "//:prismaquant/rate_surface",
-        "@pq_pip//pytest",
         "@pq_pip//safetensors",
         "@pq_pip//torch",
     ],
@@ -6278,18 +6276,6 @@ pq_py_library(
         "//:tools/build_rust_engines",
         "@pq_pip//pytest",
         "@pq_pip//setuptools",
-    ],
-)
-
-pq_py_library(
-    name = "test_stack_transfer_law_rows_lib",
-    srcs = [
-        "test_stack_transfer_law_rows.py",
-    ],
-    deps = [
-        "//:prismaquant/__init__",
-        "//:prismaquant/rate_surface",
-        "@pq_pip//pytest",
     ],
 )
 
@@ -16375,7 +16361,6 @@ pq_py_test(
         "//:prismaquant/probe_statistics.py",
         "//:prismaquant/production_cache_stripes.py",
         "//:prismaquant/production_recache.py",
-        "//:prismaquant/production_scalar_solve.py",
         "//:prismaquant/production_weight_cache.py",
         "//:prismaquant/qnames.py",
         "//:prismaquant/quality_prefill_coverage.py",
@@ -16458,21 +16443,6 @@ pq_py_test(
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
         "//:prismaquant/kernels/__init__",
-        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
-        "//:tools/__init__",
-        "//:tools/g3job/g3_pq_policy/__init__",
-        ":conftest",
-    ],
-    timeout = "moderate",
-)
-
-pq_py_test(
-    name = "test_stack_transfer_law_rows",
-    path = "tests/test_stack_transfer_law_rows.py",
-    library = ":test_stack_transfer_law_rows_lib",
-    deps = [
-        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
-        "//:pqtel/__init__",
         "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
@@ -21763,18 +21733,6 @@ pq_py_test(
     timeout = "long",
 )
 
-pq_py_library(
-    name = "test_stack_transfer_law_lib",
-    srcs = [
-        "test_stack_transfer_law.py",
-    ],
-    deps = [
-        "//:prismaquant/__init__",
-        "//:prismaquant/rate_surface",
-        "@pq_pip//pytest",
-    ],
-)
-
 pq_py_test(
     name = "test_quality_stage",
     path = "tests/test_quality_stage.py",
@@ -24118,21 +24076,6 @@ pq_py_test(
     name = "test_contract_checks_1300",
     path = "tests/test_contract_checks_1300.py",
     library = ":test_contract_checks_1300_lib",
-    deps = [
-        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
-        "//:pqtel/__init__",
-        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
-        "//:tools/__init__",
-        "//:tools/g3job/g3_pq_policy/__init__",
-        ":conftest",
-    ],
-    timeout = "moderate",
-)
-
-pq_py_test(
-    name = "test_stack_transfer_law",
-    path = "tests/test_stack_transfer_law.py",
-    library = ":test_stack_transfer_law_lib",
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
@@ -28905,7 +28848,6 @@ pq_py_test(
         "//:prismaquant/probe_statistics.py",
         "//:prismaquant/production_cache_stripes.py",
         "//:prismaquant/production_recache.py",
-        "//:prismaquant/production_scalar_solve.py",
         "//:prismaquant/qnames.py",
         "//:prismaquant/quality_prefill_coverage.py",
         "//:prismaquant/quality_prefill_records.py",

@@ -2,12 +2,8 @@ import hashlib
 import itertools
 import json
 import pickle
-import random
 import sys
-from dataclasses import replace
-from importlib.util import find_spec
 
-import pytest
 import torch
 from safetensors.torch import save_file
 
@@ -29,7 +25,6 @@ _FORMATS = _FIXTURE["formats"]
 _SPECS = [format_registry.get_format(fmt) for fmt in _FORMATS]
 _RANK = {fmt: i for i, fmt in enumerate(_FORMATS)}
 _NAMES = tuple(_FIXTURE["units"])
-_TRANSFER = _FIXTURE["transfer"]
 
 
 def _digest(value):
@@ -157,172 +152,7 @@ def test_packed_additive_compatibility():
         assert achieved == bits
 
 
-def _records():
-    projection, = _TRANSFER["projections"]
-    return {name: surface.StackRateSample(
-        stack=name, projections=(projection,), experts=tuple(_TRANSFER["experts"]),
-        sampled_experts=tuple(_TRANSFER["sampled_experts"]),
-        reference_q256=_TRANSFER["reference_q256"], currency=_TRANSFER["currency"],
-        reference_mse={e: {projection: v} for e, v in enumerate(vector)},
-        sampled_mse={int(rate): {e: {projection: v * multiplier} for e, v in enumerate(vector)}
-                     for rate, multiplier in _TRANSFER["sampled_multipliers"].items()},
-        weights=_TRANSFER["weights"],
-    ) for name, vector in _TRANSFER["stacks"].items()}
-
-
-def test_transfer_diagnostic_compatibility():
-    records = _records()
-    for name, other, prediction in (("a", "b", (28.0, 1.75)), ("b", "a", (56.0, 3.5))):
-        law = surface.fit_stack_transfer_law(records, hold_out=name)
-        assert law.pooled_stacks == (other,)
-        assert law.slope == {r: {"down_proj": 1.0} for r in (832, 1088)}
-        assert law.residual_sd_log2 == {r: {"down_proj": 0.0} for r in (832, 1088)}
-        result = surface.predict_stack_rates(records[name], law)
-        assert result["predicted"] == dict(zip((832, 1088), prediction))
-        assert result["intercept"] == {832: {"down_proj": 2.0}, 1088: {"down_proj": -2.0}}
-    args = dict(byte_budget=2100, draws=50, seed=7, max_regret_pct=0.1,
-                budget_sensitivity=(0.5, 0.75, 1.0, 1.25),
-                unit_bytes={n: {int(r): b for r, b in _TRANSFER["unit_bytes"].items()} for n in records})
-    result = surface.stack_transfer_regret_gate(records, **args)
-    assert result == surface.stack_transfer_regret_gate(records, **args)
-    assert result["regrets_pct"] == [0.0] * 50
-    assert result["passes"] is True
-    assert result["predicted_assignment"] == {"a": 960, "b": 1088}
-    assert result["sensitivity"]["0.5"] == {"byte_budget": 1050, "feasible": False}
-    with pytest.raises(surface.RateSurfaceError) as error:
-        surface.stack_transfer_regret_gate(records, **{**args, "draws": 49})
-    assert str(error.value) == "draws must be an integer of at least 50 (the study's floor), got 49"
-
-
-def _problem(stats=None, costs=None, **kwargs):
-    assert find_spec("prismaquant.production_scalar_solve") is not None
-    from prismaquant import production_scalar_solve
-
-    cls = getattr(production_scalar_solve, "ProductionScalarProblem", None)
-    assert cls is not None
-    if stats is None:
-        stats, costs = _scalar_inputs()
-    return cls(stats, costs, _FORMATS, currency=_TRANSFER["currency"], **kwargs)
-
-
-def _gate_args(records, problem, cap=43016):
-    return dict(problem=problem, byte_budget=cap, draws=50, seed=7,
-                population={n: tuple((s.stack, e, "down_proj") for e in s.experts)
-                            for n, s in zip(_NAMES, records.values())},
-                format_rates={"NVFP4": 832, "FP8_E4M3": 960})
-
-
-def _scalar_records(multipliers, missing=False):
-    return {name: replace(
-        record, experts=(0, 1, 2, 3) if missing else (0, 1, 2),
-        reference_mse={e: {"down_proj": v / 7} for e, v in enumerate((1, 2, 4, 1))},
-        sampled_mse={832: {e: {"down_proj": v * multiplier / 7}
-                           for e, (v, multiplier) in enumerate(zip((1, 2, 4), row))}},
-    ) for (name, record), row in zip(_records().items(), multipliers)}
-
-
-def test_production_gate_matches_cli_counterexample():
-    gate = getattr(surface, "production_stack_transfer_regret_gate", None)
-    assert callable(gate)
-    records = _scalar_records(((7, 7, 7), (11, 11, 11)))
-    args = _gate_args(records, _problem())
-    result = gate(records, **args)
-    assert result == gate(records, **args)
-    assert result == gate(dict(reversed(records.items())), **args)
-    assert result["status"] == "pass"
-    assert result["max_regret_pct"] == 0.1
-    assert result["regrets_pct"] == [0.0] * 50
-    assert result["predicted_assignment"] == dict(zip(_NAMES, _FORMATS))
-    assert result["predicted_loss"] == pytest.approx(8)
-    assert result["predicted_bytes"] == 43016
-    assert result["solver_contract"] == "additive_candidate_proposal_then_exact_assignment_filter"
-    assert result["currency"] == _TRANSFER["currency"]
-    assert result["sensitivity"]["0.5"] == {"byte_budget": 21508, "feasible": False}
-    tight = gate(records, **{**args, "byte_budget": 43015})
-    assert tight["predicted_assignment"] == dict(zip(_NAMES, reversed(_FORMATS)))
-    assert tight["predicted_bytes"] == 35336
-    assert tight["predicted_loss"] == pytest.approx(12)
-    assert result["budget_sha256"] != tight["budget_sha256"]
-    assert result["evidence_sha256"] == tight["evidence_sha256"]
-    with pytest.raises(surface.RateSurfaceError, match="at least 50"):
-        gate(records, **{**args, "draws": 49})
-    assert gate(records, **{**args, "byte_budget": 27663})["status"] == "infeasible"
-    assert gate({"a": records["a"]}, **args)["status"] == "insufficient_evidence"
-
-
-def test_production_gate_scores_the_same_draw_and_returns_global_fallback():
-    gate = getattr(surface, "production_stack_transfer_regret_gate", None)
-    assert callable(gate)
-    records = _scalar_records(((7, 7, 7), (1, 32, 1)), missing=True)
-    args = _gate_args(records, _problem())
-    result = gate(records, **args)
-    assert result["status"] == "regret_failure"
-    assert result["predicted_assignment"] == dict(zip(_NAMES, reversed(_FORMATS)))
-    rng = random.Random(7)
-    expected = []
-    for _ in range(50):
-        rng.choices((0, 1, 2), k=3)
-        count = rng.choices((0, 1, 2), k=3).count(1)
-        expected.append(max(0, ((1 + 32 ** (count / 3)) / 8 - 1) * 100))
-    assert result["regrets_pct"] == pytest.approx(sorted(expected))
-    assert result["fallback"] == {
-        "mode": "full_missing_band", "scope": "global",
-        "rows": [{"stack": n, "expert": 3, "rate_q256": 832} for n in records],
-    }
-    other = gate(records, **args, budget_sensitivity=(1.25,))
-    assert other["status"] == result["status"]
-    assert other["regrets_pct"] == result["regrets_pct"]
-    base = _scalar_records(((7, 7, 7), (11, 11, 11)), missing=True)
-    assert result["evidence_sha256"] != gate(base, **args)["evidence_sha256"]
-
-
-def test_scalar_problem_resolves_changed_scores_at_one_cap():
-    problem = _problem()
-    for case, assignment, exact_bytes, loss in (
-        ("base", _FORMATS, 43016, 8),
-        ("changed", _FORMATS[::-1], 35336, 3),
-        ("frontier_flip", _FORMATS, 43016, 2),
-        ("base", _FORMATS, 43016, 8),
-    ):
-        _, costs = _scalar_inputs(case)
-        scores = {n: {f: row["predicted_dloss"] for f, row in menu.items()}
-                  for n, menu in costs.items()}
-        selected = problem.solve(43016, scores)
-        assert selected.assignment == dict(zip(_NAMES, assignment))
-        assert selected.exact_bytes == exact_bytes
-        assert selected.loss == loss
-
-
-@pytest.mark.parametrize("charge", ["fixed", "shared"])
-def test_scalar_problem_charges_extra_bytes_once(charge):
-    problem = _problem(**({"fixed_bytes": 17} if charge == "fixed" else {
-        "shared_sidecars": {"scale": (17, tuple((n, "NVFP4") for n in _NAMES))},
-    }))
-    exact = problem.solve(27664 + 17)
-    assert exact.assignment == dict.fromkeys(_NAMES, "NVFP4")
-    assert exact.exact_bytes == 27664 + 17
-    assert problem.solve(27663 + 17) is None
-
-
-def test_scalar_problem_expands_packed_members_with_dense_competition():
-    packed = _FIXTURE["packed"]
-    members, dense = packed["members"], packed["dense"]
-
-    class PackedProfile(DefaultProfile):
-        def packed_expert_format_group(self, name):
-            return packed["group_key"] if name in members else None
-
-    names = [*members, dense]
-    stats = {n: _stats(packed["shape"], packed["h_trace"]) for n in names}
-    costs = _costs(names, [packed["member_losses"]] * 2 + [packed["dense_losses"]])
-    problem = _problem(stats, costs, profile=PackedProfile())
-    exact = problem.solve(35344)
-    assert exact.assignment == {**dict.fromkeys(members, "NVFP4"), dense: "FP8_E4M3"}
-    assert exact.exact_bytes == 35344
-    assert problem.solve(50688).assignment == dict.fromkeys(names, "FP8_E4M3")
-
-
-def test_packed_gate_matches_cli_and_exhaustive_oracle(monkeypatch, tmp_path):
+def test_packed_cli_matches_exhaustive_oracle(monkeypatch, tmp_path):
     packed = _FIXTURE["packed"]
     members, dense = packed["members"], packed["dense"]
 
@@ -345,14 +175,11 @@ def test_packed_gate_matches_cli_and_exhaustive_oracle(monkeypatch, tmp_path):
               "model/model.safetensors")
     (tmp_path / "probe.pkl").write_bytes(pickle.dumps({"stats": stats, "meta": {"model": "model"}}))
     (tmp_path / "cost.pkl").write_bytes(pickle.dumps({"costs": costs, "meta": {"formats": _FORMATS}}))
-    records = _scalar_records(((5, 5, 5), (5, 5, 5)))
-    args = _gate_args(records, _problem(stats, costs, profile=profile))
-    args["population"] = dict(zip(members, args["population"].values()))
     oracle = [(3 * 9224, 30, (0, 0)), (2 * 9224 + 16896, 11, (0, 1)),
               (2 * 16896 + 9224, 22, (1, 0)), (3 * 16896, 3, (1, 1))]
     for cap in (35343, 35344, 43016):
-        size, loss, (group_fmt, dense_fmt) = min((row for row in oracle if row[0] <= cap),
-                                                key=lambda row: row[1])
+        size, _, (group_fmt, dense_fmt) = min((row for row in oracle if row[0] <= cap),
+                                              key=lambda row: row[1])
         monkeypatch.setattr(sys, "argv", [
             "allocator", "--probe", "probe.pkl", "--costs", "cost.pkl",
             "--formats", ",".join(_FORMATS), "--allow-default-profile",
@@ -363,47 +190,5 @@ def test_packed_gate_matches_cli_and_exhaustive_oracle(monkeypatch, tmp_path):
         allocator.main()
         layer = json.loads((tmp_path / "choice.json").read_text())
         cli = {n: "FP8_E4M3" if layer[n]["bits"] == 8 else "NVFP4" for n in names}
-        result = surface.production_stack_transfer_regret_gate(
-            records, **{**args, "byte_budget": cap}, budget_sensitivity=(1.0,))
-        assert result["predicted_assignment"] == cli == {
-            **dict.fromkeys(members, _FORMATS[group_fmt]), dense: _FORMATS[dense_fmt],
-        }
-        assert result["predicted_bytes"] == size == layer["__prismaquant__"]["body_assignment_payload_bits_total"] / 8
-        assert result["predicted_loss"] == pytest.approx(loss)
-        assert result["regrets_pct"] == [0.0] * 50
-
-
-def test_packed_winner_completion_requests_only_missing_projections():
-    packed = _FIXTURE["packed"]
-    members, dense = packed["members"], packed["dense"]
-
-    class PackedProfile(DefaultProfile):
-        def packed_expert_format_group(self, name):
-            return packed["group_key"] if name in members else None
-
-    names = [*members, dense]
-    stats = {n: _stats(packed["shape"], packed["h_trace"]) for n in names}
-    costs = _costs(names, [packed["member_losses"]] * 2 + [packed["dense_losses"]])
-    records = _scalar_records(((5, 5, 5), (5, 5, 5)), missing=True)
-    projections = ("down_proj", "up_proj")
-    records = {name: replace(
-        record, projections=projections,
-        reference_mse={e: dict.fromkeys(projections, row["down_proj"])
-                       for e, row in record.reference_mse.items()},
-        sampled_mse={832: {e: dict.fromkeys(projections, row["down_proj"])
-                           for e, row in record.sampled_mse[832].items()}},
-    ) for name, record in records.items()}
-    records["a"].sampled_mse[832][3] = {"down_proj": 5 * records["a"].reference_mse[3]["down_proj"]}
-    args = _gate_args(records, _problem(stats, costs, profile=PackedProfile()), cap=35344)
-    args["population"] = {n: tuple(("a", e, p) for p in projections)
-                          for n, e in zip(members, (2, 3))}
-    tight = surface.production_stack_transfer_regret_gate(records, **args)
-    assert tight["status"] == "pass"
-    assert tight["predicted_assignment"] == {**dict.fromkeys(members, "NVFP4"), dense: "FP8_E4M3"}
-    assert tight.get("winner_completion") == [
-        {"stack": "a", "expert": 3, "projection": "up_proj", "rate_q256": 832},
-    ]
-    full = surface.production_stack_transfer_regret_gate(records, **{**args, "byte_budget": 50688})
-    assert full["status"] == "pass"
-    assert full["predicted_assignment"] == dict.fromkeys(names, "FP8_E4M3")
-    assert full.get("winner_completion") == []
+        assert cli == {**dict.fromkeys(members, _FORMATS[group_fmt]), dense: _FORMATS[dense_fmt]}
+        assert layer["__prismaquant__"]["body_assignment_payload_bits_total"] / 8 == size

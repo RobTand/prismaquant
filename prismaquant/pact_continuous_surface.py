@@ -37,22 +37,6 @@ def pact_rate_domain(entry, structure, activation_contract, *, projection=None) 
     return PACTDomain(family, tuple(range(low, high + 1, 16)))
 
 
-def sparse_pact_anchors(domain: PACTDomain, *, qualified_rates=None) -> tuple[int, ...]:
-    """Probe both ends of the active band and the low-rate scale-plane knee."""
-    knees = {
-        "PQ_FP4": (128, 256, 384, 512, 640, 768, 896, 1024),
-        "PQ_FP8": (256, 384, 512, 640, 768, 896, 1024, 1408, 1792, 2048),
-        "PQ_BF16": (256, 384, 512, 640, 768, 896, 1024, 1536, 2048, 2816, 3584),
-    }
-    rates = domain.rates if qualified_rates is None else tuple(q for q in domain.rates if q in qualified_rates)
-    if len(rates) <= 8:
-        return rates
-    anchors = {rates[0], rates[-1], *set(knees.get(domain.family, ())).intersection(rates)}
-    if len(anchors) == 2:
-        anchors.add(min(rates[1:-1], key=lambda q: abs(2 * q - rates[0] - rates[-1])))
-    return tuple(sorted(anchors))
-
-
 from .pact_campaign_roles import format_lane as _parse_format_lane
 
 
@@ -482,21 +466,6 @@ class WireCatalog:
                 verified.append(next((v for v in copies if v is not None), None))
             self.cells[key] = tuple(verified) if verified and None not in verified else None
         return self.cells[key]
-
-
-def plan_ondemand_wire_targets(assignments, existing_catalog, *, directory=None):
-    """Return every missing physical wire across winning budgets and activation aliases."""
-    from pathlib import Path
-    wires = (existing_catalog if isinstance(existing_catalog, WireCatalog)
-             else WireCatalog(existing_catalog, Path(".") if directory is None else directory))
-    wanted = {(unit, weight_format(fmt)) for assignment in assignments for unit, fmt in assignment.items()}
-    return sorted(wire_target(unit, fmt) for unit, fmt in wanted if wires.inspect(unit, fmt) is None)
-
-
-def wire_target(unit, fmt):
-    family, _, q = _parse_format_lane(fmt)
-    k = candidate_scale_group_k(fmt)
-    return (unit, family, q, k) if k else (unit, family, q)
 
 
 @dataclass(frozen=True)
