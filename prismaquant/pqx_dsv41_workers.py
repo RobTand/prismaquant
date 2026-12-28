@@ -1079,7 +1079,7 @@ def live(sweep, picks, source, dev, limit, topk, ext=None, *, allow_v11=False):
             planes = [v[k].to(dev).contiguous() for k in ("ext.trellis", "su", "sv")]
             use_v2 = allow_v11
             if use_v2:
-                plan = ext.Urtq1LinearPlanV2(*([p] for p in planes), ["bf16"], k4=[U.k4_of(rate)])
+                plan = ext.Urtq1LinearPlanV2(*([p] for p in planes), k4=[U.k4_of(rate)])
             else:
                 plan = ext.Urtq1LinearPlan(*([p] for p in planes), [U.k2_of(rate)])
             k, n = len(planes[1]), len(planes[2])

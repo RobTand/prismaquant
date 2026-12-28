@@ -60,6 +60,8 @@ def write_federated_unit(output, spec, receipts, *, verifier_key):
     """Check every assembled tensor against the verifier. The result has no native job or memory sample."""
     unit = spec["unit"]
     need(unit["kind"] == "experts", "only routed experts can use volunteer wires")
+    need(not spec.get("allow_v11") and not unit.get("delta") and not spec["plan_doc"].get("allow_v11"),
+         "federated volunteer wires do not support v1.1 or delta units")
     groups, verified = {}, {}
     got = check_unit_files(output, unit, spec["plan_doc"], spec["guard"], spec["digests"], spec["bind"], rows=groups)
     for r in receipts:

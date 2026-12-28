@@ -280,7 +280,7 @@ def read_pool(root, plan, evidence, workers=None):
     base_pool = manifest.get("base_pool")
     if base_pool is not None:
         check.require(isinstance(base_pool, dict)
-                      and base_pool.keys() == {"manifest_sha256", "plan_sha256", "code_sha256", "delta_code_sha256"}
+                      and base_pool.keys() == {"manifest_sha256", "plan_sha256", "code_sha256", "delta_code_sha256", "depth_receipt_sha256"}
                       and all(is_sha256hex(v) for v in base_pool.values())
                       and evidence["bound"]["manifest_sha256"] == DIRECT_ASCII_STRICT.sha256(dict(
                           base_code_sha256=base_pool["code_sha256"],

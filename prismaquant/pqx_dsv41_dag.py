@@ -27,10 +27,8 @@ import os
 from pathlib import Path
 import re
 import shutil
-import struct
 
 from .contract_checks import Contract, strict_json_loads
-from .dag_federated_contracts import DagModelFamily
 from .dag_graph import CampaignGraph, Node, stage_of
 from .dag_protocol import ResourceReq
 from .digests import DIRECT_ASCII_INDENT1_STRICT, DIRECT_ASCII_STRICT as codec, IncrementalSha256, bytes_sha256hex, file_sha256hex
@@ -654,8 +652,10 @@ def check_parity(name, doc, spec, units):
          and doc["cell_list"] == listed and doc["stored_guard_checked"] == sum(ok for *_, ok in listed), f"{name}: parity of another layer, guard or unit, or not of each cell")
     routed_only = bool(spec.get("routed_only"))
     kinds = {("head" if x == "head" else "experts" if ".experts." in x else "dense") for x, *_ in listed}
-    want_kinds = {"experts"} if routed_only else ({"head"} if spec["layer"] == -1 else {"dense", "experts"})
-    need(kinds == want_kinds, f"{name}: expected unit kinds {sorted(want_kinds)}, got {sorted(kinds)}")
+    if routed_only:
+        need(kinds == {"experts"}, f"{name}: routed-only parity needs only expert units")
+    else:
+        need(kinds == ({"head"} if spec["layer"] == -1 else {"dense", "experts"}), f"{name}: needs a dense and an expert unit")
     check_live(name, doc, listed, spec["limits"], head=spec["layer"] == -1, routed_only=routed_only)
     return doc
 
@@ -731,7 +731,7 @@ def check_depth(spec):
     plan, plan_sha = load_dsv41_json(spec["plan"]["path"], spec["plan"]["sha256"])
     need(plan["depth_layers"] == spec["depth_layers"], "another depth plan")
     check_depth_layers(plan["layers"], plan["depth_layers"])
-    worst, l2 = {}, None
+    worst, l2, live_moe_rates = {}, None, {f: set() for f in FAMILIES}
     for layer, by in spec["parity"].items():
         refs = by["spark"]["spec"]["units"]
         need(refs == by["celestia"]["spec"]["units"], f"{layer}: families used different units")
@@ -744,6 +744,8 @@ def check_depth(spec):
             doc, _ = load_dsv41_json(item["parity"]["path"], item["parity"]["sha256"])
             need(item["spec"]["layer"] == int(layer) and item["spec"]["family"] == family, "a parity receipt under another layer or family")
             check_parity(f"depth parity of layer {layer} on {family}", doc, item["spec"], units)
+            if isinstance(doc["live"].get("moe"), dict):
+                live_moe_rates[family].update(doc["live"]["moe"].get("rates", ()))
             for row in (*doc["live"]["linear"].values(), *(doc["live"]["moe"] or {}).values()):
                 for k in spec["limits"].keys() & (row.keys() if isinstance(row, dict) else ()):
                     worst[k] = max(worst.get(k, 0.0), row[k])
@@ -756,6 +758,10 @@ def check_depth(spec):
         proofs[name] = item["unit"]
     if routed_only:
         need(is_delta_plan(plan), "routed-only depth gate requires a dsv41.dag.v5 delta plan")
+        planned_delta_rates = {r for u in delta_units(plan) for r in u["rates"]}
+        for family in FAMILIES:
+            missing_rates = sorted(planned_delta_rates - live_moe_rates[family])
+            need(not missing_rates, f"depth parity on {family} did not exercise planned delta rates {missing_rates}")
         base_depth = spec.get("base_depth")
         base_pool = spec.get("base_pool")
         need(isinstance(base_depth, dict) and is_digest(base_depth.get("sha256")) and base_depth.get("path"),
@@ -797,9 +803,6 @@ def depth_gate(spec, output):
 
 
 # ---- the sealed pool -----------------------------------------------------------------------------------------------------
-
-
-FEDERATED_DAG_FAMILY = DagModelFamily.DSV41_UNIT_JSON
 
 
 def seal_pool(spec, output):
@@ -865,12 +868,15 @@ def seal_pool(spec, output):
         need(depth_doc.get("schema") == "dsv41.depth.v5"
              and depth_doc["base_depth"]["sha256"] == base_pool.bound["depth_receipt_sha256"],
              "merged seal depth receipt does not match base pool depth receipt")
-    delta_ids = {u["id"] for u in delta_units(plan)}
+    delta_by_id = {u["id"]: u for u in delta_units(plan)}
+    delta_ids = set(delta_by_id)
     base_ids = set(base_pool.units)
     need(base_ids.isdisjoint(delta_ids) and base_ids | delta_ids == {u["id"] for u in plan["units"]},
          "base and delta unit sets do not partition the merged plan")
     need(set(spec["units"]) == delta_ids, "merged seal needs each delta unit of the plan")
     records = _units(spec["units"])
+    need(not spec.get("fallback_receipts") and not any(r.get("schema") == "dsv41.federated_unit.v2" for r in records.values()),
+         "merged v1.1 seal does not support federated delta units or fallback_receipts")
     delta_codes = {r["code_sha256"] for r in records.values()}
     need(len(delta_codes) == 1, f"delta units have {len(delta_codes)} versions of the encoder code")
     delta_code = delta_codes.pop()
@@ -891,12 +897,15 @@ def seal_pool(spec, output):
         plan_sha256=plan["base_plan_sha256"],
         code_sha256=base_code,
         delta_code_sha256=delta_code,
+        depth_receipt_sha256=base_pool.bound["depth_receipt_sha256"],
     )
+    digests = checkpoint(spec["pins"]["source"])
+    allow_v11 = plan_allows_v11(plan)
 
     def seal_base(item):
         name, u = item
         d = base_pool.record(u)
-        base_pool.check_files(u, d)
+        base_pool.check_files(u, d, preload=True)
         here, source, bind, markers = pool / name, base_pool.root / name, bound | dict(unit=name, claim=d["bind"]["claim"]), {}
         for file in d["files"]:
             (here / file).parent.mkdir(parents=True, exist_ok=True)
@@ -921,6 +930,8 @@ def seal_pool(spec, output):
     def seal_delta(item):
         name, r = item
         here, source, bind, markers = pool / name, Path(spec["units"][name]["path"]).parent, bound | dict(unit=name, claim=r["bind"]["claim"]), {}
+        got = check_unit_files(source, delta_by_id[name], plan, spec["pins"]["guard"], digests, r["bind"], preload=True, allow_v11=allow_v11)
+        need(all(got[k] == r[k] for k in ("files", "markers", "cells")), f"{name}: delta unit files differ from unit record")
         for file in r["files"]:
             (here / file).parent.mkdir(parents=True, exist_ok=True)
             os.link(source / file, here / file)
@@ -929,9 +940,7 @@ def seal_pool(spec, output):
             raw = encode_dsv41_json(m | dict(bind=bind))
             (here / marker).write_bytes(raw)
             markers[marker] = bytes_sha256hex(raw)
-        origin = (dict(verified=r["verified"], candidate_receipts=r["candidate_receipts"])
-                  if r.get("schema") == "dsv41.federated_unit.v2" else
-                  {k: r[k] for k in ("host", "job", "peak_bytes", "wall_s")})
+        origin = {k: r[k] for k in ("host", "job", "peak_bytes", "wall_s")}
         raw = encode_dsv41_json(dict(
             schema="dsv41.pool_unit.v2", bind=bind, **origin, code_sha256=delta_code,
             files=r["files"], markers=markers, cells=r["cells"], rejected=sum(not ok for *_, ok in r["cells"]),
@@ -943,14 +952,13 @@ def seal_pool(spec, output):
 
     sealed = dict(ordered_thread_map(seal_base, base_pool.units.items(), max_workers=8))
     sealed |= dict(ordered_thread_map(seal_delta, records.items(), max_workers=8))
-    federated = base_pool.federated or any(r.get("schema") == "dsv41.federated_unit.v2" for r in records.values())
-    origin = dict(federated_candidate=True) if federated else {}
+    origin = dict(federated_candidate=True) if base_pool.federated else {}
     write_dsv41_json(
         pool / "POOL_MANIFEST.json",
         dict(schema="dsv41.pool_manifest.v1", bound=bound, base_pool=base_pool_meta, native_fallback=[], **origin, units=sealed),
     )
     need(file_sha(base_manifest_path) == base_sha_before, "base_pool manifest changed during merged seal")
-    merged = Pool(pool, file_sha(pool / "POOL_MANIFEST.json"), plan, spec["pins"]["guard"], checkpoint(spec["pins"]["source"]))
+    merged = Pool(pool, file_sha(pool / "POOL_MANIFEST.json"), plan, spec["pins"]["guard"], digests)
     list(ordered_thread_map(merged.layer, range(-1, plan["layers"]), max_workers=8))
 
 
@@ -961,9 +969,6 @@ def _pool_file(path):
     need(all(not d.is_symlink() and d.is_dir() for d in reversed(p.parents))
          and not p.is_symlink() and p.is_file() and p.resolve() == canonical, f"missing or linked pool input {p}")
     return canonical
-
-
-from .pqx_dsv41_mode_a import verify_mode_a_pool
 
 
 class Pool:
@@ -984,7 +989,7 @@ class Pool:
         self.base_pool = m.get("base_pool")
         if self.base_pool is not None:
             need(isinstance(self.base_pool, dict)
-                 and self.base_pool.keys() == {"manifest_sha256", "plan_sha256", "code_sha256", "delta_code_sha256"}
+                 and self.base_pool.keys() == {"manifest_sha256", "plan_sha256", "code_sha256", "delta_code_sha256", "depth_receipt_sha256"}
                  and all(is_digest(v) for v in self.base_pool.values())
                  and self.bound["manifest_sha256"] == merged_manifest_sha256(
                      self.base_pool["code_sha256"], self.base_pool["manifest_sha256"], self.base_pool["delta_code_sha256"]),
@@ -1331,14 +1336,33 @@ def _check_incremental_b2_config(b2, allow_v11):
          and len(set(routed_filter)) == len(routed_filter), "routed_formats_filter must be a non-empty list of distinct format names")
     for f in routed_filter:
         _parse_fmt(f, allow_v11=allow_v11)
-    pilot_formats = b2.get("pilot_check_formats", [])
-    need(isinstance(pilot_formats, list) and all(type(f) is str for f in pilot_formats)
-         and len(set(pilot_formats)) == len(pilot_formats), "pilot_check_formats must be a list of distinct format names")
+    pilot_formats = b2.get("pilot_check_formats")
+    need(isinstance(pilot_formats, list) and pilot_formats and all(type(f) is str for f in pilot_formats)
+         and len(set(pilot_formats)) == len(pilot_formats),
+         "incremental B2 requires non-empty pilot_check_formats of distinct format names")
     for f in pilot_formats:
         _parse_fmt(f, allow_v11=allow_v11)
     need(set(routed_filter).isdisjoint(pilot_formats), "pilot_check_formats must be disjoint from routed_formats_filter")
     need("base_decision" in b2 and "base_receipts" in b2, "incremental B2 requires base_decision and base_receipts")
     return frozenset(routed_filter), frozenset(pilot_formats)
+
+
+PILOT_REPLAY_RTOL = 2.0 ** -24  # FP32 product unit roundoff; observed live GB10 index_add_ reordering drift is <= 8.7e-14.
+
+
+def _check_pilot_replay_value(val, base_val, where):
+    """Compare a replayed pilot B2 cell against its sealed base receipt with a dtype-derived relative bound (zero matches only +0.0)."""
+    need(type(val) is float and type(base_val) is float and math.isfinite(val) and math.isfinite(base_val)
+         and val >= 0.0 and base_val >= 0.0
+         and not (val == 0.0 and math.copysign(1.0, val) < 0)
+         and not (base_val == 0.0 and math.copysign(1.0, base_val) < 0),
+         f"{where}: pilot replay mismatch (invalid float): {val!r} vs {base_val!r}")
+    if base_val == 0.0 or val == 0.0:
+        need(val == 0.0 and base_val == 0.0, f"{where}: pilot replay mismatch (zero vs nonzero): {val!r} != {base_val!r}")
+        return 0.0
+    rel = abs(val - base_val) / max(abs(val), abs(base_val))
+    need(rel <= PILOT_REPLAY_RTOL, f"{where}: pilot replay mismatch: {val!r} vs {base_val!r} (rel={rel:.3e} > {PILOT_REPLAY_RTOL:.3e})")
+    return rel
 
 
 def b2_decision(spec, output):
@@ -1377,11 +1401,32 @@ def b2_decision(spec, output):
             expected[str(layer)] = entry
     if filter_set is not None:
         need(decision["schema"] == DECISION_SCHEMA_V2, "incremental B2 requires a prismaquant.pqx_release_decision.v2 decision")
+        need(pool.base_pool is not None and is_delta_plan(plan), "incremental B2 requires a merged delta pool and dsv41.dag.v5 delta plan")
+        need(pool.base_pool["manifest_sha256"] == plan["base_pool_manifest_sha256"]
+             and pool.base_pool["plan_sha256"] == plan["base_plan_sha256"],
+             "merged pool base_pool provenance disagrees with delta plan")
         base_dec_ref = spec["b2"]["base_decision"]
         check_b2_mounts(spec["runtime"], (base_dec_ref["path"], *(ref["path"] for ref in spec["b2"]["base_receipts"].values())))
         base_dec = read_dsv41_decision(base_dec_ref["path"], base_dec_ref["sha256"])
         need(base_dec_ref["sha256"] == decision["base_decision_sha256"] and base_dec["evidence"] == decision["base_evidence"],
              "base_decision does not match decision v2 base_evidence")
+        base_ev = decision["base_evidence"]
+        need(base_ev["pool_manifest_sha256"] == pool.base_pool["manifest_sha256"]
+             and base_ev["bound"]["plan_sha256"] == pool.base_pool["plan_sha256"]
+             and base_ev["bound"]["manifest_sha256"] == pool.base_pool["code_sha256"]
+             and base_ev["bound"]["depth_receipt_sha256"] == pool.base_pool["depth_receipt_sha256"],
+             "base_decision evidence does not match merged pool base_pool provenance")
+        delta_unit_ids = {u["id"] for u in delta_units(plan)}
+        sealed_delta_fmts = {_fmt_name(r, allow_v11=pool.allow_v11) for u in delta_units(plan) for r in u["rates"]}
+        sealed_base_routed_fmts = {
+            _fmt_name(r, allow_v11=pool.allow_v11)
+            for u in plan["units"] if u["kind"] == "experts" and not u.get("delta")
+            for r in (u["rates"] if u.get("rates") is not None else plan["menus"]["routed"])
+        }
+        need(filter_set == sealed_delta_fmts,
+             f"routed_formats_filter {sorted(filter_set)} differs from sealed delta formats {sorted(sealed_delta_fmts)}")
+        need(pilot_set <= sealed_base_routed_fmts,
+             f"pilot_check_formats {sorted(pilot_set)} not in sealed base routed formats {sorted(sealed_base_routed_fmts)}")
         want_shards = {"{:03d}_{:03d}".format(*map(int, key.split(":"))) for key in spec["b2"]["active"]}
         need(set(spec["b2"]["base_receipts"]) == want_shards, "base_receipts shards differ from B2 active shards")
         for shard, ref in sorted(spec["b2"]["base_receipts"].items()):
@@ -1393,6 +1438,7 @@ def b2_decision(spec, output):
                  f"base receipt {shard}: invalid schema, evidence, rows or active_targets")
             need(set(base_r["b2"]) == set(full_menu_all), f"base receipt {shard}: leaf set differs from merged pool")
             for f, sha in base_r["renders"].items():
+                need(f.partition("/")[0] not in delta_unit_ids, f"base receipt {shard}: references delta unit render {f}")
                 need(full_renders_all.get(f) == sha, f"base receipt {shard}: render {f} differs from merged pool")
             for leaf, full_fs in full_menu_all.items():
                 base_fs = set(base_r["b2"][leaf])
@@ -1519,14 +1565,61 @@ def check_part(spec, here):
 
 
 def check_pilot(spec):
-    """One forward part and one cut of the first shard passed all checks within the limits. Only then may the other shards start."""
+    """One forward part and one cut of the first shard passed all checks within the limits. Only then may the other shards start.
+
+    For incremental B2, also verifies ``contributing`` parity and ``pilot_check_formats`` replay against the pinned base receipt
+    on the pilot cut before releasing the remaining cuts and shards."""
     docs = [load_dsv41_json(ref["path"], ref["sha256"])[0] for ref in spec["parts"]]
     need([b2_shape(d["part"]) for d in docs] == ["b2_forward", "b2_reverse"]
          and docs[0]["part"]["rows"] == docs[1]["part"]["rows"] and docs[0]["env"]["WSC_HOST"] == docs[1]["env"]["WSC_HOST"],
          "B2 pilot needs the forward and first reverse on one host and shard")
     parts = {d["part"]["name"]: part_memory(d, Path(ref["path"]).parent)[1] for ref, d in zip(spec["parts"], docs)}
     need(len(parts) == 2, "duplicate pilot part")
-    return dict(schema="dsv41.b2_pilot.v2", process_budget_bytes=BUDGET, limit_s=SOFT_S, parts=parts)
+    out = dict(schema="dsv41.b2_pilot.v2", process_budget_bytes=BUDGET, limit_s=SOFT_S, parts=parts)
+    if "pilot_check_formats" in spec:
+        rev_ref, rev_doc = spec["parts"][1], docs[1]
+        need(rev_doc["part"].get("pilot_check") is True, "incremental B2 pilot reverse part missing pilot_check flag")
+        pilot_set = frozenset(spec["pilot_check_formats"])
+        need(bool(pilot_set), "incremental B2 pilot requires non-empty pilot_check_formats")
+        decision = read_dsv41_decision(spec["decision"]["path"], spec["decision"]["sha256"])
+        need(decision["schema"] == DECISION_SCHEMA_V2, "incremental B2 pilot requires decision v2")
+        base_dec = read_dsv41_decision(spec["base_decision"]["path"], spec["base_decision"]["sha256"])
+        need(spec["base_decision"]["sha256"] == decision["base_decision_sha256"]
+             and base_dec["evidence"] == decision["base_evidence"],
+             "incremental B2 pilot base_decision mismatch")
+        base_r, _ = load_dsv41_json(spec["base_receipt"]["path"], spec["base_receipt"]["sha256"])
+        rows = rev_doc["part"]["rows"]
+        shard = "{:03d}_{:03d}".format(*rows)
+        need(base_r.get("schema") == "prismaquant.pqx_b2_pool.v2" and base_r.get("evidence") == decision["base_evidence"]
+             and base_r.get("rows") == rows and base_r.get("active_targets") == spec["active"],
+             f"{shard}: pilot base receipt does not match decision v2 base_evidence")
+        expected, _ = load_dsv41_json(spec["expected"]["path"], spec["expected"]["sha256"])
+        rev_dir = Path(rev_ref["path"]).parent
+        checked, seen_formats, max_rel = 0, set(), 0.0
+        for l in range(*rev_doc["part"]["layers"]):
+            file = f"b2_{l:02d}.json"
+            need(is_digest(rev_doc["files"].get(file)), f"{shard}: missing pilot layer digest {file}")
+            r, _ = load_dsv41_json(rev_dir / file, rev_doc["files"][file])
+            for leaf, count in r["b2"]["contributing"].items():
+                need(base_r["contributing"].get(leaf) == count,
+                     f"{shard}: pilot contributing mismatch on {leaf}: {count!r} != {base_r['contributing'].get(leaf)!r}")
+            for layer_id in r["b2"]["layers"]:
+                pmenu = expected[str(layer_id)].get("pilot_menu", {})
+                for leaf, fmts in pmenu.items():
+                    for pf in fmts:
+                        if pf in pilot_set:
+                            need(leaf in r["b2"]["b2"] and pf in r["b2"]["b2"][leaf],
+                                 f"{shard}: pilot cell {leaf}|{pf} missing from pilot reverse part")
+                            need(leaf in base_r["b2"] and pf in base_r["b2"][leaf],
+                                 f"{shard}: pilot cell {leaf}|{pf} missing from base receipt")
+                            rel = _check_pilot_replay_value(r["b2"]["b2"][leaf][pf], base_r["b2"][leaf][pf], f"{shard}: {leaf}|{pf}")
+                            max_rel = max(max_rel, rel)
+                            seen_formats.add(pf)
+                            checked += 1
+        need(checked > 0 and seen_formats == pilot_set,
+             f"{shard}: pilot replay verified {sorted(seen_formats)}, expected {sorted(pilot_set)}")
+        out["pilot_replay"] = dict(checked=checked, formats=sorted(seen_formats), max_rel_err=max_rel, rtol=PILOT_REPLAY_RTOL)
+    return out
 
 
 def b2_pilot(spec, output):
@@ -1584,7 +1677,8 @@ def joined_receipts(spec):
         full_renders |= entry["full_renders"]
     filter_set = frozenset(routed_filter)
     pilot_set = frozenset(spec["b2"].get("pilot_check_formats", ()))
-    receipts, total, pilot_checked = {}, 0, 0
+    need(bool(pilot_set), "incremental B2 join requires non-empty pilot_check_formats")
+    receipts, total, pilot_checked, pilot_seen_formats = {}, 0, 0, set()
     for shard, refs in spec["shards"].items():
         base_ref = spec["b2"]["base_receipts"][shard]
         base_r, _ = load_dsv41_json(base_ref["path"], base_ref["sha256"])
@@ -1621,8 +1715,8 @@ def joined_receipts(spec):
         for (leaf, pf), val in pilot_seen.items():
             need(leaf in base_r["b2"] and pf in base_r["b2"][leaf], f"{shard}: pilot cell {leaf}|{pf} missing from base")
             base_val = base_r["b2"][leaf][pf]
-            need(struct.pack("!d", val) == struct.pack("!d", base_val),
-                 f"{shard}: pilot replay mismatch on {leaf}|{pf}: {val!r} != {base_val!r}")
+            _check_pilot_replay_value(val, base_val, f"{shard}: {leaf}|{pf}")
+            pilot_seen_formats.add(pf)
             pilot_checked += 1
         merged_renders = dict(base_r["renders"])
         for rf, rsha in got["renders"].items():
@@ -1646,7 +1740,8 @@ def joined_receipts(spec):
                        schema="prismaquant.pqx_b2_pool.v2", evidence=spec["evidence_doc"], rows=rows, active_targets=active)
         receipts[f"b2_{shard}"] = bytes_sha256hex(encode_dsv41_json(receipt))
         yield f"receipt/{shard}", f"receipts/b2_{shard}.json", receipt
-    need(not pilot_set or pilot_checked > 0, "pilot_check_formats configured but no pilot cells were verified")
+    need(pilot_checked > 0 and pilot_seen_formats == pilot_set,
+         f"pilot_check_formats verified {sorted(pilot_seen_formats)}, expected {sorted(pilot_set)}")
     manifest = dict(schema="dsv41.b2_manifest.v2", decision_sha256=spec["decision"]["sha256"],
                     base_decision_sha256=decision["base_decision_sha256"], active_targets=total, receipts=receipts)
     if "bound" in spec["evidence_doc"]:
@@ -1963,7 +2058,7 @@ def graph(docs, out, until, fleet, documents, launcher, store):
         add("dsv41_capture", (), lambda p: dict(op="capture", capture=capture, pins=pins, plan=plan))
         if until == "dsv41_capture":
             return CampaignGraph(nodes, root=Path(out) / "objects", prepare=lambda name, parents: prepare[name](parents), accept=accept_dsv41, store=store)
-        _encode_nodes(docs, plan, add, gpu, shared, fleet, worker_sha)
+        _encode_nodes(docs, plan, add, gpu, shared, fleet, worker_sha, base)
     if "b2" in docs:
         _b2_nodes(docs, plan, add, gpu, shared)
     required = {until}
@@ -1975,7 +2070,7 @@ def graph(docs, out, until, fleet, documents, launcher, store):
     return CampaignGraph({n: v for n, v in nodes.items() if n in required}, root=Path(out) / "objects", prepare=lambda name, parents: prepare[name](parents), accept=accept_dsv41, store=store)
 
 
-def _encode_nodes(docs, plan, add, gpu, shared, fleet, worker_sha):
+def _encode_nodes(docs, plan, add, gpu, shared, fleet, worker_sha, base):
     pins, capture, execution = docs["pins"], docs["capture"], docs["execution"]
     allow_v11, routed_only = plan_allows_v11(plan), is_delta_plan(plan)
     active_units = delta_units(plan)
@@ -2036,9 +2131,11 @@ def _encode_nodes(docs, plan, add, gpu, shared, fleet, worker_sha):
     add("dsv41_depth_gate", ("dsv41_capture", *(n for n, _ in judged.values()), *map(unit_name, first.values()), *map(unit_name, producers)), depth)
     seal_extra = (dict(base_pool=docs["encode"]["base_pool"], pins=dict(capture=pins["capture"], guard=pins["guard"], source=checkpoint(pins["source"])))
                   if routed_only else {})
+    seal_req = (replace(base, cores=max(base.cores, 8), walltime_s=max(base.walltime_s, 3600), ttl_s=max(base.ttl_s, 3600))
+                if routed_only else base)
     add("dsv41_encode", ("dsv41_capture", "dsv41_depth_gate", *map(unit_name, by_id)), lambda p: dict(
         op="seal", plan=plan_ref(p), capture=capture, generation_id=capture["generation_id"], depth=p["dsv41_depth_gate"]["depth"],
-        units={i: p[unit_name(i)]["unit"] for i in by_id}, **seal_extra))
+        units={i: p[unit_name(i)]["unit"] for i in by_id}, **seal_extra), seal_req)
 
 
 def _b2_nodes(docs, plan, add, gpu, shared):
@@ -2104,9 +2201,29 @@ def _b2_nodes(docs, plan, add, gpu, shared):
                 part(shard, v["rows"], cut, names[i], names[0], pilot_check=(shard == first and i == 0 and has_pilot_check)),
                 *requests["b2_reverse"], colocate=names[i], cache_group=f"dsv41_pool:{labels[i]}")
         if shard == first:
-            add("dsv41_b2_pilot", names[:2], lambda p, names=tuple(names[:2]): dict(op="pilot", parts=[p[n]["part"] for n in names]))
+            if incremental:
+                add("dsv41_b2_pilot", (*names[:2], "dsv41_b2_decision"), lambda p, names=tuple(names[:2]), first=first: dict(
+                    op="pilot", parts=[p[n]["part"] for n in names],
+                    expected=p["dsv41_b2_decision"]["expected"],
+                    decision=b2["decision"], base_decision=b2["base_decision"],
+                    base_receipt=b2["base_receipts"][first],
+                    pilot_check_formats=b2["pilot_check_formats"],
+                    routed_formats_filter=b2["routed_formats_filter"],
+                    active=b2["active"]["{}:{}".format(*shards[first]["rows"])]))
+            else:
+                add("dsv41_b2_pilot", names[:2], lambda p, names=tuple(names[:2]): dict(op="pilot", parts=[p[n]["part"] for n in names]))
         add(f"dsv41_b2[{shard}-drop]", (names[0], names[-1], "dsv41_b2_pilot"), lambda p, name=names[0], shard=shard: dict(op="drop", shard=shard, forward=str(Path(p[name]["part"]["path"]).parent)), drop, colocate=names[0])
     add("dsv41_b2", ("dsv41_b2_decision", "dsv41_b2_pilot", *(n for names in parts_of.values() for n in names[1:]), *(f"dsv41_b2[{s}-drop]" for s in shards)), lambda p: dict(
         op="receipts", b2=tuning, decision=b2["decision"], evidence_doc=load_dsv41_json(p["dsv41_b2_decision"]["evidence"]["path"], p["dsv41_b2_decision"]["evidence"]["sha256"])[0],
         shards={s: [p[n]["part"] for n in names[1:]] for s, names in parts_of.items()},
         **(dict(expected=p["dsv41_b2_decision"]["expected"]) if incremental else {})))
+
+
+def __getattr__(name):
+    if name == "FEDERATED_DAG_FAMILY":
+        from .dag_federated_contracts import DagModelFamily
+        return DagModelFamily.DSV41_UNIT_JSON
+    if name == "verify_mode_a_pool":
+        from .pqx_dsv41_mode_a import verify_mode_a_pool
+        return verify_mode_a_pool
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
