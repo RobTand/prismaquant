@@ -1347,7 +1347,7 @@ def _check_incremental_b2_config(b2, allow_v11):
     return frozenset(routed_filter), frozenset(pilot_formats)
 
 
-PILOT_REPLAY_RTOL = 2.0 ** -24  # FP32 product unit roundoff; observed live GB10 index_add_ reordering drift is <= 8.7e-14.
+PILOT_REPLAY_RTOL = 2.0 ** -24  # FP32 product unit roundoff; bounds GB10 FP64 index_add_ atomic reduction-order drift.
 
 
 def _check_pilot_replay_value(val, base_val, where):
@@ -1380,7 +1380,7 @@ def b2_decision(spec, output):
     decided(decision["evidence"], b2_facts(spec, plan, pool, g["identity_sha256"], roster))
     filter_set, pilot_set = _check_incremental_b2_config(spec["b2"], pool.allow_v11)
     expected = {}
-    full_menu_all, full_renders_all = {}, {}
+    full_menu_all, full_renders_all, base_renders_all = {}, {}, {}
     for layer, (rows, at, files) in zip(range(-1, plan["layers"]), layers):
         full_menu = {x: sorted(f for f, r in by.items() if r["admitted"]) for x, by in rows.items()}
         need(all(full_menu.values()), f"layer {layer}: a leaf without an admitted rate")
@@ -1392,7 +1392,13 @@ def b2_decision(spec, output):
         else:
             delta_menu = {x: [f for f in fs if ".experts." in x and f in filter_set] for x, fs in full_menu.items()}
             delta_renders = {at[x, f]: files[at[x, f]] for x, good in delta_menu.items() for f in good}
-            entry = dict(menu=delta_menu, renders=delta_renders, full_menu=full_menu, full_renders=full_renders)
+            base_renders = {at[x, f]: files[at[x, f]] for x, good in full_menu.items()
+                            for f in good if not (".experts." in x and f in filter_set)}
+            need(set(base_renders).isdisjoint(delta_renders) and (base_renders | delta_renders) == full_renders,
+                 f"layer {layer}: base and delta render files overlap or omit full_renders")
+            base_renders_all |= base_renders
+            entry = dict(menu=delta_menu, renders=delta_renders, base_renders=base_renders,
+                         full_menu=full_menu, full_renders=full_renders)
             if pilot_set:
                 pilot_menu = {x: sorted(set(delta_menu[x]) | {f for f in fs if ".experts." in x and f in pilot_set})
                               for x, fs in full_menu.items()}
@@ -1437,9 +1443,8 @@ def b2_decision(spec, output):
                  and base_r.get("rows") == rows_span and base_r.get("active_targets") == active,
                  f"base receipt {shard}: invalid schema, evidence, rows or active_targets")
             need(set(base_r["b2"]) == set(full_menu_all), f"base receipt {shard}: leaf set differs from merged pool")
-            for f, sha in base_r["renders"].items():
-                need(f.partition("/")[0] not in delta_unit_ids, f"base receipt {shard}: references delta unit render {f}")
-                need(full_renders_all.get(f) == sha, f"base receipt {shard}: render {f} differs from merged pool")
+            need(base_r.get("renders") == base_renders_all,
+                 f"base receipt {shard}: renders differ from sealed base pool")
             for leaf, full_fs in full_menu_all.items():
                 base_fs = set(base_r["b2"][leaf])
                 delta_fs = {f for f in full_fs if ".experts." in leaf and f in filter_set}
@@ -1595,7 +1600,7 @@ def check_pilot(spec):
              f"{shard}: pilot base receipt does not match decision v2 base_evidence")
         expected, _ = load_dsv41_json(spec["expected"]["path"], spec["expected"]["sha256"])
         rev_dir = Path(rev_ref["path"]).parent
-        checked, seen_formats, max_rel = 0, set(), 0.0
+        checked, active_checked, seen_formats, active_seen_formats, max_rel = 0, 0, set(), set(), 0.0
         for l in range(*rev_doc["part"]["layers"]):
             file = f"b2_{l:02d}.json"
             need(is_digest(rev_doc["files"].get(file)), f"{shard}: missing pilot layer digest {file}")
@@ -1616,9 +1621,15 @@ def check_pilot(spec):
                             max_rel = max(max_rel, rel)
                             seen_formats.add(pf)
                             checked += 1
+                            if r["b2"]["contributing"].get(leaf, 0) > 0:
+                                active_seen_formats.add(pf)
+                                active_checked += 1
         need(checked > 0 and seen_formats == pilot_set,
              f"{shard}: pilot replay verified {sorted(seen_formats)}, expected {sorted(pilot_set)}")
-        out["pilot_replay"] = dict(checked=checked, formats=sorted(seen_formats), max_rel_err=max_rel, rtol=PILOT_REPLAY_RTOL)
+        need(active_seen_formats == pilot_set,
+             f"{shard}: pilot replay had zero positive-contributing cells for {sorted(pilot_set - active_seen_formats)}")
+        out["pilot_replay"] = dict(checked=checked, active_checked=active_checked, formats=sorted(seen_formats),
+                                   max_rel_err=max_rel, rtol=PILOT_REPLAY_RTOL)
     return out
 
 
@@ -1630,8 +1641,9 @@ def joined_receipts(spec):
     """Rebuild the exact receipt bytes and manifest from the accepted part pins.
 
     When ``routed_formats_filter`` is set, merges each shard's incremental delta cells with its pinned base receipt within the shard and
-    leaf, verifying exact ``contributing`` parity across all leaves, exact bitwise replay on ``pilot_check_formats``, disjoint cell union,
-    and full merged-pool render coverage."""
+    leaf, verifying exact ``contributing`` parity across all leaves, exact base render equality, pilot replay within ``PILOT_REPLAY_RTOL``
+    (zero matching only ``+0.0``) with positive-contributing coverage on ``pilot_check_formats``, disjoint cell union, and full merged-pool
+    render coverage."""
     need(set(spec["shards"]) == {"{:03d}_{:03d}".format(*map(int, key.split(":"))) for key in spec["b2"]["active"]},
          "B2 receipt shards differ from the draw")
     routed_filter = spec["b2"].get("routed_formats_filter")
@@ -1671,14 +1683,15 @@ def joined_receipts(spec):
     need(base_dec_ref["sha256"] == decision["base_decision_sha256"] and base_dec["evidence"] == decision["base_evidence"],
          "incremental B2 join base_decision mismatch")
     expected, _ = load_dsv41_json(spec["expected"]["path"], spec["expected"]["sha256"])
-    full_menu, full_renders = {}, {}
+    full_menu, full_renders, base_renders = {}, {}, {}
     for entry in expected.values():
         full_menu |= entry["full_menu"]
         full_renders |= entry["full_renders"]
+        base_renders |= entry["base_renders"]
     filter_set = frozenset(routed_filter)
     pilot_set = frozenset(spec["b2"].get("pilot_check_formats", ()))
     need(bool(pilot_set), "incremental B2 join requires non-empty pilot_check_formats")
-    receipts, total, pilot_checked, pilot_seen_formats = {}, 0, 0, set()
+    receipts, total, pilot_checked, pilot_seen_formats, pilot_active_formats = {}, 0, 0, set(), set()
     for shard, refs in spec["shards"].items():
         base_ref = spec["b2"]["base_receipts"][shard]
         base_r, _ = load_dsv41_json(base_ref["path"], base_ref["sha256"])
@@ -1687,6 +1700,7 @@ def joined_receipts(spec):
         need(base_r.get("schema") == "prismaquant.pqx_b2_pool.v2" and base_r.get("evidence") == decision["base_evidence"]
              and base_r.get("rows") == rows_expected and base_r.get("active_targets") == active,
              f"{shard}: base receipt does not match decision v2 base_evidence")
+        need(base_r.get("renders") == base_renders, f"{shard}: base receipt renders differ from sealed base pool")
         got, pilot_seen, rows = dict(renders={}, contributing={}, b2={}), {}, None
         for ref in refs:
             need(is_digest(ref["sha256"]), "missing B2 part digest")
@@ -1718,6 +1732,8 @@ def joined_receipts(spec):
             _check_pilot_replay_value(val, base_val, f"{shard}: {leaf}|{pf}")
             pilot_seen_formats.add(pf)
             pilot_checked += 1
+            if got["contributing"].get(leaf, 0) > 0:
+                pilot_active_formats.add(pf)
         merged_renders = dict(base_r["renders"])
         for rf, rsha in got["renders"].items():
             if rf in merged_renders:
@@ -1742,6 +1758,8 @@ def joined_receipts(spec):
         yield f"receipt/{shard}", f"receipts/b2_{shard}.json", receipt
     need(pilot_checked > 0 and pilot_seen_formats == pilot_set,
          f"pilot_check_formats verified {sorted(pilot_seen_formats)}, expected {sorted(pilot_set)}")
+    need(pilot_active_formats == pilot_set,
+         f"pilot_check_formats had zero positive-contributing cells for {sorted(pilot_set - pilot_active_formats)}")
     manifest = dict(schema="dsv41.b2_manifest.v2", decision_sha256=spec["decision"]["sha256"],
                     base_decision_sha256=decision["base_decision_sha256"], active_targets=total, receipts=receipts)
     if "bound" in spec["evidence_doc"]:
@@ -2131,7 +2149,7 @@ def _encode_nodes(docs, plan, add, gpu, shared, fleet, worker_sha, base):
     add("dsv41_depth_gate", ("dsv41_capture", *(n for n, _ in judged.values()), *map(unit_name, first.values()), *map(unit_name, producers)), depth)
     seal_extra = (dict(base_pool=docs["encode"]["base_pool"], pins=dict(capture=pins["capture"], guard=pins["guard"], source=checkpoint(pins["source"])))
                   if routed_only else {})
-    seal_req = (replace(base, cores=max(base.cores, 8), walltime_s=max(base.walltime_s, 3600), ttl_s=max(base.ttl_s, 3600))
+    seal_req = (replace(base, cores=max(base.cores, 8), walltime_s=max(base.walltime_s, 10800), ttl_s=max(base.ttl_s, 10800))
                 if routed_only else base)
     add("dsv41_encode", ("dsv41_capture", "dsv41_depth_gate", *map(unit_name, by_id)), lambda p: dict(
         op="seal", plan=plan_ref(p), capture=capture, generation_id=capture["generation_id"], depth=p["dsv41_depth_gate"]["depth"],

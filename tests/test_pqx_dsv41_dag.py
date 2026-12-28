@@ -3110,35 +3110,29 @@ def test_worker_checkout_imports_cleanly_over_minimal_pinned_src(tmp_path):
     for mod in keep_from_src:
         shutil.copy2(pkg / mod, pinned_pkg / mod)
     script = """
-import importlib.util, os, sys
+import importlib.util, os, runpy, sys
 from pathlib import Path
-workers_path = Path(sys.argv[1])
-spec = importlib.util.spec_from_file_location("_boot_workers", workers_path)
-boot = importlib.util.module_from_spec(spec)
-extra = tuple(m for m in os.environ.get("PQ_DSV41_CHECKOUT_EXTRA", "").split(",") if m)
-allowed = ("dag_graph", "dag_identity", "dag_protocol", "dag_telemetry", "dag_worker_telemetry",
-           "io_engine", "pqx_dsv41_contract", "pqx_dsv41_dag", "pqx_dsv41_workers", *extra)
-class _Boot:
-    @staticmethod
-    def find_spec(name, _p=None, _t=None):
-        p, _, m = name.rpartition(".")
-        if p == "prismaquant" and m in allowed:
-            return importlib.util.spec_from_file_location(name, workers_path.with_name(m + ".py"))
-sys.meta_path.insert(0, _Boot)
+workers_path, pinned_pkg = Path(sys.argv[1]), Path(sys.argv[2])
+# Boot via the exact production __main__ -> _Checkout meta_path hook.
+sys.argv = [str(workers_path)]
+try:
+    runpy.run_path(str(workers_path), run_name="__main__")
+except ValueError as exc:
+    assert "not enough values to unpack" in str(exc), str(exc)
 import prismaquant.pqx_dsv41_workers as W
 import prismaquant.pqx_dsv41_dag as D
 import prismaquant.digests as DG
 import prismaquant.urtq_spec as U
 assert Path(W.__file__).parent == workers_path.parent
 assert Path(D.__file__).parent == workers_path.parent
-assert Path(DG.__file__).parent == Path(sys.argv[2])
-if extra:
-    assert Path(U.__file__).parent == workers_path.parent
-else:
-    assert Path(U.__file__).parent == Path(sys.argv[2])
+assert Path(DG.__file__).parent == pinned_pkg
+extra = {m for m in os.environ.get("PQ_DSV41_CHECKOUT_EXTRA", "").split(",") if m}
+assert Path(U.__file__).parent == (workers_path.parent if "urtq_spec" in extra else pinned_pkg)
+ue_origin = Path(importlib.util.find_spec("prismaquant.urtq_encode_fast").origin)
+assert ue_origin.parent == (workers_path.parent if "urtq_encode_fast" in extra else pinned_pkg)
 print("OK")
 """
-    for extra_env in ("", ",".join(K.V11_CODEC_MODULES)):
+    for extra_env in ("", ",".join(K.V11_CODEC_MODULES), ",".join(K.V11_B2_MODULES)):
         env = dict(os.environ, PYTHONPATH=str(pinned_src))
         if extra_env:
             env["PQ_DSV41_CHECKOUT_EXTRA"] = extra_env
@@ -3451,6 +3445,7 @@ def test_v11_incremental_b2_matches_full_sweep_and_enforces_join_gates(world, br
     assert inc_manifest["base_decision_sha256"] == base_dec_pin["sha256"]
     pilot_doc = D.read(D.read(inc_b2_end["attempts"]["dsv41_b2_pilot"]["pin"]["path"])["outputs"]["pilot"]["path"])
     assert pilot_doc["pilot_replay"]["formats"] == pilot_fmts and pilot_doc["pilot_replay"]["checked"] > 0
+    assert pilot_doc["pilot_replay"]["active_checked"] > 0
     assert pilot_doc["pilot_replay"]["rtol"] == D.PILOT_REPLAY_RTOL and pilot_doc["pilot_replay"]["max_rel_err"] == 0.0
 
     # Byte-for-byte identical receipts between incremental join and full sweep!
@@ -3549,6 +3544,49 @@ def test_v11_incremental_b2_matches_full_sweep_and_enforces_join_gates(world, br
     wrong_v2_pin = put(world.tmp / "wrong_v2_dec.json", wrong_v2)
     with pytest.raises(ValueError, match="base_decision evidence does not match merged pool base_pool provenance"):
         D.b2_decision(dict(dec_req, decision=wrong_v2_pin, b2=dict(dec_req["b2"], base_decision=wrong_base_pin)), world.tmp / "dec_wrong_base")
+
+    # 4) Missing base render entry (even one that the pilot cut would supply) fails closed in both b2_decision and joined_receipts.
+    missing_render_r = deepcopy(D.read(base_receipts["000_002"]["path"]))
+    dropped_render = next(k for k in missing_render_r["renders"] if k.startswith("L02-e000-016/"))
+    del missing_render_r["renders"][dropped_render]
+    missing_render_pin = put(world.tmp / "missing_render_000_002.json", missing_render_r)
+    with pytest.raises(ValueError, match="renders differ from sealed base pool"):
+        D.b2_decision(dict(dec_req, b2=dict(dec_req["b2"], base_receipts=dict(base_receipts, **{"000_002": missing_render_pin}))),
+                      world.tmp / "dec_missing_render")
+    with pytest.raises(ValueError, match="renders differ from sealed base pool"):
+        list(D.joined_receipts(dict(join_spec, b2=dict(join_spec["b2"], base_receipts=dict(base_receipts, **{"000_002": missing_render_pin})))))
+
+    # 5) Pilot replay with zero positive-contributing cells for a pilot_check format fails closed in both check_pilot and joined_receipts.
+    zero_exp = deepcopy(D.read(pilot_req["expected"]["path"]))
+    for leaf in list(zero_exp["2"]["pilot_menu"]):
+        if ".experts.0." in leaf or ".experts.1." in leaf:
+            zero_exp["2"]["pilot_menu"][leaf] = [f for f in zero_exp["2"]["pilot_menu"][leaf] if f not in pilot_fmts]
+    zero_exp_pin = put(world.tmp / "zero_active_pilot_exp.json", zero_exp)
+    with pytest.raises(ValueError, match="zero positive-contributing cells"):
+        D.check_pilot(dict(pilot_req, expected=zero_exp_pin))
+
+    # For joined_receipts, zero out contributing on the two active pilot experts (matching base & part with b2=0.0).
+    z_base = deepcopy(D.read(base_receipts["000_002"]["path"]))
+    z_part_ref = join_spec["shards"]["000_002"][0]
+    z_part_dir = world.tmp / "z_pilot_part"
+    shutil.copytree(Path(z_part_ref["path"]).parent, z_part_dir)
+    z_part_doc = D.read(z_part_dir / "part.json")
+    z_layer_doc = D.read(z_part_dir / "b2_02.json")
+    for leaf in list(z_layer_doc["b2"]["contributing"]):
+        if ".experts." in leaf and z_layer_doc["b2"]["contributing"][leaf] > 0:
+            z_layer_doc["b2"]["contributing"][leaf] = 0
+            z_layer_doc["b2"]["b2"][leaf] = {f: 0.0 for f in z_layer_doc["b2"]["b2"][leaf]}
+            z_base["contributing"][leaf] = 0
+            z_base["b2"][leaf] = {f: 0.0 for f in z_base["b2"][leaf]}
+    z_part_doc["files"]["b2_02.json"] = put(z_part_dir / "b2_02.json", z_layer_doc)["sha256"]
+    z_part_pin = put(z_part_dir / "part.json", z_part_doc)
+    z_base_pin = put(world.tmp / "z_base_000_002.json", z_base)
+    with pytest.raises(ValueError, match="zero positive-contributing cells"):
+        list(D.joined_receipts(dict(
+            join_spec,
+            b2=dict(join_spec["b2"], base_receipts=dict(base_receipts, **{"000_002": z_base_pin})),
+            shards=dict(join_spec["shards"], **{"000_002": [z_part_pin, join_spec["shards"]["000_002"][1]]}),
+        )))
 
 
 def test_b2_pool_deltas_routed_formats_filter_skips_dense_and_preserves_contributing(b2_numerics, monkeypatch):
