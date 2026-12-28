@@ -795,7 +795,13 @@ def test_selective_encode_manifest_packing_fill_and_fail_closed_validation():
 
     # 5. Wave-1 overlapping a Wave-0 anchor cell must fail closed!
     w1_overlap = copy.deepcopy(m1)
-    w1_overlap["units"][0]["rates_q256"] = [256, 384, 512]
+    u1 = w1_overlap["units"][0]
+    u1["rates_q256"] = sorted({*u1["rates_q256"], 384})
+    added_pairs = [[ex, 384] for ex in u1["experts"]]
+    u1["cells_by_kind"]["winner"] = sorted([*u1["cells_by_kind"].get("winner", []), *added_pairs])
+    u1["cell_counts_by_kind"]["winner"] = len(u1["cells_by_kind"]["winner"])
+    u1["expert_rungs"] = len(u1["experts"]) * len(u1["rates_q256"])
+    u1["leaf_cells"] = u1["expert_rungs"] * w1_overlap["projection_multiplier"]
     with pytest.raises(ValueError, match="overlaps Wave-0"):
         validate_selective_encode_manifest(w1_overlap)
 
@@ -934,12 +940,19 @@ def test_replay_gates_identity_checks_non_affine_and_zero_loss_regret():
     with pytest.raises(ValueError, match="guard-admission mask differs"):
         run_masked_replay(oracle, [bad_adm_t], anchor_rungs=(384,), panel_certainty=2, panel_random=2, seeds=(1,))
 
-    # 7. Exact solver refuses non-affine resident bytes (shared check_owner_slot_affine parity!).
-    bad_bytes = {l: b.copy() for l, b in tp1.routed_resident_bytes.items()}
-    bad_bytes[0][:, 2, 0] += 137  # break affine linearity across slots!
-    bad_bytes_t = ReplayTarget(**(tp1.__dict__ | {"routed_resident_bytes": bad_bytes}))
+    # 7. Exact solver refuses non-uniform and non-affine resident bytes (shared check_owner_slot_affine parity!).
+    nonunif_bytes = {l: b.copy() for l, b in tp1.routed_resident_bytes.items()}
+    nonunif_bytes[0][:, 2, 0] += 137  # layer 0 diverges from layer 1 at slot 2
+    nonunif_t = ReplayTarget(**(tp1.__dict__ | {"routed_resident_bytes": nonunif_bytes}))
+    with pytest.raises(ValueError, match="non-uniform expert bytes"):
+        solve_target(nonunif_t, nonunif_t.routed_truth_loss_exact, nonunif_t.routed_admitted_truth, solver="exact")
+
+    nonaff_bytes = {l: b.copy() for l, b in tp1.routed_resident_bytes.items()}
+    for l in nonaff_bytes:
+        nonaff_bytes[l][:, 2, 0] += 137  # uniform across experts, but breaks affine linearity across slots!
+    nonaff_t = ReplayTarget(**(tp1.__dict__ | {"routed_resident_bytes": nonaff_bytes}))
     with pytest.raises(ValueError, match="non-affine|not linear"):
-        solve_target(bad_bytes_t, bad_bytes_t.routed_truth_loss_exact, bad_bytes_t.routed_admitted_truth, solver="exact")
+        solve_target(nonaff_t, nonaff_t.routed_truth_loss_exact, nonaff_t.routed_admitted_truth, solver="exact")
 
     # 8. Zero-loss oracle baseline: positive loss yields +inf regret and fails max_regret_pct!
     # Make rung 0 (256) zero-loss on truth + dense opt 1 zero-loss, while Wave-0 predictions prefer rung 3 (768).
@@ -1130,6 +1143,8 @@ def test_masked_replay_cli_geometry_escape_and_summary_digest_pin(tmp_path):
         for pi, proj in enumerate(PROJS):
             act = v_pe[pi] > 0.0
             for ri, fmt in enumerate(fmts):
+                if not bool((act & adm_p[pi, :, ri]).any()):
+                    continue
                 ci = len(all_cells)
                 all_cells.append((pi, ri))
                 c_proj.append(pi)
