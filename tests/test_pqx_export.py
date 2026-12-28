@@ -813,66 +813,135 @@ def test_io_engine_rotational_detection_disk_gate_clone_and_hash_group(tmp_path,
     )
     assert io_engine._zfs_pool_rotational("storage_pool", sys_block, zpool_runner=lambda _: zfs_hdd_out) is True
     assert io_engine._zfs_pool_rotational("fast_pool", sys_block, zpool_runner=lambda _: zfs_nvme_with_hdd_cache) is False
+    # Failed/empty zpool probe returns None and MUST NOT cache as non-rotational.
+    assert io_engine._zfs_pool_rotational("storage_pool", sys_block, zpool_runner=lambda _: (_ for _ in ()).throw(OSError("timeout"))) is None
+    assert io_engine._zfs_pool_rotational("storage_pool", sys_block, zpool_runner=lambda _: "") is None
     monkeypatch.setattr(os, "stat", real_stat)
 
-    # 2) DiskStreamGate caps rotational device concurrency at rotational_limit using deterministic events.
-    gate = io_engine.DiskStreamGate(rotational_limit=2, is_rotational=lambda _: True)
-    entered, release_gate, active, peak = threading.Barrier(2), threading.Event(), 0, 0
-    lock = threading.Lock()
-    third_entered = threading.Event()
+    # ZFS pool-keyed DiskStreamGate unifies distinct datasets (different st_dev) on the same pool into ONE gate,
+    # and a failed probe leaves the cache unpopulated so a later working probe still classifies rotational storage.
+    mountinfo = tmp_path / "mountinfo"
+    ds_a, ds_b = tmp_path / "mnt_shared", tmp_path / "pool_campaigns"
+    ds_a.mkdir()
+    ds_b.mkdir()
+    mountinfo.write_text(
+        f"101 1 0:72 / {ds_a} rw - zfs storage_pool/shared rw\n"
+        f"102 1 0:73 / {ds_b} rw - zfs storage_pool/pq-campaigns rw\n"
+    )
+    fake_ds_stat = {
+        str(ds_a): SimpleNamespace(st_dev=os.makedev(0, 72)),
+        str(ds_b): SimpleNamespace(st_dev=os.makedev(0, 73)),
+    }
+    monkeypatch.setattr(os, "stat", lambda p, *a, **k: fake_ds_stat[str(p)] if str(p) in fake_ds_stat else real_stat(p, *a, **k))
+    assert io_engine.storage_device_key(ds_a, _mountinfo_path=mountinfo) == ("zfs", "storage_pool")
+    assert io_engine.storage_device_key(ds_b, _mountinfo_path=mountinfo) == ("zfs", "storage_pool")
+    pool_gate = io_engine.DiskStreamGate(
+        rotational_limit=2,
+        is_rotational=lambda _: True,
+        device_key=lambda p: io_engine.storage_device_key(p, _mountinfo_path=mountinfo),
+    )
+    assert pool_gate.for_path(ds_a) is pool_gate.for_path(ds_b)
+    # Failed probe does not cache False:
+    key_fail, rot_fail, def_fail = io_engine._classify_storage(
+        ds_a, sys_block_root=sys_block, mountinfo_path=mountinfo,
+        zpool_runner=lambda _: (_ for _ in ()).throw(OSError("zpool timeout")),
+    )
+    assert (key_fail, rot_fail, def_fail) == (("zfs", "storage_pool"), False, False)
+    monkeypatch.setattr(os, "stat", real_stat)
 
-    def hold_slot(idx):
-        nonlocal active, peak
-        with gate.for_path(tmp_path):
+    # 2) DiskStreamGate caps rotational concurrency at rotational_limit=2 under REAL concurrent threads with Events.
+    gate = io_engine.DiskStreamGate(rotational_limit=2, is_rotational=lambda _: True)
+    two_in, allow_exit, third_trying, third_entered = threading.Event(), threading.Event(), threading.Event(), threading.Event()
+    lock = threading.Lock()
+    active, peak, inside = 0, 0, 0
+
+    def worker(idx):
+        nonlocal active, peak, inside
+        if idx == 2:
+            assert two_in.wait(10)
+            third_trying.set()
+        with gate.for_paths(tmp_path, tmp_path / "child_same_dev"):
             with lock:
                 active += 1
                 peak = max(peak, active)
+                inside += 1
+                if inside == 2:
+                    two_in.set()
             if idx < 2:
-                entered.wait(10)
-                release_gate.wait(10)
+                assert third_trying.wait(10)
+                assert not third_entered.is_set()
+                assert allow_exit.wait(10)
             else:
                 third_entered.set()
             with lock:
                 active -= 1
+        return idx
 
-    # Use ordered_thread_map (engine pool) so test stays clean under test_io_site_freeze semantics too.
-    results = []
-    def drive_third():
-        hold_slot(2)
-        return "third"
+    def driver(idx):
+        if idx == 3:
+            assert third_trying.wait(10)
+            # Confirm third thread cannot enter while first two hold both permits.
+            sem = gate.for_path(tmp_path)
+            assert not sem.acquire(blocking=False)
+            assert not third_entered.is_set()
+            allow_exit.set()
+            assert third_entered.wait(10)
+            return idx
+        return worker(idx)
 
-    # Verify limit=2: acquire 2 slots directly, confirm non-blocking acquire fails, then release.
-    sem = gate.for_path(tmp_path)
-    assert sem is gate.for_path(tmp_path / "nonexistent_child")
-    assert sem.acquire(blocking=False) and sem.acquire(blocking=False)
-    assert not sem.acquire(blocking=False)
-    sem.release()
-    sem.release()
+    assert list(io_engine.ordered_thread_map(driver, [0, 1, 2, 3], max_workers=4)) == [0, 1, 2, 3]
+    assert peak == 2 and active == 0 and third_entered.is_set()
     # Non-rotational path returns an uncapped nullcontext.
     nvme_gate = io_engine.DiskStreamGate(rotational_limit=1, is_rotational=lambda _: False)
     with nvme_gate.for_path(tmp_path), nvme_gate.for_path(tmp_path):
         pass
 
-    # 3) clone_or_copy_file preserves exact bytes, distinct inode, nlink==1, and EXDEV/ENOSYS fallbacks.
-    payload = os.urandom(3 * (1 << 20) + 17)
+    # 3) clone_or_copy_file distinguishes confirmed clones ("clone") from ordinary copies ("copy") and handles fallbacks.
+    import random
+    payload = random.Random(42).randbytes(3 * (1 << 20) + 17)
     src = tmp_path / "src.bin"
     src.write_bytes(payload)
-    for mode in ("native", "exdev_sendfile", "pread_pwrite"):
+    bclone_off = tmp_path / "zfs_bclone_off"
+    bclone_off.write_text("0\n")
+    bclone_on = tmp_path / "zfs_bclone_on"
+    bclone_on.write_text("1\n")
+
+    # (a) copy_file_range with zfs_bclone_enabled=0 and FICLONE unsupported -> MUST report "copy" (NOT "clone").
+    for mode in ("cfr_copy_no_bclone", "exdev_sendfile", "pread_pwrite", "ficlone_confirmed", "zfs_bclone_confirmed"):
         dst = tmp_path / f"dst_{mode}.bin"
         with pytest.MonkeyPatch.context() as mp:
+            if mode == "ficlone_confirmed":
+                def fake_ioctl(dst_fd, req, src_fd):
+                    assert req == io_engine._FICLONE
+                    os.pwrite(dst_fd, os.pread(src_fd, len(payload), 0), 0)
+                    return 0
+                mp.setattr(io_engine.fcntl, "ioctl", fake_ioctl)
+            else:
+                mp.setattr(io_engine.fcntl, "ioctl", lambda *_a, **_k: (_ for _ in ()).throw(OSError(_errno.EOPNOTSUPP, "no ficlone")))
             if mode == "exdev_sendfile":
-                mp.setattr(os, "copy_file_range", lambda *_a, **_k: (_ for _ in ()).throw(OSError(_errno.EXDEV, "xdev")))
+                mp.setattr(os, "copy_file_range", lambda *_a, **_k: (_ for _ in ()).throw(OSError(_errno.EXDEV, "xdev")), raising=False)
             elif mode == "pread_pwrite":
-                mp.setattr(os, "copy_file_range", lambda *_a, **_k: (_ for _ in ()).throw(OSError(_errno.ENOSYS, "nosys")))
-                mp.setattr(os, "sendfile", lambda *_a, **_k: (_ for _ in ()).throw(OSError(_errno.ENOSYS, "nosys")))
+                mp.setattr(os, "copy_file_range", lambda *_a, **_k: (_ for _ in ()).throw(OSError(_errno.ENOSYS, "nosys")), raising=False)
+                mp.setattr(os, "sendfile", lambda *_a, **_k: (_ for _ in ()).throw(OSError(_errno.ENOSYS, "nosys")), raising=False)
+            elif mode == "zfs_bclone_confirmed":
+                def fake_cfr(sfd, dfd, count, soff, doff):
+                    data = os.pread(sfd, count, soff)
+                    os.pwrite(dfd, data, doff)
+                    return len(data)
+                mp.setattr(os, "copy_file_range", fake_cfr, raising=False)
+                mp.setattr(io_engine, "storage_device_key", lambda *_a, **_k: ("zfs", "storage_pool"))
             with open(src, "rb") as sf, open(dst, "xb") as df:
-                used_clone = io_engine.clone_or_copy_file(sf.fileno(), df.fileno(), len(payload), chunk_bytes=1 << 20)
+                transfer = io_engine.clone_or_copy_file(
+                    sf.fileno(), df.fileno(), len(payload),
+                    src_path=src, dst_path=dst, chunk_bytes=1 << 20,
+                    _zfs_bclone_param=bclone_on if mode == "zfs_bclone_confirmed" else bclone_off,
+                )
         assert dst.read_bytes() == payload
         assert dst.stat().st_ino != src.stat().st_ino and dst.stat().st_nlink == 1
-        if mode != "native":
-            assert used_clone is False
+        assert transfer == ("clone" if mode in ("ficlone_confirmed", "zfs_bclone_confirmed") else "copy")
 
-    # 4) HashGroup produces bit-identical digests for 1/2/3 hashers above and below threshold and joins all threads.
+    # 4) HashGroup produces bit-identical digests for 1/2/3 hashers, joins all threads, and joins already-submitted
+    # tasks even when a later submission fails mid-loop.
     before_threads = {t.name for t in threading.enumerate() if t.name.startswith("pq-hash")}
     for workers in (0, 2):
         with io_engine.HashGroup(max_workers=workers, parallel_threshold=1 << 16) as hg:
@@ -881,7 +950,54 @@ def test_io_engine_rotational_detection_disk_gate_clone_and_hash_group(tmp_path,
                 hg.update((h1, h2, h3), part)
             expected = hashlib.sha256(payload).hexdigest()
             assert h1.hexdigest() == h2.hexdigest() == h3.hexdigest() == expected
+
+    # Partial submission failure: first submitted task blocks on Event; second submit raises; update MUST wait for first task to finish before raising.
+    first_started, first_finished, allow_first = threading.Event(), threading.Event(), threading.Event()
+    real_submit_tracked = io_engine.submit_tracked
+    submit_count = 0
+
+    class SlowHasher:
+        def update(self, _buf):
+            first_started.set()
+            assert allow_first.wait(10)
+            first_finished.set()
+
+    def failing_submit(pool, fn, *args):
+        nonlocal submit_count
+        submit_count += 1
+        if submit_count == 2:
+            assert first_started.wait(10)
+            allow_first.set()
+            raise RuntimeError("simulated thread start failure")
+        return real_submit_tracked(pool, fn, *args)
+
+    with io_engine.HashGroup(max_workers=2, parallel_threshold=1) as hg:
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(io_engine, "submit_tracked", failing_submit)
+            with pytest.raises(RuntimeError, match="simulated thread start failure"):
+                hg.update((hashlib.sha256(), SlowHasher(), hashlib.sha256()), b"0123456789")
+        assert first_finished.is_set()
     assert {t.name for t in threading.enumerate() if t.name.startswith("pq-hash")} == before_threads
+
+
+def test_nested_table_invalid_geometry_is_refused_even_with_valid_pin(tmp_path):
+    """_build_aligned_header must validate full safetensors span geometry on nested tables (Astra P0-1)."""
+    from tests import pqx_dsv41_fixtures as fx
+
+    src = tmp_path / "short_table.bin"
+    raw = b"\x01\x02\x03\x04"
+    src.write_bytes(raw)
+    bad_parts = {"bad.weight": (dict(dtype="BF16", shape=[2, 2]), (str(src), 0, 4))}
+    with pytest.raises(ValueError, match=r"span is 4B but BF16\(2, 2\) requires 64 bits"):
+        pqx_compile.write_aligned_shard(tmp_path / "bad.safetensors", bad_parts, verify_pins={"bad.weight": sha(raw)})
+    assert not (tmp_path / "bad.safetensors").exists()
+    with pytest.raises(ValueError, match=r"span is 4B but BF16\(2, 2\) requires 64 bits"):
+        pqx_compile._write_planes(
+            tmp_path / "engram/bad.safetensors",
+            {"bad.weight": pqx_compile.Plane("BF16", (2, 2), str(src), 0, 4)},
+            {"bad.weight": sha(raw)},
+        )
+    assert not (tmp_path / "engram/bad.safetensors").exists()
 
 
 def test_pool_tensor_digests_contiguous_and_non_contiguous_parity(tmp_path):
@@ -940,29 +1056,54 @@ def _write_same_shard_engram_source(root, text, tensors):
 
 
 def test_fused_single_shard_table_extraction_is_single_read_bit_exact_and_tamper_evident(tmp_path, monkeypatch, capsys):
+    import errno as _errno
+    import threading
     from tests import pqx_dsv41_fixtures as fx
 
     monkeypatch.setattr(fx, "write_source", lambda root, text, tensors, shards=3: _write_same_shard_engram_source(root, text, tensors))
     _, docs = campaign(tmp_path, "tp2")
     solve(tmp_path, docs)
 
-    # Instrument source shard readers to prove each Engram shard is read ONCE via fused pass and 0 times via plain hash.
+    # Instrument source shard readers AND rotational DiskStreamGate to prove:
+    # (1) each Engram shard is read ONCE via fused pass and 0 times via plain hash,
+    # (2) worker threads inherit _ACTIVE_DISK_GATE and peak concurrent rotational streams <= 2.
     fused_calls, plain_calls = [], []
     real_fused, real_plain = pqx_export._extract_fused_table_and_hash_shard, pqx_export._source_shard_digests
+    gate_lock, gate_active, gate_peak, gate_entries = threading.Lock(), 0, 0, 0
 
-    def track_fused(source_path, *args, **kwargs):
-        fused_calls.append(Path(source_path).name)
-        return real_fused(source_path, *args, **kwargs)
+    class TrackingGate(io_engine.DiskStreamGate):
+        def for_path(self, path):
+            ctx = super().for_path(path)
+            return _wrap_ctx(ctx)
 
-    def track_plain(source_path, *args, **kwargs):
-        plain_calls.append(Path(source_path).name)
-        return real_plain(source_path, *args, **kwargs)
+        def for_paths(self, *paths):
+            ctx = super().for_paths(*paths)
+            return _wrap_ctx(ctx)
 
-    monkeypatch.setattr(pqx_export, "_extract_fused_table_and_hash_shard", track_fused)
-    monkeypatch.setattr(pqx_export, "_source_shard_digests", track_plain)
-    release_fused, rec_fused = export(tmp_path, "tier-384", name="fused", shard_size_mb=1, workers=2)
+    from contextlib import contextmanager
+
+    @contextmanager
+    def _wrap_ctx(inner):
+        nonlocal gate_active, gate_peak, gate_entries
+        with inner:
+            with gate_lock:
+                gate_active += 1
+                gate_entries += 1
+                gate_peak = max(gate_peak, gate_active)
+            try:
+                yield
+            finally:
+                with gate_lock:
+                    gate_active -= 1
+
+    monkeypatch.setattr(pqx_compile, "DiskStreamGate", lambda *, rotational_limit=2: TrackingGate(rotational_limit=rotational_limit, is_rotational=lambda _: True))
+    monkeypatch.setattr(pqx_export, "_extract_fused_table_and_hash_shard", lambda p, *a, **k: (fused_calls.append(Path(p).name), real_fused(p, *a, **k))[1])
+    monkeypatch.setattr(pqx_export, "_source_shard_digests", lambda p, *a, **k: (plain_calls.append(Path(p).name), real_plain(p, *a, **k))[1])
+
+    release_fused, rec_fused = export(tmp_path, "tier-384", name="fused", shard_size_mb=1, workers=4)
     assert sorted(fused_calls) == ["model-00002-of-00003.safetensors", "model-00003-of-00003.safetensors"]
     assert plain_calls == ["model-00001-of-00003.safetensors"]
+    assert gate_entries > 0 and gate_peak <= 2 and gate_active == 0
 
     # Disable fusion and prove bit-for-bit identical release tree and export.json.
     monkeypatch.setattr(pqx_export, "_table_fusion_spec", lambda *a, **k: None)
@@ -972,7 +1113,7 @@ def test_fused_single_shard_table_extraction_is_single_read_bit_exact_and_tamper
     assert rec_fused == rec_plain
     monkeypatch.undo()
 
-    # Re-apply host fixture monkeypatch context and test tamper paths on fused extraction.
+    # Re-apply host fixture monkeypatch context and test tamper paths + ENOSPC classification on fused extraction.
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr("prismaquant.pact_campaign_io.CONTAINER_MARKERS", ())
         mp.delenv("PACT_IMAGE_DIGEST", raising=False)
@@ -997,6 +1138,26 @@ def test_fused_single_shard_table_extraction_is_single_read_bit_exact_and_tamper
 
         mp.setattr(pqx_export, "_extract_fused_table_and_hash_shard", tamper_table)
         _refused(capsys, tmp_path, "L0.safetensors: sha256 mismatch", arm="tier-384")
+
+        # 3) ENOSPC inside BoundedAsyncWriter during fused table extraction surfaces as RESOURCE_EXIT (3), NOT 2 (Claude P1-1).
+        mp.setattr(pqx_export, "_extract_fused_table_and_hash_shard", real_fused)
+        mp.setattr(pqx_export, "_write_all_fd", lambda *_a, **_k: (_ for _ in ()).throw(OSError(_errno.ENOSPC, "No space left on device")))
+        spec = dict(
+            lane="pqx", solved=dict(path="solved/tiered_frontier.json", sha256=sha((tmp_path / "solved/tiered_frontier.json").read_bytes())),
+            approved_solve_sha256=sha((tmp_path / "solved/tiered_frontier.json").read_bytes()),
+            arm="tier-384", pool="pool",
+            source_sha256=dict(path="source_sha256.json", sha256=sha((tmp_path / "source_sha256.json").read_bytes())),
+            workers=2,
+        )
+        (tmp_path / "enospc.json").write_text(json.dumps(spec))
+        with pytest.raises(SystemExit) as caught:
+            pact_campaign.main(["export-arm", str(tmp_path / "enospc.json"), str(tmp_path / "enospc_out")])
+        assert caught.value.code == pact_campaign.RESOURCE_EXIT
+        assert pact_campaign.resource_refusal(io_engine.AsyncWriteError("plain")) is False
+        wrapped = io_engine.AsyncWriteError("background write failed")
+        wrapped.__cause__ = OSError(_errno.ENOSPC, "No space left on device")
+        assert pact_campaign.resource_refusal(wrapped) is True
+        assert leftovers(tmp_path) == []
 
 
 def _build_multi_topology_campaign(tmp_path):
@@ -1082,7 +1243,10 @@ def _build_multi_topology_campaign(tmp_path):
 
 
 def test_export_arms_is_bit_identical_and_single_pass_across_topologies(tmp_path, monkeypatch):
+    from collections import defaultdict
+    import threading
     pins = _build_multi_topology_campaign(tmp_path)
+    # Note tp2_384 and pp2_384 intentionally share the arm name "tier-384" across two DIFFERENT solves.
     targets = [
         ("tp1_368", "solved_tp1/tiered_frontier.json", "tier-368"),
         ("tp2_384", "solved_tp2/tiered_frontier.json", "tier-384"),
@@ -1101,15 +1265,36 @@ def test_export_arms_is_bit_identical_and_single_pass_across_topologies(tmp_path
     )
     (tmp_path / "batch.json").write_text(json.dumps(batch_spec))
 
-    # Positive single-pass instrumentation: every source shard, every pool file, and every widened tensor runs ONCE across all 4 arms.
-    pool_reads, fused_reads, plain_reads, widen_calls = [], [], [], []
+    # Descriptor-level positive byte-coverage oracle (Astra P2-8): track exact os.pread byte spans on
+    # the fused Engram source shards (read once end-to-end) and track copy->verify prompt ordering.
+    engram_shards = {
+        (tmp_path / "source" / name).stat().st_ino: (name, (tmp_path / "source" / name).stat().st_size)
+        for name in ("model-00002-of-00003.safetensors", "model-00003-of-00003.safetensors")
+    }
+    pread_lock = threading.Lock()
+    engram_spans = defaultdict(list)
+    real_pread = os.pread
+
+    def tracked_pread(fd, count, offset):
+        data = real_pread(fd, count, offset)
+        ino = os.fstat(fd).st_ino
+        if ino in engram_shards and data:
+            with pread_lock:
+                engram_spans[engram_shards[ino][0]].append((offset, offset + len(data)))
+        return data
+
+    pool_reads, fused_reads, plain_reads, widen_calls, table_events = [], [], [], [], []
     real_pool, real_fused = pqx_export.pool_tensor_digests, pqx_export._extract_fused_table_and_hash_shard
     real_plain, real_widen = pqx_export._source_shard_digests, pqx_export.widen_plane
+    real_copy, real_verify = pqx_export._place_table_copy, pqx_export._verify_written_file
 
+    monkeypatch.setattr(os, "pread", tracked_pread)
     monkeypatch.setattr(pqx_export, "pool_tensor_digests", lambda p, *a, **k: (pool_reads.append(p), real_pool(p, *a, **k))[1])
     monkeypatch.setattr(pqx_export, "_extract_fused_table_and_hash_shard", lambda p, *a, **k: (fused_reads.append(Path(p).name), real_fused(p, *a, **k))[1])
-    monkeypatch.setattr(pqx_export, "_source_shard_digests", lambda p, *a, **k: (plain_reads.append(Path(p).name), real_plain(p, *a, **k))[1])
+    monkeypatch.setattr(pqx_export, "_source_shard_digests", lambda p, *a, **k: (plain_calls_add := plain_reads.append(Path(p).name), real_plain(p, *a, **k))[1])
     monkeypatch.setattr(pqx_export, "widen_plane", lambda *a, **k: (widen_calls.append(a[0].begin), real_widen(*a, **k))[1])
+    monkeypatch.setattr(pqx_export, "_place_table_copy", lambda src, dst, size: (mode := real_copy(src, dst, size), table_events.append(("copy", Path(dst).name, mode)), mode)[2])
+    monkeypatch.setattr(pqx_export, "_verify_written_file", lambda dst, *a, **k: (table_events.append(("verify", Path(dst).name)) if Path(dst).name in ("L0.safetensors", "L1.safetensors") else None, real_verify(dst, *a, **k))[1])
 
     pact_campaign.main(["export-arms", str(tmp_path / "batch.json"), str(tmp_path / "batch_out")])
 
@@ -1118,21 +1303,56 @@ def test_export_arms_is_bit_identical_and_single_pass_across_topologies(tmp_path
     # 2) Every source shard authenticated EXACTLY ONCE across all 4 topologies (2 fused engram shards + 1 body shard).
     assert sorted(fused_reads) == ["model-00002-of-00003.safetensors", "model-00003-of-00003.safetensors"]
     assert plain_reads == ["model-00001-of-00003.safetensors"]
-    # 3) Widened tensors decoded ONCE across all 4 topologies (2 engram.wkv + 2 indexer.wq_b = 4 unique tensors, not 16).
+    # 3) Descriptor-level exact byte coverage on fused Engram shards:
+    #    - The full shard payload [hdr_end, total_size) is read in ONE contiguous pass during Phase 1A.
+    #    - The large dedicated table bytes (engram.embed.{weight,scale}) are read STRICTLY ONCE across all 4 arms
+    #      (never re-read in Phase 2; only small co-located non-table fixed tensors are read for body shards).
+    src_headers, _, src_starts, _ = pqx_compile.read_checkpoint_headers(tmp_path / "source")
+    for name, total_size in engram_shards.values():
+        spans = engram_spans[name]
+        hdr_end = src_starts[name]
+        # Verify the fused single-pass read covered every payload byte once without overlap before Phase 2.
+        table_ranges = [
+            (hdr_end + row["data_offsets"][0], hdr_end + row["data_offsets"][1])
+            for k, row in src_headers[name]["tensors"].items()
+            if k.endswith((".engram.embed.weight", ".engram.embed.scale"))
+        ]
+        assert table_ranges
+        for tb, te in table_ranges:
+            # Count exact bytes read overlapping each table tensor span across the entire 4-arm export.
+            overlap = sum(max(0, min(b, te) - max(a, tb)) for a, b in spans)
+            assert overlap == te - tb, (name, (tb, te), overlap, spans)
+        # Verify every payload byte [hdr_end, total_size) was covered at least once by os.pread.
+        covered = sorted((max(a, hdr_end), b) for a, b in spans if b > hdr_end)
+        reach = hdr_end
+        for a, b in covered:
+            assert a <= reach, (name, covered)
+            reach = max(reach, b)
+        assert reach == total_size
+    # 4) Widened tensors decoded ONCE across all 4 topologies (2 engram.wkv + 2 indexer.wq_b = 4 unique tensors, not 16).
     assert len(widen_calls) == 4
+    # 5) On copy mode, each copy is verified BEFORE the next copy of the same table starts (preserving ARC locality).
+    for table_name in ("L0.safetensors", "L1.safetensors"):
+        ev = [e for e in table_events if e[1] == table_name]
+        if any(e[0] == "copy" and e[2] == "copy" for e in ev):
+            assert ev[0] == ("verify", table_name)
+            for idx in range(1, len(ev) - 1, 2):
+                assert ev[idx][0] == "copy" and ev[idx + 1] == ("verify", table_name), ev
 
     monkeypatch.undo()
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr("prismaquant.pact_campaign_io.CONTAINER_MARKERS", ())
         mp.delenv("PACT_IMAGE_DIGEST", raising=False)
-        # 4) Independent inode check for cloned engram tables across all 4 arms.
+        # 6) Independent inode check for cloned/copied engram tables across all 4 arms.
         for table_rel in ("engram/L0.safetensors", "engram/L1.safetensors"):
             inodes = [os.stat(tmp_path / "batch_out" / out_name / "release" / table_rel) for out_name, _, _ in targets]
             assert len({st.st_ino for st in inodes}) == len(targets) and all(st.st_nlink == 1 for st in inodes)
 
-        # 5) Bit-for-bit equality against independent single-arm export-arm runs.
+        # 7) Bit-for-bit equality against independent single-arm export-arm runs + transfer telemetry in batch_export.json.
         batch_doc = json.loads((tmp_path / "batch_out/batch_export.json").read_bytes())
         assert batch_doc["schema"] == pqx_export.BATCH_SCHEMA and set(batch_doc["arms"]) == {t[0] for t in targets}
+        assert {row["file"] for row in batch_doc["table_transfers"]} >= {"engram/L0.safetensors", "engram/L1.safetensors"}
+        assert all(m in ("clone", "copy") for row in batch_doc["table_transfers"] for m in row["transfer_modes"])
         files = lambda d: {p.relative_to(d): p.read_bytes() for p in d.rglob("*") if p.is_file()}
         for out_name, solved_rel, arm_name in targets:
             ref = pins(solved_rel)
@@ -1151,7 +1371,7 @@ def test_export_arms_is_bit_identical_and_single_pass_across_topologies(tmp_path
             assert row["stored_bytes"] == exp_doc["stored_bytes"] and row["resident_by_rank"] == exp_doc["resident_by_rank"]
 
 
-def test_export_arms_refuses_bad_specs_tampered_clones_and_mid_pass_pool_flips(tmp_path, monkeypatch, capsys):
+def test_export_arms_refuses_bad_specs_symlinks_partial_publish_and_tampering(tmp_path, monkeypatch, capsys):
     pins = _build_multi_topology_campaign(tmp_path)
     ref_tp2, ref_ep2 = pins("solved_tp2/tiered_frontier.json"), pins("solved_ep2/tiered_frontier.json")
     base_spec = dict(
@@ -1170,11 +1390,11 @@ def test_export_arms_refuses_bad_specs_tampered_clones_and_mid_pass_pool_flips(t
         assert re.search(pattern, err), (pattern, err)
         assert leftovers(tmp_path) == []
 
-    # 1) Reject malformed batch specs and unsafe/overlapping output subdirs.
+    # 1) Reject malformed batch specs, reserved summary-path collisions, duplicate solved arms, and overlapping outputs.
     expect_batch_fail(base_spec | dict(arms=[]), "non-empty arms")
     expect_batch_fail(base_spec | dict(schema="bad"), "unsupported PQX batch export schema")
     expect_batch_fail(base_spec | dict(extra=1), "PQX batch export fields")
-    for bad_out in ("/abs", "../escape", ".hidden", "batch_export.json", "a//b", "a/"):
+    for bad_out in ("/abs", "../escape", ".hidden", "batch_export.json", "batch_export.json/arm-a", "a//b", "a/"):
         expect_batch_fail(base_spec | dict(arms=[base_spec["arms"][0] | dict(output=bad_out)]), "invalid batch arm output")
     expect_batch_fail(
         base_spec | dict(arms=[base_spec["arms"][0] | dict(output="dup"), base_spec["arms"][1] | dict(output="dup")]),
@@ -1184,24 +1404,84 @@ def test_export_arms_refuses_bad_specs_tampered_clones_and_mid_pass_pool_flips(t
         base_spec | dict(arms=[base_spec["arms"][0] | dict(output="nested"), base_spec["arms"][1] | dict(output="nested/child")]),
         "overlapping batch arm outputs",
     )
+    expect_batch_fail(
+        base_spec | dict(arms=[base_spec["arms"][0] | dict(output="x"), base_spec["arms"][0] | dict(output="y")]),
+        "duplicate solved arm in batch",
+    )
 
-    # 2) Corrupted cloned table on arm 2 is caught by arm 2's independent _verify_written_file.
-    real_clone = pqx_export._place_verified_clone
+    # 2) Direct Python API: reject symlink ancestors and pre-existing symlinked arm subdirs (Astra P0-2).
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    link_ancestor = tmp_path / "link_ancestor"
+    link_ancestor.symlink_to(outside)
+    with pytest.raises(ValueError, match="contains a symlink"):
+        pqx_export.export_pqx_arms(base_spec, tmp_path, link_ancestor / "batch")
+    assert list(outside.iterdir()) == []
 
-    def corrupt_clone(src, dst, size):
-        real_clone(src, dst, size)
+    linked_root = tmp_path / "linked_root"
+    linked_root.mkdir()
+    (linked_root / "a").symlink_to(outside)
+    with pytest.raises(ValueError, match="must be empty"):
+        pqx_export.export_pqx_arms(base_spec, tmp_path, linked_root)
+    assert list(outside.iterdir()) == []
+
+    # 2b) Upfront Phase 0 wire_bytes mismatch fails BEFORE reading any source or pool payload (Claude P2-3).
+    real_prep = pqx_export._prepare_arm
+    with pytest.MonkeyPatch.context() as mp:
+        def wrong_wire_bytes(*args, **kwargs):
+            prep = real_prep(*args, **kwargs)
+            prep.arm = dict(prep.arm, wire_bytes=prep.arm["wire_bytes"] + 16)
+            return prep
+        mp.setattr(pqx_export, "_prepare_arm", wrong_wire_bytes)
+        mp.setattr(pqx_export, "_extract_fused_table_and_hash_shard", lambda *_a, **_k: pytest.fail("must fail in Phase 0"))
+        mp.setattr(pqx_export, "pool_tensor_digests", lambda *_a, **_k: pytest.fail("must fail in Phase 0"))
+        with pytest.raises(ValueError, match="planned stored bytes .* differ from solved wire_bytes"):
+            pqx_export.export_pqx_arms(base_spec, tmp_path, tmp_path / "bad_wire_bytes")
+        assert not (tmp_path / "bad_wire_bytes").exists()
+
+    # 3) Direct Python API: failure while finalizing the 2nd arm MUST leave ZERO published arms (both new and pre-created empty output).
+    real_finalize = pqx_export._finalize_arm_export
+    for precreate in (False, True):
+        direct_out = tmp_path / f"atomic_direct_{precreate}"
+        if precreate:
+            direct_out.mkdir()
+        calls = 0
+
+        def fail_second_arm(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise ValueError("simulated second-arm finalization failure")
+            return real_finalize(*args, **kwargs)
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(pqx_export, "_finalize_arm_export", fail_second_arm)
+            with pytest.raises(ValueError, match="simulated second-arm finalization failure"):
+                pqx_export.export_pqx_arms(base_spec, tmp_path, direct_out)
+        if precreate:
+            assert list(direct_out.iterdir()) == []
+        else:
+            assert not direct_out.exists()
+        assert leftovers(tmp_path) == []
+
+    # 4) Corrupted copied/cloned table on arm 2 is caught by arm 2's independent _verify_written_file.
+    real_copy = pqx_export._place_table_copy
+
+    def corrupt_copy(src, dst, size):
+        mode = real_copy(src, dst, size)
         if Path(dst).name == "L0.safetensors":
             Path(dst).chmod(0o644)
             data = bytearray(Path(dst).read_bytes())
             data[-1] ^= 1
             Path(dst).write_bytes(data)
             Path(dst).chmod(0o444)
+        return mode
 
-    monkeypatch.setattr(pqx_export, "_place_verified_clone", corrupt_clone)
+    monkeypatch.setattr(pqx_export, "_place_table_copy", corrupt_copy)
     expect_batch_fail(base_spec, "L0.safetensors: sha256 mismatch")
-    monkeypatch.setattr(pqx_export, "_place_verified_clone", real_clone)
+    monkeypatch.setattr(pqx_export, "_place_table_copy", real_copy)
 
-    # 3) Pool file mutated after Phase 2 pool_tensor_digests is caught during write_aligned_shard pin verification.
+    # 5) Pool file mutated after Phase 2 pool_tensor_digests is caught during write_aligned_shard pin verification.
     arm_tp2 = json.loads((tmp_path / "solved_tp2/tiered_frontier.json").read_bytes())["arms"]["tier-384"]
     tp2_assign = json.loads((tmp_path / "solved_tp2" / next(iter(arm_tp2["points"].values()))["assignment"]["path"]).read_bytes())
     unit, fmt = next((u, f) for u, f in tp2_assign.items() if ".experts." in u)

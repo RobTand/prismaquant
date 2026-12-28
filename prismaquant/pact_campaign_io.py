@@ -29,7 +29,16 @@ RESOURCE_EXIT = 3
 
 
 def resource_refusal(error):
-    return isinstance(error, MemoryError) or getattr(error, "errno", None) in (errno.ENOMEM, errno.ENOSPC, errno.EDQUOT)
+    seen, current = set(), error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, MemoryError) or getattr(current, "errno", None) in (errno.ENOMEM, errno.ENOSPC, errno.EDQUOT):
+            return True
+        next_err = current.__cause__
+        if next_err is None and not getattr(current, "__suppress_context__", False):
+            next_err = current.__context__
+        current = next_err
+    return False
 
 
 # Residency mapping and GPU/serving stages require a Spark (#5489); CPU-only solve and export-arm run on x86_64 too.

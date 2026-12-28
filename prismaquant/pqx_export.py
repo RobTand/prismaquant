@@ -5,7 +5,7 @@ priced schedule (``pqx_tiered_solve.verify_arm``), so the summary cannot say ano
 evidence of the pool, the decision record, and the map ``source_sha256`` with the digest of each source shard and of each copied file. The exporter reads the pool records again and takes only the files that the solver priced. It never loads a pool tensor:
 each pool file is hashed sequentially against its marker, selected byte ranges are streamed into aligned shards while verifying each span pin, and the written shard is read back on disk against the whole-file digest. Fixed tensors are
 copied, renamed or widened as the ``artifact`` block of the plan says, and each file-backed table goes to its own file. Single-shard file-backed tables whose tensors match target shard order are extracted in a fused single pass over their source shard. Each source shard is hashed once, pinning the tensors that
-come from it. A widened tensor is pinned by the digest of the BF16 bytes that were made from the checked source bytes. Multi-arm batch export (``export-arms``) shares source authentication, fused table extraction (cloned via ``copy_file_range`` with independent per-arm disk verification), FP8 widening, and layer-by-layer lockstep pool authentication across arms while producing releases and ``export.json`` records bit-for-bit identical to independent ``export-arm`` runs. The last step computes the stored and
+come from it. A widened tensor is pinned by the digest of the BF16 bytes that were made from the checked source bytes. Multi-arm batch export (``export-arms``) shares source authentication, fused table extraction (using zero-copy reflink when confirmed by the filesystem, or gated copy-and-verify one member at a time to preserve ARC locality), FP8 widening, and layer-by-layer lockstep pool authentication across arms while producing releases and ``export.json`` records bit-for-bit identical to independent ``export-arm`` runs. The last step computes the stored and
 resident bytes from the tensor records of the written files. Both must equal the solved arm, priced with the pinned runtime."""
 from collections import Counter, defaultdict
 from contextlib import suppress
@@ -27,10 +27,10 @@ from .pqx_b2_pool import PLANES, pool_file_header, pool_leaves, read_decision, r
 from .pqx_pool import _check_sha256_pin, _verify_digest
 from .pqx_release_compiler import (
     ALIGN_4K, PqxLeaf, Plane, STREAM_BLOCK_BYTES, _OPEN, _PrewrittenTables, _build_aligned_header,
-    _disk_gate_for, _finalize_pqx_release, _hash_source_shard_stream, _hash_update, _place_verified_clone,
-    _plan_release_shards, _read_regular, _regular_handle, _shard_digests,
+    _disk_gate_for, _disk_gate_for_paths, _finalize_pqx_release, _fsync_dir, _hash_pipeline,
+    _hash_source_shard_stream, _place_table_copy, _plan_release_shards, _read_regular, _regular_handle,
     _shard_plan, _stream_io_context, _validate_pqx_release_inputs, _verify_written_file,
-    _write_all_gated, build_physical_owner_map, compile_pqx_release, read_checkpoint_headers,
+    _write_all_fd, build_physical_owner_map, compile_pqx_release, read_checkpoint_headers,
     source_assets, source_planes, write_aligned_shard,
 )
 from .pqx_schedule import PQX_RUNTIME
@@ -83,45 +83,49 @@ def pool_tensor_digests(path, tensors_sha256, names):
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise ValueError(f"{path} is not a regular file")
-        if contiguous:
-            total_end = start + cursor
-            buf, view, buf_start, buf_end = b"", memoryview(b""), start, start
-            for name in ordered:
-                row = header[name]
-                one = IncrementalSha256() if name in names else None
-                whole.update(f"{name}|{_TORCH_NAME[row['dtype']]}|{tuple(row['shape'])}|".encode())
-                pos, end = start + row["data_offsets"][0], start + row["data_offsets"][1]
-                while pos < end:
-                    if pos >= buf_end:
-                        take = min(STREAM_BLOCK_BYTES, total_end - pos)
-                        with _disk_gate_for(path):
+        with _disk_gate_for(path), _hash_pipeline() as hpipe:
+            if contiguous:
+                total_end = start + cursor
+                buf, view, buf_start, buf_end = b"", memoryview(b""), start, start
+                for name in ordered:
+                    row = header[name]
+                    one = IncrementalSha256() if name in names else None
+                    hpipe.sync()
+                    whole.update(f"{name}|{_TORCH_NAME[row['dtype']]}|{tuple(row['shape'])}|".encode())
+                    pos, end = start + row["data_offsets"][0], start + row["data_offsets"][1]
+                    while pos < end:
+                        if pos >= buf_end:
+                            take = min(STREAM_BLOCK_BYTES, total_end - pos)
                             buf = os.pread(fd, take, pos)
-                        if not buf:
-                            raise ValueError(f"{path}: truncated file")
-                        buf_start, buf_end = pos, pos + len(buf)
-                        view = memoryview(buf)
-                    take = min(end, buf_end) - pos
-                    chunk = view[pos - buf_start:pos - buf_start + take]
-                    _hash_update((whole, one), chunk)
-                    pos += take
-                if one is not None:
-                    out[name] = one.hexdigest()
-        else:
-            for name in ordered:
-                row = header[name]
-                one = IncrementalSha256() if name in names else None
-                whole.update(f"{name}|{_TORCH_NAME[row['dtype']]}|{tuple(row['shape'])}|".encode())
-                pos, end = start + row["data_offsets"][0], start + row["data_offsets"][1]
-                while pos < end:
-                    take = min(STREAM_BLOCK_BYTES, end - pos)
-                    with _disk_gate_for(path):
+                            if not buf:
+                                raise ValueError(f"{path}: truncated file")
+                            buf_start, buf_end = pos, pos + len(buf)
+                            view = memoryview(buf)
+                        take = min(end, buf_end) - pos
+                        chunk = view[pos - buf_start:pos - buf_start + take]
+                        hpipe.submit((whole, one), chunk)
+                        pos += take
+                    if one is not None:
+                        hpipe.sync()
+                        out[name] = one.hexdigest()
+            else:
+                for name in ordered:
+                    row = header[name]
+                    one = IncrementalSha256() if name in names else None
+                    hpipe.sync()
+                    whole.update(f"{name}|{_TORCH_NAME[row['dtype']]}|{tuple(row['shape'])}|".encode())
+                    pos, end = start + row["data_offsets"][0], start + row["data_offsets"][1]
+                    while pos < end:
+                        take = min(STREAM_BLOCK_BYTES, end - pos)
                         chunk = os.pread(fd, take, pos)
-                    if not chunk:
-                        raise ValueError(f"{path}: truncated file")
-                    _hash_update((whole, one), chunk)
-                    pos += len(chunk)
-                if one is not None:
-                    out[name] = one.hexdigest()
+                        if not chunk:
+                            raise ValueError(f"{path}: truncated file")
+                        hpipe.submit((whole, one), chunk)
+                        pos += len(chunk)
+                    if one is not None:
+                        hpipe.sync()
+                        out[name] = one.hexdigest()
+            hpipe.sync()
     finally:
         os.close(fd)
     require(whole.hexdigest() == tensors_sha256 and out.keys() == names, f"{path}: the bytes differ from the digest of the marker")
@@ -217,16 +221,19 @@ def _extract_fused_table_and_hash_shard(
         if [src_to_dst[k] for _, _, k in spans if k in src_to_dst] != dst_order:
             raise ValueError(f"{source_path.name}: shard tensor order changed since planning")
         destination.parent.mkdir(exist_ok=True)
-        with open(destination, "xb") as output:
+        with _disk_gate_for_paths(source_path, destination), open(destination, "xb") as output:
             created = True
             dst_fd = output.fileno()
-            with BoundedAsyncWriter(
-                max_pending=2,
-                max_pending_bytes=2 * block_bytes,
-                max_workers=1,
-                name="pq-table-write",
-            ) as writer:
-                writer.submit(_write_all_gated, dst_fd, dst_prefix, destination, nbytes=len(dst_prefix))
+            with (
+                BoundedAsyncWriter(
+                    max_pending=2,
+                    max_pending_bytes=2 * block_bytes,
+                    max_workers=1,
+                    name="pq-table-write",
+                ) as writer,
+                _hash_pipeline() as hpipe,
+            ):
+                writer.submit(_write_all_fd, dst_fd, dst_prefix, destination, nbytes=len(dst_prefix))
                 buf, view, buf_start, buf_end = b"", memoryview(b""), start, start
                 for begin, end, key in spans:
                     is_table = key in src_to_dst
@@ -235,8 +242,7 @@ def _extract_fused_table_and_hash_shard(
                     while pos < span_end:
                         if pos >= buf_end:
                             take = min(block_bytes, size - pos)
-                            with _disk_gate_for(source_path):
-                                buf = os.pread(src_fd, take, pos)
+                            buf = os.pread(src_fd, take, pos)
                             if not buf:
                                 raise ValueError(f"{source_path.name}: truncated file")
                             buf_start, buf_end = pos, pos + len(buf)
@@ -245,13 +251,15 @@ def _extract_fused_table_and_hash_shard(
                         chunk = view[pos - buf_start:pos - buf_start + take]
                         if is_table:
                             owned = buf if (pos == buf_start and take == len(buf)) else bytes(chunk)
-                            writer.submit(_write_all_gated, dst_fd, owned, destination, nbytes=len(owned))
-                            _hash_update((src_file_hasher, span_hash, dst_file_hasher), owned)
+                            writer.submit(_write_all_fd, dst_fd, owned, destination, nbytes=len(owned))
+                            hpipe.submit((src_file_hasher, span_hash, dst_file_hasher), owned)
                         else:
-                            _hash_update((src_file_hasher, span_hash), chunk)
+                            hpipe.submit((src_file_hasher, span_hash), chunk)
                         pos += take
                     if span_hash is not None:
+                        hpipe.sync()
                         digests[key] = span_hash.hexdigest()
+                hpipe.sync()
                 _verify_digest(src_fd, size, src_file_hasher.hexdigest(), want_sha256, source_path.name)
             os.fsync(dst_fd)
         os.chmod(destination, 0o444)
@@ -276,7 +284,7 @@ def widen_plane(weight, scale, block, path, pins, *, rows=4096):
     (n, k), (down, across) = weight.shape, block
     require((weight.dtype, scale.dtype) == ("F8_E4M3", "F8_E8M0") and tuple(scale.shape) == (-(-n // down), -(-k // across)), f"{path}: unsupported scaled source")
     grid, rows, used, made = scale.shape[1], rows // down * down, (IncrementalSha256(), IncrementalSha256()), IncrementalSha256()
-    with _regular_handle(weight.path) as values, _regular_handle(scale.path) as scales, open(path, "xb") as output:
+    with _disk_gate_for_paths(weight.path, scale.path, path), _regular_handle(weight.path) as values, _regular_handle(scale.path) as scales, open(path, "xb") as output:
         values.seek(weight.begin), scales.seek(scale.begin)
         for lo in range(0, n, rows):
             m = min(rows, n - lo)
@@ -395,7 +403,6 @@ class _PreparedArm:
     arm: dict
     assignment: dict
     point: dict
-    costs: dict
     source: Path
     pool: Path
     config: dict
@@ -506,7 +513,7 @@ def _prepare_arm(spec, base, *, workers=None, source_meta_cache=None, pool_cache
     )
     return _PreparedArm(
         spec=spec, summary=summary, inputs=inputs, plan=plan, v11=v11, arm=arm, assignment=assignment,
-        point=point, costs=costs, source=source, pool=pool, config=config, release=release,
+        point=point, source=source, pool=pool, config=config, release=release,
         headers=headers, starts=starts, sizes=sizes, held=held, sums=sums, assets=assets,
         embedding=embedding, modes=modes, owners=owners, wanted=dict(wanted), chosen=chosen,
         digests=digests, fixed_of=fixed_of, shard_of=shard_of, used=used, files=dict(files),
@@ -686,7 +693,7 @@ def _validated_arm_output(value, seen_parts):
         and parts
         and all(p not in ("", ".", "..") and not p.startswith(".") for p in parts)
         and value == "/".join(parts)
-        and parts != ("batch_export.json",),
+        and parts[0] != "batch_export.json",
         f"invalid batch arm output {value!r}",
     )
     for prior in seen_parts:
@@ -694,6 +701,18 @@ def _validated_arm_output(value, seen_parts):
         require(prior[:n] != parts[:n], f"overlapping batch arm outputs {'/'.join(prior)!r} and {value!r}")
     seen_parts.append(parts)
     return value
+
+
+def _refuse_symlink_path(path):
+    """Reject symlinks on ``path`` or any existing ancestor without resolving through them."""
+    path = Path(os.path.abspath(path))
+    for ancestor in (*reversed(path.parents), path):
+        try:
+            info = ancestor.lstat()
+        except FileNotFoundError:
+            continue
+        require(not stat.S_ISLNK(info.st_mode), f"batch output path contains a symlink: {ancestor}")
+        require(stat.S_ISDIR(info.st_mode), f"batch output path ancestor is not a directory: {ancestor}")
 
 
 def _drop_path_page_cache(path):
@@ -708,7 +727,9 @@ def _drop_path_page_cache(path):
 def export_pqx_arms(spec, base, output):
     """Export multiple solved PQX arms in one shared single-pass I/O sweep.
 
-    Produces ``output/<arm_output>/{release,export.json}`` bit-for-bit identical to independent
+    Assembles and verifies every arm plus ``batch_export.json`` inside one private staging tree
+    and publishes the complete batch atomically via one rename. Produces
+    ``output/<arm_output>/{release,export.json}`` bit-for-bit identical to independent
     ``export_pqx_arm`` runs plus ``output/batch_export.json``.
     """
     require(spec.keys() <= _BATCH_FIELDS and _BATCH_NEEDED <= spec.keys(),
@@ -718,15 +739,27 @@ def export_pqx_arms(spec, base, output):
     require(spec["lane"] == "pqx", "export-arms requires lane: 'pqx'")
     arm_items = spec["arms"]
     require(isinstance(arm_items, list) and arm_items, "export-arms requires a non-empty arms list")
+    output = Path(output)
+    require(output.parent != output, f"invalid batch output root: {output}")
+    existed = os.path.lexists(output)
+    if existed:
+        _refuse_symlink_path(output)
+        require(not any(output.iterdir()), f"batch output directory {output} must be empty")
+    else:
+        _refuse_symlink_path(output.parent)
+        require(output.parent.is_dir(), f"batch output parent does not exist: {output.parent}")
     workers = spec.get("workers")
 
     # Phase 0: fail-closed validation of all arms before reading any payload bytes.
-    seen_outputs, arm_outputs, arm_specs = [], [], []
+    seen_outputs, seen_solved_arms, arm_outputs, arm_specs = [], set(), [], []
     shared_defaults = {k: spec[k] for k in ("lane", "pool", "source_sha256", "model", "shard_size_mb", "workers") if k in spec}
     for item in arm_items:
         require(isinstance(item, dict) and item.keys() <= _BATCH_ARM_FIELDS and _BATCH_ARM_NEEDED <= item.keys(),
                 f"PQX batch arm fields {sorted(item.keys() ^ _BATCH_ARM_NEEDED) if isinstance(item, dict) else type(item).__name__}")
         arm_outputs.append(_validated_arm_output(item["output"], seen_outputs))
+        solved_arm_key = (item["approved_solve_sha256"], item["arm"])
+        require(solved_arm_key not in seen_solved_arms, f"duplicate solved arm in batch: {item['arm']!r}")
+        seen_solved_arms.add(solved_arm_key)
         arm_specs.append(shared_defaults | {k: v for k, v in item.items() if k != "output"})
 
     source_meta_cache, pool_cache = {}, {}
@@ -742,18 +775,25 @@ def export_pqx_arms(spec, base, output):
 
     arm_states = []
     for i, prep in enumerate(prepared_arms):
-        leaves, atoms, key_of, file_of, pool_key_of = _assemble_arm_leaves(prep, all_pool_planes)
+        leaves, atoms, _, file_of, pool_key_of = _assemble_arm_leaves(prep, all_pool_planes)
         ordered_sections = _build_arm_sections(prep, atoms)
         artifact = prep.plan["artifact"]
-        arm_out_dir = output / arm_outputs[i]
-        # Pre-populate placeholder Planes for widened tensors (exact BF16 byte sizes) so shard planning & provenance pre-checks run upfront.
+        # Pre-populate placeholder Planes for widened tensors (exact BF16 byte sizes) so shard planning & upfront size checks run before payload I/O.
         planned_fixed = dict(prep.fixed)
         for name, (weight, _) in prep.wide.items():
             n, k = weight.shape
             planned_fixed[name] = Plane("BF16", weight.shape, "", 0, 2 * n * k)
         sidecar, tokens, planes, pins, storage, cfg = _validate_pqx_release_inputs(
-            arm_out_dir / "release", leaves, config=_deep(prep.config, artifact["config"]), private=prep.private,
+            output / arm_outputs[i] / "release", leaves, config=_deep(prep.config, artifact["config"]), private=prep.private,
             passthrough=planned_fixed, tokens=[artifact["moe_boundary"]], files=prep.files, allow_v11=prep.v11,
+        )
+        planned_stored = (
+            sum(p.end - p.begin for p in planes.values())
+            + sum(p.end - p.begin for tbl in prep.files.values() for p in tbl.values())
+        )
+        require(
+            planned_stored == prep.arm["wire_bytes"],
+            f"{arm_outputs[i]}: planned stored bytes {planned_stored} differ from solved wire_bytes {prep.arm['wire_bytes']}",
         )
         # Compute exact per-section shard groups matching compile_pqx_release's _plan_release_shards.
         sizes = {k: p.end - p.begin for k, p in planes.items()}
@@ -769,7 +809,7 @@ def export_pqx_arms(spec, base, output):
                 shard_cursor += 1
         require(shard_cursor == len(names), "internal shard plan mismatch")
         arm_states.append(dict(
-            prep=prep, out_rel=arm_outputs[i], out_dir=arm_out_dir, leaves=leaves, key_of=key_of,
+            prep=prep, out_rel=arm_outputs[i], leaves=leaves,
             file_of=file_of, pool_key_of=pool_key_of, sidecar=sidecar, tokens=tokens, planes=planes,
             storage=storage, cfg=cfg, payload=payload, names=names, weight_map=weight_map,
             section_shards=dict(section_shards), files_written={},
@@ -805,18 +845,26 @@ def export_pqx_arms(spec, base, output):
             return source_cache[ck]
 
     with (
-        TemporaryDirectory(dir=output, prefix=".widened-") as tmp_wide,
-        TemporaryDirectory(dir=output, prefix=".batch-") as tmp_batch,
+        TemporaryDirectory(dir=output.parent, prefix=f".{output.name}-") as tmp_stage,
         _stream_io_context(workers),
     ):
+        staged_root = Path(tmp_stage, "batch")
+        tmp_wide = Path(tmp_stage, "wide")
+        tmp_work = Path(tmp_stage, "work")
+        staged_root.mkdir()
+        tmp_wide.mkdir()
+        tmp_work.mkdir()
+
         arm_releases = []
         for i in range(len(arm_states)):
-            rel_dir = Path(tmp_batch, f"arm-{i}")
+            rel_dir = tmp_work / f"arm-{i}"
             rel_dir.mkdir()
             arm_releases.append(rel_dir)
 
         # Phase 1A: Dedicated file-backed tables (e.g. engram/L1.safetensors, L14.safetensors).
-        # Group identical tables across arms; process one group at a time so each large table stays hot in ARC during all N independent verifications.
+        # Group identical tables across arms; verify the first write immediately while hot in ARC, then
+        # either O(1) clone (with parallel readback verification) or gated copy-and-verify one member
+        # at a time so each large table stays within the ARC budget instead of evicting before readback.
         table_groups = defaultdict(list)
         for i, st in enumerate(arm_states):
             prep = st["prep"]
@@ -825,6 +873,7 @@ def export_pqx_arms(spec, base, output):
                 sig = (relpath, tuple(sorted((k, p.dtype, p.shape, p.path, p.begin, p.end) for k, p in table_planes.items())), pin_sig)
                 table_groups[sig].append((i, relpath, table_planes))
 
+        table_transfers = []
         for _, members in sorted(table_groups.items(), key=lambda kv: kv[0][0]):
             first_i, relpath, table_planes = members[0]
             first_prep = arm_states[first_i]["prep"]
@@ -844,7 +893,6 @@ def export_pqx_arms(spec, base, output):
                     )
                     source_cache[fused_ck] = digests_in_shard
             else:
-                # Non-fused table (e.g. spans multiple source shards): authenticate needed shards once, write once.
                 table_pins = {}
                 for dst_name in table_planes:
                     src_key = first_prep.fixed_of[dst_name]
@@ -856,18 +904,49 @@ def export_pqx_arms(spec, base, output):
                     {k: (dict(dtype=p.dtype, shape=list(p.shape)), (p.path, p.begin, p.end)) for k, p in table_planes.items()},
                     verify_pins=table_pins,
                 )
-            # Clone (copy_file_range / ZFS BRT) to all other arms sharing this exact table.
-            for idx, _, _ in members[1:]:
-                _place_verified_clone(first_dst, arm_releases[idx] / relpath, written["bytes"])
-            # Independently verify every arm's own inode on disk in parallel while hot in ARC/page cache.
-            verify_targets = [(idx, arm_releases[idx] / relpath) for idx, _, _ in members]
-            verified = list(ordered_thread_map(
-                lambda item: (item[0], _verify_written_file(item[1], written["bytes"], written["sha256"])),
-                verify_targets,
-                max_workers=workers,
+            # Verify the first arm's written table immediately while hot in cache; retain cache only if more arms follow.
+            arm_states[first_i]["files_written"][relpath] = _verify_written_file(
+                first_dst, written["bytes"], written["sha256"], drop_cache=(len(members) == 1),
+            )
+            member_modes = []
+            if len(members) > 1:
+                pending_clone_verify = []
+                prev_dst = first_dst
+                for pos, (idx, _, _) in enumerate(members[1:], start=1):
+                    dst = arm_releases[idx] / relpath
+                    mode = _place_table_copy(prev_dst, dst, written["bytes"])
+                    member_modes.append(mode)
+                    if mode == "clone":
+                        pending_clone_verify.append((idx, dst))
+                    else:
+                        # Flush any previously queued clones first, then verify this physical copy immediately while hot.
+                        if pending_clone_verify:
+                            for c_idx, rec in ordered_thread_map(
+                                lambda item: (item[0], _verify_written_file(item[1], written["bytes"], written["sha256"], drop_cache=False)),
+                                pending_clone_verify,
+                                max_workers=workers,
+                            ):
+                                arm_states[c_idx]["files_written"][relpath] = rec
+                            pending_clone_verify.clear()
+                        _drop_path_page_cache(prev_dst)
+                        arm_states[idx]["files_written"][relpath] = _verify_written_file(
+                            dst, written["bytes"], written["sha256"], drop_cache=(pos == len(members) - 1),
+                        )
+                        prev_dst = dst
+                if pending_clone_verify:
+                    for c_idx, rec in ordered_thread_map(
+                        lambda item: (item[0], _verify_written_file(item[1], written["bytes"], written["sha256"], drop_cache=True)),
+                        pending_clone_verify,
+                        max_workers=workers,
+                    ):
+                        arm_states[c_idx]["files_written"][relpath] = rec
+                _drop_path_page_cache(first_dst)
+            table_transfers.append(dict(
+                file=relpath,
+                arms=[arm_states[idx]["out_rel"] for idx, _, _ in members],
+                bytes=written["bytes"],
+                transfer_modes=member_modes,
             ))
-            for idx, rec in verified:
-                arm_states[idx]["files_written"][relpath] = rec
 
         # Phase 1B: Shared FP8->BF16 widening (each unique widened tensor decoded ONCE across all arms).
         wide_jobs = {}
@@ -887,7 +966,7 @@ def export_pqx_arms(spec, base, output):
             wkey, idx = item
             w_plane, s_plane, block, w_ck, w_src, s_ck, s_src = wkey
             pins = [get_source_digests(w_ck)[w_src], get_source_digests(s_ck)[s_src]]
-            return wkey, widen_plane(w_plane, s_plane, block, Path(tmp_wide, str(idx)), pins)
+            return wkey, widen_plane(w_plane, s_plane, block, tmp_wide / str(idx), pins)
 
         widened_shared = dict(ordered_thread_map(run_wide, wide_jobs.items(), max_workers=workers))
         arm_widened_pins = [{} for _ in arm_states]
@@ -925,7 +1004,7 @@ def export_pqx_arms(spec, base, output):
             if sec_source_cks:
                 list(ordered_thread_map(get_source_digests, sorted(sec_source_cks), max_workers=workers))
 
-            # Write and verify all arms' shards for this section while its pool files are hot in ARC/page cache.
+            # Write and verify all arms' shards for this section while its pool files are hot in cache.
             shard_jobs = []
             for i, st in enumerate(arm_states):
                 prep = st["prep"]
@@ -943,6 +1022,9 @@ def export_pqx_arms(spec, base, output):
                             src_key = prep.fixed_of[k]
                             ck = shard_cache_key(prep, prep.shard_of[src_key])
                             shard_pins[k] = source_cache[ck][src_key]
+                        else:
+                            raise ValueError(f"{shard_name}: unpinned tensor {k!r}")
+                    require(shard_pins.keys() == set(grp), f"{shard_name}: missing pins for {sorted(set(grp) - shard_pins.keys())[:3]}")
                     shard_jobs.append((i, shard_name, shard_planes, shard_pins))
 
             def write_sec_shard(job):
@@ -956,18 +1038,19 @@ def export_pqx_arms(spec, base, output):
             for path in dict.fromkeys(p for p, _ in sec_pool_wanted):
                 _drop_path_page_cache(path)
 
-        # Phase 3: Finalize every arm (metadata, provenance scan, SHA256SUMS, atomic rename, 0 B delta check, export.json).
+        # Phase 3: Finalize every arm and write batch_export.json inside staged_root, then publish atomically via one rename.
         batch_arms = {}
         for i, st in enumerate(arm_states):
             prep = st["prep"]
-            st["out_dir"].mkdir(parents=True, exist_ok=True)
+            arm_staged = staged_root / st["out_rel"]
+            arm_staged.mkdir(parents=True, exist_ok=True)
             result = _finalize_pqx_release(
-                arm_releases[i], st["out_dir"] / "release", files=st["files_written"], names=st["names"],
+                arm_releases[i], arm_staged / "release", files=st["files_written"], names=st["names"],
                 weight_map=st["weight_map"], storage=st["storage"], cfg=st["cfg"], leaves=st["leaves"],
                 payload=st["payload"], tokens=st["tokens"], sidecar=st["sidecar"], sidecar_compression="zstd",
                 assets=prep.assets, asset_sha256=prep.sums, private=prep.private, allow_v11=prep.v11,
             )
-            export_rec = _finalize_arm_export(prep, result, st["out_dir"])
+            export_rec = _finalize_arm_export(prep, result, arm_staged)
             batch_arms[st["out_rel"]] = dict(
                 arm=prep.spec["arm"],
                 topology=prep.plan["release_topology"],
@@ -976,4 +1059,16 @@ def export_pqx_arms(spec, base, output):
                 stored_bytes=prep.arm["wire_bytes"],
                 resident_by_rank=prep.arm["resident_by_rank"],
             )
-    return write(output, "batch_export.json", codec.encoded(dict(schema=BATCH_SCHEMA, arms=batch_arms)))
+        batch_rec = write(
+            staged_root,
+            "batch_export.json",
+            codec.encoded(dict(schema=BATCH_SCHEMA, arms=batch_arms, table_transfers=table_transfers)),
+        )
+        _fsync_dir(staged_root)
+        if not existed and os.path.lexists(output):
+            raise FileExistsError(f"{output} appeared during batch export")
+        if existed and os.path.islink(output):
+            raise ValueError(f"batch output path contains a symlink: {output}")
+        os.rename(staged_root, output)
+        _fsync_dir(output.parent)
+    return batch_rec

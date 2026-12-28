@@ -14,14 +14,14 @@ from threading import Lock
 
 from . import io_rs
 from .digests import DIRECT_ASCII_INDENT2_STRICT as doc_codec, DIRECT_ASCII_STRICT as codec, IncrementalSha256, bytes_sha256hex, is_sha256hex
-from .io_engine import DiskStreamGate, HashGroup, clone_or_copy_file, drop_page_cache, ordered_thread_map
+from .io_engine import DiskStreamGate, HashGroup, HashPipeline, clone_or_copy_file, drop_page_cache, ordered_thread_map
 from .pqx_checkpoint import OPEN_FLAGS as _OPEN, fsync_dir as _fsync_dir, read_checkpoint_headers
 from .pqx_pool import hash_safetensors_fd
 from .pqx_spec import (ALIGN_4K, ALIGN_128, CODEBOOK, EXTENDED_FORMAT, MAX_SAFETENSORS_HEADER_BYTES,
                        MUL1_MULTIPLIER, MUL1_RING_FORMAT, SIDECAR_CONFIG_NAMES, SIDECAR_NAME_BY_COMPRESSION,
                        TORCH_TO_WIRE_DTYPE, compact_leaf_storage, compress_pqx_sidecar, embedding_scopes, is_ring_sidecar,
                        owning_leaf, require_sidecar_compression, unit_allows_half_bits, validate_trellis_leaf_name)
-from .safetensors_header import read_descriptor_header
+from .safetensors_header import read_descriptor_header, validate_header_spans
 
 SIDECAR, INDEX, SUMS = "ngram_embedding.safetensors", "model.safetensors.index.json", "SHA256SUMS"
 _RING = re.compile(r"(.+)\.shard_(\d+)\.trellis")
@@ -62,22 +62,20 @@ def _disk_gate_for(path):
     return nullcontext() if gate is None else gate.for_path(path)
 
 
-def _hash_update(hashers, buf):
-    group = _ACTIVE_HASH_GROUP.get()
-    if group is not None:
-        group.update(hashers, buf)
-        return
-    for hasher in hashers:
-        if hasher is not None:
-            hasher.update(buf)
+def _disk_gate_for_paths(*paths):
+    gate = _ACTIVE_DISK_GATE.get()
+    return nullcontext() if gate is None else gate.for_paths(*paths)
 
 
-def _write_all_gated(fd, data, path):
+def _hash_pipeline():
+    return HashPipeline(_ACTIVE_HASH_GROUP.get())
+
+
+def _write_all_fd(fd, data, path):
     view = memoryview(data)
     written = 0
     while written < len(view):
-        with _disk_gate_for(path):
-            count = os.write(fd, view[written:])
+        count = os.write(fd, view[written:])
         if count <= 0:
             raise OSError(f"short write while writing {Path(path).name}")
         written += count
@@ -86,7 +84,7 @@ def _write_all_gated(fd, data, path):
 @contextmanager
 def _stream_io_context(workers=None, *, prewritten=None):
     """Bind storage-aware disk gating and a bounded parallel dual-hasher for one export."""
-    hash_workers = 0 if workers == 1 else min(8, max(2, workers or 4))
+    hash_workers = 0 if workers == 1 else min(12, max(4, (workers or 4) * 2))
     gate = DiskStreamGate(rotational_limit=2)
     with HashGroup(max_workers=hash_workers) as group:
         t_gate = _ACTIVE_DISK_GATE.set(gate)
@@ -108,6 +106,7 @@ def _build_aligned_header(destination, parts, *, metadata=None, align_bytes=ALIG
         record, (_, begin, end) = parts[name]
         header[name] = dict(dtype=record["dtype"], shape=record["shape"], data_offsets=[offset, offset + end - begin])
         offset += end - begin
+    validate_header_spans(header, data_bytes=offset, where=Path(destination).name)
     raw = codec.encoded(header)
     raw += b" " * (-(8 + len(raw)) % align_bytes)
     if len(raw) > MAX_SAFETENSORS_HEADER_BYTES:
@@ -174,9 +173,9 @@ def write_aligned_shard(destination, parts, *, metadata=None, align_bytes=ALIGN_
         else:
             whole, found = IncrementalSha256(), {}
             whole.update(prefix)
-            with open(destination, "xb") as output:
+            with _disk_gate_for_paths(destination, *fds.keys()), open(destination, "xb") as output, _hash_pipeline() as hpipe:
                 out_fd = output.fileno()
-                _write_all_gated(out_fd, prefix, destination)
+                _write_all_fd(out_fd, prefix, destination)
                 for name in order:
                     path, begin, end = parts[name][1]
                     src_fd = fds[path]
@@ -184,15 +183,16 @@ def write_aligned_shard(destination, parts, *, metadata=None, align_bytes=ALIGN_
                     pos = begin
                     while pos < end:
                         take = min(STREAM_BLOCK_BYTES, end - pos)
-                        with _disk_gate_for(path):
-                            chunk = os.pread(src_fd, take, pos)
+                        chunk = os.pread(src_fd, take, pos)
                         if not chunk:
                             raise RuntimeError(f"short tensor read while writing {Path(destination).name}")
-                        _hash_update((whole, span_hash), chunk)
-                        _write_all_gated(out_fd, chunk, destination)
+                        hpipe.submit((whole, span_hash), chunk)
+                        _write_all_fd(out_fd, chunk, destination)
                         pos += len(chunk)
                     if span_hash is not None:
+                        hpipe.sync()
                         found[name] = span_hash.hexdigest()
+                hpipe.sync()
                 if bad := sorted(k for k, pin in verify_pins.items() if not is_sha256hex(pin) or found.get(k) != pin):
                     raise ValueError(f"{bad[0]}: written span differs from its selected pin")
                 os.fsync(out_fd)
@@ -385,24 +385,26 @@ def _hash_source_shard_stream(path, size, start, shard, want, keys=None, *, bloc
             raise ValueError(f"{path.name}: shard header or offsets changed since planning")
         spans = validate_header_spans(actual, data_bytes=size - offset, where=path.name)
         buf, view, buf_start, buf_end = b"", memoryview(b""), start, start
-        for begin, end, key in spans:
-            span_hash = IncrementalSha256() if keys is None or key in keys else None
-            pos, span_end = start + begin, start + end
-            while pos < span_end:
-                if pos >= buf_end:
-                    take = min(block_bytes, size - pos)
-                    with _disk_gate_for(path):
+        with _disk_gate_for(path), _hash_pipeline() as hpipe:
+            for begin, end, key in spans:
+                span_hash = IncrementalSha256() if keys is None or key in keys else None
+                pos, span_end = start + begin, start + end
+                while pos < span_end:
+                    if pos >= buf_end:
+                        take = min(block_bytes, size - pos)
                         buf = os.pread(fd, take, pos)
-                    if not buf:
-                        raise ValueError(f"{path.name}: truncated file")
-                    buf_start, buf_end = pos, pos + len(buf)
-                    view = memoryview(buf)
-                take = min(span_end, buf_end) - pos
-                chunk = view[pos - buf_start:pos - buf_start + take]
-                _hash_update((file_hasher, span_hash), chunk)
-                pos += take
-            if span_hash is not None:
-                digests[key] = span_hash.hexdigest()
+                        if not buf:
+                            raise ValueError(f"{path.name}: truncated file")
+                        buf_start, buf_end = pos, pos + len(buf)
+                        view = memoryview(buf)
+                    take = min(span_end, buf_end) - pos
+                    chunk = view[pos - buf_start:pos - buf_start + take]
+                    hpipe.submit((file_hasher, span_hash), chunk)
+                    pos += take
+                if span_hash is not None:
+                    hpipe.sync()
+                    digests[key] = span_hash.hexdigest()
+            hpipe.sync()
         _verify_digest(fd, size, file_hasher.hexdigest(), want, path.name)
     finally:
         os.close(fd)
@@ -688,7 +690,7 @@ def _stage_planes(path, tensors):
     return planes
 
 
-def _verify_written_file(destination, expected_bytes, expected_sha256, *, block_bytes=STREAM_BLOCK_BYTES):
+def _verify_written_file(destination, expected_bytes, expected_sha256, *, block_bytes=STREAM_BLOCK_BYTES, drop_cache=True):
     """Verify a written regular file on disk in one sequential pass against its exact size and SHA-256."""
     destination = Path(destination)
     fd = os.open(destination, _OPEN)
@@ -697,20 +699,22 @@ def _verify_written_file(destination, expected_bytes, expected_sha256, *, block_
         if not stat.S_ISREG(info.st_mode) or info.st_size != expected_bytes:
             raise ValueError(f"{destination.name} is not a regular file of the expected size")
         whole, pos = IncrementalSha256(), 0
-        while pos < expected_bytes:
-            take = min(block_bytes, expected_bytes - pos)
-            with _disk_gate_for(destination):
+        with _disk_gate_for(destination), _hash_pipeline() as hpipe:
+            while pos < expected_bytes:
+                take = min(block_bytes, expected_bytes - pos)
                 chunk = os.pread(fd, take, pos)
-            if not chunk:
-                raise ValueError(f"{destination.name}: truncated file")
-            whole.update(chunk)
-            pos += len(chunk)
-        if os.pread(fd, 1, expected_bytes):
-            raise ValueError(f"{destination.name}: file grew during verification")
+                if not chunk:
+                    raise ValueError(f"{destination.name}: truncated file")
+                hpipe.submit((whole,), chunk)
+                pos += len(chunk)
+            if os.pread(fd, 1, expected_bytes):
+                raise ValueError(f"{destination.name}: file grew during verification")
+            hpipe.sync()
         digest = whole.hexdigest()
         if digest != expected_sha256:
             raise ValueError(f"{destination.name}: sha256 mismatch (expected {expected_sha256}, got {digest})")
-        drop_page_cache(fd)
+        if drop_cache:
+            drop_page_cache(fd)
     finally:
         os.close(fd)
     return dict(sha256=expected_sha256, bytes=expected_bytes)
@@ -723,22 +727,27 @@ def _prewritten_key(planes, pins):
     )
 
 
-def _place_verified_clone(source_path, destination, expected_bytes):
-    """Clone or copy an already-written regular table file into ``destination`` as an independent inode."""
-    destination = Path(destination)
+def _place_table_copy(source_path, destination, expected_bytes):
+    """Clone or copy an already-written regular table file into ``destination`` as an independent inode.
+
+    Returns ``"clone"`` when zero-copy block sharing was positively confirmed, else ``"copy"``.
+    The caller independently verifies the written destination inode on disk.
+    """
+    source_path, destination = Path(source_path), Path(destination)
     destination.parent.mkdir(exist_ok=True)
     src_fd = os.open(source_path, _OPEN)
     try:
         info = os.fstat(src_fd)
         if not stat.S_ISREG(info.st_mode) or info.st_size != expected_bytes:
-            raise ValueError(f"{Path(source_path).name} is not a regular file of the expected size")
-        with open(destination, "xb") as output:
+            raise ValueError(f"{source_path.name} is not a regular file of the expected size")
+        with _disk_gate_for_paths(source_path, destination), open(destination, "xb") as output:
             dst_fd = output.fileno()
-            clone_or_copy_file(src_fd, dst_fd, expected_bytes)
+            mode = clone_or_copy_file(src_fd, dst_fd, expected_bytes, src_path=source_path, dst_path=destination)
             os.fsync(dst_fd)
     finally:
         os.close(src_fd)
     os.chmod(destination, 0o444)
+    return mode
 
 
 def _write_planes(destination, planes, pins):
