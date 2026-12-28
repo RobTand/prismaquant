@@ -2226,11 +2226,16 @@ def _run_campaign(stack, spec, out, until, dry_run, backend, ledger, records, fe
         if native:
             from .pqx_runtime import PIN
 
-            require(docs["plan"].get("lane", "pqx") == "pqx", "native preflight requires a PQX plan")
+            plan_doc = docs["plan"] if "plan" in docs else None
+            if "plan" in docs:
+                require(isinstance(plan_doc, dict) and plan_doc.get("lane", "pqx") == "pqx",
+                        "native preflight requires a PQX plan")
             runtime = codec.sha256(dict(
-                lane="pqx", pin=PIN,
-                environment=docs["plan"].get("environment"), stages=sorted({stage_of(n) for n in graph.nodes}),
-                draw=docs.get("draw"), measurement=docs.get("measurement"), execution=docs["execution"],
+                lane="pqx" if plan_doc is not None else None, pin=PIN,
+                environment=plan_doc.get("environment") if plan_doc is not None else None,
+                stages=sorted({stage_of(n) for n in graph.nodes}),
+                draw=docs.get("draw"), measurement=docs.get("measurement"),
+                runtime=docs.get("runtime"), execution=docs["execution"],
             ))
             verified = _worker_checks(checkout, source, runtime)
         _preflight(graph, docs, backend, verified)
