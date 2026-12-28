@@ -3103,7 +3103,8 @@ def test_worker_checkout_imports_cleanly_over_minimal_pinned_src(tmp_path):
     pinned_pkg.mkdir(parents=True)
     # Minimal pinned package matching frozen v1.0 capture src: explicitly omits dag_federated_contracts and pqx_dsv41_mode_a.
     keep_from_src = ("__init__.py", "contract_checks.py", "cost_stage_checkpoint.py", "digests.py",
-                     "pqx_pool.py", "pqx_rates.py", "pqx_spec.py", "urtq_names.py", "urtq_spec.py", "urtq_encode_fast.py")
+                     "pqx_pool.py", "pqx_rates.py", "pqx_spec.py", "staged_manifest.py",
+                     "urtq_names.py", "urtq_spec.py", "urtq_encode_fast.py")
     for mod in keep_from_src:
         shutil.copy2(pkg / mod, pinned_pkg / mod)
     script = """
@@ -3329,7 +3330,7 @@ def test_v11_delta_encode_depth_v5_and_merged_seal_preserves_base_pool(world, br
             plan_doc=merged_plan, allow_v11=True), [], verifier_key=None)
 
     # Refusal: depth gate rejects parity receipts that fail to exercise a planned delta rate (e.g. wiped out by guard refusals).
-    depth_req = D.read(Path(end["attempts"]["dsv41_depth_gate"]["pin"]["path"]).parent / "request.json")["spec"]
+    depth_req = D.read(Path(depth_ref["path"]).parents[2] / "request.json")["spec"]
     bad_depth_req = deepcopy(depth_req)
     for l_str in bad_depth_req["parity"]:
         p_pin = bad_depth_req["parity"][l_str]["spark"]["parity"]
@@ -3376,7 +3377,7 @@ def test_v11_delta_encode_depth_v5_and_merged_seal_preserves_base_pool(world, br
         pqx_b2_pool.read_pool(bad_dir, plan_inputs, bad_facts, workers=1)
 
 
-def test_v11_incremental_b2_matches_full_sweep_and_enforces_join_gates(world, broker, sealed_tensors):
+def test_v11_incremental_b2_matches_full_sweep_and_enforces_join_gates(world, broker, sealed_tensors, capsys):
     """Incremental B2 (decision.v2 + routed_formats_filter + pilot_check_formats) equals full-sweep B2, gates at dsv41_b2_pilot, and enforces provenance."""
     from prismaquant import pqx_b2_pool
 
@@ -3476,14 +3477,17 @@ def test_v11_incremental_b2_matches_full_sweep_and_enforces_join_gates(world, br
                       base_decision=base_dec_pin, base_receipts=dict(base_receipts, **{"000_002": bad_replay_pin})),
         decision_doc=dec_v2_doc,
     )
+    capsys.readouterr()
     bad_pilot_end = campaign(world, broker, "dsv41_b2", recipe=bad_pilot_recipe, out="out_b2_bad_pilot")
-    assert bad_pilot_end["exit_code"] != 0 and bad_pilot_end["first_unmet"] == "dsv41_b2_pilot"
-    assert "pilot replay mismatch" in bad_pilot_end["attempts"]["dsv41_b2_pilot"]["detail"]
+    bad_pilot_err = capsys.readouterr().err
+    assert bad_pilot_end["exit_code"] == 2 and bad_pilot_end["first_unmet"] == "dsv41_b2_pilot"
+    assert "pilot replay mismatch" in bad_pilot_err
     assert "dsv41_b2[002_004-forward]" not in bad_pilot_end["attempts"]
     assert "dsv41_b2[000_002-L00_02]" not in bad_pilot_end["attempts"]
 
     # Dtype-derived tolerance: 8.7e-14 FP64 index_add_ reordering passes check_pilot & joined_receipts; >2^-24, 0 vs nonzero, -0.0 fail.
-    pilot_req = D.read(Path(inc_b2_end["attempts"]["dsv41_b2_pilot"]["pin"]["path"]).parent / "request.json")["spec"]
+    pilot_ref = D.read(inc_b2_end["attempts"]["dsv41_b2_pilot"]["pin"]["path"])["outputs"]["pilot"]
+    pilot_req = D.read(Path(pilot_ref["path"]).parents[2] / "request.json")["spec"]
     jitter_r = deepcopy(D.read(base_receipts["000_002"]["path"]))
     jitter_r["b2"]["layers.2.ffn.experts.0.w1"][pilot_fmts[0]] *= (1.0 + 8.7e-14)
     jitter_pin = put(world.tmp / "jitter_000_002.json", jitter_r)
@@ -3520,7 +3524,8 @@ def test_v11_incremental_b2_matches_full_sweep_and_enforces_join_gates(world, br
             list(D.joined_receipts(dict(join_spec, b2=dict(join_spec["b2"], base_receipts=dict(base_receipts, **{"000_002": bad_p_pin})))))
 
     # 3) Provenance & partition refusals in b2_decision: empty pilot_check_formats, omitted delta format, mismatched base_pool provenance.
-    dec_req = D.read(Path(inc_b2_end["attempts"]["dsv41_b2_decision"]["pin"]["path"]).parent / "request.json")["spec"]
+    dec_exp_ref = D.read(inc_b2_end["attempts"]["dsv41_b2_decision"]["pin"]["path"])["outputs"]["expected"]
+    dec_req = D.read(Path(dec_exp_ref["path"]).parents[2] / "request.json")["spec"]
     with pytest.raises(ValueError, match="non-empty pilot_check_formats"):
         D.b2_decision(dict(dec_req, b2=dict(dec_req["b2"], pilot_check_formats=[])), world.tmp / "dec_empty_pilot")
     with pytest.raises(ValueError, match="differs from sealed delta formats"):
