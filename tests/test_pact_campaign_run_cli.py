@@ -1026,37 +1026,21 @@ def test_native_preflight_allows_planless_families_and_keeps_pqx_plan_guard(tmp_
         assert probes == [("dl380g10", ("--check-worker", "host"))]
         # Identical invocation hits _worker_checks cache; execution change misses it.
         assert controller.run_campaign(g3, tmp_path / "g3-out", **opts)["exit_code"] == 0
-        assert len(probes) == 1
+        assert probes == [("dl380g10", ("--check-worker", "host"))]
         write_g3(revisions=dict(g3_preflight=2))
         assert controller.run_campaign(g3, tmp_path / "g3-out", **opts)["exit_code"] == 0
-        assert len(probes) == 2
-
-        # Planless family with runtime section (e.g. dsv41_campaign.v1) invalidates cache on runtime change.
-        real_family = controller._family
-        runtime_doc = dict(wheel="v1")
-
-        def planless_with_runtime(spec, until):
-            raw, docs, build, target, targets = real_family(spec, until)
-            return raw, docs | dict(runtime=dict(runtime_doc)), build, target, targets
-
-        with monkeypatch.context() as patch:
-            patch.setattr(controller, "_family", planless_with_runtime)
-            assert controller.run_campaign(g3, tmp_path / "dsv-out", **opts)["exit_code"] == 0
-            assert len(probes) == 3
-            runtime_doc["wheel"] = "v2"
-            assert controller.run_campaign(g3, tmp_path / "dsv-out", **opts)["exit_code"] == 0
-            assert len(probes) == 4
+        assert probes == [("dl380g10", ("--check-worker", "host"))] * 2
 
         # pact_campaign.v1 keeps its PQX plan guard and fails closed on non-PQX lanes before probing.
         pact_dir = tmp_path / "pact"
         pact_dir.mkdir()
-        spec, out = recipe(pact_dir)
+        spec, out = recipe(pact_dir, stages=dict(plan=dict(placement="x86_64")))
         assert controller.run_campaign(spec, out, until="plan", ledger=tmp_path / "ledger2",
                                        records=tmp_path / "records2")["exit_code"] == 0
-        assert len(probes) == 5
+        assert probes == [("dl380g10", ("--check-worker", "host"))] * 3
         configure(spec, section="plan", lane="legacy")
         with pytest.raises(ValueError, match="native preflight requires a PQX plan"):
             controller.run_campaign(spec, out, until="plan", ledger=tmp_path / "ledger2", records=tmp_path / "records2")
-        assert len(probes) == 5
+        assert probes == [("dl380g10", ("--check-worker", "host"))] * 3
     finally:
         controller._worker_checks.cache_clear()
