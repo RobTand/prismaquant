@@ -22,10 +22,11 @@ from typing import Protocol
 from urllib.parse import urlsplit
 import xml.etree.ElementTree as ET
 
+from .dag_federated_enrollment import EnrollmentRequest, PowSolution
 from .dag_federated_protocol import (
     ALLOWED_OPERATIONS, CanaryChallenge, CanaryResult, CapabilityTier, CompletionReceipt, LeaseGrant,
     LeaseFailure, LeaseYield, WorkerProfile, WorkUnitSpec, check, check_transport, codec, envelope, loads, federated_number,
-    HMAC, ed25519_public_key, sign_payload,
+    HMAC, TrustClass, VolunteerCampaignConsent, ed25519_public_key, sign_payload,
 )
 from .dag_federated_verify import (
     canary_case, cost_report, evaluate, output_leaf, parity_report, reference_encode, resolve_leaf,
@@ -148,10 +149,13 @@ class RocmSmiProbe:
                          tuple(processes), driver)
 
 
+_MAX_TEMP_C, _MAX_POWER_WATTS = 75, 140
+
+
 class IdleGuard:
     """Quiet hours are a half-open UTC interval. Equal endpoints permit all hours."""
 
-    def __init__(self, probe: GpuProbe, *, user_reserve_gib=1, max_temp_c=75, max_power_watts=140,
+    def __init__(self, probe: GpuProbe, *, user_reserve_gib=1, max_temp_c=_MAX_TEMP_C, max_power_watts=_MAX_POWER_WATTS,
                  run_max_temp_c=None, run_max_power_watts=None, power_envelope_w=0,
                  quiet_hours=(0, 0), compositors=(), clock=time.time):
         self.probe, self.clock = probe, clock
@@ -448,14 +452,44 @@ def run_worker_child(unit, guard, *, heartbeat=lambda: None, clock=time.monotoni
             _stop_pgid(proc.pid, proc)
 
 
+def solve_pow_challenge(challenge, worker_public_key_hex, *, max_attempts=1 << 24):
+    for nonce in range(max_attempts):
+        solution = PowSolution(challenge.challenge_id, worker_public_key_hex, f"{nonce:032x}")
+        if solution.solves(challenge):
+            return solution
+    raise RuntimeError("proof of work attempt limit reached")
+
+
 class VolunteerSupervisorV2:
     """Execute one authorized expert. The controller supplies UTC and per-lease R2 capabilities."""
 
-    def __init__(self, launcher, network, signing_key, *, progress_dir, meter_tokens=None, stop_event=None):
+    def __init__(self, launcher, network, signing_key, *, progress_dir, meter_tokens=None, stop_event=None,
+                 max_gpu_temp_c=_MAX_TEMP_C, max_power_watts=_MAX_POWER_WATTS):
         check.require(ed25519_public_key(signing_key) == launcher.worker_key, "wrong supervisor signing key")
         self.launcher, self.network, self.signing_key = launcher, network, signing_key
         self.progress, self.tokens = Path(progress_dir).absolute(), meter_tokens
         self.stop = stop_event or Event()
+        self.max_gpu_temp_c, self.max_power_watts = max_gpu_temp_c, max_power_watts
+
+    def _consent(self, binding, controller_utc_s):
+        return VolunteerCampaignConsent(self.launcher.worker_id, binding.campaign_id, binding.campaign_leader_id,
+            binding.public_source_hf_repo, binding.public_target_hf_repo, binding.upstream_open_license,
+            controller_utc_s, self.max_gpu_temp_c, self.max_power_watts).signed(self.signing_key)
+
+    def enroll(self, binding, *, mode="ANONYMOUS_POW", account_key_digest_sha256=None, controller_utc_s,
+               max_pow_attempts=1 << 24):
+        consent = self._consent(binding, controller_utc_s)
+        public, solution = self.launcher.worker_key.hex(), None
+        if mode == "ANONYMOUS_POW":
+            solution = solve_pow_challenge(self.network.request_enrollment_challenge(), public,
+                                           max_attempts=max_pow_attempts)
+        request = EnrollmentRequest(public, TrustClass.PUBLIC_VOLUNTEER, mode, consent,
+                                    account_key_digest_sha256, solution).signed(self.signing_key)
+        return request, consent, self.network.post_enrollment("register", request)
+
+    def submit_consent(self, binding, *, controller_utc_s):
+        consent = self._consent(binding, controller_utc_s)
+        return consent, self.network.post_enrollment("consent", consent)
 
     def execute(self, manifest, inputs, consent, *, controller_utc_s, numeric_contract, offer=None, grant=None):
         """Use a fresh controller clock sample. Resume only with the same active signed grant."""

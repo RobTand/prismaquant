@@ -886,3 +886,8 @@ def test_forged_expired_replayed_credentials_and_lease_expiry(pilot):
     expired_lease = x.controller.transition(lease, "EXPIRE")
     assert expired_lease.transition == "EXPIRE" and expired_lease.prev_lease_sha256_or_none == lease.sha256
     assert cell(x)["attempt"] is None and cell(x)["failures"] == 1
+    raw, upload = prep.serialize_expert_rate_wire(encoded_roles(x), 16, 16, RATE)
+    late_claim = wire.WorkerClaimEnvelope(WORKER_ID, lease.sha256, x.manifest.software, upload).signed(WORKER)
+    late_parts = [raw]
+    with pytest.raises(ValueError, match="stale lease"):
+        x.controller.collect(lease, late_claim, late_parts)

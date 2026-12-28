@@ -19,10 +19,12 @@ from .dag_federated_contracts import (
     CandidateCellRecord, VolunteerCellState, VolunteerEventKind as Event, VolunteerRoute,
     commit_logical_cell_winner, handle_volunteer_event, release_logical_cell_winner_on_failure,
 )
+from .dag_federated_enrollment import EnrollmentRequest
 from .dag_federated_protocol import (
     HMAC, CanaryChallenge, CapabilityTier as Tier, LeaseGrant, WorkerProfile, WorkUnitSpec, check, codec, loads,
     WorkerRefused, check_ed25519_public_key, federated_number, worker_name,
 )
+from .dag_federated_r2_meter import R2MeteredTokenMint
 from .dag_federated_verify import AsymmetricVerifier, CanaryQualifier, VerificationVerdict, minimum_completion_bytes
 from .dag_protocol import (
     ExclusiveLease, FailureClass, HostCapacity, JobBackend, JobState, JobStatus, LeasePool,
@@ -198,13 +200,20 @@ class FederatedControllerV2:
 
     def __init__(self, backend, *, keys, workers, project_url, object_root=CAMPAIGNS, send=None, verify_queue=None,
                  start_age_s=60, offer_s=900, max_generations=3, verify_depth=64, verify_age_s=600,
-                 campaign_registry=None):
+                 campaign_registry=None, allow_public_enrollment: bool = False, mint_upload_tokens: bool = False):
         self.db, self.lock, self.sql, self.one = backend.db, backend.lock, backend.sql, backend._one
         self.clock, self.max_failures, self.ttl = backend.clock, backend.max_failures, math.ceil(backend.lease_s)
         self.root = Path(object_root)
         check.require(self.root.is_dir() and self.root.resolve() == self.root
                       and self.root.parts[-2:] == CAMPAIGNS.parts[-2:], "invalid campaign object root")
         self.keys = {wire.TrustClass(k): v for k, v in keys.items()}
+        check.require(type(allow_public_enrollment) is bool and type(mint_upload_tokens) is bool,
+                      "invalid enrollment or token policy")
+        check.require(not allow_public_enrollment or wire.TrustClass.PUBLIC_VOLUNTEER in self.keys,
+                      "enrollment needs a public queue")
+        self.allow_public_enrollment = allow_public_enrollment
+        self.mint_upload_tokens = mint_upload_tokens
+        self.mints = {q: R2MeteredTokenMint(key) for q, key in self.keys.items()} if mint_upload_tokens else {}
         check.require(wire.TrustClass.PUBLIC_VOLUNTEER not in self.keys or campaign_registry is not None,
                       "public queue needs a registry")
         self.public = {q: wire.ed25519_public_key(key) for q, key in self.keys.items()}
@@ -231,6 +240,13 @@ class FederatedControllerV2:
                 UNIQUE(campaign,cell));
             CREATE INDEX IF NOT EXISTS v2_verify ON v2_cells(queue,collected) WHERE winner IS NULL;
             CREATE TABLE IF NOT EXISTS v2_revoked(worker TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS v2_enrolled_workers(
+                worker TEXT PRIMARY KEY, public BLOB NOT NULL, mode TEXT NOT NULL,
+                account_digest TEXT, enrolled INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS v2_consents(
+                worker TEXT NOT NULL, campaign TEXT NOT NULL, accepted INTEGER NOT NULL, doc TEXT NOT NULL,
+                PRIMARY KEY(worker,campaign));
+            CREATE TABLE IF NOT EXISTS v2_revoked_accounts(digest TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS v2_nonces(worker TEXT, nonce TEXT, PRIMARY KEY(worker,nonce));
             CREATE TABLE IF NOT EXISTS v2_leases(
                 attempt TEXT, seq INTEGER, digest TEXT UNIQUE, record TEXT, PRIMARY KEY(attempt,seq));
@@ -241,8 +257,14 @@ class FederatedControllerV2:
             CREATE INDEX IF NOT EXISTS v2_delivery ON v2_outbound(queue,seq);
             CREATE TABLE IF NOT EXISTS v2_jobs(sid TEXT PRIMARY KEY, id TEXT);
         """)
-        if "revoked_reason" not in {r["name"] for r in self.sql("PRAGMA table_info(v2_cells)")}:
-            self.sql("ALTER TABLE v2_cells ADD COLUMN revoked_reason TEXT")
+        columns = {r["name"] for r in self.sql("PRAGMA table_info(v2_cells)")}
+        for column in {"revoked_reason", "sidecar_keys"} - columns:
+            self.sql(f"ALTER TABLE v2_cells ADD COLUMN {column} TEXT")
+        for worker, public in self.sql("""
+                SELECT worker,public FROM v2_enrolled_workers
+                WHERE worker NOT IN (SELECT worker FROM v2_revoked)
+                AND NOT EXISTS (SELECT 1 FROM v2_revoked_accounts WHERE digest=account_digest)"""):
+            self.workers[worker] = self._volunteer(worker, public)
         self.pending_restart = dict(self.sql("SELECT queue,max(seq) FROM v2_outbound GROUP BY queue"))
         if send:
             self.reconcile_outbound()
@@ -295,11 +317,20 @@ class FederatedControllerV2:
         return row
 
     @transaction
-    def offer(self, manifest, queue=wire.TrustClass.PUBLIC_VOLUNTEER, *, previous=None):
+    def offer(self, manifest, queue=wire.TrustClass.PUBLIC_VOLUNTEER, *, previous=None, sidecar_keys=None):
         if previous is None:
             self._ready(queue)
         self._authorize(queue, manifest)
-        return self._issue(manifest, queue, previous)
+        if sidecar_keys is not None:
+            sidecar_keys = dict(check.mapping(sidecar_keys, where="sidecar keys"))
+            prefix = f"sidecar/{manifest.binding.campaign_id}/"
+            check.require(sidecar_keys.keys() <= {"GRAM_H13", "GRAM_H2", "PRIOR_H13", "PRIOR_H2"}
+                          and all(check.string(key, where="sidecar key").startswith(prefix)
+                                  for key in sidecar_keys.values()), "invalid campaign sidecar")
+        offer = self._issue(manifest, queue, previous)
+        if sidecar_keys is not None:
+            self.sql("UPDATE v2_cells SET sidecar_keys=? WHERE id=?", (codec.text(sidecar_keys), manifest.sha256))
+        return offer
 
     def _issue(self, manifest, queue, previous):
         now, name = int(self.clock()), wire.mint_boinc_offer_id()
@@ -321,7 +352,16 @@ class FederatedControllerV2:
     def _save(self, lease):
         self.sql("INSERT INTO v2_leases VALUES(?,?,?,?)",
                  (lease.attempt_id, lease.transition_seq, lease.sha256, lease.canonical_bytes().decode()))
-        self._emit(lease.trust_class, "grant" if lease.transition in self.live else "cancel", asdict(lease))
+        active, message = lease.transition in self.live, asdict(lease)
+        if self.mint_upload_tokens and active:
+            mint = self.mints[lease.trust_class]
+            tokens = {label: mint.for_lease(lease, label) for label in lease.expected_rate_bytes_map}
+            sidecars, = self.one("SELECT sidecar_keys FROM v2_cells WHERE id=?", lease.manifest_sha256)
+            if sidecars:
+                for role, key in loads(sidecars).items():
+                    tokens[role] = mint.authorize("GET", lease.expires_utc_s, key)
+            message = dict(lease=message, upload_tokens=tokens)
+        self._emit(lease.trust_class, "grant" if active else "cancel", message)
         return lease
 
     def _head(self, attempt):
@@ -331,6 +371,96 @@ class FederatedControllerV2:
 
     def _require_worker(self, worker):
         check.require(not self.one("SELECT 1 FROM v2_revoked WHERE worker=?", worker), "revoked worker")
+
+    def _volunteer(self, worker, public):
+        queue = wire.TrustClass.PUBLIC_VOLUNTEER
+        known = self.workers.get(worker)
+        check.require(worker == wire.worker_key_id_from_public_key(public) and public not in self.public.values()
+                      and (not known or known[0].trust_class == queue and known[1] == public),
+                      "conflicting volunteer key or queue")
+        return wire.WorkerIdentity(worker, queue, ("routed_moe_encode", "routed_expert_quantize")), public
+
+    @transaction
+    def ingest_enrollment(self, record, *, from_relay=False):
+        from .campaign_registry import CampaignStatus
+
+        queue = wire.TrustClass.PUBLIC_VOLUNTEER
+        check.require(self.allow_public_enrollment and queue in self.keys, "public enrollment disabled")
+        check.require(type(record) in (EnrollmentRequest, wire.VolunteerCampaignConsent), "invalid enrollment record")
+        worker, now = record.worker_key_id, int(self.clock())
+        self._require_worker(worker)
+        registering = type(record) is EnrollmentRequest
+        if registering:
+            public = bytes.fromhex(record.worker_public_key_hex)
+            volunteer = self._volunteer(worker, public)
+            check.require(record.authentic(public), "invalid enrollment signature")
+            digest = record.account_key_digest_sha256
+            check.require(not self.one("SELECT 1 FROM v2_revoked_accounts WHERE digest=?", digest), "revoked account")
+            consent = record.consent
+        else:
+            known = self.workers.get(worker)
+            check.require(known and known[0].trust_class == queue, "unknown volunteer")
+            public, consent = known[1], record
+        proposal = self.registry.get(consent.campaign_id)
+        check.require(proposal.status == CampaignStatus.APPROVED and consent.accepted_utc_s <= now
+                      and consent.covers(proposal.binding, worker, public), "invalid campaign consent")
+        if registering:
+            link = (public, record.enrollment_mode, digest)
+            existing = self.one("SELECT public,mode,account_digest FROM v2_enrolled_workers WHERE worker=?", worker)
+            if existing:
+                check.require(tuple(existing) == link, "conflicting enrollment")
+            else:
+                self.sql("INSERT INTO v2_enrolled_workers VALUES(?,?,?,?,?)", (worker, *link, now))
+        result = self.sql("""
+            INSERT INTO v2_consents VALUES(?,?,?,?) ON CONFLICT(worker,campaign) DO UPDATE
+            SET accepted=excluded.accepted,doc=excluded.doc
+            WHERE excluded.accepted>accepted OR excluded.doc=doc
+        """, (worker, consent.campaign_id, consent.accepted_utc_s, consent.canonical_bytes().decode()))
+        check.require(result.rowcount, "stale or conflicting consent")
+        if from_relay:
+            self._ack(queue, record)
+        if registering:
+            self.workers[worker] = volunteer
+        return worker
+
+    @transaction
+    def revoke_account(self, digest):
+        check.sha256(digest, where="account digest")
+        self.sql("INSERT OR IGNORE INTO v2_revoked_accounts VALUES(?)", (digest,))
+        for worker, in self.sql("SELECT worker FROM v2_enrolled_workers WHERE account_digest=?", (digest,)):
+            self.release_worker(worker)
+
+    def stored_consent(self, worker_key_id, campaign_id) -> wire.VolunteerCampaignConsent | None:
+        with self.lock:
+            row = self.one("SELECT doc FROM v2_consents WHERE worker=? AND campaign=?", worker_key_id, campaign_id)
+            return wire.VolunteerCampaignConsent.parse(loads(row[0])) if row else None
+
+    def consume_relay_messages(self, messages, *, capability_lookup=None):
+        """Apply enrollment before starts in the same poll. Only collect acknowledges a claim."""
+        result = dict(enrolled=[], grants=[], reports=[], claims=[])
+        enrollments = {"register": EnrollmentRequest, "consent": wire.VolunteerCampaignConsent}
+        reports = {"yield": wire.LeaseYieldReport, "fail": wire.LeaseFailureReportV2}
+        for message in sorted(messages, key=lambda m: m["kind"] not in enrollments):
+            kind, doc = message["kind"], message["record"]
+            if kind in enrollments:
+                record = enrollments[kind].parse(doc)
+                result["enrolled"].append(self.ingest_enrollment(record, from_relay=True))
+            elif kind == "start":
+                request = wire.SupervisorStartRequest.parse(doc)
+                check.require(callable(capability_lookup), "missing capability lookup")
+                with self.lock:
+                    campaign = self._cell(request.manifest_sha256)["campaign"]
+                    consent = self.stored_consent(request.worker_key_id, campaign)
+                    check.require(consent and consent.sha256 == request.consent_sha256, "wrong consent digest")
+                    grant = self.start(request, consent, capability_lookup(request), from_relay=True)
+                result["grants"].append(grant)
+            elif kind in reports:
+                result["reports"].append(self.report(reports[kind].parse(doc)))
+            elif kind == "claim":
+                result["claims"].append(wire.WorkerClaimEnvelope.parse(doc))
+            else:
+                check.require(kind == "proposal", "unknown relay message")
+        return result
 
     @transaction
     def start(self, request, consent, capability, *, from_relay=False):

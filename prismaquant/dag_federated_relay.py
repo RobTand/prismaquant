@@ -364,12 +364,17 @@ class KeylessRelayV2:
             CREATE TABLE IF NOT EXISTS published(kind TEXT, ref TEXT, version INTEGER, worker TEXT,
                 offer TEXT, doc TEXT, PRIMARY KEY(kind,ref));
             CREATE INDEX IF NOT EXISTS by_offer ON published(worker,offer);
+            CREATE TABLE IF NOT EXISTS lease_digests(attempt TEXT, digest TEXT, PRIMARY KEY(attempt,digest));
+            CREATE INDEX IF NOT EXISTS by_lease_digest ON lease_digests(digest);
             CREATE TABLE IF NOT EXISTS inbox(seq INTEGER PRIMARY KEY, id TEXT UNIQUE, kind TEXT, doc TEXT);
             CREATE INDEX IF NOT EXISTS queued ON inbox(seq) WHERE doc IS NOT NULL;
             CREATE TABLE IF NOT EXISTS nonces(nonce TEXT PRIMARY KEY, expires INTEGER);
         """)
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
+            self.db.executemany("INSERT OR IGNORE INTO lease_digests VALUES (?,?)", (
+                (ref, text_sha256hex(doc)) for ref, doc in self.db.execute(
+                    "SELECT ref,doc FROM published WHERE kind='lease'") if loads(doc)["transition"] in _ACTIVE))
             if "tokens" not in {row[1] for row in self.db.execute("PRAGMA table_info(published)")}:
                 self.db.execute("ALTER TABLE published ADD COLUMN tokens TEXT")
             if "acked_at" not in {row[1] for row in self.db.execute("PRAGMA table_info(inbox)")}:
@@ -484,6 +489,8 @@ class KeylessRelayV2:
                                   "conflicting lease transition")
             self.db.execute("INSERT OR REPLACE INTO published VALUES (?,?,?,?,?,?,?)",
                             (kind, ref, version, worker, offer, raw, tokens))
+            if kind == "lease" and record.transition in _ACTIVE:
+                self.db.execute("INSERT OR IGNORE INTO lease_digests VALUES (?,?)", (ref, record.sha256))
         return ref
 
     def _fresh(self, status):
@@ -511,16 +518,17 @@ class KeylessRelayV2:
     def _enqueue(self, db, kind, doc, worker):
         raw = _metadata(doc)
         digest = codec.sha256(doc)
-        if self.enrollment and kind in ("claim", "yield", "fail"):
-            attempt = doc.get("attempt_id")
-            rows = db.execute("SELECT doc FROM published WHERE kind='lease' AND worker=? AND (? IS NULL OR ref=?)",
-                              (worker, attempt, attempt))
-            if not any(text_sha256hex(lease) == doc["lease_sha256"] and loads(lease)["transition"] in _ACTIVE
-                       for lease, in rows):
-                raise WorkerRefused("unknown lease")
         self._prune(db)
         if db.execute("SELECT 1 FROM inbox WHERE id=?", (digest,)).fetchone():
             return digest
+        if self.enrollment and kind in ("claim", "yield", "fail"):
+            row = db.execute("""
+                SELECT doc FROM lease_digests JOIN published ON ref=attempt
+                WHERE digest=? AND kind='lease' AND worker=? AND (? IS NULL OR ref=?)
+            """, (doc["lease_sha256"], worker, doc.get("attempt_id"), doc.get("attempt_id"))).fetchone()
+            if (not row or loads(row[0])["transition"] not in _ACTIVE
+                    or kind != "claim" and text_sha256hex(row[0]) != doc["lease_sha256"]):
+                raise WorkerRefused("unknown lease")
         enrollment = kind in ("register", "consent")
         total, pending = db.execute(
             "SELECT count(*),count(*) FILTER (WHERE worker IS ?) FROM inbox WHERE doc IS NOT NULL "

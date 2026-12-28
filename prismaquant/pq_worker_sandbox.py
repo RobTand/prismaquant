@@ -257,6 +257,19 @@ class OriginRedirectPolicy:
         check.require(len(data) == entry.byte_size and bytes_sha256hex(data) == entry.sha256, "input mismatch")
         return data
 
+    def request_enrollment_challenge(self):
+        from .dag_federated_enrollment import PowChallenge
+
+        raw = self._request("POST", self.controller + "/v2/enroll/challenge", limit=1 << 20,
+                            body=b"{}", headers={"Content-Type": "application/json"})
+        return PowChallenge.parse(wire.loads(raw))
+
+    def post_enrollment(self, action, record):
+        check.require(action in ("register", "consent"), "invalid enrollment action")
+        reply = self.post("enroll/" + action, record)
+        check.require(reply.get("worker_key_id") == record.worker_key_id, "enrollment worker mismatch")
+        return reply
+
     def post(self, action, record):
         raw = self._request("POST", self.controller + "/v2/" + action, limit=1 << 20,
                             body=record.canonical_bytes(), headers={"Content-Type": "application/json"})

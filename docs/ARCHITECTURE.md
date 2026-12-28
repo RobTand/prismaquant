@@ -20324,7 +20324,7 @@ The pilot adds routed expert work to the existing fleet DAG. The same
 reconciler schedules preparation, collection, verification, selection and
 export. `CompositeFleetBackend` routes jobs to Flux or the pull backend.
 There is no second scheduler. See `pact_campaign_reconcile.py:1173`,
-`dag_federated_backend.py:1496`, `dag_federated_contracts.py:203`,
+`dag_federated_backend.py:1626`, `dag_federated_contracts.py:203`,
 `tests/test_single_dag_path.py:1` and
 `tests/test_federated_chaos_and_security_acceptance.py:1`.
 
@@ -20375,9 +20375,16 @@ BOINC weak-key / Science United account digests, worker/account revocation
 and bounded IP/prefix/ASN `EdgeRateLimiter` buckets (isolated from
 `/v2/controller/*`). Enrollment and proposal queues have separate caps and
 lower poll priority than active worker traffic, and public `claim`/`yield`/
-`fail` submissions require a matching active published lease. `/v2/start`
-delivers verified controller-signed rate `PUT` and sidecar `GET` capability
-bundles (omitting expired capabilities cleanly). Workers upload wire bytes
+`fail` submissions require a matching active published lease. A claim can
+use an earlier grant digest while the same attempt remains active.
+`VolunteerSupervisorV2` uses `OriginRedirectPolicy` to request a challenge,
+register a worker and submit consent through `/v2/enroll/*`.
+With `allow_public_enrollment` enabled, `FederatedControllerV2` verifies signed
+registrations and consent against approved campaigns before it processes starts.
+It stores worker keys, consent and revocations in local SQLite.
+With `mint_upload_tokens` enabled, each grant and renewal includes signed
+R2 `PUT` capabilities for each rate and `GET` capabilities for the listed
+sidecars. `/v2/start` omits expired capabilities. Workers upload wire bytes
 directly through `deploy/cloudflare/r2_upload_meter_worker.js`
 (`deploy/cloudflare/wrangler.toml`), which preflights stateless Ed25519
 capabilities before invoking the global SQLite Durable Object meter.
@@ -20391,7 +20398,8 @@ restarts), mandatory static ELF launcher bytes, dual offline BOINC RSA
 (`crypt_prog`) and Ed25519 release signatures, and strict separation from
 online `server`, `controller` and `relay` keys. `wire_producer_contract.py`
 separates volunteer GPU discovery families from `pqx-ext==0.4.1` qualified
-encoder ISAs (`sm_120`/`sm_121a` CUDA; `gfx1100`/`gfx1151`/`gfx1201` ROCm) and checks
+encoder ISAs (`sm_120`/`sm_120a`/`sm_121`/`sm_121a` CUDA and
+`gfx1100`/`gfx1151`/`gfx1201` ROCm) and checks
 Cosign/SLSA/TUF release pins. Non-root offline worker containers live in
 `docker/Dockerfile.pq-worker` and `docker/Dockerfile.pq-worker-rocm`;
 `.github/workflows/release.yml` adds the keyless Cosign/SLSA handoff job
