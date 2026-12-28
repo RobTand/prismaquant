@@ -1295,15 +1295,15 @@ def test_masked_replay_cli_geometry_escape_and_summary_digest_pin(tmp_path):
     from prismaquant.pqx_schedule import pqx_schedule_info
     sched_info = pqx_schedule_info(schedule_doc, verify_options=True)
     p_experts, p_owners, p_menus, p_cells = routed_menus(schedule_doc, sched_info, RUNGS4)
-    p_losses, p_avail = tier_table(len(p_experts), RUNGS4, p_cells)
+    p_losses, p_avail = tier_table(p_cells, len(p_experts), RUNGS4, ("gate", "up", "down"))
     prod_picks = _plan_joint_arms(
         [("pact-cap", (mid_cap,))], schedule_doc, sched_info, p_experts, p_owners, p_menus,
         p_losses, p_avail, TieredDPConfig(tier_rungs=RUNGS4, min_rung_q256=RUNGS4[0]),
     )["pact-cap"]
     t_mid = load_replay_target("tp1", schedule_doc, [mid_cap], schedule_sha256=sched_sha)
     replay_exact_assign = solve_target(t_mid, t_mid.routed_truth_loss_exact, t_mid.routed_admitted_truth, solver="exact")
-    flat_replay_picks = [q for l in t_mid.layers for q in replay_exact_assign.routed_rungs_by_layer[l]]
-    assert flat_replay_picks == prod_picks
+    flat_replay_picks = tuple(q for l in t_mid.layers for q in replay_exact_assign.routed_rungs_by_layer[l])
+    assert flat_replay_picks == tuple(prod_picks)
 
     # 3. Write pinned prices.json and tiered_frontier.json to test --target-from-summary + SHA-256 verification!
     prices_doc = dict(
