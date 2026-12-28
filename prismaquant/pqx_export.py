@@ -24,7 +24,7 @@ from threading import Lock
 from . import pqx_release_compiler as _compiler, pqx_runtime
 from .digests import DIRECT_ASCII_STRICT as codec, IncrementalSha256, bytes_sha256hex, is_sha256hex
 from .io_buffers import open_nofollow_directory, rename_new_at
-from .io_engine import BoundedAsyncWriter, drop_page_cache, ordered_process_map, ordered_thread_map
+from .io_engine import BoundedAsyncWriter, advise_dontneed_fd, ordered_process_map, ordered_thread_map
 from .model_profiles import detect_profile
 from .pact_campaign_io import pin, read_pin, require, write
 from .pqx_b2_pool import PLANES, pool_file_header, pool_leaves, read_decision, read_pool
@@ -870,7 +870,7 @@ def _drop_path_page_cache(path):
     with suppress(OSError):
         fd = os.open(path, _OPEN)
         try:
-            drop_page_cache(fd)
+            advise_dontneed_fd(fd)
         finally:
             os.close(fd)
 

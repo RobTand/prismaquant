@@ -2262,7 +2262,7 @@ class DiskStreamGate:
             yield
 
 
-def drop_page_cache(fd: int, offset: int = 0, length: int = 0) -> None:
+def advise_dontneed_fd(fd: int, offset: int = 0, length: int = 0) -> None:
     """Advise the kernel that pages in ``[offset, offset + length)`` will not be needed again.
 
     On Linux page-cache filesystems (ext4, XFS, tmpfs) this prevents cold sequential scans from

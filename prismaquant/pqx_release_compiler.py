@@ -14,7 +14,7 @@ from threading import Lock
 
 from . import io_rs
 from .digests import DIRECT_ASCII_INDENT2_STRICT as doc_codec, DIRECT_ASCII_STRICT as codec, IncrementalSha256, bytes_sha256hex, is_sha256hex
-from .io_engine import DiskStreamGate, HashGroup, HashPipeline, clone_or_copy_file, drop_page_cache, ordered_thread_map
+from .io_engine import DiskStreamGate, HashGroup, HashPipeline, advise_dontneed_fd, clone_or_copy_file, ordered_thread_map
 from .pqx_checkpoint import OPEN_FLAGS as _OPEN, fsync_dir as _fsync_dir, read_checkpoint_headers
 from .pqx_pool import hash_safetensors_fd
 from .pqx_spec import (ALIGN_4K, ALIGN_128, CODEBOOK, EXTENDED_FORMAT, MAX_SAFETENSORS_HEADER_BYTES,
@@ -714,7 +714,7 @@ def _verify_written_file(destination, expected_bytes, expected_sha256, *, block_
         if digest != expected_sha256:
             raise ValueError(f"{destination.name}: sha256 mismatch (expected {expected_sha256}, got {digest})")
         if drop_cache:
-            drop_page_cache(fd)
+            advise_dontneed_fd(fd)
     finally:
         os.close(fd)
     return dict(sha256=expected_sha256, bytes=expected_bytes)
