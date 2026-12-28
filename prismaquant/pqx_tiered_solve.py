@@ -314,9 +314,7 @@ def _plan_joint_arms(joint_specs, schedule, info, experts, owners, menus, losses
             u_hi, u_floor = bounds[o]
             raw = dp_tables.curve(o, u_hi, u_floor)
             curves[o] = [(u, loss_f, tuple(meta["base_total"][r] + u * meta["step_res"][r] for r in range(degree))) for u, loss_f in raw]
-        if any(not c for c in curves.values()):
-            results[name] = min_picks
-            continue
+        require(all(curves.values()), f"arm {name}: empty routed Pareto curve within feasible slot bounds")
 
         chosen_u = None
         if len(owner_list) == 1:
@@ -445,7 +443,7 @@ def planned_arms(spec, plan, memory, schedule):
     config, (caps, outside, row) = check_inputs(spec, plan, memory)
     targets, uniform, joint = spec.get("target_rungs", []), spec.get("uniform_rungs", []), spec.get("target_resident_bytes", [])
     topology = plan["release_topology"]
-    info, envelope = pqx_schedule_info(schedule), memory["envelopes"].get(topology)
+    info, envelope = pqx_schedule_info(schedule, verify_options=True), memory["envelopes"].get(topology)
     require(allows_v11(plan) == allows_v11(schedule), "quarter-rate capability differs from the plan")
     require(info.runtime == spec.get("runtime"), "schedule runtime differs from solve inputs")
     if "zero_visit_prior" in schedule:
@@ -596,9 +594,10 @@ def verify_arm(summary, root, plan, name):
     for key in ("runtime", "zero_visit_prior_beta"):
         require((key in prices_inputs) == (key in spec_inputs) and prices_inputs.get(key) == spec_inputs.get(key),
                 f"summary inputs[{key!r}] differs from priced inputs")
-    if "topology" in spec_inputs and "topology" in prices_inputs:
-        require(prices_inputs["topology"]["sha256"] == spec_inputs["topology"]["sha256"],
-                "summary topology differs from priced topology")
+    require(isinstance(spec_inputs.get("topology"), dict) and isinstance(prices_inputs.get("topology"), dict)
+            and isinstance(spec_inputs["topology"].get("sha256"), str)
+            and prices_inputs["topology"].get("sha256") == spec_inputs["topology"]["sha256"],
+            "summary topology differs from priced topology")
     want, rows, arm_schedule = planned_arms(spec_inputs, plan, release_memory(plan), schedule)
     plain = lambda doc: campaign_json(codec.encoded(doc))
     require(all(summary.get(k) == v for k, v in plain(want).items() if k != "arms"), "the summary differs from the arms that its inputs plan")

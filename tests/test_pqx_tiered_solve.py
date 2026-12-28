@@ -745,12 +745,43 @@ def test_zero_visit_prior_beta_is_validated_forwarded_and_verified(tmp_path, cap
     rung_hi = parse_urtq_format_name(assignment_of(tmp_path, out_hi["arms"][f"pact-{tight_cap}"])["layers.0.ffn.experts.0.w2"])
     assert out_hi["inputs"]["zero_visit_prior_beta"] == 0.90 and loss_hi != loss_lo and rung_hi > rung_lo
     verify_arm(out_hi, tmp_path / "solved", plan, f"pact-{tight_cap}")
-    # Changing or removing zero_visit_prior_beta under a re-pinned summary must fail verify_arm.
+    # Changing or removing zero_visit_prior_beta or topology pin must fail verify_arm.
     for mutate in (lambda d: d["inputs"].update(zero_visit_prior_beta=0.10), lambda d: d["inputs"].pop("zero_visit_prior_beta")):
         changed = copy.deepcopy(out_hi)
         mutate(changed)
         with pytest.raises(ValueError, match="summary inputs\\['zero_visit_prior_beta'\\] differs from priced inputs"):
             verify_arm(changed, tmp_path / "solved", plan, f"pact-{tight_cap}")
+    missing_summary_topo = copy.deepcopy(out_hi)
+    missing_summary_topo["inputs"].pop("topology")
+    with pytest.raises(ValueError, match="summary topology differs from priced topology"):
+        verify_arm(missing_summary_topo, tmp_path / "solved", plan, f"pact-{tight_cap}")
+    # Also verify removing topology from prices.json fails closed under a re-pinned prices reference.
+    prices_path = tmp_path / "solved/prices.json"
+    orig_prices = prices_path.read_bytes()
+    prices_no_topo = json.loads(orig_prices)
+    prices_no_topo["inputs"].pop("topology")
+    raw_no_topo = codec.encoded(prices_no_topo)
+    prices_path.write_bytes(raw_no_topo)
+    changed_prices = copy.deepcopy(out_hi)
+    changed_prices["prices"]["sha256"] = bytes_sha256hex(raw_no_topo)
+    try:
+        with pytest.raises(ValueError, match="summary topology differs from priced topology"):
+            verify_arm(changed_prices, tmp_path / "solved", plan, f"pact-{tight_cap}")
+    finally:
+        prices_path.write_bytes(orig_prices)
+    # Inflating routed resident_bytes in schedule.json (even affinely) must be refused by verify_options=True.
+    from prismaquant.pqx_tiered_solve import planned_arms, release_memory
+    inflated_sched = json.loads((tmp_path / "solved/schedule.json").read_bytes())
+    rungs_map = {fmt: idx for idx, fmt in enumerate(MENU)}
+    for blk in inflated_sched["blocks"]:
+        first = next(iter(blk[0]["assignment"]))
+        if ".experts." in first:
+            for opt in blk:
+                fmt = next(iter(opt["assignment"].values()))
+                if fmt in rungs_map:
+                    opt["resident_bytes"] = [b + 256 * rungs_map[fmt] for b in opt["resident_bytes"]]
+    with pytest.raises(ValueError, match="PQX wire or resident bytes differ"):
+        planned_arms(out_hi["inputs"], plan, release_memory(plan), inflated_sched)
     for bad in (0, 0.0, 1, 1.0, -0.1, True, "0.5"):
         with pytest.raises(SystemExit):
             solve(tmp_path, docs, zero_visit_prior_beta=bad)
@@ -899,27 +930,35 @@ def test_owner_tier_tables_curve_matches_brute_enumeration():
         for u_hi in (min_u, (min_u + max_u) // 2, max_u):
             for u_floor in (-1, min_u, (min_u + u_hi) // 2, u_hi):
                 got = tables.curve((0,), u_hi, u_floor)
-                # Verify against brute force: every reachable slot <= u_hi is dominated by an entry in got.
-                expected = []
-                best_fl, best_loss = None, None
-                for u in sorted(u0 for u0 in best_by_u if u0 <= u_hi):
-                    lf = best_by_u[u]
-                    if u <= u_floor:
-                        if best_fl is None or lf < best_fl[1]:
-                            best_fl = (u, lf)
-                    else:
-                        if best_fl is not None and not expected:
-                            expected.append(best_fl)
-                            best_loss = best_fl[1]
-                        if best_loss is None or lf < best_loss:
-                            best_loss = lf
-                            expected.append((u, lf))
-                if best_fl is not None and not expected:
-                    expected.append(best_fl)
-                assert got == tuple(expected)
+                # Independent declarative pairwise-dominance oracle over effective slot cost max(u, u_floor).
+                admissible = [(u, lf) for u, lf in best_by_u.items() if u <= u_hi]
+                expected = tuple(sorted(
+                    (u, lf) for u, lf in admissible
+                    if not any(
+                        (max(u2, u_floor) <= max(u, u_floor) and lf2 <= lf
+                         and (max(u2, u_floor) < max(u, u_floor) or lf2 < lf or u2 < u))
+                        for u2, lf2 in admissible if u2 != u
+                    )
+                ))
+                assert got == expected
                 for u, lf in got:
                     picks, bt_loss = tables.backtrack({(0,): u})
                     assert bt_loss == lf and sum(costs[rungs.index(q)] for q in picks) == u
+
+    # Explicit multi-limb carry (> 2**62) and exact equal-loss tie-breaking cases.
+    big = Fraction(1 << 70, 1)
+    tiny = Fraction(1, 1 << 70)
+    limb_losses = np.array([
+        [big + 3 * tiny, big + 2 * tiny, big + tiny, big],
+        [big + 3 * tiny, big + 2 * tiny, big + tiny, big],
+        [big + 3 * tiny, big + 2 * tiny, big + tiny, big],
+    ], dtype=object)
+    limb_tables = build_owner_tier_tables(limb_losses, np.ones((3, 4), dtype=bool), [(0,)] * 3, {(0,): 12}, config)
+    got_limb = limb_tables.curve((0,), 12, 0)
+    # Every step reduces loss by tiny regardless of which expert moves; lowest-slot tie-breaking keeps exact steps.
+    assert got_limb[0] == (0, 3 * big + 9 * tiny) and got_limb[-1] == (12, 3 * big)
+    picks_mid, loss_mid = limb_tables.backtrack({(0,): 2})
+    assert loss_mid == 3 * big + 7 * tiny and sum(costs[rungs.index(q)] for q in picks_mid) == 2
 
 
 def test_the_configured_kv_cache_is_charged_once_and_reaches_the_engine(memory, tmp_path, capsys):
