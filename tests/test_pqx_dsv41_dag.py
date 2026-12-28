@@ -3103,7 +3103,9 @@ def test_worker_checkout_imports_cleanly_over_minimal_pinned_src(tmp_path):
     pinned_pkg.mkdir(parents=True)
     # Minimal pinned package matching frozen v1.0 capture src: explicitly omits dag_federated_contracts and pqx_dsv41_mode_a.
     keep_from_src = ("__init__.py", "contract_checks.py", "cost_stage_checkpoint.py", "digests.py",
-                     "pqx_pool.py", "pqx_rates.py", "pqx_spec.py", "staged_manifest.py",
+                     "file_identity.py", "io_buffers.py", "io_rs.py", "io_spans.py",
+                     "pqx_pool.py", "pqx_rates.py", "pqx_spec.py", "rust_engines.py",
+                     "staged_manifest.py", "staged_tier_policy.py",
                      "urtq_names.py", "urtq_spec.py", "urtq_encode_fast.py")
     for mod in keep_from_src:
         shutil.copy2(pkg / mod, pinned_pkg / mod)
@@ -3362,12 +3364,20 @@ def test_v11_delta_encode_depth_v5_and_merged_seal_preserves_base_pool(world, br
 
     bad_dir = world.tmp / "bad_merged_pool"
     shutil.copytree(merged_pool_dir, bad_dir)
-    unit_complete = bad_dir / "L00-e000-016-v11/COMPLETE.json"
-    u_doc = D.read(unit_complete)
-    u_doc["code_sha256"] = merged_manifest["base_pool"]["code_sha256"]  # Wrong code_sha256 for delta unit!
-    new_u_sha = put(unit_complete, u_doc)["sha256"]
-    bad_m = dict(merged_manifest, bound=dict(merged_manifest["bound"], pool=str(bad_dir)),
-                 units=dict(merged_manifest["units"], **{"L00-e000-016-v11": new_u_sha}))
+    bad_m = deepcopy(merged_manifest)
+    bad_m["bound"]["pool"] = str(bad_dir)
+    for uid in list(bad_m["units"]):
+        c_path = bad_dir / uid / "COMPLETE.json"
+        c_doc = D.read(c_path)
+        c_doc["bind"]["pool"] = str(bad_dir)
+        for mname in list(c_doc["markers"]):
+            m_path = bad_dir / uid / mname
+            m_doc = D.read(m_path)
+            m_doc["bind"]["pool"] = str(bad_dir)
+            c_doc["markers"][mname] = put(m_path, m_doc)["sha256"]
+        if uid == "L00-e000-016-v11":
+            c_doc["code_sha256"] = merged_manifest["base_pool"]["code_sha256"]  # Wrong code_sha256 for delta unit!
+        bad_m["units"][uid] = put(c_path, c_doc)["sha256"]
     bad_m_pin = put(bad_dir / "POOL_MANIFEST.json", bad_m)
     bad_pool = D.Pool(bad_dir, bad_m_pin["sha256"], merged_plan, GUARD, D.checkpoint(world.pins["source"]))
     with pytest.raises(ValueError, match="code_sha256 mismatch"):
