@@ -23,7 +23,7 @@ from .pqx_b2_pool import POOL_GATE_ESTIMATOR, pool_prices
 from .pqx_schedule import PQX_RUNTIME, pqx_schedule_info
 from .pqx_spec import EMBEDDING_LOOKUP_OWNERS, HOST_BF16_FORMAT, LOOKUP_STRUCTURES, pqx_lookup_bytes, pqx_owner_ranks
 from .pqx_topology import TOPOLOGIES, check_roster
-from .urtq_names import format_urtq_name, parse_urtq_format_name
+from .urtq_names import allows_v11, format_urtq_name, parse_urtq_format_name
 
 SUMMARY_SCHEMA = "prismaquant.pqx_tiered_frontier.v2"
 _MEMORY = {"mem_available_bytes", "context_tokens", "sequences", "kv_cache_bytes"}
@@ -31,8 +31,8 @@ _FIELDS = {"lane", "plan_inputs", "topology", "b2_pool", "tier_rungs", "min_rung
            "admission_limit_bytes", "reserve_bytes", "runtime", "workers", *_MEMORY}
 
 
-def _format(rung):
-    return format_urtq_name(rung // 256 if rung % 256 == 0 else rung / 256)
+def _format(rung, schedule):
+    return format_urtq_name(rung // 256 if rung % 256 == 0 else rung / 256, allow_v11=allows_v11(schedule))
 
 
 def rank_budget(spec, plan, memory):
@@ -124,7 +124,7 @@ def price_campaign(spec, base, output, plan):
 
 def routed_menus(schedule, info, rungs):
     """``(experts, owners, menus, cells)``: the price cells of every routed expert at the tier rungs, for ``tier_table``."""
-    escapes, menus, rung_of = schedule.get("row_collapse_escapes", {}), defaultdict(list), {_format(q): q for q in rungs}
+    escapes, menus, rung_of = schedule.get("row_collapse_escapes", {}), defaultdict(list), {_format(q, schedule): q for q in rungs}
     for menu in schedule["blocks"]:
         members = list(menu[0]["assignment"])
         if members[0] in info.roles:
@@ -143,9 +143,9 @@ def routed_menus(schedule, info, rungs):
     return experts, owners, menus, cells
 
 
-def _has_rates(assignment, bits):
+def _has_rates(assignment, bits, plan):
     """Each unit has the rate of the first entry of ``bits`` whose key is in its name."""
-    return all(parse_urtq_format_name(fmt) == next((b for part, b in bits.items() if part in name), None) for name, fmt in assignment.items())
+    return all(parse_urtq_format_name(fmt, allow_v11=allows_v11(plan)) == next((b for part, b in bits.items() if part in name), None) for name, fmt in assignment.items())
 
 
 def lock_dense(schedule, bits):
@@ -154,7 +154,7 @@ def lock_dense(schedule, bits):
     for menu in schedule["blocks"]:
         unit = next(iter(menu[0]["assignment"]))
         if schedule["units"][unit]["structure"] == "dense":
-            menu = [o for o in menu if _has_rates(o["assignment"], bits)]
+            menu = [o for o in menu if _has_rates(o["assignment"], bits, schedule)]
             require(menu, f"{unit}: no admitted cell has the locked dense rate of {bits}. Another mix needs experimental_dense_mix, and is no release")
         blocks.append(menu)
     return schedule | dict(blocks=blocks)
@@ -162,7 +162,7 @@ def lock_dense(schedule, bits):
 
 def pin_routed_rungs(schedule, experts, menus, rungs):
     """The schedule with one option for each expert stack: every expert at its rung. Dense menus stay."""
-    stacks, names = {}, {q: _format(q) for q in set(rungs)}
+    stacks, names = {}, {q: _format(q, schedule) for q in set(rungs)}
     for expert, rung in zip(experts, rungs, strict=True):
         for _, menu in menus[expert]:
             option, = (o for o in menu if set(o["assignment"].values()) == {names[rung]})
@@ -189,6 +189,8 @@ def check_inputs(spec, plan, memory):
     require(all(type(spec.get(k, False)) is bool for k in ("uniform_repair_next_rung", "experimental_dense_mix")), "uniform_repair_next_rung and experimental_dense_mix are true or false")
     require(spec.get("runtime") in (None, PQX_RUNTIME), f"unknown PQX runtime {spec.get('runtime')!r}")
     config = TieredDPConfig(tuple(spec["tier_rungs"]), min_rung_q256=spec["min_rung_q256"], prior_beta=0)
+    for rung in config.tier_rungs:
+        _format(rung, plan)
     targets, uniform, topology = spec["target_rungs"], spec.get("uniform_rungs", []), plan["release_topology"]
     require(len(set(targets)) == len(targets) and len(set(uniform)) == len(uniform) and set(uniform) <= set(config.tier_rungs),
             "duplicate targets, or a uniform rung outside tier_rungs")
@@ -202,7 +204,9 @@ def planned_arms(spec, plan, memory, schedule):
     """``(summary, rows, schedule of an arm by name)`` from the pinned inputs alone: the summary with the refused arms, and what each arm to solve is."""
     config, (caps, outside, row) = check_inputs(spec, plan, memory)
     targets, uniform, topology, experimental = spec["target_rungs"], spec.get("uniform_rungs", []), plan["release_topology"], spec.get("experimental_dense_mix", False)
-    info, envelope, runtime = pqx_schedule_info(schedule), memory["envelopes"].get(topology), pqx_runtime.identity() if spec.get("runtime") else None
+    info, envelope = pqx_schedule_info(schedule), memory["envelopes"].get(topology)
+    require(allows_v11(plan) == allows_v11(schedule), "quarter-rate capability differs from the plan")
+    runtime = (pqx_runtime.identity_v2() if allows_v11(plan) else pqx_runtime.identity()) if spec.get("runtime") else None
     if row is None:
         # No two-Spark measurement exists. Charge at least the corresponding TP1 reserve and runtime buffers per rank.
         tp1 = memory["envelopes"]["tp1"]
@@ -233,7 +237,7 @@ def planned_arms(spec, plan, memory, schedule):
                 continue
             arms[f"{name}-repaired"] = picks
             facts[f"{name}-repaired"] = dict(repaired_expert_count=len(escaped), repaired_experts=[dict(expert=list(experts[e]), rung=picks[e]) for e in escaped],
-                                             repaired_cells=[[m, _format(q)] for e in escaped for members, _ in menus[experts[e]] for m in members if _format(q) in escapes.get(m, ())])
+                                             repaired_cells=[[m, _format(q, schedule)] for e in escaped for members, _ in menus[experts[e]] for m in members if _format(q, schedule) in escapes.get(m, ())])
     rows, limit = {}, row and row.get("control_q256", row["max_routed_q256"])
     for name, picks in arms.items():
         mean = Fraction(sum(picks), len(picks))
@@ -330,7 +334,7 @@ def arm_result(document, plan, summary):
     envelope = summary["envelope"]
     dense = {name: fmt for name, fmt in point["assignment"].items() if plan["units"][name]["structure"] == "dense"}
     return dict(status=document["status"], loss=point["loss"], loss_scale=document["loss_scale"], wire_bytes=point["wire_bytes"],
-                resident_by_rank=point["resident_by_rank"], bpp=str(bpp), payload_bpp=float(bpp), dense_mix="envelope" if envelope and _has_rates(dense, envelope["dense_bits"]) else "other",
+                resident_by_rank=point["resident_by_rank"], bpp=str(bpp), payload_bpp=float(bpp), dense_mix="envelope" if envelope and _has_rates(dense, envelope["dense_bits"], plan) else "other",
                 required_mem_available_bytes=[a + b for a, b in zip(point["resident_by_rank"], summary["bytes_outside_weights"], strict=True)],
                 **components)
 

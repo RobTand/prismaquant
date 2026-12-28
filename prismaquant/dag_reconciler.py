@@ -1,6 +1,6 @@
 """Serialize admission locally. Durable attempt intents cover the whole admission domain."""
 
-from collections import Counter
+from collections import Counter, defaultdict
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 import fcntl
@@ -14,7 +14,7 @@ import time
 from .dag_graph import CampaignGraph
 from .dag_protocol import (
     HOST_YIELD_PAUSE_S, RETRYABLE, AdmissionHold, DiskUsage, ExclusiveLease, FailureClass, JobBackend, JobSpec, JobState, JobStatus, LeasePool,
-    ResourceReq, SubmissionRecord, check, eligible_hosts_for, host_cohorts, placement_limits,
+    ResourceReq, SubmissionRecord, check, eligible_hosts_for, host_cohorts, placement_limits, rank_cache_tiers,
 )
 from .dag_telemetry import HOST_YIELD_THRESHOLD, DagTelemetryCollector
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
@@ -224,6 +224,9 @@ class _Fleet:
     def __init__(self, capacities, owners, saved):
         self.capacities = capacities
         self.owners = dict(owners)
+        self.gpu_leases = set()
+        self.preloads = Counter()
+        self.shared_tier = {h: next((t for t in rank_cache_tiers(c) if t.shared), None) for h, c in capacities.items()}
         self.reserved = set()
         self.free = {h: (c.gpus, c.cores, c.memory_gib) for h, c in capacities.items()}
         # Another recipe on this ledger can hold a host that this inventory lacks. Its durable intent names the host, so
@@ -261,23 +264,30 @@ class _Fleet:
             need = req.on(h)
             self.free[h] = gpus - req.gpus, cores - need.cores, memory - need.memory_gib
             self.count[h] += 1
+            self.preloads[h] += need.io_preload
             if need.exclusive:
+                check.require(self.owners.get(h, key) == key, f"conflicting lease on {h}")
                 self.owners[h] = key
+                if need.gpus:
+                    self.gpu_leases.add(h)
 
     def fitting(self, req, eligible, key):
         def fits(h):
             need = req.on(h)
-            if h in self.reserved or h in self.owners and (not need.exclusive or self.owners[h] != key):
+            beside_gpu = need.io_preload and h in self.gpu_leases
+            if h in self.reserved or (not beside_gpu and h in self.owners and (not need.exclusive or self.owners[h] != key)):
                 return False
             gpus, cores, memory = self.free[h]
-            return (not need.exclusive or not self.count[h]) and (
-                req.gpus <= gpus and need.cores <= cores and need.memory_gib <= memory)
+            if need.exclusive and self.count[h] > (self.preloads[h] if need.gpus else 0):
+                return False
+            return need.gpus <= gpus and need.cores <= cores and need.memory_gib <= memory
 
         def score(h):
             cap = self.capacities[h]
             gpus, cores, memory = self.free[h]
             if not req.gpus:
-                return cap.gpus > 0, cap.memory_gib, -cores, self.count[h], h
+                tier = self.shared_tier[h] if req.io_preload else None
+                return cap.gpus > 0, -tier.bandwidth_gbps if tier else 0, cap.memory_gib, -cores, self.count[h], h
             return bool(cap.exclusive_pools), cap.memory_gib, -gpus, -memory, -cores, h
 
         return tuple(sorted(filter(fits, eligible), key=score))
@@ -632,7 +642,12 @@ class Reconciler:
         fleet = _Fleet(capacities, owners, saved)
         limit = self.max_concurrent or (None if capacities else 8)
         slots = limit - fleet.active.total() if limit else len(result.bound)
-        for name, eligible in self._ready(result, capacities):
+        waves = defaultdict(set)
+        for name, job in result.jobs.items():
+            group = self.graph.nodes[name].cache_group
+            if group and job.state in (JobState.PENDING, JobState.RUNNING):
+                waves[group].update(result.hosts[name])
+        for name, eligible in self._ready(result, capacities, waves):
             external_wait = external_active or not leased.isdisjoint(eligible if capacities else owners)
             bound = result.bound[name]
             key, req = bound.spec.node_key, bound.spec.resource_req
@@ -666,7 +681,7 @@ class Reconciler:
             chosen, lease, submit = assignment
             if capacities:
                 fleet.charge(req, chosen, key)
-            self._submit(result, name, prior, claims, lease, chosen, bool(capacities), submit)
+            self._submit(result, name, prior, claims, lease, chosen, fleet, submit, waves)
             fleet.active[req.placement] += 1
             slots -= 1
         return result
@@ -682,17 +697,28 @@ class Reconciler:
                 return None
         return claims
 
-    def _ready(self, result, capacities):
+    def _ready(self, result, capacities, waves):
         durations = {name: node.resource_req.estimated_duration_s or node.resource_req.walltime_s
                      for name, node in self.graph.nodes.items()}
         weights = _critical_path_weights(self.graph, durations)
         ready, now = [], time.monotonic()
+        counts, leaders = Counter(), {}
+        producers, busy_local = set(), set()
+        for name, node in self.graph.nodes.items():
+            if home := node.colocate:
+                producers.add(home)
+                if name not in result.accepted and (home in result.accepted or home in result.jobs and result.jobs[home].active):
+                    busy_local.update(result.hosts[home])
         for index, (name, bound) in enumerate(result.bound.items()):
             prior = result.records.get(name)
             if prior and (result.jobs[name].failure not in RETRYABLE
                           or prior.attempt - self.yields[prior.node_key] > self.max_retries):
                 continue
-            req, home = bound.spec.resource_req, self.graph.nodes[name].colocate
+            node = self.graph.nodes[name]
+            if node.any_after and result.accepted.keys().isdisjoint(node.any_after):
+                result.waiting[name] = "waiting for one of " + ", ".join(node.any_after)
+                continue
+            req, home = bound.spec.resource_req, node.colocate
             check.require(capacities or not (req.eligible_hosts or home), "eligible_hosts requires host capacity")
             hosts = eligible_hosts_for(req, capacities) if capacities else ()
             if home:
@@ -705,22 +731,45 @@ class Reconciler:
                 if not hosts:
                     result.waiting[name] = f"{', '.join(held)} yielded to other work"
                     continue
-            # State on local storage holds its host, so the work that ends it comes first.
-            ready.append(((home is None, -weights[name], -durations[name], len(hosts), index), name, hosts))
-        return ((name, hosts) for _, name, hosts in sorted(ready))
+            group = node.cache_group
+            order = -weights[name], -durations[name], len(hosts), index
+            if group:
+                counts[group] += 1
+                leaders[group] = min(order, leaders.get(group, order))
+            ready.append((home is None, order, group, name, hosts))
 
-    def _submit(self, result, name, prior, claims, lease, chosen, pin_hosts, submit):
+        def priority(row):
+            # Drain local state first. Group peers even when two equally large waves start in this tick.
+            fresh, order, group, _, hosts = row
+            peers = waves.get(group, ())
+            active = len(peers) if len(hosts) > 1 else len(set(peers).difference(hosts))
+            return fresh, -active, -counts.get(group, 1), leaders.get(group, order), order
+
+        for fresh, _, _, name, hosts in sorted(ready, key=priority):
+            if fresh and name in producers and capacities:
+                hosts = tuple(h for h in hosts if h not in busy_local)
+                if len(hosts) < self.graph.nodes[name].resource_req.nodes:
+                    result.waiting[name] = "host has undrained local state"
+                    continue
+            yield name, hosts
+            if name in producers and name in result.jobs and result.jobs[name].active:
+                busy_local.update(result.hosts[name])
+
+    def _submit(self, result, name, prior, claims, lease, chosen, fleet, submit, waves):
         bound = result.bound[name]
         key, req = bound.spec.node_key, bound.spec.resource_req
         history = (*prior.previous, prior.submission_id) if prior else ()
         intent = SubmissionRecord(key, None, history, lease)
-        dispatch = bound.on_hosts(self.graph.nodes[name], intent.attempt, chosen)
+        node = self.graph.nodes[name]
+        if req.io_preload and chosen and (tier := fleet.shared_tier[chosen[0]]):
+            req = replace(req, preload_tier=tier.name)
+        dispatch = bound.on_hosts(node, intent.attempt, chosen)
         spec = dispatch.attempt(intent.attempt)
-        if pin_hosts:
+        if fleet.capacities:
             spec = replace(spec, resource_req=replace(req.on(chosen[0]), placement="host:" + ",".join(chosen)))
         after = tuple(result.records[p].submission_id for p in self.graph.parents[name])
         _publish_attempt(self.intents / self._pin(intent).name, dict(
-            spec=asdict(spec), previous=history, lease=asdict(lease) if lease else None,
+            spec=spec.to_dict(), previous=history, lease=asdict(lease) if lease else None,
             claims=claims, after=after, chosen_hosts=list(chosen), placement=req.placement,
             **({"campaign_id": self.campaign_id} if self.campaign_id is not None else {})))
         dispatch.publish_request()
@@ -736,8 +785,12 @@ class Reconciler:
         job = JobStatus(JobState.PENDING) if record.submission_id else _UNKNOWN
         self._ack(record)
         self.ledger.record(record, job, claims, campaign_id=self.campaign_id)
-        result.records[name], result.jobs[name] = record, job
-        self.telemetry.dispatched(name, record, chosen, req)
+        result.records[name], result.jobs[name], result.hosts[name] = record, job, chosen
+        group = node.cache_group
+        hit = bool(waves[group].difference(chosen)) if group else None
+        self.telemetry.dispatched(name, record, chosen, req, cache_group=group, wave_hit=hit)
+        if group and record.submission_id:
+            waves[group].update(chosen)
         if record.submission_id:
             result.watched += (record.submission_id,)
         result.waiting.pop(name, None)

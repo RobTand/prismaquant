@@ -1,6 +1,6 @@
 # PrismaQuant Architecture
 
-As of: 2026-12-26. The default export is compressed-tensors on vanilla vLLM.
+As of: 2026-12-27. The default export is compressed-tensors on vanilla vLLM.
 The separate PQX compiler supports URTQ1, native FP8 E4M3 and BF16.
 GGUF is deprecated. Preserve its existing implementation.
 See [the container table](#11-the-three-artifact-containers), [pipeline defaults](#33-defaults-at-head)
@@ -12704,7 +12704,7 @@ by measurement, not by the cost model (§2).
 | Lane | Container | Runtime | Formats | Status |
 |---|---|---|---|---|
 | Native | `compressed-tensors` | vanilla vLLM, Blackwell CUTLASS | maintained: NVFP4, FP8_DYNAMIC/E4M3, BF16; FP8_SOURCE remains a source-artifact compatibility codec | production default for the maintained W4A4/W8A8/BF16 menu; W8A16/source FP8 is not SM120 performance eligibility |
-| PQX / URTQ1 | `pqx-1.0` safetensors | stock vLLM with `vllm-pqx` and `pqx-ext` | URTQ1, FP8 E4M3 and BF16 | Format-only lane. Use `prismaquant.pqx_compile` and verify the contract in `prismaquant/pqx_runtime.py` (§9). |
+| PQX / URTQ1 | `pqx-1.0` safetensors and opt-in `pqx-1.1` | stock vLLM with `vllm-pqx` and `pqx-ext` | URTQ1, FP8 E4M3 and BF16 | Format-only lane. Use `prismaquant.pqx_compile` and verify the contract in `prismaquant/pqx_runtime.py` (§9). |
 | GGUF | single `.gguf` | llama.cpp; vLLM via `vllm-gguf-plugin` | Q2_K…Q8_0 k-quants + IQ family + BF16 | deprecated 2026-10-17; retained implementation, no ongoing support commitment |
 
 Lane detail, defaults and proven results: §9. Export codecs: §6. Pipeline defaults: §3.3.
@@ -14722,7 +14722,14 @@ The controller recovers byte claims and leases from shared intents before admiss
 Each tick accounts for pending, running and unknown attempts across all campaigns in the ledger.
 The controller subtracts physical GPUs, cores and GiB of memory on each assigned host.
 It charges a legacy attempt without a host pin once, after it accounts for known assignments.
-It charges each new submission before it selects the next job. An exclusive lease blocks all other work on that host.
+It charges each new submission before it selects the next job. An exclusive GPU lease blocks all other compute on that host.
+Only a CPU job with `ResourceReq.io_preload=True` can share that lease. It cannot request a GPU, VRAM or a lease.
+In either admission order, both jobs must fit in the available cores and memory.
+The built-in Spark has ten cores. A B2 job uses all ten. A two-core preload can share a ten-core host
+only if the GPU job takes at most eight cores and leaves at least 2 GiB free.
+A CPU lease, an unknown owner or a reservation for waiting work blocks a preload.
+The controller restores these charges from durable intents. Ordinary intents omit `io_preload` and `preload_tier`
+so earlier controllers can read them. Only controllers that understand preloads can share a ledger with preload intents.
 With live host capacity, the controller sets no default `execution.max_concurrent` and no default per-placement slot limit.
 The GPUs, cores, memory and exclusive leases of each host then limit admission.
 A backend without host capacity, such as `--dry-run`, keeps eight jobs and one wire slot per eligible host.
@@ -14732,7 +14739,11 @@ See `prismaquant/pact_campaign_reconcile.py:1695`.
 
 The scheduler computes the critical path from each node to its most distant leaf.
 It adds the node's `estimated_duration_s` or `walltime_s` to the longest remaining child path.
-It orders ready jobs by longest path, longest processing time, fewest eligible hosts and graph order.
+`Reconciler._ready()` puts jobs that drain local state first. Within each class it prefers a `Node.cache_group`
+active on another host, then larger ready groups. Equal groups use the priority of their first job.
+It breaks ties by longest path, longest processing time, fewest eligible hosts and graph order.
+Locality changes only the order. A job can start without a peer. The `dispatched` event for a grouped job includes
+`cache_group` and `wave_hit`. A hit means another host has a pending or running job in the group at dispatch.
 When capacity or a lease blocks a job, it checks the remaining jobs for backfill.
 For a single GPU job, the scheduler tries each host that fits until it gets the required lease and admission.
 If none can run the job, it reserves up to the requested host count for that tick for exclusive or multi-host work.
@@ -14762,8 +14773,18 @@ and `FluxBackend.acquire_exclusive_lease` in `prismaquant/dag_flux_backend.py`.
 **Hosts.** `ResourceReq.per_host` states the cores and memory for each host. It can also name that host as the
 exclusive lease for a single-node job. The
 controller charges that amount, and the saved launch holds it. `HostCapacity.uma` states unified memory.
-`Node.colocate` names a parent whose host holds state on local storage. Such a node runs on that host, and before new
-work, so at most one chain keeps its state on a host.
+The host booking includes the GPU envelope on UMA. A discrete GPU has a separate VRAM limit.
+`fleet_capacity` reads the optional `storage_tiers` from each host in the fleet inventory.
+The built-in hosts supply no measurements. Each tier declares `name`, `bandwidth_gbps`, `capacity_gib` and `shared`.
+`rank_cache_tiers` sorts by decreasing measured bandwidth, then by name. It excludes pinned host RAM on UMA.
+A discrete GPU can use pinned host RAM. A shared RDMA path such as `rdma_ram_arc` or `rdma_nvme_stage`
+can outrank `local_nvme` or `hdd_nfs`. Preloads prefer CPU-only hosts such as dl380g10.
+Within each host class they prefer the fastest declared shared path. The intent and dispatch event record the tier.
+`Node.colocate` names a parent whose host holds state on local storage. The child runs there before new work.
+The scheduler admits one local chain per host. It can start another chain there only after it accepts all local children.
+This includes a child that still waits for other inputs. Other hosts can start independent chains.
+`Node.any_after` requires acceptance of at least one listed node. The controller checks these edges for cycles.
+They affect readiness only. They supply no input pins or backend dependencies.
 
 **GPU admission.** Live Flux campaigns with GPU nodes require `execution.io_gate_path` and `execution.admission_path`.
 DSV4.1 requires both paths at plan time for all targets after capture. Relative paths start at the recipe directory.
@@ -14885,8 +14906,16 @@ flowchart TD
     P --> S
     S --> B[dsv41_b2_decision]
     I[Pinned plan and sealed pool] --> B
-    B --> F[First forward and first reverse cut]
-    F --> G[dsv41_b2_pilot]
+    B --> F[First forward]
+    B --> W[One preload for the top cut]
+    F --> U[First reverse cut]
+    W --> U
+    U --> G[dsv41_b2_pilot]
+    W --> L[One preload for each later cut in order]
+    G --> L
+    Q[Any shard finishes cut i minus 2] -.->|For preload i from index 2| L
+    L --> R
+    W --> R
     G --> R[Remaining reverse cuts on the forward host]
     G --> X
     G --> T
@@ -14909,6 +14938,32 @@ The recipe still needs `b2` and the original capture. If supplied, `encode` must
 This path needs no `paired_l2`. The decision checks the capture digest, generation, plan digest and complete pool binding.
 `evidence.bound.manifest_sha256` identifies the earlier encoder. `evidence.b2.writer_sha256` must identify the current B2 code.
 Without the pin, the graph uses the plan and pool from its own capture and encode nodes.
+
+Each encode unit uses `cache_group=dsv41_source:L<layer>` with a two-digit layer number, or `dsv41_source:head`.
+The scheduler can send ready units of the same layer to several eligible GPUs in one tick.
+Each `dsv41_b2[preload-L<lo>_<hi>]` node reads the sealed pool once for all shards of that cut.
+The decision releases the first forward job and the top preload together. Only the top preload includes the head.
+The pilot requires the first reverse cut. Later preloads wait for the pilot and the preceding preload.
+From index 2, preload `i` also waits for any shard to finish cut `i - 2`. The fastest shard limits read-ahead.
+If the first host stops after the pilot, another host can finish the remaining shards.
+Each reverse job requires its own preload receipt and uses `cache_group=dsv41_pool:L<lo>_<hi>`.
+The scheduler prefers a ready cut that matches a cut on another host. Each chain must still run on its forward host.
+Chains share a wave only when they reach the same cut together. Later shards reuse the receipt without another preload.
+
+For two cuts to fit in the ZFS ARC, require `2 × cut_pool_bytes <= ARC_max`. Use the largest cut, including the head where applicable.
+Allow space for other readers and for shards on different cuts. Two 118 GB cuts exceed a 180 GiB ARC.
+At about 23.6 GB per layer, use at most three layers per cut on that ARC.
+Alternatively, stage the pool on dedicated NVMe outside the ARC. Verify the actual sizes.
+Neither a wave hit nor a receipt proves residency or a reduction in disk reads. Measure both on a live run.
+
+The preload requests two cores and 2 GiB. Its duration estimate is 240 seconds. It reads the files in plan order
+and hashes tensor spans in blocks of at most 4 MiB. It verifies each marker, payload size and name-ordered tensor SHA-256.
+On Linux it requests release of client cache pages with `POSIX_FADV_DONTNEED` after each 32 MiB window and at file end.
+The kernel treats this as advice. The worker still checks its cgroup peak. ZFS manages the server ARC separately.
+The controller checks `preload.json` (`dsv41.b2_preload.v1`) against the sealed unit records.
+The receipt binds the pool digest, cut, file count, payload bytes and verification result.
+It excludes the selected host and tier so a retry on another host preserves the input digest of each reverse job.
+The receipt proves the reads. The OS can evict pages before use, so the GPU worker still verifies the bytes it reads.
 
 The controller passes its fleet, worker launcher and store to the graph builder. The worker dispatches each
 operation. CPU stages run in the job. GPU stages start the pinned container. Each reverse cut needs the previous
@@ -14952,6 +15007,39 @@ If a host stops before cleanup, check its local `/var/tmp/pq-dsv41-state` agains
 - `prismaquant/pqx_dsv41_workers.py` runs in the pinned container. The sweep numerics and the encoder package of the
   capture are pinned files outside this checkout. The worker holds the expert Grams, the prices and the B2 sums. An edit
   of these needs a new bit comparison with the capture tree.
+
+**The B2 worker (#6597).** `b2()` wraps the pinned sweep for each forward and each reverse part. `PoolDeltas` supplies
+the deltas, and `RenderB2` makes the scores.
+
+- *Teacher reads.* The worker compares each tensor of the `source_tensors` digest list with its digest when the teacher
+  reads it. The list has the routed experts, the dense weights and scales, and `head.weight`. A changed bit stops a
+  forward part and a reverse part at that read. The gates, the norms, the embedding, the indexer and Engram are not in
+  the list. For the tensors that the sweep reader loads, the pinned check for holes and zeros stays.
+- *One read of each expert.* In the reverse, the teacher gives its decoded BF16 matrices of the present expert to
+  `PoolDeltas`. BF16 holds each finite E2M1 product exactly, so the FP32 source has the same bits. The delta path reads
+  the dense and head sources itself, with the same digests.
+- *Delta render.* Each delta has the bits of `render_urtq1(...) - source` and its strides `(1, N)`. A matrix product adds
+  in another order for another layout, and then the last digits of B2 change. CUDA uses one fused Triton kernel. The
+  CPU, ROCm and a host without Triton use the render in chunks. Tests run the body of the kernel in NumPy. No GPU test
+  of the kernel is in the gate.
+- *Pool files on the device.* Reader threads copy each file to the device before its use. The files of all layers
+  together stay within one sixteenth of the smaller of H and U: 1.6 GiB for H = 64 GiB and U = 26 GiB. This sum includes
+  the files in use, the files that load, and the files of the next layer. The next layer starts when the present layer
+  needs at most half of these bytes. A file above the budget loads alone. The head needs 2.1 GiB with its source.
+  A budget below 0.6 GiB can go above its limit: it permits one expert file in use and one that loads, or the dense
+  files of one layer.
+- *Deltas on the device.* These bytes are not in the upload budget. The head keeps 4.9 GiB until `Sweep.head` returns.
+  The dense leaves of a layer keep up to 3.5 GiB until `cells` closes the layer.
+- *Stores of the sweep.* `--ram-gib` and `--pending-gib` hold tensors on the device. For U of 28 GiB or less they are at
+  most 4 and 2. Above 28 GiB they are `U // 4` and `U // 8`, at most 16 and 8. `--ahead-gib` holds stored experts in host
+  memory and comes from H.
+- *End of a part.* `cells` refuses a layer with a nonfinite source, also when a caller asks again. `close` joins the index
+  and file readers and then closes the source files, after success and after a failure.
+
+The peak of the live reverse part was 18.46 to 20.16 GiB of 26 GiB with the stores 4 and 2, before the uploads by the
+readers. No GPU run has measured this version. Before a campaign uses it, one GPU run must compare its B2 records with those of
+the version before #6597 and measure the reserved peak. Do not raise the stores or the upload budget of a Spark before that.
+The writer digest changes with this code, so a run also needs a new release decision.
 
 **Routed prices (Option A).** The encoder verifies the Fisher markers, vectors, visits, counts and hashes before it selects a price.
 Only leaves with `.ffn.experts.` use `p_out=None` and `unit_price=true`. The label is `unit (routed policy)`.
@@ -16116,7 +16204,7 @@ the no-two-names-differ-only-by-case precondition) and
 | `MXFP8_E4M3` | `REGISTRY["MXFP8_E4M3"]` | 8 / 32 / e8m0 | 8.25 | Registered, profile-allowed, **de-menued** |
 | `NVFP4A16`, `MXFP4`, `MXFP8A16`, `MXFP8_E5M2`, `FP8_E5M2`, `INT8_W8A16`, `INT4_W4A16_g128` | `REGISTRY` | — | — | Research / registry-only |
 | GGUF k-quants + IQ | `_make_gguf_spec` | GGUF k-quant and IQ layouts | 2.0625–8.5 | GGUF lane (§9.3) |
-| `URTQ1_*` | `prismaquant/urtq_lane.py` | 14 rates from 1 to 8 bits per weight | Include scales and marker in the wire price | PQX only (§5.7) |
+| `URTQ1_*` | `prismaquant/urtq_lane.py` | 14 rates from 1 to 8 bits per weight and four opt-in rates (§5.7) | Include scales and marker in the wire price | PQX only (§5.7) |
 
 MXFP8 is de-menued rather than denied — `vllm_packed_moe` still allows `MXFP8_E4M3` — because
 its E8M0 pow2 scale wastes ~√2 of a binade and exact-scale FP8 Pareto-dominates it; offered
@@ -16485,10 +16573,41 @@ by none.
 
 `prismaquant/lane_specs/pqx.json` declares the URTQ1 rate family.
 `prismaquant/urtq_spec.py` defines the codec and validates its layout.
-The 14 rates cover 1.0 through 7.0 bits per weight in half-bit steps and
+The 14 PQX 1.0 rates cover 1.0 through 7.0 bits per weight in half-bit steps and
 8.0 bits per weight. The encoder applies diagonal scales without channel
 rotation. `prismaquant/pqx_native_encode.py` handles native FP8 E4M3 and
 BF16 leaves. Legacy EXL3 formats serve as comparison controls.
+
+**Opt-in PQX 1.1 (#6593).** This research format keeps the original coordinates and the frozen `urtq1_cubic` codebook.
+A PACT plan must list `urtq1_quarter_rates_v1` in `must_understand` and select each candidate explicitly.
+No profile or default menu adds these rates. Use them for selected cold experts or dense projections.
+Output heads, MTP and token embeddings cannot use them.
+Wire checks (`pact_campaign_wire.py`), rendering (`urtq_lane.py`), DSV4.1 encoding and serving checks
+(`pqx_dsv41_workers.py`), promotion (`pact_v2_promotion.py`) and gold validation (`pact_campaign_gold.py`)
+still require `pqx-1.0` and reject quarter rates.
+
+| bpw | k4 | q256 | PACT name | Shift widths |
+| --- | --- | --- | --- | --- |
+| 0.50 | 2 | 128 | `URTQ1_KA0_M5555` | 1, 0, 1, 0 |
+| 0.75 | 3 | 192 | `URTQ1_KA0_M7777` | 1, 1, 1, 0 |
+| 1.25 | 5 | 320 | `URTQ1_KA1_M1111` | 2, 1, 1, 1 |
+| 1.75 | 7 | 448 | `URTQ1_KA1_M7777` | 2, 2, 2, 1 |
+
+A zero shift emits the codeword for `ROL16(state, 5) XOR 0xA5C3`. The raw state stays in the ring.
+Each tile holds `4*k4` I16 words. The trellis uses `K*N*k4/32` bytes. Scale, bias, marker and slab rules stay the same.
+The encoder and compiler require `allow_v11=True` for the four rates.
+The encoder calls ABI 2 with keyword `k4` through `urtq_trellis_search_workspace_bytes_k4`,
+`urtq_trellis_search_k4` and `urtq_pack_k4`. Both ABIs use `urtq_codeword_table`.
+The 14 old rates keep ABI 1 for encoding. A release uses `1.1`, `pqx-1.1` and the new token together
+if and only if an effective URTQ1 leaf has a new rate. Mixed runtime plans use k4 for all URTQ1 leaves.
+`PIN` and the Bazel archive stay at the PQX 1.0 revision in §9.
+`PIN_V2` selects vllm-pqx commit `39edcd79de9c6373bccb65e5df397e74da799c04`,
+contract SHA-256 `0bf23998b4fc32adcb8609b4a31d81b01c2eba523241a9371b4a5d8b0aa9ae55`
+and source SHA-256 `1b64214ba74be81b398e50a9db10bbd1850dbfb39bfce8ac9f52f585c601bd3c`.
+Only opt-in runtime schedules add the v2 contract digest to the scope.
+For a 1.1 release, pass `rc=contract_v2()` to `census`, `resident_bytes_by_device` and `require_activation_precision_contract`.
+The default `contract()` rejects the 1.1 reader.
+Native parity, live residency, served KL, bpp and work per joule still require target measurements.
 
 `prismaquant/mul1_ring_encode.py` encodes untied input embeddings
 (`EMBEDDING_LOOKUP_OWNERS` in `prismaquant/pqx_spec.py`) on the CPU.
@@ -16501,7 +16620,7 @@ warm-up window across the join, fixes both ends to that state for the
 Viterbi search, and supports deterministic chunk parallelism via
 `ordered_thread_map` (`workers`).
 
-`prismaquant/pqx_runtime.py:10` pins the runtime contract. Its activation
+`prismaquant/pqx_runtime.py` pins the runtime contract. Its activation
 rules distinguish prefill and decode. URTQ1 defaults to A16. A leaf can
 declare a different prefill precision only within the pinned capability.
 Decode, routed experts and output heads use A16. Verify the per-leaf
@@ -19287,7 +19406,7 @@ it to its stored render, and Stage 1 (`pqx_wires`) to each URTQ1 encoder and fol
 render. A verdict with reasons keeps the cell out of the allocation:
 `assemble_pqx_prices` drops it and records it in `row_collapse_escapes`, so the
 unit takes another rate, native FP8 or BF16; `allocation_from_prices` refuses it
-at export. A price row without a verdict is refused. At 1 and 1.5 bits the guard
+at export. A price row without a verdict is refused. Below 2 bits the guard
 subtracts the Gaussian rate-distortion bound `4^-rate` from the squared matrix
 error before the comparison, because the best possible error reaches the limits.
 
@@ -19392,8 +19511,8 @@ execution (`--enforce-eager`). Unified-memory and unknown topologies
 (`is_uma is not False`, e.g. GB10 / Strix Halo) refuse host-RAM spill tiers
 because device and host share one physical memory pool.
 
-**Stage 3 `pqx-1.0` emission (URTQ step 7).** `compile_pqx_release`
-(`prismaquant/pqx_release_compiler.py`) writes a `pqx-1.0` release from `pqx_leaf`
+**Stage 3 PQX emission (URTQ step 7).** `compile_pqx_release`
+(`prismaquant/pqx_release_compiler.py`) writes a `pqx-1.0` release by default from `pqx_leaf`
 records with a complete owner map, an allowlisted descriptor per leaf, and pins
 checked again on the written spans. A plane can be a tensor or a byte range of a file (`Plane`). Worker threads
 write the shards and never load a range, and the bytes do not depend on their number. `scan_provenance`
@@ -19796,7 +19915,7 @@ import (`AGENTS.md` forbids vendoring the serving runtime in a test).
 
 ### 9.2 Native PQX / URTQ1
 
-`prismaquant.pqx_compile` produces the `pqx-1.0` safetensors release.
+`prismaquant.pqx_compile` produces `pqx-1.0` safetensors by default and `pqx-1.1` with explicit quarter rates.
 The vLLM plugin loads it with `--quantization pqx`. It uses `pqx-ext`
 kernels. Check each target device and serving mode separately.
 The format-only declaration does not enable automatic shell export or

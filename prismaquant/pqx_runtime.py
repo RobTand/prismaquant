@@ -10,6 +10,8 @@ its ``sha256`` stays a placeholder of zeros, which Bazel refuses. After the merg
 and, if the merged commit is another one, the commit in ``MODULE.bazel``, in ``PIN`` and in ``docs/ARCHITECTURE.md``. ``source_sha256`` changes only if a file does.
 """
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import cache
 from pathlib import Path
 
@@ -20,6 +22,10 @@ PIN = dict(package="vllm_pqx", commit="fbbbdd073ee7f5353df4c720392d535047fa1e13"
            schema="vllm_pqx.urtq1_runtime_contract.v1",
            contract_sha256="7bae4c67a6b8c90acc6b129126f4dad70ac337b71c9913b058af6fbf3db639f5",
            source_sha256="3f0b959ba884505a172c6cfb3750b0149bbdbadc24d227a9b3b9bc84312feb0e")
+PIN_V2 = dict(package="vllm_pqx", commit="39edcd79de9c6373bccb65e5df397e74da799c04",
+              schema="vllm_pqx.urtq1_runtime_contract.v2",
+              contract_sha256="0bf23998b4fc32adcb8609b4a31d81b01c2eba523241a9371b4a5d8b0aa9ae55",
+              source_sha256="1b64214ba74be81b398e50a9db10bbd1850dbfb39bfce8ac9f52f585c601bd3c")
 GATE_SCOPE, ROUTE_CENSUS_API = "bind_time_static_route_census", "vllm_pqx.ops.urtq1_route_census"
 ACTIVATION_CONTRACT = "per_leaf_prefill_activation_v2"
 ACTIVATION_CAPABILITY_TOKEN = "per_leaf_activation_precision_v2"
@@ -36,10 +42,23 @@ def contract_digest(table):
     return DIRECT_ASCII_LAX.sha256(table)  # sorted keys, compact separators: the pinned recipe
 
 
-@cache
-def package_source_sha256(folder):
+def _hash_package_sources(folder):
     """One digest for the names and the bytes of all Python files of a package folder."""
     return provisioning_tree_sha256(sorted((p.relative_to(folder).as_posix(), p.read_bytes()) for p in Path(folder).rglob("*.py")))
+
+
+package_source_sha256 = cache(_hash_package_sources)
+_v2_source = ContextVar("pqx_v2_source", default=_hash_package_sources)
+
+
+@contextmanager
+def pricing_scope():
+    """Read the pinned package once for a complete menu. Recheck it at the next bind."""
+    token = _v2_source.set(cache(_hash_package_sources))
+    try:
+        yield
+    finally:
+        _v2_source.reset(token)
 
 
 def identity():
@@ -70,16 +89,49 @@ def contract():
     return rc
 
 
-def require_activation_precision_contract():
+def contract_v2():
+    """Verify both tables in the opt-in reader. Its package has a separate source pin."""
+    from vllm_pqx import runtime_contract as rc
+
+    table = getattr(rc, "URTQ1_RUNTIME_CONTRACT_V2", {})
+    _check_contract(contract_digest(rc.URTQ1_RUNTIME_CONTRACT) == PIN["contract_sha256"]
+                    and contract_digest(table) == PIN_V2["contract_sha256"]
+                    and table["schema"] == PIN_V2["schema"] and table["abi_version"] == 2
+                    and table["capability_token"] == "urtq1_quarter_rates_v1"
+                    and table["codebook_sha256"] == "d0d291f668ab6bcbb2cabbccd99f262229078c37f5248d646d843372b3b6d01a",
+                    "the installed ABI 2 contract differs from the pin")
+    found = _v2_source.get()(Path(rc.__file__).parent)
+    _check_contract(found == PIN_V2["source_sha256"], f"the installed package differs from {PIN_V2['commit']}: {found}")
+    return rc
+
+
+def identity_v2():
+    contract_v2()
+    return dict(PIN_V2)
+
+
+def urtq_leaf_resident_k4(in_features, out_features, k4, bias):
+    return contract_v2().urtq1_leaf_bytes_k4(in_features, out_features, k4, bias_itemsize=bias)
+
+
+def _census_contract(rc):
+    """Use the verified reader that owns the live plugin, with PQX 1.0 as the default."""
+    from vllm_pqx import runtime_contract
+
+    _check_contract(rc is None or rc is runtime_contract, "census contract differs from the loaded reader")
+    return contract_v2() if hasattr(rc, "URTQ1_RUNTIME_CONTRACT_V2") else contract()
+
+
+def require_activation_precision_contract(*, rc=None):
     """Return the pinned per-leaf prefill activation capability table, failing closed on older readers."""
-    return contract().URTQ1_RUNTIME_CONTRACT["activation_precision"]
+    return _census_contract(rc).URTQ1_RUNTIME_CONTRACT["activation_precision"]
 
 
-def bias_itemsize(unit):
+def bias_itemsize(unit, *, rc=None):
     """Bias bytes per output from the contract table; a unit without a bias has none."""
     if not unit.get("has_bias", False):
         return 0
-    sizes = contract().URTQ1_RUNTIME_CONTRACT["leaf"]["bias_itemsize_by_dtype"]
+    sizes = (rc or contract()).URTQ1_RUNTIME_CONTRACT["leaf"]["bias_itemsize_by_dtype"]
     _check_contract(unit.get("bias_dtype") in sizes, f"bias_dtype {unit.get('bias_dtype')!r}")
     return sizes[unit["bias_dtype"]]
 
@@ -105,7 +157,7 @@ def stacked_admitted(codecs):
     return contract().stacked_codec_set_admitted(tuple(codecs))
 
 
-def census(root, *, device=None):
+def census(root, *, device=None, rc=None):
     """``(resident bytes, route counts)`` of one rank's live module tree, read through the pinned plugin APIs.
 
     ``resident_tensors(root, recurse=True, device=device)`` returns one owning tensor per live storage; bytes are the
@@ -114,16 +166,16 @@ def census(root, *, device=None):
     is a separate scope and is not included."""
     from vllm_pqx import ops
 
-    contract()
+    _census_contract(rc)
     tensors = ops.resident_tensors(root, recurse=True, device=device)
     return sum(t.untyped_storage().nbytes() for t in tensors), ops.urtq1_route_census(root)
 
 
-def resident_bytes_by_device(root):
+def resident_bytes_by_device(root, *, rc=None):
     """Deduplicated live storage bytes partitioned by device string (e.g. ``cuda:0`` vs ``cpu``)."""
     from vllm_pqx import ops
 
-    contract()
+    _census_contract(rc)
     return ops.resident_bytes_by_device(root, recurse=True)
 
 

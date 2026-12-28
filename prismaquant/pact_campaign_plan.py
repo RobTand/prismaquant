@@ -42,11 +42,12 @@ def _pqx_format_entry(fmt, **policy):
         if native_meta is not None:
             entry["scale_strategy"] = native_meta[1]["scale_strategy"]
         return entry
-    family, _, rung = (trellis_lane(fmt) or exl3_lane).format_lane(fmt)
-    if family == urtq_spec.FAMILY:
+    if urtq_spec.is_urtq_format_name(fmt):
         require(policy.get("compat_profile", "extended") == "extended", f"{fmt} requires the extended profile")
-        words = urtq_spec.urtq_rate(urtq_spec.parse_urtq_format_name(fmt)).words
-        return dict(grid=urtq_spec.CODEBOOK, q256=rung, quant_format=urtq_spec.QUANT_FORMAT, tile_words=words)
+        v11 = urtq_spec.URTQ1_QUARTER_RATES_TOKEN in policy.get("must_understand", ())
+        _, _, rung = trellis_lane(fmt).format_lane(fmt, allow_v11=v11)
+        return dict(grid=urtq_spec.CODEBOOK, q256=rung, quant_format=urtq_spec.QUANT_FORMAT, tile_words=rung // 16)
+    family, _, rung = exl3_lane.format_lane(fmt)
     entry = dict(grid="mul1", q256=rung)
     if family == exl3_lane.EXTENDED_FAMILY:
         d = exl3_lane.descriptor_for_format(fmt, **policy)
@@ -521,6 +522,7 @@ def _pqx_plan(spec, model, config, config_bytes, profile, structure, lane):
         _MOE_PROJ_ALIAS, COMPAT_STRICT, EXTENDED_SUPPORTED_TOKENS, PLE_MAX_DIM, VALID_COMPAT_PROFILES, pqx_fixed_bytes,
         pqx_stage_owners, resolve_cohort_capabilities, unit_allows_half_bits,
     )
+    from .urtq_names import URTQ1_QUARTER_RATES_TOKEN, QUARTER_RATES
     from .pqx_topology import (
         TOPOLOGIES, artifact_contract, kv_layout, pipeline_stages, place_units, pool_roster_sha256, served_fixed_bytes, unit_shard_shape,
     )
@@ -533,7 +535,7 @@ def _pqx_plan(spec, model, config, config_bytes, profile, structure, lane):
     require(compat_profile != COMPAT_STRICT or must_understand == [], "strict PQX requires empty must_understand")
     resolve_cohort_capabilities(compat_profile, must_understand)
     require(type(must_understand) is list and len(must_understand) == len(set(must_understand))
-            and set(must_understand) <= EXTENDED_SUPPORTED_TOKENS, "invalid or unsupported PQX must_understand")
+            and set(must_understand) <= EXTENDED_SUPPORTED_TOKENS | {URTQ1_QUARTER_RATES_TOKEN}, "invalid or unsupported PQX must_understand")
     allowed = {"lane", "model", "tensor_parallel", "candidate_formats", "fixed_bf16", "packed_source_layout",
                "compat_profile", "must_understand", "experts", "output_head_formats", "q_half_bits", "excluded_components",
                "partition", "table_placements", "unified_memory", "release_topology"}
@@ -555,6 +557,8 @@ def _pqx_plan(spec, model, config, config_bytes, profile, structure, lane):
                 "empty, invalid or duplicate PQX candidates")
         for fmt in menu:
             entries[fmt] = _pqx_format_entry(fmt, compat_profile=compat_profile, must_understand=must_understand)
+    require(all(entries[f].get("quant_format") != "urtq1" or entries[f]["q256"] / 256 not in QUARTER_RATES
+                for f in menus.get("lm_head", ())), "the output head cannot use quarter rates")
     count = profile.pact_layer_count(config)
     require(type(count) is int and count > 0, "PQX requires the decoder layer count")
     prefix = profile.live_to_recipe_name(profile.body_layer_prefix() + ".")

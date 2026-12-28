@@ -83,7 +83,10 @@ def pqx_block_options(units, costs, *, gated, degree, phase_ms, compat_profile=P
     Dominated tuples are removed after the admission filter, which keeps every capped optimum."""
     fused = {tuple(g["members"]): fused_group_timing(g, serving_target) for g in fused_groups}
     if fused:
-        from .pqx_runtime import stacked_admitted
+        from .pqx_runtime import contract_v2, stacked_admitted
+        from .urtq_names import URTQ1_QUARTER_RATES_TOKEN
+        if URTQ1_QUARTER_RATES_TOKEN in must_understand:
+            stacked_admitted = contract_v2().stacked_codec_set_admitted
     policy = dict(compat_profile=compat_profile, must_understand=must_understand)
     groups, roles = pqx_cohorts(units, gated, fused=tuple(fused), **policy)
     policy |= dict(runtime=runtime, fused=tuple(fused), unified_memory=unified_memory)

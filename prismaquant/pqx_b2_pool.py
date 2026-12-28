@@ -24,6 +24,7 @@ from .pqx_dsv41_contract import check_method, measured, rejections
 from .pqx_pool import _hash_span
 from .pqx_spec import TORCH_TO_WIRE_DTYPE
 from .safetensors_header import read_descriptor_header, safetensors_header_spans
+from .urtq_names import allows_v11
 from .urtq_spec import (COLLAPSE_REL_FROB, COLLAPSE_ROW_MIN_REL_FROB, COLLAPSE_ROW_REL_FROB, check_urtq_tensors, collapse_reasons,
                         parse_urtq_format_name)
 
@@ -102,11 +103,11 @@ def pool_file_header(path):
     return header, start
 
 
-def _check_b2_row(row, header, guard, where):
+def _check_b2_row(row, header, guard, where, *, allow_v11=False):
     """One marker row against the tensor records of its file and the campaign guard."""
-    rate, names = parse_urtq_format_name(row["format"]), [f"{row['leaf']}|{row['format']}.{p}" for p in PLANES]
+    rate, names = parse_urtq_format_name(row["format"], allow_v11=allow_v11), [f"{row['leaf']}|{row['format']}.{p}" for p in PLANES]
     check.require(all(n in header for n in names), f"{where}: the file lacks a tensor of the cell")
-    layout = check_urtq_tensors(dict(zip(PLANES, (header[n] for n in names))), rate, row["scale_dtype"], row["shape"])
+    layout = check_urtq_tensors(dict(zip(PLANES, (header[n] for n in names))), rate, row["scale_dtype"], row["shape"], allow_v11=allow_v11)
     check.require((row["rate"], row["wire_bytes"], row["resident_bytes"]) == (rate, layout.disk_bytes, layout.resident_bytes),
                   f"{where}: rate or wire bytes differ from the tensors")
     check.require(row["guard_version"] == guard["version"] and row["guard"].keys() == {"rel_frob", "max_row_rel_frob", "reasons"}, f"{where}: guard record")
@@ -163,7 +164,7 @@ def pool_tensor_digests(path, tensors_sha256, names, stage8=None, *, observed_ce
     return out
 
 
-def read_unit(root, evidence, part, digest, *, federated=False):
+def read_unit(root, evidence, part, digest, *, federated=False, allow_v11=False):
     """``[(marker row, file, tensor digest)]`` of one work unit. ``file`` is relative to the pool."""
     here, cells, seen = Path(root) / part, [], []
     held = sorted(here.rglob("*"))
@@ -183,7 +184,7 @@ def read_unit(root, evidence, part, digest, *, federated=False):
         check.require(marker["digests"] == {k: evidence[k] for k in ("config_sha256", "index_sha256")}, f"{where}: another checkpoint")
         header, _ = pool_file_header(here / file)
         check.require(sum(h["data_offsets"][1] - h["data_offsets"][0] for h in header.values()) == files[file]["bytes"], f"{where}: payload bytes")
-        own = [n for row in marker["rows"] for n in _check_b2_row(row, header, evidence["guard"], f"{where}: {row['leaf']}|{row['format']}")]
+        own = [n for row in marker["rows"] for n in _check_b2_row(row, header, evidence["guard"], f"{where}: {row['leaf']}|{row['format']}", allow_v11=allow_v11)]
         check.require(len(own) == len(header) and set(own) == header.keys(), f"{where}: a tensor without a cell, or a duplicate cell")
         cells += [({k: row[k] for k in ("leaf", "format", "shape", "scale_dtype", "admitted", "guard", "rejected")}, data, files[file]["tensors_sha256"]) for row in marker["rows"]]
         seen += [[row["leaf"], row["rate"], row["admitted"]] for row in marker["rows"]]
@@ -191,8 +192,8 @@ def read_unit(root, evidence, part, digest, *, federated=False):
     return cells
 
 
-def _read_item(root, evidence, federated, item):
-    return read_unit(root, evidence, *item, federated=federated)
+def _read_item(root, evidence, federated, allow_v11, item):
+    return read_unit(root, evidence, *item, federated=federated, allow_v11=allow_v11)
 
 
 def read_pool(root, plan, evidence, workers=None):
@@ -204,7 +205,7 @@ def read_pool(root, plan, evidence, workers=None):
                   "the pool manifest is of another decision, or has a native fallback without a B2")
     check.require({p.name for p in root.iterdir()} == manifest["units"].keys() | {MANIFEST}, "missing or extra pool units")
     federated = manifest.get("federated_candidate") is True
-    for part in ordered_process_map(partial(_read_item, str(root), evidence, federated), sorted(manifest["units"].items()), max_workers=workers):
+    for part in ordered_process_map(partial(_read_item, str(root), evidence, federated, allows_v11(plan)), sorted(manifest["units"].items()), max_workers=workers):
         for row, data, digest in part:
             unit, fmt = leaves.get(row["leaf"]), row["format"]
             check.require(unit is not None and (unit, fmt) not in cells, f"{data}: unknown or duplicate cell {row['leaf']}|{fmt}")

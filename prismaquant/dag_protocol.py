@@ -1,7 +1,7 @@
 """Campaign jobs. Only the backend can interpret a submission ID."""
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import InitVar, asdict, dataclass, field, replace
 from enum import StrEnum
 from typing import NewType, Protocol
 
@@ -51,6 +51,21 @@ def _check_host(host):
 
 
 @dataclass(frozen=True)
+class StorageTier:
+    name: str
+    bandwidth_gbps: float
+    capacity_gib: int
+    shared: bool
+
+    def __post_init__(self):
+        check.string(self.name, where="tier name")
+        check.require(type(self.bandwidth_gbps) in (int, float) and 0 < self.bandwidth_gbps < float("inf"),
+                      "tier bandwidth_gbps must be positive and finite")
+        check.integer(self.capacity_gib, where="tier capacity_gib", minimum=1)
+        check.require(type(self.shared) is bool, "invalid shared tier")
+
+
+@dataclass(frozen=True)
 class HostCapacity:
     host: str
     platform: str
@@ -63,6 +78,12 @@ class HostCapacity:
     host_only: bool = False
     shared_memory_gib: int | None = None
     uma: bool = False
+    storage_tiers: tuple[StorageTier, ...] = ()
+
+    @classmethod
+    def from_dict(cls, fields):
+        tiers = tuple(t if isinstance(t, StorageTier) else StorageTier(**t) for t in fields.get("storage_tiers", ()))
+        return cls(**(fields | dict(exclusive_pools=tuple(fields.get("exclusive_pools", ())), storage_tiers=tiers)))
 
     def __post_init__(self):
         for name in ("platform", "arch"):
@@ -79,6 +100,16 @@ class HostCapacity:
         check.require(isinstance(pools, tuple) and
                       len({check.string(p, where="exclusive pool") for p in pools}) == len(pools),
                       "expected unique exclusive pools")
+        tiers = self.storage_tiers
+        check.require(isinstance(tiers, tuple) and all(isinstance(t, StorageTier) for t in tiers)
+                      and len({t.name for t in tiers}) == len(tiers), "expected unique storage tiers")
+
+
+def rank_cache_tiers(cap: HostCapacity) -> tuple[StorageTier, ...]:
+    """Rank measured paths. A host copy on UMA consumes the same physical memory."""
+    spill = {"host_pinned", "pinned_host", "pinned_host_ram", "host_ram", "pinned"} if cap.uma else ()
+    tiers = (t for t in cap.storage_tiers if t.name not in spill)
+    return tuple(sorted(tiers, key=lambda t: (-t.bandwidth_gbps, t.name)))
 
 
 class AdmissionHold(BlockingIOError, ValueError):
@@ -121,6 +152,9 @@ class ResourceReq:
 
     host_limit_bytes: int | None = None
     vram_limit_bytes: int = 0
+    # Preserve the original asdict format for backend request digests.
+    io_preload: InitVar[bool] = False
+    preload_tier: InitVar[str | None] = None
 
     def on(self, host):
         """The request as it runs on ``host``."""
@@ -132,7 +166,9 @@ class ResourceReq:
             fields = fields | dict(eligible_hosts=tuple(hosts))
         return cls(**fields)
 
-    def __post_init__(self):
+    def __post_init__(self, io_preload, preload_tier):
+        object.__setattr__(self, "io_preload", io_preload)
+        object.__setattr__(self, "preload_tier", preload_tier)
         for name in ("cores", "memory_gib", "walltime_s", "ttl_s", "nodes"):
             check.integer(getattr(self, name), where=name, minimum=1)
         check.integer(self.gpus, where="gpus", minimum=0)
@@ -151,10 +187,18 @@ class ResourceReq:
         if self.host_limit_bytes is not None:
             check.integer(self.host_limit_bytes, where="host_limit_bytes", minimum=1)
         check.integer(self.vram_limit_bytes, where="vram_limit_bytes", minimum=0)
+        check.require(type(self.io_preload) is bool and (not self.io_preload or
+                      not self.gpus and self.exclusive is None and not self.vram_limit_bytes),
+                      "io_preload requires a non-exclusive CPU request")
+        if self.preload_tier is not None:
+            check.require(self.io_preload, "preload_tier requires io_preload")
+            check.string(self.preload_tier, where="preload_tier")
         for host, amounts in check.mapping(self.per_host, where="per_host").items():
             _check_host(host)
             check.require(self.nodes == 1 and check.mapping(amounts, where=host).keys() <= {"cores", "memory_gib", "exclusive", "host_limit_bytes", "vram_limit_bytes"}, "invalid per_host request")
             for name, value in amounts.items():
+                check.require(not self.io_preload or name not in ("exclusive", "vram_limit_bytes"),
+                              "io_preload cannot request a lease or VRAM")
                 if name == "exclusive":
                     check.require(self.exclusive is None and value == host, "per_host lease must name that host")
                 else:
@@ -180,7 +224,7 @@ def placement_hosts_for(req: ResourceReq, capacities: Mapping[str, HostCapacity]
             return cap.host in pins
         if placement == "gpu":
             return cap.gpus > 0
-        if placement == "portable":
+        if placement == "portable" or placement == "cpu" and req.io_preload:
             return not cap.host_only
         if placement == cap.arch:
             return not cap.host_only or req.gpus > 0
@@ -209,7 +253,8 @@ def eligible_hosts_for(req: ResourceReq, capacities: Mapping[str, HostCapacity])
     """Reject a request that cannot fit even on an idle fleet."""
     def fits(cap):
         need = req.on(cap.host)
-        return (need.cores <= cap.cores and need.memory_gib <= cap.memory_gib
+        envelope = (need.host_limit_bytes or 0) + (need.vram_limit_bytes if cap.uma else 0)
+        return (need.cores <= cap.cores and envelope <= need.memory_gib << 30 and need.memory_gib <= cap.memory_gib
                 and (bool(cap.exclusive_pools) if need.exclusive else cap.shared_memory_gib is None or need.memory_gib <= cap.shared_memory_gib))
 
     candidates = tuple(h for h in placement_hosts_for(req, capacities) if fits(capacities[h]))
@@ -226,6 +271,15 @@ class JobSpec:
     after_keys: tuple[str, ...] = ()
     attempt: int = 1
     operation: str | None = None
+
+    def to_dict(self):
+        """Only preload intents need the new fields on a shared ledger."""
+        doc = asdict(self)
+        if self.resource_req.io_preload:
+            doc["resource_req"]["io_preload"] = True
+            if self.resource_req.preload_tier is not None:
+                doc["resource_req"]["preload_tier"] = self.resource_req.preload_tier
+        return doc
 
     def __post_init__(self):
         if self.operation is not None:

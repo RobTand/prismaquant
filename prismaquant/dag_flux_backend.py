@@ -23,8 +23,10 @@ from .staged_manifest import decode_document, publish_staged_json, read_document
 
 def fleet_capacity(fleet):
     """The schedulable resources of a host generation. A role qualification is not a scheduler resource."""
-    return {h.host: HostCapacity(h.host, h.platform, h.platform.partition("-")[0], h.gpus, h.cores, h.memory_gib,
-                                 h.shares_per_gpu, h.exclusive_pools, h.host_only, h.shared_memory_gib, h.uma and h.gpus > 0)
+    return {h.host: HostCapacity.from_dict(dict(
+                host=h.host, platform=h.platform, arch=h.platform.partition("-")[0], gpus=h.gpus, cores=h.cores,
+                memory_gib=h.memory_gib, shares_per_gpu=h.shares_per_gpu, exclusive_pools=h.exclusive_pools,
+                host_only=h.host_only, shared_memory_gib=h.shared_memory_gib, uma=h.uma and h.gpus > 0, storage_tiers=h.storage_tiers))
             for h in fleet.hosts}
 
 

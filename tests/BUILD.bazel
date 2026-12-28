@@ -4149,6 +4149,7 @@ pq_py_test(
         "staged_native_fixtures.py",
         "streamed_cost_checkpoints_fixtures.py",
         "verify_m3_parity.py",
+        "verify_pqx_v11.py",
     ],
     timeout = "moderate",
 )
@@ -4802,6 +4803,7 @@ pq_py_test(
         "staged_native_fixtures.py",
         "streamed_cost_checkpoints_fixtures.py",
         "verify_m3_parity.py",
+        "verify_pqx_v11.py",
     ],
     timeout = "moderate",
 )
@@ -5904,6 +5906,7 @@ pq_py_test(
         "staged_native_fixtures.py",
         "streamed_cost_checkpoints_fixtures.py",
         "verify_m3_parity.py",
+        "verify_pqx_v11.py",
     ],
     shard_count = 2,
     timeout = "long",
@@ -6590,6 +6593,7 @@ pq_py_test(
         "staged_native_fixtures.py",
         "streamed_cost_checkpoints_fixtures.py",
         "verify_m3_parity.py",
+        "verify_pqx_v11.py",
     ],
     timeout = "moderate",
 )
@@ -6868,6 +6872,7 @@ pq_py_test(
         "staged_native_fixtures.py",
         "streamed_cost_checkpoints_fixtures.py",
         "verify_m3_parity.py",
+        "verify_pqx_v11.py",
     ],
     timeout = "moderate",
 )
@@ -7030,6 +7035,8 @@ pq_py_library(
     ],
     deps = [
         "//:prismaquant/__init__",
+        "//:prismaquant/campaign_registry",
+        "//:prismaquant/dag_federated_backend",
         "//:prismaquant/dag_federated_enrollment",
         "//:prismaquant/dag_federated_prep",
         "//:prismaquant/dag_federated_protocol",
@@ -9171,6 +9178,21 @@ pq_py_test(
     timeout = "moderate",
 )
 
+pq_py_test(
+    name = "test_urtq_v11",
+    path = "tests/test_urtq_v11.py",
+    library = ":test_urtq_v11_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
 pq_py_library(
     name = "test_pact_v2_promotion_lib",
     srcs = [
@@ -9891,6 +9913,25 @@ pq_py_test(
         ":conftest",
     ],
     timeout = "moderate",
+)
+
+pq_py_library(
+    name = "test_urtq_v11_lib",
+    srcs = [
+        "test_urtq_v11.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/pqx_pool",
+        "//:prismaquant/pqx_spec",
+        "//:prismaquant/urtq_encode_fast",
+        "//:prismaquant/urtq_lane",
+        "//:prismaquant/urtq_spec",
+        ":pqx_release_fixtures",
+        "@pq_pip//numpy",
+        "@pq_pip//pytest",
+        "@pq_pip//torch",
+    ],
 )
 
 pq_py_test(
@@ -10814,6 +10855,12 @@ pq_py_test(
     path = "tests/test_dag_federated_enrollment_and_edge.py",
     library = ":test_dag_federated_enrollment_and_edge_lib",
     deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:prismaquant/kernels/__init__",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
         ":conftest",
     ],
     timeout = "moderate",
@@ -14635,6 +14682,7 @@ pq_py_test(
         "staged_native_fixtures.py",
         "streamed_cost_checkpoints_fixtures.py",
         "verify_m3_parity.py",
+        "verify_pqx_v11.py",
     ],
     timeout = "moderate",
 )
@@ -15198,6 +15246,7 @@ pq_py_test(
         "staged_native_fixtures.py",
         "streamed_cost_checkpoints_fixtures.py",
         "verify_m3_parity.py",
+        "verify_pqx_v11.py",
     ],
     timeout = "moderate",
 )
@@ -15479,6 +15528,12 @@ pq_py_test(
     path = "tests/test_dag_boinc_adapter.py",
     library = ":test_dag_boinc_adapter_lib",
     deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:prismaquant/kernels/__init__",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
         ":conftest",
     ],
     timeout = "moderate",
@@ -16124,6 +16179,7 @@ pq_py_test(
         "staged_native_fixtures.py",
         "streamed_cost_checkpoints_fixtures.py",
         "verify_m3_parity.py",
+        "verify_pqx_v11.py",
     ],
     timeout = "moderate",
 )
@@ -16195,7 +16251,6 @@ pq_py_test(
         "//:prismaquant/calibration_forward.py",
         "//:prismaquant/calibration_requests.py",
         "//:prismaquant/campaign_disk_governor.py",
-        "//:prismaquant/campaign_registry.py",
         "//:prismaquant/campaign_rows.py",
         "//:prismaquant/capture_layer_chain.py",
         "//:prismaquant/chain_range_split.py",
@@ -18401,6 +18456,7 @@ pq_py_test(
         "staged_native_fixtures.py",
         "streamed_cost_checkpoints_fixtures.py",
         "verify_m3_parity.py",
+        "verify_pqx_v11.py",
     ],
     timeout = "moderate",
 )
@@ -18768,6 +18824,26 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "verify_pqx_v11",
+    srcs = [
+        "verify_pqx_v11.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/pqx_runtime",
+        "//:prismaquant/pqx_schedule",
+        "//:prismaquant/urtq_spec",
+        ":dag_fixtures/__init__",
+        ":dag_fixtures/pqx_export",
+        ":pqx_dsv41_fixtures",
+        ":pqx_release_fixtures",
+        "@pq_pip//numpy",
+        "@pq_pip//pytest",
+        "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
     name = "test_pact_solve_rs_scale_lib",
     srcs = [
         "test_pact_solve_rs_scale.py",
@@ -18975,6 +19051,7 @@ pq_py_test(
         "staged_native_fixtures.py",
         "streamed_cost_checkpoints_fixtures.py",
         "verify_m3_parity.py",
+        "verify_pqx_v11.py",
     ],
     timeout = "moderate",
 )
@@ -19673,6 +19750,7 @@ pq_py_test(
         "staged_native_fixtures.py",
         "streamed_cost_checkpoints_fixtures.py",
         "verify_m3_parity.py",
+        "verify_pqx_v11.py",
     ],
     timeout = "moderate",
 )
@@ -21102,6 +21180,7 @@ pq_py_test(
         "staged_native_fixtures.py",
         "streamed_cost_checkpoints_fixtures.py",
         "verify_m3_parity.py",
+        "verify_pqx_v11.py",
     ],
     timeout = "moderate",
 )
@@ -22035,6 +22114,7 @@ pq_py_test(
         "staged_native_fixtures.py",
         "streamed_cost_checkpoints_fixtures.py",
         "verify_m3_parity.py",
+        "verify_pqx_v11.py",
     ],
     timeout = "moderate",
 )
@@ -25419,6 +25499,7 @@ pq_py_test(
         "staged_native_fixtures.py",
         "streamed_cost_checkpoints_fixtures.py",
         "verify_m3_parity.py",
+        "verify_pqx_v11.py",
     ],
     timeout = "moderate",
 )
@@ -29007,6 +29088,7 @@ pq_py_test(
         "staged_native_fixtures.py",
         "streamed_cost_checkpoints_fixtures.py",
         "verify_m3_parity.py",
+        "verify_pqx_v11.py",
     ],
     timeout = "moderate",
 )
@@ -29526,6 +29608,7 @@ pq_py_test(
         "staged_native_fixtures.py",
         "streamed_cost_checkpoints_fixtures.py",
         "verify_m3_parity.py",
+        "verify_pqx_v11.py",
     ],
     timeout = "moderate",
 )
@@ -30864,6 +30947,7 @@ pq_py_library(
         "//:prismaquant/urtq_spec",
         ":dag_fixtures/__init__",
         ":dag_fixtures/pqx_dsv41_dag",
+        "@pq_pip//numpy",
         "@pq_pip//pytest",
         "@pq_pip//torch",
     ],
@@ -30995,6 +31079,7 @@ pq_py_test(
         "staged_native_fixtures.py",
         "streamed_cost_checkpoints_fixtures.py",
         "verify_m3_parity.py",
+        "verify_pqx_v11.py",
     ],
     timeout = "moderate",
 )
