@@ -1,5 +1,6 @@
 """Bind measured B2, isolated latency, resident storage and actual wire frames to one schedule."""
 from collections import defaultdict
+from fractions import Fraction
 from math import isclose, isfinite
 
 from .digests import DIRECT_ASCII_STRICT as codec, is_sha256hex
@@ -242,187 +243,252 @@ def allowed_decoder_rates(allowed_formats, family, contract):
             for owner, activation, rate in [format_lane(f)] if (owner, activation) == (family, contract)}
 
 
-_ZERO_VISIT_PRIOR_SOURCE = "layer_median_sensitivity"
-_ZERO_VISIT_PRIOR_KEYS = frozenset({
-    "visit_count", "routing_mass", "prior_beta", "prior_source", "zero_visit", "raw_b2",
+_ROUTING_EVIDENCE_KEYS = frozenset({"schema", "evidence_kind", "unit_exposure", "stacks"})
+_ROUTING_STACK_EVIDENCE_KEYS = frozenset({
+    "reference_format", "projections", "experts", "spans", "span_weights", "span_exposure_sum", "span_b2",
 })
+_FORBIDDEN_RAW_ROW_PRIOR_KEYS = ("zero_visit_prior", "routing_prior")
 
 
-def _validate_row_zero_visit_prior(name, fmt, row, expected_beta):
-    if "zero_visit_prior" not in row:
-        return None
-    require(fmt != "BF16", f"{name}/{fmt}: BF16 rows must not carry zero_visit_prior")
-    prior = row["zero_visit_prior"]
-    require(isinstance(prior, dict) and set(prior.keys()) == _ZERO_VISIT_PRIOR_KEYS,
-            f"{name}/{fmt}: invalid zero_visit_prior provenance keys")
-    vc = prior["visit_count"]
-    rm = prior["routing_mass"]
-    beta = prior["prior_beta"]
-    src = prior["prior_source"]
-    zv = prior["zero_visit"]
-    raw_b2 = prior["raw_b2"]
-    require(type(zv) is bool, f"{name}/{fmt}: zero_visit_prior.zero_visit must be a bool")
-    require(type(rm) in (int, float) and isfinite(rm) and rm >= 0.0,
-            f"{name}/{fmt}: zero_visit_prior.routing_mass must be finite and nonnegative")
-    require(type(raw_b2) in (int, float) and isfinite(raw_b2) and raw_b2 >= 0.0,
-            f"{name}/{fmt}: zero_visit_prior.raw_b2 must be finite and nonnegative")
-    require(type(beta) in (int, float) and isfinite(beta) and isclose(float(beta), expected_beta, rel_tol=0.0, abs_tol=1e-12),
-            f"{name}/{fmt}: zero_visit_prior.prior_beta ({beta}) differs from spec prior_beta ({expected_beta})")
-    require(src == _ZERO_VISIT_PRIOR_SOURCE,
-            f"{name}/{fmt}: zero_visit_prior.prior_source must be {_ZERO_VISIT_PRIOR_SOURCE!r}")
-    if zv:
-        require(type(vc) is int and vc == 0, f"{name}/{fmt}: zero_visit_prior.visit_count must be 0 when zero_visit is True")
-        require(float(rm) == 0.0, f"{name}/{fmt}: zero_visit_prior.routing_mass must be 0.0 when zero_visit is True")
-        require(float(raw_b2) == 0.0, f"{name}/{fmt}: zero_visit_prior.raw_b2 must be 0.0 when zero_visit is True")
-        require(row["b2"] > 0.0, f"{name}/{fmt}: priored zero-visit expert cannot keep b2 == 0")
-    else:
-        require(vc is None or (type(vc) is int and vc > 0),
-                f"{name}/{fmt}: zero_visit_prior.visit_count must be None or a positive int when zero_visit is False")
-        require(float(rm) > 0.0, f"{name}/{fmt}: zero_visit_prior.routing_mass must be positive when zero_visit is False")
-    return prior
+def _merge_routing_evidence(evidence_docs):
+    from .pact_routed_tiered_dp import ROUTING_EVIDENCE_KIND, ROUTING_EVIDENCE_SCHEMA
+
+    unit_exposure, stacks = {}, {}
+    for ev in evidence_docs:
+        require(isinstance(ev, dict) and set(ev.keys()) == _ROUTING_EVIDENCE_KEYS,
+                "invalid routing_evidence fields")
+        require(ev["schema"] == ROUTING_EVIDENCE_SCHEMA,
+                f"unsupported routing_evidence schema {ev['schema']!r}")
+        require(ev["evidence_kind"] == ROUTING_EVIDENCE_KIND,
+                f"unsupported routing_evidence evidence_kind {ev['evidence_kind']!r}")
+        require(isinstance(ev["unit_exposure"], dict) and isinstance(ev["stacks"], dict),
+                "routing_evidence unit_exposure and stacks must be dicts")
+        for unit, count in ev["unit_exposure"].items():
+            require(isinstance(unit, str) and unit not in unit_exposure and type(count) is int and count >= 0,
+                    f"invalid or duplicate routing_evidence.unit_exposure at {unit!r}")
+            unit_exposure[unit] = count
+        for stack, srec in ev["stacks"].items():
+            require(isinstance(stack, str) and stack not in stacks and isinstance(srec, dict),
+                    f"invalid or duplicate routing_evidence.stacks at {stack!r}")
+            stacks[stack] = srec
+    return dict(
+        schema=ROUTING_EVIDENCE_SCHEMA,
+        evidence_kind=ROUTING_EVIDENCE_KIND,
+        unit_exposure=unit_exposure,
+        stacks=stacks,
+    )
 
 
-def _apply_pqx_zero_visit_prior(units, costs, visits, routing_mass, unrouted, spec):
-    """Apply the ``pact_routed_tiered_dp`` ``beta = 0.15`` uniform + layer-median prior to zero-visit MoE experts.
+def _apply_pqx_routing_prior(units, costs, routing_evidence, beta, *, allow_v11=False):
+    """Apply the closed-form Bühlmann–Straub Empirical-Bayes routing prior to every routed MoE cohort.
 
-    Refuses unpriored zero prices across all quantized rates on any ``routed_moe`` unit unless visit count and
-    prior provenance are recorded, preserves full layer cohort ``routing_mass`` and expert count ``E`` across mixed
-    menus, and reconstructs every cohort in a single pass from raw observations so pre-priored rows are verified
-    without double-application.
+    Derives one stack-level ``k = w / t`` from multi-span evidence at the stack's lowest common admitted quantized
+    format ``>= R512``, reconciles span exposures and span B2 totals against pinned per-unit costs, shrinks every
+    quantized format in both terms of the ``beta``-uniform mixture, leaves ``BF16`` untouched, and returns compact
+    per-stack provenance.
     """
     from .pqx_spec import resolve_moe_expert_role
-    from .pact_routed_tiered_dp import DEFAULT_PRIOR_BETA, apply_zero_visit_prior
+    from .urtq_spec import select_routing_reference_format
+    from .pact_routed_tiered_dp import (
+        DEFAULT_MIN_RUNG_Q256, ROUTING_EVIDENCE_KIND, ROUTING_PRIOR_SCHEMA, ROUTING_PRIOR_SOURCE,
+        apply_buhlmann_straub_prior, buhlmann_straub_stack_moments,
+    )
 
-    prior_beta = spec.get("zero_visit_prior_beta", DEFAULT_PRIOR_BETA)
-    require(type(prior_beta) in (int, float) and isfinite(prior_beta) and 0.0 < prior_beta < 1.0,
-            "zero_visit_prior_beta must lie in (0, 1)")
-    prior_beta = float(prior_beta)
+    require(type(beta) in (int, float) and isfinite(beta) and 0.0 < beta < 1.0,
+            "routing_prior_beta must lie in (0, 1)")
+    beta = float(beta)
 
-    cohorts = defaultdict(list)
-    needs_prior = set()
-    pre_priored_units = {}
+    stack_units = defaultdict(lambda: defaultdict(dict))
+    routed_names = set()
     for name, unit in units.items():
         if unit.get("structure") != "routed_moe":
             continue
-        quant_fmts = [f for f in costs[name] if f != "BF16"]
-        row_priors = {f: _validate_row_zero_visit_prior(name, f, costs[name][f], prior_beta) for f in costs[name]}
-        has_any_prior = any(v is not None for v in row_priors.values())
-        pre_priored = bool(quant_fmts) and all(row_priors[f] is not None for f in quant_fmts)
-        require(not has_any_prior or pre_priored, f"{name}: partial zero_visit_prior provenance across formats")
-
-        visit = visits.get(name)
-        mass = routing_mass.get(name)
-        if visit is not None and mass is not None:
-            require((visit == 0) == (mass == 0.0),
-                    f"{name}: inconsistent sequences_with_gradient={visit} and routing_mass={mass}")
-        if name in unrouted:
-            require(visit in (None, 0) and mass in (None, 0.0),
-                    f"{name}: unrouted expert cannot have positive visits or routing_mass")
-            visit = 0
-        is_zero_visit = (visit == 0) or (mass == 0.0)
-        all_zero_b2 = bool(quant_fmts) and all(costs[name][f]["b2"] == 0 for f in quant_fmts)
-
-        if pre_priored:
-            first = row_priors[quant_fmts[0]]
-            vc = first["visit_count"]
-            rm = float(first["routing_mass"])
-            zv = first["zero_visit"]
-            require(all(row_priors[f]["visit_count"] == vc
-                        and isclose(float(row_priors[f]["routing_mass"]), rm, rel_tol=1e-9, abs_tol=1e-12)
-                        and row_priors[f]["zero_visit"] is zv for f in quant_fmts),
-                    f"{name}: conflicting zero_visit_prior metadata across formats")
-            require(visit is None or vc == visit,
-                    f"{name}: sequences_with_gradient disagrees with zero_visit_prior.visit_count")
-            require(mass is None or isclose(float(mass), rm, rel_tol=1e-9, abs_tol=1e-12),
-                    f"{name}: routing_mass disagrees with zero_visit_prior.routing_mass")
-            require((visit is None or (visit == 0) == zv) and (mass is None or (mass == 0.0) == zv)
-                    and ((name not in unrouted) or zv),
-                    f"{name}: zero_visit_prior.zero_visit disagrees with observed visit/mass evidence")
-            pre_priored_units[name] = dict(visit_count=vc, routing_mass=rm, prior_beta=prior_beta,
-                                           prior_source=_ZERO_VISIT_PRIOR_SOURCE, prior_applied=True,
-                                           zero_visit=zv)
-        elif is_zero_visit:
-            require(all_zero_b2, f"{name}: zero-visit routed MoE expert has nonzero raw B2 without prior provenance")
-            needs_prior.add(name)
-        elif all_zero_b2:
-            require(visit is not None and visit > 0,
-                    f"{name}: unpriored zero B2 across all rates for routed MoE expert without visit count or prior provenance")
-
+        routed_names.add(name)
         role = resolve_moe_expert_role(name, unit)
         require(role is not None, f"{name}: routed_moe unit cannot resolve MoE expert role")
         stack, expert_id, proj = role
-        cohorts[stack, proj].append((expert_id, name))
+        require(proj not in stack_units[stack][expert_id], f"{name}: duplicate MoE role {role}")
+        stack_units[stack][expert_id][proj] = name
 
-    if not needs_prior and not pre_priored_units:
-        return None
+    unit_exposure = routing_evidence["unit_exposure"]
+    stacks_ev = routing_evidence["stacks"]
+    require(set(unit_exposure.keys()) == routed_names,
+            "routing_evidence.unit_exposure does not match the routed_moe unit roster")
+    require(set(stacks_ev.keys()) == set(stack_units.keys()),
+            "routing_evidence.stacks does not cover all routed_moe stacks")
 
-    provenance_units = {}
-    for (stack, proj), entries in sorted(cohorts.items()):
-        members = [name for _, name in sorted(entries)]
-        zero_members = [m for m in members if m in needs_prior]
-        pre_members = [m for m in members if m in pre_priored_units]
-        if not zero_members and not pre_members:
-            continue
-        require(len(members) >= 2,
-                f"{stack}.{proj}: cannot derive zero-visit prior for a single-expert cohort ({(zero_members or pre_members)[0]})")
+    for name in sorted(routed_names):
+        if unit_exposure[name] == 0:
+            for fmt, row in costs[name].items():
+                if fmt != "BF16":
+                    require(float(row["b2"]) == 0.0,
+                            f"{name}/{fmt}: zero-exposure routed MoE unit has nonzero raw B2")
 
-        use_mass = all(m in routing_mass or m in pre_priored_units for m in members)
-        if not use_mass:
-            require(all(m in visits or m in unrouted for m in members),
-                    f"{stack}.{proj}: missing visit counts for routed MoE siblings needed by zero-visit prior")
-        mass_vec = [
-            (float(routing_mass[m]) if m in routing_mass else float(pre_priored_units[m]["routing_mass"]))
-            if use_mass else float(0 if m in unrouted else visits[m])
-            for m in members
-        ]
-        require(any(v > 0.0 for v in mass_vec),
-                f"{stack}.{proj}: all routed MoE experts have zero visits; cannot derive layer median sensitivity prior")
+    stacks_provenance = {}
+    for stack, by_expert in sorted(stack_units.items()):
+        srec = stacks_ev[stack]
+        require(isinstance(srec, dict) and set(srec.keys()) == _ROUTING_STACK_EVIDENCE_KEYS,
+                f"{stack}: invalid routing_evidence stack fields")
+        experts = sorted(by_expert)
+        require(len(experts) >= 2 and srec["experts"] == experts,
+                f"{stack}: routing_evidence experts must match all {len(experts)} stack experts (>= 2)")
+        proj_sets = {tuple(sorted(by_expert[e])) for e in experts}
+        require(len(proj_sets) == 1, f"{stack}: routed experts differ in projection roles")
+        projections = list(next(iter(proj_sets)))
+        require(bool(projections) and srec["projections"] == projections,
+                f"{stack}: routing_evidence projections differ from stack projections")
 
-        quant_by_member = {m: {f for f in costs[m] if f != "BF16"} for m in members}
-        target_fmts = sorted({f for m in (zero_members + pre_members) for f in quant_by_member[m]})
-        require(bool(target_fmts), f"{stack}.{proj}: zero-visit routed MoE expert has no quantized formats to price")
+        stack_member_units = [by_expert[e][p] for e in experts for p in projections]
+        common_fmts = set.intersection(*({f for f in costs[u] if f != "BF16"} for u in stack_member_units))
+        expected_ref = select_routing_reference_format(common_fmts, allow_v11=allow_v11, min_rung_q256=DEFAULT_MIN_RUNG_Q256)
+        require(srec["reference_format"] == expected_ref,
+                f"{stack}: routing_evidence reference_format {srec['reference_format']!r} differs from {expected_ref!r}")
 
-        avail_mask = [[fmt in costs[m] for fmt in target_fmts] for m in members]
-        raw_matrix = [
-            [
-                (float(costs[m][fmt]["zero_visit_prior"]["raw_b2"]) if m in pre_priored_units
-                 else float(costs[m][fmt]["b2"]))
-                if fmt in costs[m] else 0.0
-                for fmt in target_fmts
-            ]
-            for m in members
-        ]
-        _, _, _, _, planned = apply_zero_visit_prior(
-            mass_vec, raw_matrix, prior_beta=prior_beta, available_mask=avail_mask,
+        spans = srec["spans"]
+        span_weights = srec["span_weights"]
+        require(isinstance(spans, list) and len(spans) >= 2
+                and all(isinstance(s, list) and len(s) == 2 and all(type(x) is int for x in s) and 0 <= s[0] < s[1] for s in spans)
+                and all(a[1] <= b[0] for a, b in zip(spans, spans[1:])),
+                f"{stack}: routing_evidence spans must be at least two ordered disjoint row spans")
+        n_spans = len(spans)
+        require(isinstance(span_weights, list) and len(span_weights) == n_spans
+                and all(type(w) is int and w > 0 for w in span_weights),
+                f"{stack}: routing_evidence span_weights must hold positive integers matching spans")
+
+        exp_sum_mat = srec["span_exposure_sum"]
+        span_b2_mat = srec["span_b2"]
+        n_experts = len(experts)
+        require(isinstance(exp_sum_mat, list) and len(exp_sum_mat) == n_spans
+                and all(isinstance(row, list) and len(row) == n_experts
+                        and all(type(x) is int and x >= 0 for x in row) for row in exp_sum_mat),
+                f"{stack}: routing_evidence span_exposure_sum must be an R x E matrix of non-negative ints")
+        require(isinstance(span_b2_mat, list) and len(span_b2_mat) == n_spans
+                and all(isinstance(row, list) and len(row) == n_experts
+                        and all(type(x) in (int, float) and isfinite(x) and x >= 0.0 for x in row) for row in span_b2_mat),
+                f"{stack}: routing_evidence span_b2 must be an R x E matrix of finite non-negative numbers")
+
+        total_w = sum(span_weights)
+        for idx, e in enumerate(experts):
+            exp_units = [by_expert[e][p] for p in projections]
+            want_exp_sum = sum(unit_exposure[u] for u in exp_units)
+            got_exp_sum = sum(exp_sum_mat[r][idx] for r in range(n_spans))
+            require(got_exp_sum == want_exp_sum,
+                    f"{stack} expert {e}: span_exposure_sum ({got_exp_sum}) disagrees with unit_exposure ({want_exp_sum})")
+            reconciled_b2 = sum((span_weights[r] / total_w) * float(span_b2_mat[r][idx]) for r in range(n_spans))
+            cost_b2 = sum(float(costs[u][expected_ref]["b2"]) for u in exp_units)
+            require(isclose(reconciled_b2, cost_b2, rel_tol=1e-9, abs_tol=1e-15),
+                    f"{stack} expert {e}: weighted span_b2 ({reconciled_b2}) disagrees with {expected_ref} b2 ({cost_b2})")
+
+        n_proj = len(projections)
+        span_exposure = [[cell / n_proj for cell in row] for row in exp_sum_mat]
+        moments = buhlmann_straub_stack_moments(span_exposure, span_b2_mat, span_weights)
+        stacks_provenance[stack] = dict(
+            reference_format=expected_ref,
+            experts=moments.experts,
+            active_experts=moments.active_experts,
+            zero_exposure_experts=moments.zero_exposure_experts,
+            spans=moments.spans,
+            df_w=moments.df_w,
+            total_exposure=moments.total_exposure,
+            mode=moments.mode,
+            k=moments.k,
+            w=moments.w,
+            t=moments.t,
         )
 
-        for idx, m in enumerate(members):
-            is_zero = mass_vec[idx] == 0.0
-            vc = (pre_priored_units[m]["visit_count"] if m in pre_priored_units
-                  else (0 if m in unrouted else int(visits[m]) if m in visits else (0 if is_zero else None)))
-            touched = False
-            for j, fmt in enumerate(target_fmts):
-                if not avail_mask[idx][j]:
-                    continue
-                touched = True
-                adj = float(planned[idx, j])
-                if is_zero:
-                    require(adj > 0.0,
-                            f"{m}/{fmt}: cannot derive nonzero zero-visit prior when active cohort siblings have zero B2")
-                if m in pre_priored_units:
-                    require(isclose(float(costs[m][fmt]["b2"]), adj, rel_tol=1e-9, abs_tol=1e-12),
-                            f"{m}/{fmt}: pre-priored b2 ({costs[m][fmt]['b2']}) disagrees with single-pass zero-visit prior ({adj})")
-                else:
-                    prior_rec = dict(visit_count=vc, routing_mass=mass_vec[idx], prior_beta=prior_beta,
-                                     prior_source=_ZERO_VISIT_PRIOR_SOURCE, zero_visit=is_zero,
-                                     raw_b2=raw_matrix[idx][j])
-                    costs[m][fmt] = dict(costs[m][fmt], b2=adj, zero_visit_prior=prior_rec)
-            if touched:
-                provenance_units[m] = dict(visit_count=vc, routing_mass=mass_vec[idx], prior_beta=prior_beta,
-                                           prior_source=_ZERO_VISIT_PRIOR_SOURCE, prior_applied=True,
-                                           zero_visit=is_zero)
+        for proj in projections:
+            members = [by_expert[e][proj] for e in experts]
+            exposures = [unit_exposure[m] for m in members]
+            target_fmts = sorted({f for m in members for f in costs[m] if f != "BF16"})
+            require(bool(target_fmts), f"{stack}.{proj}: routed MoE cohort has no quantized formats to price")
+            avail_mask = [[fmt in costs[m] for fmt in target_fmts] for m in members]
+            raw_matrix = [
+                [float(costs[m][fmt]["b2"]) if fmt in costs[m] else 0.0 for fmt in target_fmts]
+                for m in members
+            ]
+            _, _, _, planned = apply_buhlmann_straub_prior(
+                exposures, raw_matrix, k=moments.k, beta=beta, available_mask=avail_mask,
+            )
+            for idx, m in enumerate(members):
+                for j, fmt in enumerate(target_fmts):
+                    if avail_mask[idx][j]:
+                        costs[m][fmt] = dict(costs[m][fmt], b2=float(planned[idx, j]))
 
-    return dict(beta=prior_beta, source=_ZERO_VISIT_PRIOR_SOURCE, units=provenance_units)
+    return dict(
+        schema=ROUTING_PRIOR_SCHEMA,
+        source=ROUTING_PRIOR_SOURCE,
+        evidence_kind=ROUTING_EVIDENCE_KIND,
+        beta=beta,
+        stacks=stacks_provenance,
+    )
+
+
+def verify_pqx_routing_prior(schedule, prices_inputs, root):
+    """Recompute and verify ``schedule['routing_prior']`` and routed block losses against pinned sensitivity files."""
+    from .digests import DIRECT_ASCII_STRICT as codec
+    from .pact_campaign_io import campaign_json
+    from .pact_routed_tiered_dp import DEFAULT_ROUTING_PRIOR_BETA
+    from .pact_v2_binder import pqx_schedule_policy, unit_allows_half_bits
+    from .pqx_spec import LOOKUP_STRUCTURES, NATIVE_LEAF_FORMATS, parse_exl3_format_name
+    from .urtq_spec import URTQ1_QUARTER_RATES_TOKEN, is_urtq_format_name, parse_urtq_format_name
+
+    require("zero_visit_prior_beta" not in prices_inputs,
+            "legacy zero_visit_prior_beta is removed; use routing_prior_beta")
+    compat_profile, must_understand, _, _ = pqx_schedule_policy(prices_inputs)
+    tokens = frozenset(must_understand)
+    v11 = URTQ1_QUARTER_RATES_TOKEN in tokens
+    units = prices_inputs["units"]
+    routed_units = {n for n, u in units.items() if u.get("structure") == "routed_moe"}
+    require(bool(routed_units), "verify_pqx_routing_prior requires routed_moe units")
+
+    from .pact_continuous_surface import require_b2_measurement
+    raw_costs, evidence_docs, unrouted = {}, [], set()
+    for ref in prices_inputs["sensitivity"]:
+        doc = read_pin(root, ref)
+        doc_unrouted = doc.get("unrouted_units")
+        if doc_unrouted is not None:
+            require(isinstance(doc_unrouted, list) and all(isinstance(n, str) for n in doc_unrouted),
+                    "invalid unrouted_units")
+            unrouted.update(doc_unrouted)
+        doc_routed = [n for n in doc["per_unit"] if n in routed_units]
+        if doc_routed:
+            require("routing_evidence" in doc, "pinned sensitivity document lacks routing_evidence")
+            evidence_docs.append(doc["routing_evidence"])
+        for name in doc_routed:
+            require(name not in raw_costs, f"duplicate B2 unit {name}")
+            unit = units[name]
+            raw_costs[name] = {}
+            for fmt, row in doc["per_unit"][name].items():
+                for bad_key in _FORBIDDEN_RAW_ROW_PRIOR_KEYS:
+                    require(bad_key not in row, f"{name}/{fmt}: raw sensitivity row must not carry {bad_key}")
+                native = is_urtq_format_name(fmt)
+                if native:
+                    require("guard" in row, f"{name}/{fmt}: an URTQ1 price row without its row-collapse verdict")
+                if (native and row["guard"]["reasons"]) or wire_health(row):
+                    continue
+                require_b2_measurement(row)
+                rate = (None if unit.get("structure") in LOOKUP_STRUCTURES or fmt in NATIVE_LEAF_FORMATS
+                        else parse_urtq_format_name(fmt, allow_v11=v11) if native
+                        else None if fmt.startswith("EXL3_EXT_") else parse_exl3_format_name(fmt))
+                if type(rate) is not float or unit_allows_half_bits(unit, name, native=native):
+                    raw_costs[name][fmt] = dict(row)
+    require(raw_costs.keys() == routed_units, "pinned sensitivity documents do not cover all routed_moe units")
+    merged = _merge_routing_evidence(evidence_docs)
+    for name in sorted(unrouted & routed_units):
+        require(merged["unit_exposure"].get(name) == 0,
+                f"{name}: unrouted expert cannot have positive routing_evidence.unit_exposure")
+    beta = prices_inputs.get("routing_prior_beta", DEFAULT_ROUTING_PRIOR_BETA)
+    expected_prior = _apply_pqx_routing_prior(units, raw_costs, merged, beta, allow_v11=v11)
+    require(schedule.get("routing_prior") == campaign_json(codec.encoded(expected_prior)),
+            "schedule routing_prior differs from recomputed pinned sensitivity moments")
+    for menu in schedule["blocks"]:
+        members = menu[0]["assignment"].keys()
+        if not (members & routed_units):
+            continue
+        for opt in menu:
+            want_loss = str(sum(Fraction(raw_costs[u][f]["b2"]) for u, f in opt["assignment"].items()))
+            require(opt["loss"] == want_loss,
+                    f"schedule routed block loss differs from recomputed routing prior for {sorted(opt['assignment'])}")
 
 
 @pricing_scope()
@@ -435,6 +501,11 @@ def assemble_pqx_prices(spec, base, output, *, gate_estimator=GATE_ESTIMATOR):
     from .pact_v2_binder import (PQX_BYTE_SCOPE, PQX_COMPAT_STRICT, pqx_fixed_bytes, pqx_schedule_policy,
                                  extended_assignment_rate, unit_allows_half_bits)
 
+    require("zero_visit_prior_beta" not in spec, "legacy zero_visit_prior_beta is removed; use routing_prior_beta")
+    if "routing_prior_beta" in spec:
+        beta_spec = spec["routing_prior_beta"]
+        require(type(beta_spec) in (int, float) and isfinite(beta_spec) and 0.0 < beta_spec < 1.0,
+                "routing_prior_beta must lie in (0, 1)")
     compat_profile, must_understand, max_buckets, _ = pqx_schedule_policy(spec)
     tokens = frozenset(must_understand)
     v11 = URTQ1_QUARTER_RATES_TOKEN in tokens
@@ -444,7 +515,7 @@ def assemble_pqx_prices(spec, base, output, *, gate_estimator=GATE_ESTIMATOR):
     require(spec.get("q_half_bits", True) or not any(unit_allows_half_bits(u, n, native=True) for n, u in units.items()
                                                      if u.get("structure") not in LOOKUP_STRUCTURES),
             "q_half_bits is false, but a unit allows half rates")
-    visits, routing_mass, unrouted, escapes = {}, {}, set(), {}
+    unrouted, escapes, evidence_docs, routed_docs_without_evidence = set(), {}, [], False
     for ref in spec["sensitivity"]:
         doc = read_pin(base, ref)
         scope = doc.get("token_scope", "all")
@@ -466,32 +537,25 @@ def assemble_pqx_prices(spec, base, output, *, gate_estimator=GATE_ESTIMATOR):
                                      gate_estimator=gate_estimator)
         require(protocol in (None, draw), "different PQX B2 draw or token_scope")
         protocol = draw
-        doc_visits = doc.get("sequences_with_gradient")
-        if doc_visits is not None:
-            require(isinstance(doc_visits, dict), "invalid sequences_with_gradient")
-        doc_mass = doc.get("routing_mass")
-        if doc_mass is not None:
-            require(isinstance(doc_mass, dict), "invalid routing_mass")
         doc_unrouted = doc.get("unrouted_units")
         if doc_unrouted is not None:
             require(isinstance(doc_unrouted, list) and all(isinstance(n, str) for n in doc_unrouted),
                     "invalid unrouted_units")
             unrouted.update(doc_unrouted)
+        doc_has_routed = any(n in units and units[n].get("structure") == "routed_moe" for n in doc["per_unit"])
+        if "routing_evidence" in doc:
+            evidence_docs.append(doc["routing_evidence"])
+        elif doc_has_routed:
+            routed_docs_without_evidence = True
         for name, menu in doc["per_unit"].items():
             require(name in units and name not in costs, f"unknown or duplicate B2 unit {name}")
-            if doc_visits is not None and name in doc_visits:
-                v = doc_visits[name]
-                require(type(v) is int and v >= 0, f"invalid sequences_with_gradient at {name}")
-                visits[name] = v
-            if doc_mass is not None and name in doc_mass:
-                m = doc_mass[name]
-                require(type(m) in (int, float) and isfinite(m) and m >= 0, f"invalid routing_mass at {name}")
-                routing_mass[name] = float(m)
             unit = units[name]
             shape = [unit["out_features"], unit["in_features"]]
             costs[name] = {}
             lookup = unit.get("structure") in LOOKUP_STRUCTURES
             for fmt, row in menu.items():
+                for bad_key in _FORBIDDEN_RAW_ROW_PRIOR_KEYS:
+                    require(bad_key not in row, f"{name}/{fmt}: raw sensitivity row must not carry {bad_key}")
                 if lookup:
                     layout = pqx_lookup_bytes(name, unit, fmt, fixed.get("unified_memory"), require=require)
                 rate = (None if lookup or fmt in NATIVE_LEAF_FORMATS else parse_urtq_format_name(fmt, allow_v11=v11) if is_urtq_format_name(fmt)
@@ -532,7 +596,30 @@ def assemble_pqx_prices(spec, base, output, *, gate_estimator=GATE_ESTIMATOR):
             for name in block["members"]:
                 require(costs[name].keys() | escapes.get(name, {}).keys() == menu,
                         f"{name}: B2 cells differ from the planned menu: {sorted((costs[name].keys() | escapes.get(name, {}).keys()) ^ menu)}")
-    zero_visit_prior = _apply_pqx_zero_visit_prior(units, costs, visits, routing_mass, unrouted, spec)
+    routed_names = {n for n, u in units.items() if u.get("structure") == "routed_moe"}
+    routing_prior = None
+    if routed_names:
+        any_pos_b2 = any(
+            costs[n][f]["b2"] > 0
+            for n in routed_names for f in costs[n] if f != "BF16"
+        )
+        any_partial_zero_b2 = any_pos_b2 and any(
+            bool(qfmts) and all(costs[n][f]["b2"] == 0 for f in qfmts)
+            for n in routed_names for qfmts in ([f for f in costs[n] if f != "BF16"],)
+        )
+        needs_routing_prior = bool(evidence_docs) or ("routing_prior_beta" in spec) or any_partial_zero_b2 or bool(unrouted & routed_names)
+        if needs_routing_prior:
+            require(bool(evidence_docs) and not routed_docs_without_evidence,
+                    "routed_moe pricing requires complete multi-span routing_evidence")
+            from .pact_routed_tiered_dp import DEFAULT_ROUTING_PRIOR_BETA
+            merged_evidence = _merge_routing_evidence(evidence_docs)
+            for name in sorted(unrouted & routed_names):
+                require(merged_evidence["unit_exposure"].get(name) == 0,
+                        f"{name}: unrouted expert cannot have positive routing_evidence.unit_exposure")
+            beta = spec.get("routing_prior_beta", DEFAULT_ROUTING_PRIOR_BETA)
+            routing_prior = _apply_pqx_routing_prior(units, costs, merged_evidence, beta, allow_v11=v11)
+    else:
+        require(not evidence_docs, "routing_evidence supplied without routed_moe units")
     gated = spec.get("gated", True)
     fused = spec.get("fused_groups", [])
     if fused and "allowed_formats" in spec:  # Prune whole tuples only inside the allowed menu, so pruning stays exact.
@@ -549,8 +636,8 @@ def assemble_pqx_prices(spec, base, output, *, gate_estimator=GATE_ESTIMATOR):
                     fixed=fixed, fixed_wire=wire, fixed_resident=resident, token_scope=protocol[0], **part)
     if protocol[1]:
         schedule["decode_always_a16"] = True
-    if zero_visit_prior is not None:
-        schedule["zero_visit_prior"] = zero_visit_prior
+    if routing_prior is not None:
+        schedule["routing_prior"] = routing_prior
     if escapes:
         schedule["row_collapse_escapes"] = escapes
     if compat_profile != PQX_COMPAT_STRICT or must_understand:

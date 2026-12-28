@@ -463,7 +463,7 @@ def test_a_forged_summary_or_file_of_a_solve_is_refused(solved, capsys):
         (lambda d: d.update(resident_caps=[1 << 40] * 2), tier, "the summary differs from the arms that its inputs plan"),
         (lambda d: d["deployment"]["args"].remove("--enforce-eager"), tier, "the summary differs from the arms that its inputs plan"),
         (lambda d: d["inputs"].update(kv_cache_bytes=2 * KV), tier, "the summary differs from the arms that its inputs plan"),
-        (lambda d: d["inputs"].update(zero_visit_prior_beta=0.5), tier, "summary inputs\\['zero_visit_prior_beta'\\] differs from priced inputs"),
+        (lambda d: d["inputs"].update(routing_prior_beta=0.5), tier, "summary inputs\\['routing_prior_beta'\\] differs from priced inputs"),
         (lambda d: d["runtime"].update(commit="0" * 40), tier, "priced with the pinned runtime"),
         (lambda d: d["inputs"].pop("runtime"), tier, "priced with the pinned runtime"),
         (lambda d: d["decision"].update(sha256=sha(b"other")), tier, "the decision record does not approve these prices"),

@@ -12,7 +12,7 @@ import re
 from .digests import bytes_sha256hex
 from .urtq_names import (FAMILY, RATES, RATES_V11, QUARTER_RATES, URTQ1_QUARTER_RATES_TOKEN, urtq_rate, format_urtq_name,
                          is_urtq_format_name, is_v11_quarter_rate, k2_of, k4_of, parse_urtq_format_name)
-from .pqx_rates import TILE, LinearBytes
+from .pqx_rates import TILE, LinearBytes, parse_exl3_format_name
 from .pqx_spec import EMBED_GROUP_DIM, EMBEDDING_LOOKUP_OWNERS, MUL1_RING_FORMAT, embedding_scopes, ring_embedding_shapes
 
 QUANT_FORMAT, CODEBOOK, NONE_CODEBOOK = "urtq1", "urtq1_cubic", "none"
@@ -93,6 +93,29 @@ def moe_plan_table_bytes(local_experts, roles, global_experts) -> int:
     _check_urtq(all(type(n) is int and n >= 0 for n in (local_experts, roles, global_experts))
              and roles in (2, 3) and local_experts <= global_experts, "MoE plan table")
     return 48 * local_experts * roles + 4 * local_experts + 8 * global_experts if local_experts else 0
+
+
+def select_routing_reference_format(common_formats, *, allow_v11=False, min_rung_q256: int = 512) -> str:
+    """Lowest common admitted quantized format at or above ``min_rung_q256`` (default ``R512`` / 2.0 bpw)."""
+    _check_urtq(type(min_rung_q256) is int and min_rung_q256 > 0, "min_rung_q256 must be a positive integer")
+    candidates = []
+    for fmt in common_formats:
+        if fmt == "BF16":
+            continue
+        if is_urtq_format_name(fmt):
+            rate = parse_urtq_format_name(fmt, allow_v11=allow_v11)
+        elif fmt == "FP8_E4M3":
+            rate = 8.0
+        elif isinstance(fmt, str) and fmt.startswith("EXL3_"):
+            rate = parse_exl3_format_name(fmt)
+        else:
+            continue
+        q256 = int(round(rate * 256))
+        if q256 >= min_rung_q256:
+            candidates.append((q256, fmt))
+    if not candidates:
+        raise ValueError(f"no common admitted quantized format at or above R{min_rung_q256}")
+    return min(candidates)[1]
 
 
 def required_tokens(scale_dtype, *, rate=None, allow_v11=False) -> frozenset[str]:
