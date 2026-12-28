@@ -160,8 +160,6 @@ SOLVER_CONTRACT = "additive_candidate_proposal_then_exact_assignment_filter"
 @dataclass(frozen=True)
 class ScalarSelection:
     proposal: dict[str, str]
-    assignment: dict[str, str]
-    exact_bytes: int
     achieved_bits: float
     loss: float
 
@@ -169,7 +167,7 @@ class ScalarSelection:
 def solve_scalar(
     stats, candidates, target, format_specs, format_rank, bit_precision, *,
     space, profile, tolerance, diagnostics,
-    no_fused_promote=False, paired_trade=None, byte_budget=None, fixed_bytes=0, shared_sidecars=(),
+    no_fused_promote=False, paired_trade=None,
 ):
     """Check the exact charge before accepting each expanded proposal."""
     diagnostics.update(solver_contract=SOLVER_CONTRACT, global_optimality_claimed=False,
@@ -188,12 +186,9 @@ def solve_scalar(
             return None
         expanded = space.expand(proposal, include_auxiliary=False).assignment
         payload = space.payload(expanded, require_all_stats=True)
-        extra = fixed_bytes + sum(size for size, users in shared_sidecars
-                                  if any(expanded.get(n) == fmt for n, fmt in users))
-        exact_bits = payload['bits_total'] + 8 * extra
+        exact_bits = payload['bits_total']
         achieved = exact_bits / max(payload['quantizable_params'], 1)
-        feasible = (achieved <= target + tolerance if byte_budget is None
-                    else exact_bits <= 8 * byte_budget)
+        feasible = achieved <= target + tolerance
         trace = dict(attempt=attempt, proposal_target_bits=float(proposal_target),
                      solver_additive_candidate_bpp=float(additive),
                      exact_assignment_payload_bpp=achieved, feasible=feasible)
@@ -208,7 +203,7 @@ def solve_scalar(
         if feasible:
             diagnostics.update(achieved_bits=achieved, solver_additive_candidate_bpp=float(additive),
                                exact_assignment_payload_bpp=achieved)
-            return ScalarSelection(proposal, expanded, int(exact_bits / 8), achieved,
+            return ScalarSelection(proposal, achieved,
                                    compute_assignment_predicted_dloss(proposal, candidates))
         next_target = proposal_target - (achieved - target) - max(float(bit_precision), 1e-9)
         if next_target >= proposal_target or next_target < 0.0:

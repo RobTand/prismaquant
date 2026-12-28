@@ -10,9 +10,8 @@ from prismaquant.activation_operators import FP8_T2, NVFP4_T2, candidate_format,
 from prismaquant.pact_continuous_surface import (
     B2Curve,
     Choice,
+    WireCatalog,
     continuous_domain,
-    plan_ondemand_wire_targets,
-    sparse_pact_anchors,
     water_fill,
 )
 from prismaquant.pact_stage2_affine import AffineLatency, affine_observation, replay_affine_prices
@@ -29,23 +28,10 @@ def curve(name, values, *, structure="dense", family=BF, activation=None):
 
 
 @pytest.mark.parametrize("family,expected", [(BF,(256,3584)),(FP8,(256,2048)),(FP4,(128,1024))])
-def test_contract_band_and_sparse_anchor_knees(family, expected):
+def test_contract_band(family, expected):
     d = continuous_domain(family, "dense", resolve_activation_contract(family))
     assert (d.rates[0],d.rates[-1]) == expected
     assert d.rates == tuple(range(expected[0],expected[1]+1,16))
-    q = sparse_pact_anchors(d)
-    assert (q[0], q[-1]) == expected
-    expected_anchors = {BF:(256,384,512,640,768,896,1024,1536,2048,2816,3584),
-                        FP8:(256,384,512,640,768,896,1024,1408,1792,2048),
-                        FP4:(128,256,384,512,640,768,896,1024)}
-    assert q == expected_anchors[family]
-    assert {256,384,512,640} <= set(q)
-    restricted = {r for r in d.rates if 784 <= r <= 1264}
-    subset = sparse_pact_anchors(d,qualified_rates=restricted)
-    assert (subset[0], subset[-1]) == (min(restricted), max(restricted))
-    assert set(subset) <= restricted
-    if family == BF:
-        assert sparse_pact_anchors(d, qualified_rates=range(2080, 2305)) == (2080, 2192, 2304)
 
 
 def test_alphabet_floor_kkt_and_raw_observation():
@@ -75,7 +61,26 @@ def put_wire(directory, name, data):
     return dict(rel_path=name, source_wire_sha256=digest, blob_sha256=digest, blob_bytes=len(data))
 
 
-def test_byte_and_latency_caps_and_winning_wire_union(tmp_path):
+def test_wire_catalog_inspect_checks_present_missing_and_digest_mismatch(tmp_path):
+    corrupt = put_wire(tmp_path, "corrupt", b"good")
+    (tmp_path / "corrupt").write_bytes(b"evil")
+    missing = put_wire(tmp_path, "gone", b"x")
+    (tmp_path / "gone").unlink()
+    wires = WireCatalog(
+        {
+            f"{BF}_R512": {"k": put_wire(tmp_path, "k", b"k")},
+            f"{BF}_R528": {"q": put_wire(tmp_path, "q", b"q"), "bad": corrupt, "gone": missing},
+        },
+        tmp_path,
+    )
+    assert wires.inspect("q", f"{BF}_R528") == ((1, None),)
+    assert wires.inspect("k", f"{BF}_R528") is None
+    assert wires.inspect("gone", f"{BF}_R528") is None
+    with pytest.raises(ValueError, match="physical wire size or digest differs"):
+        wires.inspect("bad", f"{BF}_R528")
+
+
+def test_byte_and_latency_caps():
     menus = {unit:[Choice({unit:f"{BF}_R{q}"}, loss, size, ms) for q,loss,size,ms in choices]
              for unit,choices in {"q":[(512,9,20,1),(528,4,30,2),(544,2,40,3)],
                                   "k":[(512,8,10,1),(528,2,20,3)]}.items()}
@@ -84,10 +89,6 @@ def test_byte_and_latency_caps_and_winning_wire_union(tmp_path):
     assert sum(c.resident_bytes for c in ref.values()) == 50
     fast = water_fill(menus,50,latency_budget_ms=4)
     assert [fast[u].assignments[u] for u in ("q","k")] == [f"{BF}_R544",f"{BF}_R512"]
-    targets = plan_ondemand_wire_targets([c.assignments for m in (ref,fast,ref) for c in m.values()],
-                                         {f"{BF}_R512":{"k":put_wire(tmp_path,"k",b"k")},
-                                          f"{BF}_R528":{"q":put_wire(tmp_path,"q",b"q")}},directory=tmp_path)
-    assert targets == [("k",BF,528),("q",BF,544)]
     with pytest.raises(ValueError,match="infeasible"):
         water_fill(menus,29)
 

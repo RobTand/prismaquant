@@ -674,8 +674,6 @@
     "tests/test_spec_match_profile.py": 36.6,
     "tests/test_stack_sample_cost.py": 12.3,
     "tests/test_stack_sampling_math_validation.py": 3.5,
-    "tests/test_stack_transfer_law.py": 7.2,
-    "tests/test_stack_transfer_law_rows.py": 12.6,
     "tests/test_stage_b_scalar_sync_gaps.py": 3.6,
     "tests/test_stage_cover_mid_copy_mover.py": 7.2,
     "tests/test_stage_settings_guard.py": 7.5,
