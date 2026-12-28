@@ -477,12 +477,50 @@ class DiscreteAssignment:
     predicted_loss: float
 
 
+def _bisect_scalar_routed(
+    b_sub: np.ndarray,
+    bytes_sub: np.ndarray,
+    cap_r: int,
+) -> tuple[np.ndarray, float]:
+    """Bisect a single rank's routed Lagrangian multiplier to fit ``cap_r``."""
+    n_sub = b_sub.shape[0]
+    ar = np.arange(n_sub)
+    idx0 = np.argmin(b_sub, axis=1)
+    if int(bytes_sub[ar, idx0].sum()) <= cap_r:
+        return idx0, 0.0
+    min_idx = np.argmin(np.where(np.isfinite(b_sub), bytes_sub, np.inf), axis=1)
+    b_f = bytes_sub.astype(np.float64)
+    lo, hi = 0.0, 1e-13
+    best_idx = None
+    best_lam = hi
+    while hi < 1e6:
+        idx = np.argmin(b_sub + hi * b_f, axis=1)
+        if int(bytes_sub[ar, idx].sum()) <= cap_r:
+            best_idx = idx
+            best_lam = hi
+            break
+        lo = hi
+        hi *= 4.0
+    if best_idx is None:
+        return min_idx, hi
+    for _ in range(52):
+        mid = 0.5 * (lo + hi)
+        idx = np.argmin(b_sub + mid * b_f, axis=1)
+        if int(bytes_sub[ar, idx].sum()) <= cap_r:
+            hi = mid
+            best_idx = idx
+            best_lam = mid
+        else:
+            lo = mid
+    return best_idx, best_lam
+
+
 def _solve_lagrangian(
     target: ReplayTarget,
     routed_losses: Mapping[int, np.ndarray],
     routed_avail: Mapping[int, np.ndarray],
 ) -> DiscreteAssignment:
-    """Fast discrete Lagrangian bisection enforcing strict per-rank cap feasibility on all ranks."""
+    """Fast discrete Lagrangian solver with per-rank EP/PP refinement and greedy gap polish."""
     n_ranks = target.n_ranks
     caps = np.array(target.caps, dtype=np.int64)
     fixed = np.array(target.fixed_resident, dtype=np.int64)
@@ -491,6 +529,7 @@ def _solve_lagrangian(
 
     loss_parts = []
     bytes_parts = []
+    owners_flat: list[tuple[int, ...]] = []
     layer_slices: list[tuple[int, int, int]] = []
     cursor = 0
     for layer in target.layers:
@@ -501,6 +540,7 @@ def _solve_lagrangian(
         check.require(bool(a_mat.any(axis=1).all()), f"layer {layer}: expert has no available rung")
         loss_parts.append(np.where(a_mat, l_mat, np.inf))
         bytes_parts.append(target.routed_resident_bytes[layer])
+        owners_flat.extend(target.routed_owners[layer])
         layer_slices.append((layer, cursor, cursor + n_e))
         cursor += n_e
 
@@ -539,33 +579,100 @@ def _solve_lagrangian(
 
     ok0, rb0, loss0, idx0, didx0 = eval_lam(0.0)
     if ok0:
-        best = (rb0, loss0, idx0, didx0)
+        best = (rb0, loss0, idx0.copy(), list(didx0))
     else:
         lo, hi = 0.0, 1e-13
         best = None
         while hi < 1e6:
             ok, rb, loss_v, idx_r, idx_d = eval_lam(hi)
             if ok:
-                best = (rb, loss_v, idx_r, idx_d)
+                best = (rb, loss_v, idx_r.copy(), list(idx_d))
                 break
             lo = hi
             hi *= 4.0
         if best is None:
-            # Extreme cap boundary: fall back to exact minimum-byte assignment (proven feasible above).
             rl_min = float(b_eff[ar, min_r_idx].sum())
             dl_min = sum(float(l_vec[j]) for (_, l_vec), j in zip(target.dense_blocks, min_d_idx, strict=True))
-            best = (min_rb, rl_min + dl_min, min_r_idx, min_d_idx)
+            best = (min_rb.copy(), rl_min + dl_min, min_r_idx.copy(), list(min_d_idx))
         else:
             for _ in range(56):
                 mid = 0.5 * (lo + hi)
                 ok, rb, loss_v, idx_r, idx_d = eval_lam(mid)
                 if ok:
                     hi = mid
-                    best = (rb, loss_v, idx_r, idx_d)
+                    best = (rb, loss_v, idx_r.copy(), list(idx_d))
                 else:
                     lo = mid
 
     rb_f, loss_f, idx_r_f, idx_d_f = best
+
+    # Per-rank independent multiplier refinement for disjoint single-rank owners (e.g. EP2, PP2).
+    if n_ranks > 1 and all(len(o) == 1 for o in owners_flat):
+        rank_rows = [np.array([i for i, o in enumerate(owners_flat) if o[0] == r], dtype=np.int64) for r in range(n_ranks)]
+        cur_d_idx = list(idx_d_f)
+        for _ in range(2):
+            dense_rb = np.zeros(n_ranks, dtype=np.int64)
+            dense_loss = 0.0
+            for (b_mat, l_vec), j in zip(target.dense_blocks, cur_d_idx, strict=True):
+                dense_rb += b_mat[j]
+                dense_loss += float(l_vec[j])
+            rem_caps = caps - fixed - dense_rb
+            if bool((rem_caps >= 0).all()):
+                cand_r_idx = idx_r_f.copy()
+                lam_vec = np.zeros(n_ranks, dtype=np.float64)
+                feasible_all = True
+                for r in range(n_ranks):
+                    rows = rank_rows[r]
+                    if rows.size == 0:
+                        continue
+                    sub_b = bytes_r[rows, :, r]
+                    min_sub = int(np.min(np.where(np.isfinite(b_eff[rows]), sub_b, np.iinfo(np.int64).max), axis=1).sum())
+                    if min_sub > int(rem_caps[r]):
+                        feasible_all = False
+                        break
+                    sub_idx, lam_r = _bisect_scalar_routed(b_eff[rows], sub_b, int(rem_caps[r]))
+                    cand_r_idx[rows] = sub_idx
+                    lam_vec[r] = lam_r
+                if feasible_all:
+                    cand_rb = bytes_r[ar, cand_r_idx, :].sum(axis=0) + fixed + dense_rb
+                    cand_loss = float(b_eff[ar, cand_r_idx].sum()) + dense_loss
+                    if bool((cand_rb <= caps).all()) and cand_loss <= loss_f:
+                        rb_f, loss_f, idx_r_f, idx_d_f = cand_rb, cand_loss, cand_r_idx, list(cur_d_idx)
+                    # Re-price dense blocks under per-rank multipliers for the next coordinate pass.
+                    next_d = [
+                        int(np.argmin(l_vec + (b_mat.astype(np.float64) @ lam_vec)))
+                        for b_mat, l_vec in target.dense_blocks
+                    ]
+                    if next_d == cur_d_idx:
+                        break
+                    cur_d_idx = next_d
+                else:
+                    break
+            else:
+                break
+
+    # Deterministic greedy single-step upgrade polish to tighten discrete duality slack.
+    for _ in range(128):
+        slack = caps - rb_f
+        if bool((slack <= 0).all()):
+            break
+        cur_loss = b_eff[ar, idx_r_f]  # (N,)
+        cur_bytes = bytes_r[ar, idx_r_f, :]  # (N, R)
+        dl = cur_loss[:, None] - b_eff  # (N, K) positive means strictly better loss
+        db = bytes_r - cur_bytes[:, None, :]  # (N, K, R)
+        fits = (dl > 0.0) & np.isfinite(b_eff) & (db <= slack[None, None, :]).all(axis=2)
+        if not bool(fits.any()):
+            break
+        db_pos = np.maximum(db.sum(axis=2).astype(np.float64), 1.0)
+        score = np.where(fits, dl / db_pos, -1.0)
+        flat_best = int(np.argmax(score))
+        best_e, best_k = divmod(flat_best, n_k)
+        if score[best_e, best_k] <= 0.0:
+            break
+        rb_f = rb_f + db[best_e, best_k]
+        loss_f -= float(dl[best_e, best_k])
+        idx_r_f[best_e] = best_k
+
     check.require(bool((rb_f <= caps).all()), f"target {target.name}: solver returned infeasible resident bytes")
     routed_picks = {
         layer: tuple(rungs[int(idx_r_f[i])] for i in range(start, end))
