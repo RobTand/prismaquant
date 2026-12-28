@@ -11380,24 +11380,6 @@ pq_py_library(
 )
 
 pq_py_library(
-    name = "prismaquant/production_scalar_solve",
-    srcs = [
-        "prismaquant/production_scalar_solve.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/allocator",
-        ":prismaquant/allocator_candidates",
-        ":prismaquant/allocator_solver",
-        ":prismaquant/assignment_space",
-        ":prismaquant/format_registry",
-        ":prismaquant/model_profiles/__init__",
-        ":prismaquant/model_profiles/default",
-        ":prismaquant/priced_cell",
-    ],
-)
-
-pq_py_library(
     name = "prismaquant/autoscale",
     srcs = [
         "prismaquant/autoscale.py",

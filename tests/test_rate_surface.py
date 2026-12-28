@@ -1,15 +1,12 @@
 """Check activation moments, rate prediction and native engine parity."""
 
-import dataclasses
 import hashlib
-import itertools
 import json
 import math
 import os
 import random
 import subprocess
 import sys
-import types
 
 import pytest
 
@@ -329,34 +326,6 @@ def test_leave_one_anchor_out_observed_dloss_paths():
 RS, PIN = locate_engine("pq-rate-surface-rs")
 
 
-def _stack(rng, name, experts, targets, projections, spread, weighted):
-    frame = tuple(range(experts))
-    sampled = tuple(sorted(rng.sample(frame, rng.randint(3, experts))))
-    level = lambda: 2.0 ** (rng.uniform(-spread, spread) - 6)
-    reference = {e: {p: level() for p in projections} for e in frame}
-    drop = {r: rng.uniform(0.5, 1.5) for r in targets}
-    sampled_mse = {r: {e: {p: 2.0 ** max(-1000, min(1000, math.log2(reference[e][p]) * drop[r] + rng.uniform(-1, 1))) for p in projections}
-                       for e in sampled} for r in targets}
-    weights = {e: rng.uniform(-0.5 if weighted == "negative" else 0.1, 2.0) for e in frame} if weighted else None
-    return rates.StackRateSample(name, projections, frame, 960, reference, sampled, sampled_mse, weights, "c")
-
-
-def _gate_case(seed):
-    rng = random.Random(seed)
-    targets = (640, 768, 896)[: rng.randint(1, 3)]
-    projections = ("down", "gate", "up")[: rng.randint(1, 3)]
-    spread = rng.choice((2.0, 8.0, 500.0, 1000.0))
-    weighted = rng.choice((None, "positive", "negative"))
-    records = {f"s{i}": _stack(rng, f"s{i}", rng.randint(4, 9), targets, projections, spread, weighted)
-               for i in range(rng.randint(2, 4))}
-    menu = (*targets, 960)
-    unit_bytes = {n: {r: r * rng.randint(900, 1100) + rng.choice((0, 0, 7)) for r in menu} for n in records}
-    cheap = sum(min(unit_bytes[n].values()) for n in records)
-    full = sum(max(unit_bytes[n].values()) for n in records)
-    budget = int(cheap + rng.uniform(-0.05, 1.1) * (full - cheap))
-    return records, dict(unit_bytes=unit_bytes, byte_budget=max(budget, 1), draws=rng.choice((50, 64)), seed=seed)
-
-
 def _outcome(call):
     try:
         return "ok", call()
@@ -397,55 +366,10 @@ def _greedy(score, sizes, budget, **kwargs):
         spent += step
 
 
-def _draws(samples, draws, seed):
-    rng = random.Random(seed)
-    laws = {n: rates.fit_stack_transfer_law(samples, hold_out=n) for n in samples}
-    for i in range(draws + 1):
-        table = {}
-        for n in sorted(samples):
-            sample = samples[n]
-            if i:
-                ids = sample.sampled_experts
-                sample = dataclasses.replace(sample, sampled_experts=tuple(rng.choices(ids, k=len(ids))))
-            table[n] = rates.predict_stack_rates(sample, laws[n])
-        yield table
-
-
-def _transfer(samples, sizes, draws, seed, reference, targets, budgets, data):
-    def totals(table):
-        return {n: {reference: samples[n].reference_total(), **row["predicted"]} for n, row in table.items()}
-    base, *truths = map(totals, _draws(samples, draws, seed))
-    curves = []
-    for budget in budgets:
-        selected = _greedy(base, sizes, budget)
-        values = []
-        for truth in truths:
-            def loss(assignment):
-                return math.fsum(truth[n][r] for n, r in assignment.items())
-            values.append((loss(selected) / loss(_greedy(truth, sizes, budget)) - 1.0) * 100.0)
-        curves.append(sorted(values))
-    return curves, _greedy(base, sizes, budgets[0])
-
-
-def _scores(samples, draws, seed, population, changed, reference, targets, data):
-    def scores(table):
-        def value(n, e, p, r):
-            x = samples[n].reference_mse[e][p]
-            if r != reference:
-                x = 2.0 ** (table[n]["intercept"][r][p] + table[n]["slope"][r][p] * math.log2(x))
-            return samples[n].weight(e) * x
-        return {u: {f: math.fsum(value(n, e, p, r) for n, e, p in population[u]) for f, r in menu.items()}
-                for u, menu in changed.items()}
-    base, *truths = map(scores, _draws(samples, draws, seed))
-    return base, truths
-
-
 def _both(monkeypatch, call):
     with monkeypatch.context() as reference:
         reference.setattr(rates, "_rs_predict", _predict)
         reference.setattr(rates, "_greedy_allocate", _greedy)
-        reference.setattr(rates, "_rs_transfer", _transfer)
-        reference.setattr(rates, "_rs_scores", _scores)
         want = _outcome(call)
     return want, _outcome(call)
 
@@ -525,10 +449,6 @@ def test_one_public_call_reads_and_verifies_the_engine_once(monkeypatch):
     surfaces, truth, sizes, _ = _surfaces_case(3)
     rates.allocation_regret(surfaces, truth, unit_bytes=sizes, byte_budget=sum(max(row.values()) for row in sizes.values()))
     assert len(reads) == 1
-    records, _ = _population(random.Random(0))
-    bytes_ = {n: {640: 700, 768: 800, 960: 1000} for n in records}
-    rates.stack_transfer_regret_gate(records, unit_bytes=bytes_, byte_budget=2400, draws=50, seed=3)
-    assert len(reads) == 2
 
 
 @pytest.mark.parametrize("kind", ["empty", "blank", "relative", "missing", "symlink", "directory", "fifo", "plain", "parent-symlink",
@@ -555,8 +475,6 @@ def test_a_broken_engine_setting_fails_before_any_input_is_judged(monkeypatch, t
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: pytest.fail("spawned"))
     with pytest.raises(RuntimeError, match="PQ_RATE_SURFACE_RS"):
         rates._greedy_allocate({"a": {1: 2, 2: 1}}, {"a": {1: 1, 2: 2}}, 2)  # integer scores: the engine would never take them
-    with pytest.raises(RuntimeError, match="PQ_RATE_SURFACE_RS"):
-        rates.stack_transfer_regret_gate({}, unit_bytes={}, byte_budget=1)  # would otherwise raise RateSurfaceError
 
 
 @pytest.mark.parametrize("pin", ["", "abc", "0" * 64, hashlib.sha256(b"x").hexdigest()])
@@ -589,39 +507,6 @@ def test_the_executed_bytes_are_the_verified_bytes_even_if_the_file_changes_afte
     monkeypatch.setattr(subprocess, "run", run)
     assert rates._greedy_allocate(*_GREEDY) == {"a": 1, "b": 2}
     assert seen == [original]
-
-
-def test_an_infeasible_primary_budget_is_refused_before_a_huge_sensitivity_factor_overflows():
-    records, kwargs = _gate_case(1)
-    with pytest.raises(RateSurfaceError, match="cheapest assignment"):
-        rates.stack_transfer_regret_gate(records, **{**kwargs, "byte_budget": 2, "budget_sensitivity": (1e308,)})
-
-
-def test_transfer_gate_runs_in_rust_and_matches_python_bit_for_bit(monkeypatch, served):
-    outcomes = []
-    for seed in range(120):
-        records, kwargs = _gate_case(seed)
-        want, got = _both(monkeypatch, lambda: rates.stack_transfer_regret_gate(records, **kwargs))
-        if want[0] == "ok":
-            assert got == want, seed
-        else:
-            assert got[0] == "RateSurfaceError", seed
-        outcomes.append(want[0])
-    assert outcomes.count("ok") > 60 and len(set(outcomes)) > 1  # parity holds on passes and on refusals
-    assert served.count(("transfer_regret", 0)) > 60 and ("transfer_regret", 2) in served
-
-
-def test_a_subclass_that_overrides_the_reference_total_is_refused(monkeypatch, served):
-    class Doubled(rates.StackRateSample):
-        def reference_total(self):
-            return 2.0 * super().reference_total()
-
-    records, _ = _population(random.Random(0))
-    kwargs = dict(unit_bytes={n: {640: 700, 768: 800, 960: 1000} for n in records}, byte_budget=2400, draws=50, seed=3)
-    records = {n: Doubled(**{f.name: getattr(r, f.name) for f in dataclasses.fields(r)}) for n, r in records.items()}
-    with pytest.raises(TypeError, match="uniform population"):
-        rates.stack_transfer_regret_gate(records, **kwargs)
-    assert not served
 
 
 def _surfaces_case(seed):
@@ -682,104 +567,6 @@ def test_predict_all_dense_rungs_in_one_rust_call(monkeypatch, served, surface, 
     want, got = _both(monkeypatch, price)
     assert got == want and want[0] == "ok" and len(want[1]) == 3
     assert served == [("predict", 0)]
-
-
-def _population(rng, stacks=3):
-    targets, projections = (640, 768), ("down", "up")
-    records = {f"s{i}": _stack(rng, f"s{i}", 6, targets, projections, 3.0, "positive") for i in range(stacks)}
-    return records, {f"u{i}": tuple((n, e, p) for e in s.experts for p in s.projections)
-                     for i, (n, s) in enumerate(records.items())}
-
-
-class _Problem:
-    """The scalar solver's surface that the production gate reads; the exact optimum by enumeration."""
-    currency, solver_contract, legal_formats = "c", "stub", {f"u{i}": ("A", "B") for i in range(3)}
-    sizes = {"A": 100, "B": 60}
-
-    def budget_scope(self):
-        return {"stub": 1}
-
-    def evidence_inputs(self):
-        return {"stub": 1}
-
-    def prepare(self, table):
-        loss = lambda assignment: math.fsum(table[u][f] for u, f in assignment.items())
-        fits = lambda assignment, cap: sum(self.sizes[f] for f in assignment.values()) <= cap
-
-        def solve(cap):
-            options = [dict(zip(table, c)) for c in itertools.product("AB", repeat=len(table)) if fits(dict(zip(table, c)), cap)]
-            best = min(options, key=loss, default=None)
-            return best and types.SimpleNamespace(assignment=best, exact_bytes=sum(self.sizes[f] for f in best.values()))
-        return solve, loss
-
-
-def test_production_gate_scores_in_rust_and_matches_python_bit_for_bit(monkeypatch, served):
-    for seed in range(12):
-        records, population = _population(random.Random(seed))
-        call = lambda: rates.production_stack_transfer_regret_gate(
-            records, problem=_Problem(), population=population, format_rates={"A": 960, "B": 640}, byte_budget=240 + 10 * seed,
-            draws=50, seed=seed)
-        want, got = _both(monkeypatch, call)
-        assert got == want and want[0] == "ok", seed
-    assert served.count(("transfer_scores", 0)) >= 10
-
-
-@pytest.mark.parametrize("reason,exit_code", [
-    ("three pooled rows", 2), ("no spread", 2), ("loss currency", None), ("projections", None),
-])
-def test_production_gate_reports_insufficient_transfer_evidence(served, reason, exit_code):
-    records, population = _population(random.Random(0), stacks=2)
-    if reason == "three pooled rows":
-        records = {n: dataclasses.replace(s, sampled_experts=s.sampled_experts[:2]) for n, s in records.items()}
-    elif reason == "no spread":
-        records = {n: dataclasses.replace(s, reference_mse={e: dict.fromkeys(s.projections, 1.0) for e in s.experts})
-                   for n, s in records.items()}
-    elif reason == "loss currency":
-        records["s1"] = dataclasses.replace(records["s1"], currency="other")
-    else:
-        records["s1"] = dataclasses.replace(records["s1"], projections=("up", "down"))
-    verdict = rates.production_stack_transfer_regret_gate(
-        records, problem=_Problem(), population=population, format_rates={"A": 960, "B": 640},
-        byte_budget=120, draws=50)
-    assert verdict["status"] == "insufficient_evidence" and verdict["passes"] is False
-    assert reason in verdict["evidence_reason"]
-    assert served == ([("transfer_scores", exit_code)] if exit_code else [])
-
-
-def test_transfer_gates_use_the_shared_target_rungs(served):
-    records, population = _population(random.Random(0), stacks=2)
-    extra = records["s0"]
-    records["s0"] = dataclasses.replace(extra, sampled_mse=extra.sampled_mse | {896: extra.sampled_mse[768]})
-    research = rates.stack_transfer_regret_gate(
-        records, unit_bytes={n: {640: 60, 768: 80, 960: 100} for n in records}, byte_budget=120, draws=50)
-    production = rates.production_stack_transfer_regret_gate(
-        records, problem=_Problem(), population=population, format_rates={"A": 960, "B": 640},
-        byte_budget=120, draws=50)
-    assert research["target_q256"] == production["target_q256"] == [640, 768]
-    assert research["passes"] is production["passes"] is True
-    assert research["predicted_assignment"] == {"s0": 640, "s1": 640}
-    assert production["predicted_assignment"] == {"u0": "B", "u1": "B"}
-    assert served == [("transfer_regret", 0), ("transfer_scores", 0)]
-
-
-@pytest.mark.parametrize("code,reply", [(1, b""), (0, b"not JSON")])
-def test_production_gate_raises_on_transfer_engine_fault(monkeypatch, engine, code, reply):
-    records, population = _population(random.Random(0), stacks=2)
-    _stub(monkeypatch, code, reply)
-    with pytest.raises(RuntimeError, match="pq-rate-surface-rs"):
-        rates.production_stack_transfer_regret_gate(
-            records, problem=_Problem(), population=population, format_rates={"A": 960, "B": 640},
-            byte_budget=120, draws=50)
-
-
-def test_a_string_reference_mse_is_never_coerced_for_the_engine(monkeypatch, served):
-    records, population = _population(random.Random(0))
-    records["s0"].reference_mse[0]["down"] = "1.5"  # passes construction; the production gate multiplies it unconverted
-    call = lambda: rates.production_stack_transfer_regret_gate(
-        records, problem=_Problem(), population=population, format_rates={"A": 960, "B": 640}, byte_budget=240, draws=50, seed=1)
-    with pytest.raises(TypeError, match="plain numbers"):
-        call()
-    assert "transfer_scores" not in {op for op, _ in served}
 
 
 def test_caller_cannot_change_the_measured_snapshot(served):
