@@ -382,7 +382,7 @@ def test_guard_escape_unbiased_rate_shape_and_nonmonotone_reporting(tmp_path):
     pred_sum = float(planned_b0[gate_r1_ci, 0] + planned_b0[gate_r1_ci, 1])
     assert pred_sum == pytest.approx(obs_sum, rel=1e-12, abs=0.0)
     assert s_pool_b0[gate_r1_ci] == pytest.approx(float(s_pool_f[gate_r1_ci]), rel=1e-12, abs=0.0)
-    assert theta_b0[3] == 1.0 and by_unit[f"{STACK}.3.gate"][R1] > 0.0
+    assert theta_b0[3] == pytest.approx(1.0, rel=1e-12, abs=0.0) and by_unit[f"{STACK}.3.gate"][R1] > 0.0
 
 
 def test_continuity_scale_invariance_and_exact_rational_rate_shape_boundaries():
@@ -527,6 +527,23 @@ def test_buhlmann_straub_edge_cases_and_zero_pool_cells():
         apply_buhlmann_straub_rate_shape_prior([[1000, 1000, 0]], [[1e-321, 1e-321, 0.0]], [0], [0], k=None)
     with pytest.raises(ValueError, match="pooled sensitivity overflows or underflows float64 at column 0"):
         apply_buhlmann_straub_prior([1000, 1000, 0], [[1e-321], [1e-321], [0.0]], k=None)
+    # Subnormal beta that rounds planned exposure to 0 before multiplying by s_pool > 1 fails closed in both helpers.
+    sub_exp = [2, 2, 0, 0, 0, 0, 0, 0]
+    sub_b2 = [8.0, 8.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    with pytest.raises(ValueError, match="planned routing prior B2 underflows float64 at column 0"):
+        apply_buhlmann_straub_prior(sub_exp, [[x] for x in sub_b2], k=None, beta=5e-324)
+    with pytest.raises(ValueError, match="planned routing prior B2 underflows float64 at column 0"):
+        apply_buhlmann_straub_rate_shape_prior([sub_exp], [sub_b2], [0], [0], k=None, beta=5e-324)
+    # Two-projection case where common cell does not underflow in base helper, exercising rate-shape cell guard directly.
+    with pytest.raises(ValueError, match="planned rate-shape routing prior B2 underflows float64 at cell 1"):
+        apply_buhlmann_straub_rate_shape_prior(
+            [[100, 100, 0, 0, 0, 0, 0, 0], sub_exp],
+            [[100.0, 100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], sub_b2],
+            [0, 1],
+            [0],
+            k=None,
+            beta=5e-324,
+        )
     _, sp_base, s_eb_base, _ = apply_buhlmann_straub_prior([10, 20, 0], [[10.0], [40.0], [0.0]], k=None)
     assert s_eb_base[:, 0] == pytest.approx([sp_base[0]] * 3, rel=1e-12)
 

@@ -340,6 +340,7 @@ def apply_buhlmann_straub_prior(
     check.require(not np.any((~active)[:, None] & avail & (b2 > 0.0)), "zero-exposure routed expert has nonzero B2")
     pf = v / total_v
     plan_exposure = (1.0 - beta) * v + beta * (total_v / experts)
+    expect_pos_exp = active | (beta > 0.0)
     s_pool = np.zeros(b2.shape[1], dtype=np.float64)
     s_eb = np.zeros_like(b2)
     planned = np.zeros_like(b2)
@@ -366,7 +367,9 @@ def apply_buhlmann_straub_prior(
             s_eb[active_j, j] = (b2[active_j, j] + k * sp) / (v[active_j] + k)
             s_eb[unseen_j, j] = sp
         planned[avail_j, j] = plan_exposure[avail_j] * s_eb[avail_j, j]
-        check.require(not np.any((plan_exposure[avail_j] > 0.0) & (s_eb[avail_j, j] > 0.0) & (planned[avail_j, j] == 0.0)),
+        expect_pos_s = np.ones(experts, dtype=bool) if (k is None or k > 0.0) else ((~active) | (b2[:, j] > 0.0))
+        expect_pos_planned = avail_j & expect_pos_exp & expect_pos_s
+        check.require(not np.any(expect_pos_planned & (planned[:, j] == 0.0)),
                       f"planned routing prior B2 underflows float64 at column {j}")
 
     check.require(np.isfinite(s_eb).all() and np.isfinite(planned).all(), "planned routing prior B2 overflows float64")
@@ -432,6 +435,7 @@ def apply_buhlmann_straub_rate_shape_prior(
 
     y_e = np.zeros(experts, dtype=np.float64)
     v_bar_e = np.zeros(experts, dtype=np.float64)
+    common_pos_b2 = np.zeros(experts, dtype=bool)
     for c in common_cell_indices:
         p = cell_proj_index[c]
         active_p = v_pe[p] > 0.0
@@ -444,17 +448,20 @@ def apply_buhlmann_straub_rate_shape_prior(
                       f"common cell {c}: pooled sensitivity overflows or underflows float64")
         y_e += np.where(active_p, b_c_norm / p_c_norm, 0.0)
         v_bar_e += v_pe[p]
+        common_pos_b2 |= active_p & (b2[c] > 0.0)
     y_e /= float(len(common_cell_indices))
     v_bar_e /= float(len(common_cell_indices))
     check.require(np.isfinite(y_e).all() and np.isfinite(v_bar_e).all(),
                   "normalized rate-shape totals overflow float64")
-    check.require(bool(np.array_equal(v_bar_e > 0.0, np.any(v_pe > 0.0, axis=0))),
+    any_active = np.any(v_pe > 0.0, axis=0)
+    check.require(bool(np.array_equal(v_bar_e > 0.0, any_active)),
                   "active routed expert has zero exposure on common rate-shape cells")
 
     _, s_pool_y, s_eb_y, _ = apply_buhlmann_straub_prior(v_bar_e, y_e[:, None], k=k, beta=beta)
     check.require(math.isclose(float(s_pool_y[0]), 1.0, rel_tol=1e-11, abs_tol=1e-11),
                   f"normalized rate-shape pooled sensitivity must equal 1 (got {s_pool_y[0]})")
     theta = s_eb_y[:, 0]
+    expect_pos_theta = np.ones(experts, dtype=bool) if (k is None or k > 0.0) else ((~any_active) | common_pos_b2)
 
     s_pool = np.zeros(n_cells, dtype=np.float64)
     planned = np.zeros_like(b2)
@@ -478,7 +485,8 @@ def apply_buhlmann_straub_rate_shape_prior(
                       f"pooled rate shape overflows or underflows float64 at cell {c}")
         s_pool[c] = sp
         planned[c, avail_c] = plan_v_by_proj[p][avail_c] * theta[avail_c] * sp
-        check.require(not np.any((plan_v_by_proj[p][avail_c] > 0.0) & (theta[avail_c] > 0.0) & (planned[c, avail_c] == 0.0)),
+        expect_pos_planned = avail_c & ((v_pe[p] > 0.0) | (beta > 0.0)) & expect_pos_theta
+        check.require(not np.any(expect_pos_planned & (planned[c] == 0.0)),
                       f"planned rate-shape routing prior B2 underflows float64 at cell {c}")
 
     check.require(np.isfinite(theta).all() and np.isfinite(s_pool).all() and np.isfinite(planned).all(),
