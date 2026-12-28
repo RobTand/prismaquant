@@ -2081,6 +2081,24 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "test_pact_sparse_select_lib",
+    srcs = [
+        "test_pact_sparse_select.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/pact_routed_tiered_dp",
+        "//:prismaquant/pact_sparse_select",
+        "//:prismaquant/pqx_schedule",
+        "//:prismaquant/urtq_names",
+        "//:tools/__init__",
+        "//:tools/pact_sparse_replay",
+        "@pq_pip//numpy",
+        "@pq_pip//pytest",
+    ],
+)
+
+pq_py_library(
     name = "native_export_fixtures",
     srcs = [
         "native_export_fixtures.py",
@@ -15544,6 +15562,20 @@ pq_py_test(
     timeout = "moderate",
 )
 
+pq_py_test(
+    name = "test_pact_sparse_select",
+    path = "tests/test_pact_sparse_select.py",
+    library = ":test_pact_sparse_select_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
 pq_py_library(
     name = "test_artifact_completeness_scales_audit_lib",
     srcs = [
@@ -16353,6 +16385,7 @@ pq_py_test(
         "//:prismaquant/pact_rco_runner.py",
         "//:prismaquant/pact_scale_projection.py",
         "//:prismaquant/pact_shared_expert_fit.py",
+        "//:prismaquant/pact_sparse_select.py",
         "//:prismaquant/pact_stage1b.py",
         "//:prismaquant/pact_stage1b_run.py",
         "//:prismaquant/per_row_pricing.py",
@@ -27979,6 +28012,7 @@ pq_py_test(
         "//:tools/pact_runtime_prices",
         "//:tools/pact_runtime_rank_frames",
         "//:tools/pact_runtime_scales",
+        "//:tools/pact_sparse_replay",
         "//:tools/paired_trade_report_proof",
         "//:tools/pq_admitted_profile",
         "//:tools/pq_profile_artifact",
@@ -28877,6 +28911,7 @@ pq_py_test(
         "//:prismaquant/pact_scale_projection.py",
         "//:prismaquant/pact_shard_planner.py",
         "//:prismaquant/pact_shared_expert_fit.py",
+        "//:prismaquant/pact_sparse_select.py",
         "//:prismaquant/pact_stage1b.py",
         "//:prismaquant/pact_stage1b_run.py",
         "//:prismaquant/pact_stage2_affine.py",
@@ -29015,6 +29050,7 @@ pq_py_test(
         "//:tools/pact_runtime_prices.py",
         "//:tools/pact_runtime_rank_frames.py",
         "//:tools/pact_runtime_scales.py",
+        "//:tools/pact_sparse_replay.py",
         "//:tools/paired_trade_report_proof.py",
         "//:tools/pq2286_target_config.json",
         "//:tools/pq_admitted_profile.py",
