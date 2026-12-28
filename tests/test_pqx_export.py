@@ -112,8 +112,8 @@ def test_an_export_holds_the_selected_pool_bytes_and_the_release_contract(tmp_pa
     assert record["runtime"] == pqx_runtime.identity() and record["use"] == "release" and record["decision_sha256"] == sha((tmp_path / "decision.json").read_bytes())
     told = record["conditions"]
     assert (told["context_tokens"], told["sequences"], told["kv_cache_bytes"]) == (8192, 1, KV) and told["required_mem_available_bytes"] == solved["required_mem_available_bytes"]
-    assert (record["dense_mix"], told["memory_basis"], told["envelope"] and told["envelope"]["dense_bits"]) == (
-        ("envelope", "MEASURED", {".shared_experts.": 3.5, ".attn.": 4, "lm_head": 6}) if topology == "tp1" else ("other", "UNMEASURED", None))
+    assert (record["dense_mix"], told["memory_basis"], bool(told["envelope"]) and "dense_bits" in told["envelope"]) == (
+        ("pact", "MEASURED", False) if topology == "tp1" else ("pact", "UNMEASURED", False))
     if topology != "tp1":
         assert told["reserve_bytes"] == told["reserve_floor_bytes"] == RESERVE
         assert told["reserve_basis"] == "tp1_reserve_plus_runtime_buffers"
@@ -459,10 +459,11 @@ def test_a_forged_summary_or_file_of_a_solve_is_refused(solved, capsys):
         (lambda d: d["arms"].update({"tier-999": d["arms"][tier]}), "tier-999", "another schedule than the planned one"),
         (lambda d: d["arms"][tier].update(routed_mean_bpw="1"), tier, "the summary row differs from its solve"),
         (lambda d: d["arms"][tier].update(required_mem_available_bytes=[1, 1]), tier, "the summary row differs from its solve"),
-        (lambda d: d["arms"][tier].update(dense_mix="envelope"), tier, "the summary row differs from its solve"),
+        (lambda d: d["arms"][tier].update(dense_mix="other"), tier, "the summary row differs from its solve"),
         (lambda d: d.update(resident_caps=[1 << 40] * 2), tier, "the summary differs from the arms that its inputs plan"),
         (lambda d: d["deployment"]["args"].remove("--enforce-eager"), tier, "the summary differs from the arms that its inputs plan"),
         (lambda d: d["inputs"].update(kv_cache_bytes=2 * KV), tier, "the summary differs from the arms that its inputs plan"),
+        (lambda d: d["inputs"].update(zero_visit_prior_beta=0.5), tier, "summary inputs\\['zero_visit_prior_beta'\\] differs from priced inputs"),
         (lambda d: d["runtime"].update(commit="0" * 40), tier, "priced with the pinned runtime"),
         (lambda d: d["inputs"].pop("runtime"), tier, "priced with the pinned runtime"),
         (lambda d: d["decision"].update(sha256=sha(b"other")), tier, "the decision record does not approve these prices"),
@@ -482,8 +483,8 @@ def test_a_forged_summary_or_file_of_a_solve_is_refused(solved, capsys):
     assert record["use"] == "control"
 
 
-def test_an_estimate_never_exports_and_an_experiment_needs_its_own_word(tmp_path, capsys):
-    """Astra R2, P1-B and P1-C: without the slab slots of the runtime the byte difference is a false zero, and an open dense mix is no release of one Spark."""
+def test_an_estimate_never_exports_and_joint_pact_exports_as_release(tmp_path, capsys):
+    """Without the slab slots of the runtime the byte difference is a false zero; a joint PACT arm exports as a release with 0 B delta."""
     _, docs = campaign(tmp_path)
     spec = solve_spec(tmp_path, docs)
     del spec["runtime"]
@@ -492,17 +493,14 @@ def test_an_estimate_never_exports_and_an_experiment_needs_its_own_word(tmp_path
     rough = json.loads((tmp_path / "solved/tiered_frontier.json").read_bytes())["arms"]["tier-368"]
     for word in ({}, dict(control=True), dict(experiment=True)):
         _refused(capsys, tmp_path, "priced with the pinned runtime", "tier-368", **word)
+    # Re-pinning an estimate summary to claim runtime="vllm-pqx" must fail closed against prices.json.
+    _forge(tmp_path, lambda d: (d["inputs"].update(runtime="vllm-pqx"), d.update(runtime=pqx_runtime.identity())))
+    _refused(capsys, tmp_path, "summary inputs\\['runtime'\\] differs from priced inputs", "tier-368")
     (tmp_path / "solved").rename(tmp_path / "estimate")
-    exact = solve(tmp_path, docs)["arms"]["tier-368"]
-    assert exact["wire_bytes"] == rough["wire_bytes"] and exact["resident_by_rank"][0] > rough["resident_by_rank"][0]  # What the estimate hides.
-    (tmp_path / "solved").rename(tmp_path / "locked")
-    solve(tmp_path, docs, experimental_dense_mix=True)
-    _refused(capsys, tmp_path, "has the use experiment, so its export must say experiment: true", "tier-368", control=True)
-    _forge(tmp_path, lambda d: d["inputs"].update(experimental_dense_mix=False))
-    _refused(capsys, tmp_path, "the summary differs|another schedule", "tier-368")
-    _forge(tmp_path, lambda d: d["inputs"].update(experimental_dense_mix=True))
-    _, record = export(tmp_path, "tier-368", experiment=True)
-    assert (record["use"], record["dense_mix"]) == ("experiment", "other")
+    exact = solve(tmp_path, docs, target_resident_bytes=["cap"])
+    assert exact["arms"]["tier-368"]["wire_bytes"] == rough["wire_bytes"] and exact["arms"]["tier-368"]["resident_by_rank"][0] > rough["resident_by_rank"][0]
+    _, record = export(tmp_path, "pact-cap")
+    assert (record["use"], record["dense_mix"], record["delta_bytes"]) == ("release", "pact", [0, 0])
 
 
 TABLES = lambda embed=None, *engram: [dict(tensor=f"layers.{i}.engram.embed.weight", tier=t) for i, t in enumerate(engram)] + ([dict(tensor="embed.weight", tier=embed)] if embed else [])
