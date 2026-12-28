@@ -946,8 +946,8 @@ def test_owner_tier_tables_curve_matches_brute_enumeration():
                     assert bt_loss == lf and sum(costs[rungs.index(q)] for q in picks) == u
 
     # Explicit multi-limb carry (> 2**62) and exact equal-loss tie-breaking cases.
-    big = Fraction(1 << 70, 1)
     tiny = Fraction(1, 1 << 70)
+    big = Fraction(1 << 70, 1) - 4 * tiny
     limb_losses = np.array([
         [big + 3 * tiny, big + 2 * tiny, big + tiny, big],
         [big + 3 * tiny, big + 2 * tiny, big + tiny, big],
@@ -955,10 +955,10 @@ def test_owner_tier_tables_curve_matches_brute_enumeration():
     ], dtype=object)
     limb_tables = build_owner_tier_tables(limb_losses, np.ones((3, 4), dtype=bool), [(0,)] * 3, {(0,): 12}, config)
     got_limb = limb_tables.curve((0,), 12, 0)
-    # Every step reduces loss by tiny regardless of which expert moves; lowest-slot tie-breaking keeps exact steps.
+    # Every step reduces loss by tiny regardless of which expert moves; lowest-tier tie-breaking keeps exact steps.
     assert got_limb[0] == (0, 3 * big + 9 * tiny) and got_limb[-1] == (12, 3 * big)
     picks_mid, loss_mid = limb_tables.backtrack({(0,): 2})
-    assert loss_mid == 3 * big + 7 * tiny and sum(costs[rungs.index(q)] for q in picks_mid) == 2
+    assert loss_mid == 3 * big + 7 * tiny and picks_mid == (512, 256, 256)
 
 
 def test_the_configured_kv_cache_is_charged_once_and_reaches_the_engine(memory, tmp_path, capsys):
