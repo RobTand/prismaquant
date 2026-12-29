@@ -4,7 +4,7 @@ import asyncio
 import base64
 from contextlib import suppress
 from copy import deepcopy
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from functools import lru_cache
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -17,9 +17,12 @@ import sqlite3
 from threading import BoundedSemaphore, Lock
 import ssl
 import time
+from urllib.parse import parse_qsl
 
 from . import dag_federated_protocol as wire
-from .dag_federated_enrollment import EdgeRateLimiter, EnrollmentRegistry, EnrollmentRequest, client_address
+from .dag_federated_enrollment import (
+    CapabilityUpdateRequest, EdgeRateLimiter, EnrollmentRegistry, EnrollmentRequest, client_address,
+)
 from .dag_federated_r2_meter import R2MeterError, verify_r2_capability_token
 from .dag_federated_protocol import (
     CanaryResult, CompletionReceipt, LeaseFailure, LeaseYield, WorkerProfile, check, check_transport, codec, envelope, loads,
@@ -294,20 +297,34 @@ def make_server(address, backend, *, operator_token=None, blob_root, ssl_context
     return FederatedRelayServer(address, Handler, ssl_context, handshake_timeout_s, max_connections)
 
 
+@dataclass(frozen=True)
+class ControllerTime(wire._SignedV2):
+    utc_s: int
+    payload_type: str = "application/vnd.prismaquant.controller-time.v2+json"
+
+
+@dataclass(frozen=True)
+class ControllerInput(wire._SignedV2):
+    manifest: wire.ComputeInputManifestV2
+    payload_type: str = "application/vnd.prismaquant.controller-input.v2+json"
+
+
 RELAY_POLL_TYPE = "application/vnd.prismaquant.relay-poll.v2+json"
 RELAY_LEASE_TYPE = "application/vnd.prismaquant.relay-lease-read.v2+json"
-_PUBLISHED = dict(manifest=wire.WorkManifestV2, offer=wire.BoincWorkOfferRef,
+_PUBLISHED = dict(time=ControllerTime, input=ControllerInput, manifest=wire.WorkManifestV2, offer=wire.BoincWorkOfferRef,
                   lease=wire.LeaseTransitionRecord, status=wire.PublicCampaignStatusSnapshot)
 _INBOX = {"start": wire.SupervisorStartRequest, "claim": wire.WorkerClaimEnvelope,
           "fail": wire.LeaseFailureReportV2, "yield": wire.LeaseYieldReport}
 _ACTIVE = (wire.LeaseTransition.GRANT, wire.LeaseTransition.RENEW)
 _SIDECARS = {wire.InputRole.GRAM_H13, wire.InputRole.GRAM_H2, wire.InputRole.PRIOR_H13, wire.InputRole.PRIOR_H2}
 _MAX_METADATA = 16 * 1024
+_MAX_INPUT = 1 << 20
+_ENROLLMENTS = ("register", "consent", "capability_update")
 
 
-def _relay_metadata(doc):
+def _relay_metadata(doc, limit=_MAX_METADATA):
     raw = codec.text(doc)
-    check.require(len(raw) <= _MAX_METADATA and "/storage_pool" not in raw and "PRIVATE KEY" not in raw
+    check.require(len(raw) <= limit and "/storage_pool" not in raw and "PRIVATE KEY" not in raw
                   and not re.search(r"(?i)base64|(?:^|[^a-z0-9])hf_[a-z0-9]{20,}", raw), "invalid relay metadata")
     return raw
 
@@ -319,7 +336,7 @@ class _InboxFull(Exception):
 class KeylessRelayV2:
     """Mount this ASGI app at /v2 behind an HTTPS proxy. It never calls the controller.
 
-    The controller posts signed records to /v2/controller/{manifest,offer,lease,status}.
+    The controller posts signed records to /v2/controller/{manifest,offer,lease,status,input,time}.
     It signs {protocol,issued_utc_s,nonce,ack} with RELAY_POLL_TYPE and adds signature
     for POST /v2/controller/poll. Each ack is a message digest from an earlier poll.
     Workers post signed start, claim, yield or fail records. For POST /v2/lease they
@@ -335,6 +352,7 @@ class KeylessRelayV2:
         check.require(not unknown and callable(clock), "only public keys and local relay state are allowed")
         wire.check_ed25519_public_key(controller_public_key)
         self.controller_public_key = controller_public_key
+        self._owns_registry = False
         self.enrollment, self.rate_limiter = enrollment, rate_limiter
         self.controller_rate_limiter = controller_rate_limiter
         self.worker_public_keys = dict(check.mapping(worker_public_keys, where="worker public keys"))
@@ -364,6 +382,10 @@ class KeylessRelayV2:
             CREATE TABLE IF NOT EXISTS published(kind TEXT, ref TEXT, version INTEGER, worker TEXT,
                 offer TEXT, doc TEXT, PRIMARY KEY(kind,ref));
             CREATE INDEX IF NOT EXISTS by_offer ON published(worker,offer);
+            CREATE INDEX IF NOT EXISTS assigned_offer ON published(offer) WHERE kind='lease';
+            CREATE INDEX IF NOT EXISTS campaign_offers ON published(json_extract(doc,'$.campaign_id')) WHERE kind='offer';
+            CREATE INDEX IF NOT EXISTS superseded ON published(json_extract(doc,'$.supersedes_offer_id_or_none'))
+                WHERE kind='offer';
             CREATE TABLE IF NOT EXISTS lease_digests(attempt TEXT, digest TEXT, PRIMARY KEY(attempt,digest));
             CREATE INDEX IF NOT EXISTS by_lease_digest ON lease_digests(digest);
             CREATE TABLE IF NOT EXISTS inbox(seq INTEGER PRIMARY KEY, id TEXT UNIQUE, kind TEXT, doc TEXT);
@@ -387,6 +409,8 @@ class KeylessRelayV2:
 
     def close(self):
         self.db.close()
+        if self._owns_registry:
+            self.enrollment.close()
 
     def _worker_key(self, worker, *, active=True):
         if self.enrollment:
@@ -394,7 +418,7 @@ class KeylessRelayV2:
         return self.worker_public_keys.get(worker)
 
     def _verify(self, kind, doc):
-        _relay_metadata(doc)
+        _relay_metadata(doc, _MAX_INPUT + 1024 if kind == "input" else _MAX_METADATA)
         cls = (_PUBLISHED if kind in _PUBLISHED else _INBOX)[kind]
         record = cls.parse(doc)
         public = (self.controller_public_key if kind in _PUBLISHED
@@ -403,6 +427,8 @@ class KeylessRelayV2:
             raise WorkerRefused("unknown worker")
         if not public or not record.authentic(public):
             raise WorkerRefused("invalid signature")
+        if kind == "input":
+            check.require(len(record.manifest.canonical_bytes()) <= _MAX_INPUT, "input manifest too large")
         if kind in ("yield", "fail"):
             check.require(re.fullmatch(r"[A-Za-z0-9_ .-]{1,96}", record.reason), "invalid reason")
         if kind in ("manifest", "claim"):
@@ -466,6 +492,11 @@ class KeylessRelayV2:
                 raise R2MeterError(410, "expired capability")
             ref, version = record.attempt_id, record.transition_seq
             worker, offer = record.worker_key_id, record.boinc_offer_id_or_none
+        elif kind == "time":
+            ref, version = "clock", record.utc_s
+            check.require(abs(self.clock() - version) <= 60, "stale or future time")
+        elif kind == "input":
+            ref, version = record.manifest.sha256, 0
         elif kind == "status":
             ref, version = record.campaign_id, record.as_of_utc_s
             self._fresh(record)
@@ -502,22 +533,52 @@ class KeylessRelayV2:
             row = self.db.execute("SELECT doc FROM published WHERE kind=? AND ref=?", (kind, ref)).fetchone()
         if not row:
             return None
+        if kind == "input":
+            return self._verify(kind, loads(row[0]))
         record = deepcopy(self._verified(kind, row[0]))
         if kind == "status":
             self._fresh(record)
         return record
 
+    def offers(self, campaign_id, query):
+        check.require(len(query) <= 64, "invalid pagination")
+        params = parse_qsl(query.decode("ascii"), strict_parsing=True, max_num_fields=2)
+        page = dict(params)
+        check.require(len(params) == len(page) and page.keys() <= {"cursor", "limit"}
+                      and all(re.fullmatch("[0-9]{1,19}", v) for v in page.values()), "invalid pagination")
+        cursor = check.integer(int(page.get("cursor", 0)), where="cursor", minimum=0)
+        limit = check.integer(int(page.get("limit", 64)), where="limit", minimum=1, maximum=64)
+        now = self.clock()
+        with self._lock:
+            rows = self.db.execute("""
+                SELECT p.rowid,p.doc,m.doc FROM published p JOIN published m
+                  ON m.kind='manifest' AND m.ref=json_extract(p.doc,'$.manifest_sha256')
+                WHERE p.kind='offer' AND json_extract(p.doc,'$.campaign_id')=? AND p.rowid>?
+                  AND json_extract(p.doc,'$.offer_issued_utc_s')<=? AND json_extract(p.doc,'$.offer_expires_utc_s')>?
+                  AND NOT EXISTS (SELECT 1 FROM published WHERE kind='lease' AND offer=p.ref)
+                  AND NOT EXISTS (SELECT 1 FROM published WHERE kind='offer'
+                                  AND json_extract(doc,'$.supersedes_offer_id_or_none')=p.ref)
+                ORDER BY p.rowid LIMIT ?
+            """, (campaign_id, cursor, now, now, limit + 1)).fetchall()
+        bundles = []
+        for _, raw, data in rows[:limit]:
+            offer, manifest = self._verified("offer", raw), self._verified("manifest", data)
+            check.require(offer.manifest_sha256 == manifest.sha256 and offer.cell_id == manifest.cell_id
+                          and offer.campaign_id == manifest.binding.campaign_id, "wrong offer manifest")
+            bundles.append(dict(offer=asdict(offer), manifest=asdict(manifest)))
+        return dict(offers=bundles, next_cursor=rows[limit - 1][0] if len(rows) > limit else None)
+
     def _prune(self, db):
         db.execute("DELETE FROM inbox WHERE acked_at<=?", (int(self.clock()) - self.tombstone_ttl_s,))
 
-    def _queue(self, kind, doc, worker=None):
+    def _queue(self, kind, doc, worker=None, digest=None):
         with self._lock, self.db:
             self.db.execute("BEGIN IMMEDIATE")
-            return self._enqueue(self.db, kind, doc, worker)
+            return self._enqueue(self.db, kind, doc, worker, digest)
 
-    def _enqueue(self, db, kind, doc, worker):
+    def _enqueue(self, db, kind, doc, worker, digest=None):
         raw = _relay_metadata(doc)
-        digest = codec.sha256(doc)
+        digest = digest or codec.sha256(doc)
         self._prune(db)
         if db.execute("SELECT 1 FROM inbox WHERE id=?", (digest,)).fetchone():
             return digest
@@ -529,10 +590,10 @@ class KeylessRelayV2:
             if (not row or loads(row[0])["transition"] not in _ACTIVE
                     or kind != "claim" and text_sha256hex(row[0]) != doc["lease_sha256"]):
                 raise WorkerRefused("unknown lease")
-        enrollment = kind in ("register", "consent")
+        enrollment = kind in _ENROLLMENTS
         total, pending = db.execute(
             "SELECT count(*),count(*) FILTER (WHERE worker IS ?) FROM inbox WHERE doc IS NOT NULL "
-            "AND (kind IN ('register','consent')) = ?", (worker, enrollment)).fetchone()
+            "AND (kind IN (?,?,?)) = ?", (worker, *_ENROLLMENTS, enrollment)).fetchone()
         cap = self.max_pending_proposals if worker is None else self.max_pending_per_worker
         if total >= (self.max_pending_enrollments if enrollment else self.max_pending_total) or pending >= cap:
             raise _InboxFull
@@ -601,13 +662,36 @@ class KeylessRelayV2:
                 check.sha256(digest, where="ack")
                 self.db.execute("DELETE FROM inbox WHERE id=? AND kind='proposal'", (digest,))
                 self.db.execute("UPDATE inbox SET doc=NULL,acked_at=? WHERE id=? AND doc IS NOT NULL", (now, digest))
-            rows = self.db.execute("SELECT id,kind,doc FROM inbox WHERE doc IS NOT NULL "
-                                   "ORDER BY (kind = 'proposal') ASC, (kind IN ('register','consent')) ASC, "
-                                   "seq ASC LIMIT 64")
+            rows = self.db.execute("""
+                WITH pending AS (
+                    SELECT seq,kind IN (?,?,?) AS enrollment,kind='proposal' AS proposal FROM inbox WHERE doc IS NOT NULL
+                ), page AS (
+                    SELECT seq,enrollment,row_number() OVER (PARTITION BY enrollment,proposal ORDER BY seq) AS position
+                    FROM pending
+                )
+                SELECT id,kind,doc FROM page JOIN inbox USING(seq)
+                ORDER BY kind='proposal', CASE WHEN enrollment THEN 1 WHEN position<=48 THEN 0 ELSE 2 END, seq
+                LIMIT 64
+            """, _ENROLLMENTS)
             return [dict(id=digest, kind=kind, record=loads(raw)) for digest, kind, raw in rows]
 
-    def dispatch(self, method, path, doc=None, client_bucket="local"):
+    def dispatch(self, method, path, doc=None, client_bucket="local", query=b""):
         if method == "GET":
+            if path == "/healthz":
+                return dict(ok=True, protocol=wire.PROTOCOL_V2)
+            if path == "/v2/time":
+                sample = self.read("time", "clock")
+                return asdict(sample) if sample and abs(self.clock() - sample.utc_s) <= 60 else None
+            match = re.fullmatch(r"/v2/offers/([A-Za-z0-9_.-]{1,128})", path)
+            if match:
+                return self.offers(match[1], query)
+            if path.startswith("/v2/inputs/"):
+                digest = check.sha256(path.removeprefix("/v2/inputs/"), where="input digest")
+                record = self.read("input", digest)
+                if record:
+                    check.require(record.manifest.sha256 == digest, "wrong input digest")
+                    return record.manifest.canonical_bytes()
+                return None
             match = re.fullmatch(r"/v2/(manifest|offer|status)/([A-Za-z0-9_.-]{1,128})", path)
             if match:
                 record = self.read(*match.groups())
@@ -622,16 +706,22 @@ class KeylessRelayV2:
                 check.require(not doc, "expected empty challenge request")
                 return asdict(self.enrollment.challenge(client_bucket))
             kind = path.removeprefix("/v2/enroll/")
-            cls = {"register": EnrollmentRequest, "consent": wire.VolunteerCampaignConsent}[kind]
+            cls = {"register": EnrollmentRequest, "consent": wire.VolunteerCampaignConsent,
+                   "capability": CapabilityUpdateRequest}[kind]
             record = cls.parse(doc)
+            if cls is CapabilityUpdateRequest:
+                kind = "capability_update"
 
             def enqueue(worker):
                 if self._shared_registry:
-                    self._enqueue(self.enrollment.db, kind, doc, worker)
+                    self._enqueue(self.enrollment.db, kind, doc, worker, record.sha256)
                 else:
-                    self._queue(kind, doc, worker)
+                    self._queue(kind, doc, worker, record.sha256)
 
-            worker = self.enrollment.register(record, client_bucket, enqueue=enqueue)
+            if kind == "capability_update":
+                worker = self.enrollment.update_capability(record, enqueue=enqueue)
+            else:
+                worker = self.enrollment.register(record, client_bucket, enqueue=enqueue)
             return dict(id=record.sha256, worker_key_id=worker)
         if path == "/v2/controller/poll":
             return self.poll(doc)
@@ -655,11 +745,11 @@ class KeylessRelayV2:
             raise ValueError("HTTP required")
         status, raw, retry = 200, b"", 0
         try:
-            if scope["scheme"] != "https":
+            if scope["scheme"] != "https" and (scope["method"], scope["path"]) != ("GET", "/healthz"):
                 raise WorkerRefused("HTTPS required")
             client = ()
             limiter = self.controller_rate_limiter if scope["path"].startswith("/v2/controller/") else self.rate_limiter
-            if limiter or (self.enrollment and scope["path"].startswith("/v2/enroll/")):
+            if scope["path"] != "/healthz" and (limiter or self.enrollment and scope["path"].startswith("/v2/enroll/")):
                 ip, asn = client_address(scope, limiter and limiter.trust_proxy_headers)
                 if limiter:
                     retry = limiter.retry_after(ip, asn)
@@ -668,11 +758,12 @@ class KeylessRelayV2:
                 client = (str(ip),)
             doc = None
             if scope["method"] == "POST":
+                limit = _MAX_INPUT + 1024 if scope["path"] == "/v2/controller/input" else _MAX_METADATA
                 headers = scope["headers"]
                 sizes = [v for k, v in headers if k == b"content-length"]
                 types = [v.split(b";")[0].lower() for k, v in headers if k == b"content-type"]
                 check.require(types == [b"application/json"] and len(sizes) == 1
-                              and re.fullmatch(rb"[0-9]{1,5}", sizes[0]) and int(sizes[0]) <= _MAX_METADATA
+                              and re.fullmatch(rb"[0-9]{1,7}", sizes[0]) and int(sizes[0]) <= limit
                               and not any(k in (b"transfer-encoding", b"content-encoding") for k, _ in headers),
                               "bounded JSON required")
                 body = bytearray()
@@ -689,15 +780,18 @@ class KeylessRelayV2:
                 check.require(len(body) == int(sizes[0]), "short request")
                 doc = loads(bytes(body))
             async with self._slots:
-                result = await asyncio.to_thread(self.dispatch, scope["method"], scope["path"], doc, *client)
+                result = await asyncio.to_thread(self.dispatch, scope["method"], scope["path"], doc,
+                                                 client[0] if client else "local", scope.get("query_string", b""))
             if result is None:
-                status = 404
+                status = 503 if scope["path"] == "/v2/time" else 404
             else:
-                raw = codec.encoded(result)
+                raw = result if isinstance(result, bytes) else codec.encoded(result)
         except TimeoutError:
             status = 408
         except _InboxFull:
             status = 429
+        except R2MeterError as exc:
+            status = exc.status_code
         except WorkerRefused:
             status = 403
         except KeyError:
@@ -709,3 +803,47 @@ class KeylessRelayV2:
             headers.append((b"retry-after", str(retry).encode()))
         await send(dict(type="http.response.start", status=status, headers=headers))
         await send(dict(type="http.response.body", body=raw))
+
+
+def create_relay_app(db_path=None, *, bindings=(), controller_keys=None, account_links=(), clock=time.time,
+                     difficulty_bits=18, **limits):
+    """Use one durable SQLite database for enrollment and the inbox. Load public pins for Uvicorn."""
+    if db_path is None:
+        config = loads(Path(os.environ["PQ_RELAY_CONFIG"]).read_bytes())
+        return create_relay_app(config["db_path"], controller_keys=bytes.fromhex(config["controller_public_key"]),
+                                bindings=map(wire.PublicCampaignBinding.parse, config["bindings"]),
+                                account_links=map(tuple, config.get("account_links", ())))
+    check.require(str(db_path) != ":memory:", "relay needs a shared database file")
+    public = (controller_keys[wire.TrustClass.PUBLIC_VOLUNTEER]
+              if isinstance(controller_keys, dict) else controller_keys)
+    registry = EnrollmentRegistry(db_path, bindings=bindings, account_links=account_links,
+                                  difficulty_bits=difficulty_bits, clock=clock)
+    limits.setdefault("rate_limiter", EdgeRateLimiter())
+    limits.setdefault("controller_rate_limiter", EdgeRateLimiter())
+    try:
+        app = KeylessRelayV2(public, {}, enrollment=registry, db_path=db_path, clock=clock, **limits)
+    except Exception:
+        registry.close()
+        raise
+    app._owns_registry = True
+    return app
+
+
+def main():
+    """Run pq-relay behind the local HTTPS proxy."""
+    import argparse
+    import uvicorn
+
+    parser = argparse.ArgumentParser(prog="pq-relay")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8080)
+    args = parser.parse_args()
+    app = create_relay_app()
+    try:
+        uvicorn.run(app, host=args.host, port=args.port, lifespan="off")
+    finally:
+        app.close()
+
+
+if __name__ == "__main__":
+    main()

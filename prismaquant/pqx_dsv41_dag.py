@@ -814,6 +814,15 @@ def seal_pool(spec, output):
     The form is the one that ``pqx_b2_pool.read_pool`` reads: ``POOL_MANIFEST.json``, then ``UNIT/COMPLETE.json``, markers and tensor files."""
     from .io_engine import ordered_thread_map
 
+    def unit_origin(record):
+        if record.get("schema") == "dsv41.federated_unit.v2" or (
+                record.get("schema") == "dsv41.pool_unit.v2" and "verified" in record):
+            return dict(verified=record["verified"], candidate_receipts=record["candidate_receipts"])
+        origin = {k: record[k] for k in ("host", "job", "peak_bytes", "wall_s")}
+        if "candidate_receipts" in record:
+            origin["candidate_receipts"] = record["candidate_receipts"]
+        return origin
+
     plan, _ = load_dsv41_json(spec["plan"]["path"], spec["plan"]["sha256"])
     base_spec = spec.get("base_pool")
     if base_spec is None:
@@ -836,9 +845,7 @@ def seal_pool(spec, output):
                 raw = encode_dsv41_json(m | dict(bind=bind))
                 (here / marker).write_bytes(raw)
                 markers[marker] = bytes_sha256hex(raw)
-            origin = (dict(verified=r["verified"], candidate_receipts=r["candidate_receipts"])
-                      if r.get("schema") == "dsv41.federated_unit.v2" else
-                      {k: r[k] for k in ("host", "job", "peak_bytes", "wall_s")})
+            origin = unit_origin(r)
             ref = spec.get("fallback_receipts", {}).get(spec["units"][name]["sha256"])
             if ref and "verified" not in origin:
                 receipts, _ = load_dsv41_json(ref["path"], ref["sha256"])
@@ -915,8 +922,7 @@ def seal_pool(spec, output):
             raw = encode_dsv41_json(m | dict(bind=bind))
             (here / marker).write_bytes(raw)
             markers[marker] = bytes_sha256hex(raw)
-        origin = (dict(verified=d["verified"], candidate_receipts=d["candidate_receipts"])
-                  if "verified" in d else {k: d[k] for k in ("host", "job", "peak_bytes", "wall_s")})
+        origin = unit_origin(d)
         raw = encode_dsv41_json(dict(
             schema="dsv41.pool_unit.v2", bind=bind, **origin, code_sha256=base_code,
             files=d["files"], markers=markers, cells=d["cells"], rejected=d["rejected"],

@@ -350,6 +350,15 @@ def test_verified_cache_and_forward_skew(relay, golden, clock, monkeypatch):
             relay.dispatch("POST", f"/v2/{path}", dict(golden[name], worker_key_id="wk-unknown"))
 
 
+def test_poll_reserves_enrollment_capacity_under_start_load(relay, golden):
+    worker = golden["supervisor_start"]["worker_key_id"]
+    starts = [relay._queue("start", dict(golden["supervisor_start"], nonce=f"{i:032x}"), worker) for i in range(64)]
+    updates = [relay._queue("capability_update", dict(updated_utc_s=i), worker) for i in range(20)]
+    page = relay.poll(signed(20, ack=[]))
+    assert [m["id"] for m in page] == starts[:48] + updates[:16]
+    assert [m["id"] for m in relay.poll(signed(21, ack=updates))] == starts
+
+
 def test_outbound_poll_ack_grant_and_cancel(relay, golden):
     request, grant = golden["supervisor_start"], golden["lease_grant"]
     assert relay.push("offer", dict(offer=golden["boinc_offer"], manifest=golden["manifest"])) == request["offer_id"]

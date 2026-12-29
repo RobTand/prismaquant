@@ -19,12 +19,12 @@ from .dag_federated_contracts import (
     CampaignStatus, CandidateCellRecord, VolunteerCellState, VolunteerEventKind as Event, VolunteerRoute,
     commit_logical_cell_winner, fed_parse_urtq_name, handle_volunteer_event, release_logical_cell_winner_on_failure,
 )
-from .dag_federated_enrollment import EnrollmentRequest
+from .dag_federated_enrollment import CapabilityUpdateRequest, EnrollmentRequest
 from .dag_federated_protocol import (
     HMAC, CanaryChallenge, CapabilityTier as Tier, LeaseGrant, WorkerProfile, WorkUnitSpec, check, codec, loads,
     WorkerRefused, check_ed25519_public_key, federated_number, worker_name,
 )
-from .dag_federated_r2_meter import R2MeteredTokenMint
+from .dag_federated_r2_meter import R2MeterError, R2MeteredTokenMint
 from .dag_federated_verify import AsymmetricVerifier, CanaryQualifier, VerificationVerdict, minimum_completion_bytes
 from .dag_protocol import (
     ExclusiveLease, FailureClass, HostCapacity, JobBackend, JobState, JobStatus, LeasePool,
@@ -36,6 +36,7 @@ from .dag_graph import Node
 from .digests import bytes_sha256hex
 from .mount_facts import descriptor_mount_id, find_mount
 from .staged_manifest import read_document
+from .wire_producer_contract import validate_volunteer_encoder_isa
 
 SCHEMA = "prismaquant.federated_batch.v1"
 V2_SCHEMA = "prismaquant.federated_collection.v2"
@@ -242,6 +243,9 @@ class FederatedControllerV2:
             CREATE TABLE IF NOT EXISTS v2_enrolled_workers(
                 worker TEXT PRIMARY KEY, public TEXT NOT NULL, mode TEXT NOT NULL,
                 account_digest TEXT, enrolled INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS worker_capabilities(
+                worker_key_id TEXT, capability_sha256 TEXT, observed_utc_s INTEGER, doc TEXT,
+                PRIMARY KEY(worker_key_id,capability_sha256));
             CREATE TABLE IF NOT EXISTS v2_consents(
                 worker TEXT NOT NULL, campaign TEXT NOT NULL, accepted INTEGER NOT NULL, doc TEXT NOT NULL,
                 PRIMARY KEY(worker,campaign));
@@ -273,7 +277,7 @@ class FederatedControllerV2:
         self.sql("INSERT INTO v2_outbound(queue,kind,message) VALUES(?,?,?)",
                  (queue, kind, codec.encoded(message).decode()))
 
-    def reconcile_outbound(self, send=None):
+    def reconcile_outbound(self, send=None, *, batch_acks=False):
         """Replay each queue in commit order. A failed send stops only that queue."""
         send = send or self.send
         with self.delivery:
@@ -284,16 +288,28 @@ class FederatedControllerV2:
                 queue = queues.pop(0)
                 with self.lock:
                     row = self.one("SELECT * FROM v2_outbound WHERE queue=? ORDER BY seq LIMIT 1", queue)
-                if not row:
-                    continue
-                try:
-                    if not send or send(queue, row["seq"], row["kind"], loads(row["message"])) is not True:
+                    if not row:
                         continue
+                    last, message = row["seq"], loads(row["message"])
+                    if batch_acks and row["kind"] == "ack":
+                        for seq, kind, data in self.sql(
+                                "SELECT seq,kind,message FROM v2_outbound WHERE queue=? AND seq>? ORDER BY seq LIMIT 63",
+                                (queue, last)):
+                            if kind != "ack":
+                                break
+                            message["ack"].extend(loads(data)["ack"])
+                            last = seq
+                try:
+                    if not send or send(queue, row["seq"], row["kind"], message) is not True:
+                        continue
+                except R2MeterError as exc:
+                    if row["kind"] != "grant" or exc.status_code != 410:
+                        raise
                 except OSError:
                     continue
                 with self.lock, self.db:
-                    self.sql("DELETE FROM v2_outbound WHERE seq=?", (row["seq"],))
-                    if row["seq"] == self.pending_restart.get(queue):
+                    self.sql("DELETE FROM v2_outbound WHERE queue=? AND seq<=?", (queue, last))
+                    if queue in self.pending_restart and last >= self.pending_restart[queue]:
                         del self.pending_restart[queue]
                 queues.append(queue)
             with self.lock:
@@ -393,9 +409,41 @@ class FederatedControllerV2:
         return wire.WorkerIdentity(worker, queue, ("routed_moe_encode", "routed_expert_quantize")), public
 
     @transaction
+    def record_capability(self, capability, *, observed_utc_s=None):
+        """Store the hardware record only with its signed enrollment or update."""
+        record = capability
+        check.require(self.allow_public_enrollment and type(record) in (EnrollmentRequest, CapabilityUpdateRequest)
+                      and record.capability is not None, "expected signed capability")
+        worker, hardware = record.worker_key_id, record.capability
+        self._require_worker(worker)
+        row = self.one("SELECT public FROM v2_enrolled_workers WHERE worker=?", worker)
+        public = bytes.fromhex(record.worker_public_key_hex)
+        check.require(row and row[0] in (record.worker_public_key_hex, public)
+                      and record.authentic(public), "invalid capability owner")
+        now = int(self.clock())
+        if type(record) is CapabilityUpdateRequest:
+            check.require(record.updated_utc_s <= now, "future capability update")
+        stamp = now if observed_utc_s is None else check.integer(observed_utc_s, where="observed", minimum=0)
+        self.sql("""
+            INSERT INTO worker_capabilities VALUES(?,?,?,?) ON CONFLICT(worker_key_id,capability_sha256)
+            DO UPDATE SET observed_utc_s=max(observed_utc_s,excluded.observed_utc_s)
+        """, (worker, hardware.sha256, stamp, hardware.canonical_bytes().decode()))
+
+    def stored_capability(self, worker_key_id, capability_sha256) -> wire.HardwareCapabilityRecord | None:
+        with self.lock:
+            row = self.one("SELECT doc FROM worker_capabilities WHERE worker_key_id=? AND capability_sha256=?",
+                           worker_key_id, capability_sha256)
+        return wire.HardwareCapabilityRecord.parse(loads(row[0])) if row else None
+
+    @transaction
     def ingest_enrollment(self, record, *, from_relay=False):
         queue = wire.TrustClass.PUBLIC_VOLUNTEER
         check.require(self.allow_public_enrollment and queue in self.keys, "public enrollment disabled")
+        if type(record) is CapabilityUpdateRequest:
+            self.record_capability(record)
+            if from_relay:
+                self._ack(queue, record)
+            return record.worker_key_id
         check.require(type(record) in (EnrollmentRequest, wire.VolunteerCampaignConsent), "invalid enrollment record")
         worker, now = record.worker_key_id, int(self.clock())
         self._require_worker(worker)
@@ -423,6 +471,8 @@ class FederatedControllerV2:
                 check.require(stored == link, "conflicting enrollment")
             else:
                 self.sql("INSERT INTO v2_enrolled_workers VALUES(?,?,?,?,?)", (worker, *link, now))
+            if record.capability is not None:
+                self.record_capability(record, observed_utc_s=now)
         result = self.sql("""
             INSERT INTO v2_consents VALUES(?,?,?,?) ON CONFLICT(worker,campaign) DO UPDATE
             SET accepted=excluded.accepted,doc=excluded.doc
@@ -468,39 +518,54 @@ class FederatedControllerV2:
                 raise BlockingIOError("awaiting volunteer enrollment")
             check.require(known is not None, "unknown supervisor")
             check.require(consent is not None and consent.sha256 == request.consent_sha256, "wrong consent digest")
-        return self.start(request, consent, capability_lookup(request), from_relay=True)
+        capability = capability_lookup(request) if capability_lookup else None
+        if capability is None:
+            capability = self.stored_capability(request.worker_key_id, request.capability_sha256)
+        if capability is None:
+            raise BlockingIOError("awaiting signed capability")
+        return self.start(request, consent, capability, from_relay=True)
 
-    def _consume_claim(self, queue, doc, msg_id):
-        claim = wire.WorkerClaimEnvelope.parse(doc)
-        check.require(msg_id == claim.sha256, "mismatched message id")
+    def claim_lease(self, claim, queue=wire.TrustClass.PUBLIC_VOLUNTEER):
         with self.lock:
             row = self.one("SELECT record FROM v2_leases WHERE digest=?", claim.lease_sha256)
             check.require(row, "unknown lease")
             lease = wire.LeaseTransitionRecord.parse(loads(row["record"]))
-            check.require(lease.trust_class == queue, "wrong worker queue")
+            check.require(lease.trust_class == queue and lease.sha256 == claim.lease_sha256
+                          and lease.authentic(self.public[queue]), "invalid signed lease or wrong worker queue")
             self._check_upload(lease, claim)
-        return claim
+        return lease
 
-    def consume_relay_messages(self, messages, *, capability_lookup=None):
+    def consume_relay_messages(self, messages, *, capability_lookup=None, queue=wire.TrustClass.PUBLIC_VOLUNTEER):
         """Apply enrollment before starts in the same poll. Only collect acknowledges a valid claim."""
-        queue = wire.TrustClass.PUBLIC_VOLUNTEER
+        check.require(queue in self.keys, "unknown queue")
         result = dict(enrolled=[], grants=[], reports=[], claims=[], refused=[])
-        enrollments = {"register": EnrollmentRequest, "consent": wire.VolunteerCampaignConsent}
+        enrollments = {"register": EnrollmentRequest, "consent": wire.VolunteerCampaignConsent,
+                       "capability_update": CapabilityUpdateRequest}
         reports = {"yield": wire.LeaseYieldReport, "fail": wire.LeaseFailureReportV2}
-        order = {"register": 0, "consent": 1}
-        for message in sorted(messages, key=lambda m: order.get(m.get("kind"), 2)):
+        order = {"register": 0, "consent": 1, "capability_update": 1}
+
+        def priority(message):
+            kind = message.get("kind") if isinstance(message, dict) else None
+            return order.get(kind, 2) if isinstance(kind, str) else 2
+
+        for message in sorted(messages, key=priority):
+            if not isinstance(message, dict):
+                result["refused"].append(dict(id=None, kind=None, error="invalid relay message"))
+                continue
             kind, doc = message.get("kind"), message.get("record")
             if kind == "proposal":
                 continue
-            if kind == "start":
-                check.require(callable(capability_lookup), "missing capability lookup")
             msg_id = message.get("id")
-            if msg_id is not None:
+            try:
+                if msg_id is None:
+                    msg_id = codec.sha256(doc)
                 check.sha256(msg_id, where="message id")
-            else:
-                msg_id = codec.sha256(doc)
+            except (ValueError, TypeError) as exc:
+                result["refused"].append(dict(id=msg_id, kind=kind, error=str(exc)))
+                continue
             try:
                 if kind in enrollments:
+                    check.require(queue == wire.TrustClass.PUBLIC_VOLUNTEER, "wrong enrollment queue")
                     record = enrollments[kind].parse(doc)
                     check.require(msg_id == record.sha256, "mismatched message id")
                     result["enrolled"].append(self.ingest_enrollment(record, from_relay=True))
@@ -513,7 +578,10 @@ class FederatedControllerV2:
                         check.require(self._head(record.attempt_id).trust_class == queue, "wrong worker queue")
                         result["reports"].append(self.report(record))
                 elif kind == "claim":
-                    result["claims"].append(self._consume_claim(queue, doc, msg_id))
+                    claim = wire.WorkerClaimEnvelope.parse(doc)
+                    check.require(msg_id == claim.sha256, "mismatched message id")
+                    self.claim_lease(claim, queue)
+                    result["claims"].append(claim)
                 else:
                     raise ValueError("unknown relay message")
             except BlockingIOError:
@@ -536,6 +604,8 @@ class FederatedControllerV2:
         manifest, offer = wire.WorkManifestV2.parse(loads(row["manifest"])), wire.BoincWorkOfferRef.parse(loads(row["offer"]))
         request.require_valid_start(offer, manifest, consent, capability, public, self.public[queue])
         check.require(worker.trust_class == queue and manifest.operation in worker.qualified_ops, "wrong worker queue")
+        if queue == wire.TrustClass.PUBLIC_VOLUNTEER:
+            validate_volunteer_encoder_isa(capability.gpu_isa)
         check.require(capability.encoding and capability.image_or_wheel_sha256 == manifest.software.image_or_wheel_sha256
                       and manifest.k <= capability.shape_bounds[0] and manifest.n <= capability.shape_bounds[1]
                       and set(manifest.computation.candidate_rate_menu) <= set(capability.rate_menu), "unsupported capability")

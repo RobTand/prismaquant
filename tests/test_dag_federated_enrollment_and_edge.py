@@ -20,6 +20,7 @@ from prismaquant.dag_federated_r2_meter import (
 )
 from prismaquant.dag_federated_relay import KeylessRelayV2, RELAY_POLL_TYPE
 from prismaquant.digests import bytes_sha256hex
+from prismaquant.federated_relay_client import RelayClient
 
 
 ROOT = Path(__file__).parents[1]
@@ -150,6 +151,8 @@ def test_challenge_expires_during_signature_checks(registry, golden, clock, monk
 def test_only_signed_public_enrollment_with_matching_publisher(registry, golden):
     challenge = registry.challenge(IP)
     record = anonymous(golden, proof(challenge))
+    legacy = wire.loads(record.canonical_bytes())
+    assert "capability" not in legacy and enroll.EnrollmentRequest.parse(legacy).authentic(PUBLIC)
     for fields in (dict(trust_class="TRUSTED_REMOTE_FLEET"), dict(trust_class="TRUSTED_FLEET"),
                    dict(consent=None), dict(pow_solution=None), dict(account_key_digest_sha256="a" * 64),
                    dict(password="secret"), dict(worker_public_key_hex="b" * 64)):
@@ -250,9 +253,9 @@ def test_relay_enrollment_consent_rotation_and_worker_revocation(registry, golde
             registry.register(request, IP)
 
 
-def post(app, route, body=b"{}", *, expect_read=True):
+def post(app, route, body=b"{}", *, expect_read=True, method="POST", query=b""):
     path = route if route.startswith("/") else "/v2/enroll/" + route
-    scope = dict(type="http", path=path, method="POST", client=(IP, 42), scheme="https",
+    scope = dict(type="http", path=path, method=method, query_string=query, client=(IP, 42), scheme="https",
                  headers=[(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())])
     events = []
 
@@ -265,6 +268,113 @@ def post(app, route, body=b"{}", *, expect_read=True):
 
     asyncio.run(app(scope, receive, send))
     return events
+
+
+def relay_client(app):
+    def transport(method, url, headers, body):
+        assert headers["Content-Type"] == "application/json"
+        status, data = post(app, url.removeprefix("https://relay.example.org"), body, method=method)
+        response = BytesIO(data["body"])
+        response.status = status["status"]
+        return response
+
+    return RelayClient("https://relay.example.org", CONTROLLER, transport=transport, clock=app.clock)
+
+
+def test_signed_capability_update_and_controller_tick(approved_campaign, expert, golden, tmp_path, clock):
+    from prismaquant import dag_federated_backend as fed
+
+    campaigns, manifest = approved_campaign
+    queue, mode, digest = wire.TrustClass.PUBLIC_VOLUNTEER, "BOINC_WEAK_KEY", "1" * 64
+    binding, inputs = manifest.binding, expert[1]
+    root = tmp_path / "storage_pool/pq-campaigns"
+    root.mkdir(parents=True)
+    app = relay_module.create_relay_app(tmp_path / "relay.db", bindings=[binding], controller_keys={queue: MINT.public_key},
+        account_links=[(mode, digest, WORKER_ID)], clock=lambda: clock[0], max_pending_enrollments=1)
+    with closing(app), closing(fed.FederatedPullBackend(tmp_path / "state", clock=app.clock, v2=dict(
+            keys={queue: CONTROLLER}, workers=[], project_url=golden["boinc_offer"]["boinc_project_url"],
+            object_root=root, campaign_registry=campaigns, allow_public_enrollment=True, mint_upload_tokens=True))) as backend:
+        controller, client = backend.v2, relay_client(app)
+
+        def get(path, status=200, query=b""):
+            head, data = post(app, path, method="GET", query=query)
+            assert head["status"] == status
+            return data["body"]
+
+        assert wire.loads(get("/healthz")) == dict(ok=True, protocol="pq.federated.v2")
+        assert not get("/v2/time", 503)
+        with pytest.raises(ValueError, match="HTTPS"):
+            RelayClient("http://relay.example.org", CONTROLLER)
+        with pytest.raises(ValueError, match="acknowledgments"):
+            client.poll(["0" * 64] * 65)
+        snapshot = wire.PublicCampaignStatusSnapshot(binding.campaign_id, NOW, 60, 0, 0, 0, 2, 1, 10, {})
+        assert client.publish_status(snapshot)
+        assert wire.PublicCampaignStatusSnapshot.parse(wire.loads(get("/v2/status/" + binding.campaign_id))).authentic(
+            MINT.public_key)
+        assert client.publish_time(NOW)
+        sample = relay_module.ControllerTime.parse(wire.loads(get("/v2/time")))
+        assert sample.utc_s == NOW and sample.authentic(MINT.public_key)
+        assert client.publish_input(inputs.canonical_bytes())
+        assert get("/v2/inputs/" + manifest.input_manifest_sha256) == inputs.canonical_bytes()
+        assert not get("/v2/inputs/" + "0" * 64, 404)
+        offer = controller.offer(manifest)
+        other = controller.offer(replace(manifest, cell_id="second").signed(CONTROLLER))
+        assert client.tick(controller)["flushed"]
+        path = "/v2/offers/" + binding.campaign_id
+        assert not get(path, 400, b"limit=65")
+        page = wire.loads(get(path, query=b"limit=1"))
+        assert page["offers"] == [wire.loads(wire.codec.encoded(dict(offer=asdict(offer), manifest=asdict(manifest))))]
+        last = wire.loads(get(path, query=f"cursor={page['next_cursor']}".encode()))
+        assert last["next_cursor"] is None and last["offers"][0]["offer"]["offer_id"] == other.offer_id
+
+        cap = wire.HardwareCapabilityRecord.parse(golden["capability"])
+        bad = replace(cap, gpu_isa="sm_86")
+        consent = replace(wire.VolunteerCampaignConsent.parse(golden["consent"]), campaign_id=binding.campaign_id,
+                          accepted_utc_s=NOW).signed(WORKER)
+        request = enroll.EnrollmentRequest(PUBLIC.hex(), queue, mode, consent, digest, capability=bad).signed(WORKER)
+        tampered = replace(request, capability=cap)
+        assert post(app, "register", tampered.canonical_bytes())[0]["status"] == 403
+        assert post(app, "register", request.canonical_bytes())[0]["status"] == 200
+        clock[0] += 1
+        update = enroll.CapabilityUpdateRequest(PUBLIC.hex(), cap, clock[0]).signed(WORKER)
+        assert post(app, "capability", update.canonical_bytes())[0]["status"] == 429
+        assert app.enrollment.latest_capability(WORKER_ID) == bad
+        start = wire.SupervisorStartRequest(offer.offer_id, manifest.sha256, WORKER_ID, consent.sha256,
+                                            bad.sha256, clock[0], "2" * 32).signed(WORKER)
+        app.submit("start", asdict(start))
+        result = client.tick(controller)
+        assert result["enrolled"] == [WORKER_ID] and not result["grants"]
+        assert "qualified" in result["refused"][0]["error"]
+        assert controller.stored_capability(WORKER_ID, bad.sha256) == bad
+        with pytest.raises(ValueError, match="qualified"):
+            controller.start(start, consent, bad)
+        forged = replace(update, capability=replace(cap, driver_ver="other"))
+        assert post(app, "capability", forged.canonical_bytes())[0]["status"] == 403
+        invalid = controller.consume_relay_messages([dict(kind="capability_update", record=asdict(forged))])
+        assert invalid["refused"][0]["id"] == forged.sha256
+        assert controller.stored_capability(WORKER_ID, forged.capability.sha256) is None
+        assert post(app, "capability", update.canonical_bytes())[0]["status"] == 200
+        assert app.enrollment.capability(WORKER_ID, bad.sha256) == bad
+        assert app.enrollment.latest_capability(WORKER_ID) == cap
+        app.submit("start", asdict(replace(start, capability_sha256=cap.sha256).signed(WORKER)))
+        result = client.tick(controller)
+        grant, = result["grants"]
+        assert controller.stored_capability(WORKER_ID, cap.sha256) == cap
+        assert app.read("lease", grant.attempt_id).trust_class == queue and client.poll() == []
+        assert [b["offer"]["offer_id"] for b in wire.loads(get(path))["offers"]] == [other.offer_id]
+        clock[0] += 1
+        renewal = controller.transition(grant, "RENEW")
+        clock[0] = renewal.expires_utc_s
+        controller.sweep(manifest.sha256)
+        assert client.tick(controller)["flushed"]
+        assert app.read("lease", grant.attempt_id).transition == "EXPIRE"
+        assert any(b["offer"]["supersedes_offer_id_or_none"] == offer.offer_id
+                   for b in wire.loads(get(path))["offers"])
+        controller.release_worker(WORKER_ID)
+        app.enrollment.revoke_worker(WORKER_ID)
+        with pytest.raises(ValueError, match="revoked"):
+            controller.ingest_enrollment(update)
+        assert post(app, "capability", update.canonical_bytes())[0]["status"] == 403
 
 
 def test_inbox_refusal_keeps_challenge_and_enrollment_atomic(registry, golden):
@@ -729,7 +839,12 @@ def test_enrolled_supervisor_collects_metered_rates_across_restart(
             assert WORKER_ID not in controller.workers
             result = controller.consume_relay_messages(poll(app, next(nonces)))
             assert result == dict(enrolled=[WORKER_ID], grants=[], reports=[], claims=[], refused=[])
-            for table, in first.sql("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'v2_%'"):
+            update = enroll.CapabilityUpdateRequest(PUBLIC.hex(), capability, now()).signed(WORKER)
+            registry.update_capability(update)
+            assert registry.db.execute("SELECT doc FROM capabilities").fetchone() == (capability.canonical_bytes().decode(),)
+            controller.ingest_enrollment(update)
+            for table, in first.sql("SELECT name FROM sqlite_master WHERE type='table' "
+                                    "AND (name LIKE 'v2_%' OR name='worker_capabilities')"):
                 assert "BLOB" not in {col["type"] for col in first.sql(f"PRAGMA table_info({table})")}
                 assert all(not isinstance(v, bytes) for row in first.sql(f"SELECT * FROM {table}") for v in row)
             assert controller.ingest_enrollment(request) == WORKER_ID
@@ -740,6 +855,7 @@ def test_enrolled_supervisor_collects_metered_rates_across_restart(
             controller = second.v2
             assert controller.workers[WORKER_ID][1] == PUBLIC
             assert controller.stored_consent(WORKER_ID, binding.campaign_id) == original
+            assert controller.stored_capability(WORKER_ID, capability.sha256) == capability
             clock[0] += 1
             consent, reply = supervisor.submit_consent(binding, controller_utc_s=now())
             assert reply["id"] == consent.sha256
@@ -758,12 +874,20 @@ def test_enrolled_supervisor_collects_metered_rates_across_restart(
             result = controller.consume_relay_messages(poll(app, next(nonces)))
             assert result["claims"] == list(claims)
             assert [m["id"] for m in poll(app, next(nonces))] == [claim.sha256 for claim in claims]
-            for claim in claims:
-                key = "/".join(("candidate", binding.campaign_id, manifest.cell_id,
-                                lease.upload_token_id, claim.upload.rate_label))
-                raw = meter.get(key)
-                records = controller.collect(lease, claim, [raw[:16], raw[16:]])
-                assert [r.wire_sha256 for r in records] == [r.wire_sha256 for r in claim.upload.roles]
+
+            def fetch(key, token):
+                assert key.startswith(f"candidate/{binding.campaign_id}/{manifest.cell_id}/{lease.upload_token_id}/")
+                raw = meter.access("GET", token)
+                return [raw[:16], raw[16:]]
+
+            def offline(key, token):
+                raise ConnectionError
+
+            client = relay_client(app)
+            assert not client.tick(controller, fetch_chunk=offline)["collected"]
+            assert [m["id"] for m in client.poll()] == [c.sha256 for c in claims]
+            records = client.tick(controller, fetch_chunk=fetch)["collected"]
+            assert [r.wire_sha256 for r in records] == [r.wire_sha256 for c in claims for r in c.upload.roles]
             assert controller.reconcile_outbound(send) and not poll(app, next(nonces))
             controller.verified(manifest.sha256, attempt, True)
             assert controller._cell(manifest.sha256)["winner"] == attempt

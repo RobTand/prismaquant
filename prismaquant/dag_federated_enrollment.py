@@ -60,7 +60,7 @@ class PowSolution(wire._V2):
 
 
 @dataclass(frozen=True)
-class EnrollmentRequest(wire._SignedV2):
+class EnrollmentRequest(wire._WorkerSignedV2):
     worker_public_key_hex: str
     trust_class: wire.TrustClass
     enrollment_mode: str
@@ -68,6 +68,7 @@ class EnrollmentRequest(wire._SignedV2):
     account_key_digest_sha256: str | None = None
     pow_solution: PowSolution | None = None
     payload_type: str = "application/vnd.prismaquant.enrollment.v2+json"
+    capability: wire.HardwareCapabilityRecord | None = None
 
     def __post_init__(self):
         # The protocol has no generic decoder for optional nested records.
@@ -76,6 +77,10 @@ class EnrollmentRequest(wire._SignedV2):
         check.sha256(self.worker_public_key_hex, where="worker public key")
         if type(self.consent) is not wire.VolunteerCampaignConsent:
             object.__setattr__(self, "consent", wire.VolunteerCampaignConsent.parse(self.consent))
+        if self.capability is not None:
+            if type(self.capability) is not wire.HardwareCapabilityRecord:
+                object.__setattr__(self, "capability", wire.HardwareCapabilityRecord.parse(self.capability))
+            check.require(self.consent.worker_key_id == self.worker_key_id, "wrong capability owner")
         if self.enrollment_mode == "ANONYMOUS_POW":
             if type(self.pow_solution) is not PowSolution:
                 object.__setattr__(self, "pow_solution", PowSolution.parse(self.pow_solution))
@@ -85,6 +90,41 @@ class EnrollmentRequest(wire._SignedV2):
         else:
             check.require(self.enrollment_mode in _ACCOUNT_MODES and self.pow_solution is None, "invalid account mode")
             check.sha256(self.account_key_digest_sha256, where="account digest")
+
+    @classmethod
+    def parse(cls, doc):
+        # A legacy enrollment signs and hashes the document without this field.
+        if check.mapping(doc, where="enrollment").get("capability") is None:
+            doc = {k: v for k, v in doc.items() if k != "capability"}
+        return super().parse(doc)
+
+    def payload(self):
+        doc = super().payload()
+        if self.capability is None:
+            del doc["capability"]
+        return doc
+
+    def canonical_bytes(self):
+        return codec.encoded(dict(self.payload(), payload_type=self.payload_type, signature=self.signature))
+
+    @property
+    def worker_key_id(self):
+        return wire.worker_key_id_from_public_key(bytes.fromhex(self.worker_public_key_hex))
+
+
+@dataclass(frozen=True)
+class CapabilityUpdateRequest(wire._WorkerSignedV2):
+    """The worker signature binds the complete hardware record to its public key."""
+
+    worker_public_key_hex: str
+    capability: wire.HardwareCapabilityRecord
+    updated_utc_s: int
+    payload_type: str = "application/vnd.prismaquant.capability_update.v2+json"
+
+    def __post_init__(self):
+        super().__post_init__()
+        check.sha256(self.worker_public_key_hex, where="worker public key")
+        check.require(self.updated_utc_s > 0, "missing capability time")
 
     @property
     def worker_key_id(self):
@@ -119,6 +159,8 @@ class EnrollmentRegistry:
             CREATE INDEX IF NOT EXISTS recent_workers ON workers(enrolled);
             CREATE TABLE IF NOT EXISTS consents(worker, campaign, accepted, doc, PRIMARY KEY(worker,campaign));
             CREATE TABLE IF NOT EXISTS revoked(id TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS capabilities(
+                worker TEXT, sha256 TEXT, updated INTEGER, doc TEXT, PRIMARY KEY(worker,sha256));
         """)
 
     def close(self):
@@ -206,6 +248,8 @@ class EnrollmentRegistry:
                     self._check_proof(request.pow_solution, client_bucket, now, consume=True)
                 self.db.execute("INSERT INTO workers VALUES(?,?,?,?,?)",
                                 (worker, public, request.enrollment_mode, digest, now))
+                if request.capability is not None:
+                    self._store_capability(worker, request.capability, now)
             result = self.db.execute("""
                 INSERT INTO consents VALUES(?,?,?,?) ON CONFLICT(worker,campaign) DO UPDATE
                 SET accepted=excluded.accepted,doc=excluded.doc
@@ -216,6 +260,38 @@ class EnrollmentRegistry:
             if enqueue:
                 enqueue(worker)
         return worker
+
+    def _store_capability(self, worker, capability, updated):
+        self.db.execute("""
+            INSERT INTO capabilities VALUES(?,?,?,?) ON CONFLICT(worker,sha256) DO UPDATE
+            SET updated=excluded.updated WHERE excluded.updated>updated
+        """, (worker, capability.sha256, updated, capability.canonical_bytes().decode()))
+
+    def update_capability(self, record, *, enqueue=None):
+        check.require(type(record) is CapabilityUpdateRequest, "expected signed capability update")
+        worker = record.worker_key_id
+        public = bytes.fromhex(record.worker_public_key_hex)
+        if not record.authentic(public) or record.updated_utc_s > self.clock():
+            raise WorkerRefused("invalid capability update")
+        with self._lock, self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if self._public(worker) != public:
+                raise WorkerRefused("unknown capability owner")
+            self._store_capability(worker, record.capability, record.updated_utc_s)
+            if enqueue:
+                enqueue(worker)
+        return worker
+
+    def latest_capability(self, worker_key_id):
+        return self.capability(worker_key_id, None)
+
+    def capability(self, worker_key_id, sha256):
+        with self._lock:
+            row = self.db.execute("""
+                SELECT doc FROM capabilities WHERE worker=? AND (? IS NULL OR sha256=?)
+                ORDER BY updated DESC, rowid DESC LIMIT 1
+            """, (worker_key_id, sha256, sha256)).fetchone()
+        return wire.HardwareCapabilityRecord.parse(wire.loads(row[0])) if row else None
 
     def require_start(self, request, binding):
         with self._lock:

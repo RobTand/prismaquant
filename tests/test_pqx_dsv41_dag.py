@@ -3284,10 +3284,15 @@ def test_v11_delta_encode_depth_v5_and_merged_seal_preserves_base_pool(world, br
     shutil.copytree(base_pool_dir, corrupt_base)
     base_m_doc = D.read(corrupt_base / "POOL_MANIFEST.json")
     base_m_doc["bound"]["pool"] = str(corrupt_base)
+    fallback = next(uid for uid in base_m_doc["units"] if "-e" in uid)
+    receipts = {"expert.w1|URTQ1_KA1_M0000": {"wire_sha256": "3" * 64}}
+    base_m_doc["federated_candidate"] = True
     for uid, _ in list(base_m_doc["units"].items()):
         c_path = corrupt_base / uid / "COMPLETE.json"
         c_doc = D.read(c_path)
         c_doc["bind"]["pool"] = str(corrupt_base)
+        if uid == fallback:
+            c_doc["candidate_receipts"] = receipts
         for mname in list(c_doc["markers"]):
             m_path = corrupt_base / uid / mname
             m_doc = D.read(m_path)
@@ -3295,10 +3300,6 @@ def test_v11_delta_encode_depth_v5_and_merged_seal_preserves_base_pool(world, br
             c_doc["markers"][mname] = put(m_path, m_doc)["sha256"]
         base_m_doc["units"][uid] = put(c_path, c_doc)["sha256"]
     corrupt_base_pin = put(corrupt_base / "POOL_MANIFEST.json", base_m_doc)
-    # Flip 1 byte in the payload of head/part0.safetensors without changing file size or header.
-    p_bytes = bytearray((corrupt_base / "head/part0.safetensors").read_bytes())
-    p_bytes[-1] ^= 0x01
-    (corrupt_base / "head/part0.safetensors").write_bytes(bytes(p_bytes))
     corrupt_plan = D.make_plan(world.pins["capture"], env.encode_v11,
                                base_plan=D.read(env.base_cap["plan"]["path"]),
                                base_plan_sha256=env.base_cap["plan"]["sha256"],
@@ -3313,6 +3314,15 @@ def test_v11_delta_encode_depth_v5_and_merged_seal_preserves_base_pool(world, br
         base_pool=dict(plan=env.base_cap["plan"], pool=corrupt_base_pin),
         pins=dict(capture=world.pins["capture"], guard=GUARD, source=D.checkpoint(world.pins["source"])),
     )
+    fallback_out = world.tmp / "fallback_seal"
+    D.seal_pool(seal_spec, fallback_out)
+    native = D.read(fallback_out / "pool" / fallback / "COMPLETE.json")
+    assert "verified" not in native and native["job"]["exit"] == 0 and native["candidate_receipts"] == receipts
+
+    payload = corrupt_base / "head/part0.safetensors"
+    p_bytes = bytearray(payload.read_bytes())
+    p_bytes[-1] ^= 0x01
+    payload.write_bytes(bytes(p_bytes))
     with pytest.raises(ValueError, match="tensor digest"):
         D.seal_pool(seal_spec, world.tmp / "corrupt_seal_out")
 

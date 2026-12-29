@@ -9507,6 +9507,7 @@ pq_py_library(
         ":prismaquant/digests",
         ":prismaquant/mount_facts",
         ":prismaquant/staged_manifest",
+        ":prismaquant/wire_producer_contract",
     ],
 )
 
