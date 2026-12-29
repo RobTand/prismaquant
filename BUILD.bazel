@@ -13460,6 +13460,19 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/dag_federated_local_staging",
+    srcs = [
+        "prismaquant/dag_federated_local_staging.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/dag_federated_protocol",
+        ":prismaquant/dag_federated_r2_meter",
+        ":prismaquant/digests",
+    ],
+)
+
+pq_py_library(
     name = "prismaquant/moe_hessian_streaming",
     srcs = [
         "prismaquant/moe_hessian_streaming.py",

@@ -2503,7 +2503,8 @@ pq_py_library(
     ],
     data = [
         "//:.github/workflows/release.yml",
-        "//:files/docker",
+        "//:docker/Dockerfile.pq-worker",
+        "//:docker/Dockerfile.pq-worker-rocm",
         "test_volunteer_runtime_signing.py",
     ],
     deps = [
@@ -4156,6 +4157,16 @@ pq_py_test(
 )
 
 pq_py_test(
+    name = "test_item1_relay_staging_integration",
+    path = "tests/test_item1_relay_staging_integration.py",
+    library = ":test_item1_relay_staging_integration_lib",
+    deps = [
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
     name = "test_kfc_calibration_metrics_nbucket",
     path = "tests/test_kfc_calibration_metrics_nbucket.py",
     library = ":test_kfc_calibration_metrics_nbucket_lib",
@@ -4905,6 +4916,21 @@ pq_py_test(
         ":conftest",
     ],
     timeout = "moderate",
+)
+
+pq_py_library(
+    name = "test_dag_federated_local_staging_lib",
+    srcs = [
+        "test_dag_federated_local_staging.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/dag_federated_local_staging",
+        "//:prismaquant/dag_federated_r2_meter",
+        "//:prismaquant/digests",
+        "//:prismaquant/pq_worker_sandbox",
+        "@pq_pip//pytest",
+    ],
 )
 
 pq_py_library(
@@ -16254,6 +16280,7 @@ pq_py_test(
         "//:prismaquant/cost_streaming.py",
         "//:prismaquant/dag_boinc_adapter.py",
         "//:prismaquant/dag_federated_compute_entry.py",
+        "//:prismaquant/dag_federated_local_staging.py",
         "//:prismaquant/dag_federated_prep.py",
         "//:prismaquant/day0_model_intake.py",
         "//:prismaquant/decision_units.py",
@@ -16562,7 +16589,8 @@ pq_py_library(
         "test_dag_federated_relay_v2.py",
     ],
     data = [
-        "//:files/deploy/cloudflare",
+        "//:deploy/cloudflare/r2_upload_meter_worker.js",
+        "//:deploy/cloudflare/wrangler.toml",
         "dag_fixtures/dag_federated_v2_golden.json",
         "test_dag_federated_relay_v2.py",
     ],
@@ -24229,6 +24257,26 @@ pq_py_test(
     timeout = "moderate",
 )
 
+pq_py_library(
+    name = "test_item1_relay_staging_integration_lib",
+    srcs = [
+        "test_item1_relay_staging_integration.py",
+    ],
+    data = [
+        "//:files",
+        "//tools/bazel:files",
+        ":files",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/dag_federated_local_staging",
+        "//:prismaquant/dag_federated_r2_meter",
+        "//:prismaquant/dag_federated_relay",
+        "//:prismaquant/pq_worker_sandbox",
+        "@pq_pip//pyyaml",
+    ],
+)
+
 pq_py_test(
     name = "test_bit_exact_cost_pricing",
     path = "tests/test_bit_exact_cost_pricing.py",
@@ -28129,6 +28177,16 @@ pq_py_test(
 )
 
 pq_py_test(
+    name = "test_dag_federated_local_staging",
+    path = "tests/test_dag_federated_local_staging.py",
+    library = ":test_dag_federated_local_staging_lib",
+    deps = [
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
     name = "test_streaming_text_only_wrapper_config",
     path = "tests/test_streaming_text_only_wrapper_config.py",
     library = ":test_streaming_text_only_wrapper_config_lib",
@@ -28703,6 +28761,7 @@ pq_py_test(
         "//:prismaquant/dag_federated_backend.py",
         "//:prismaquant/dag_federated_compute_entry.py",
         "//:prismaquant/dag_federated_enrollment.py",
+        "//:prismaquant/dag_federated_local_staging.py",
         "//:prismaquant/dag_federated_prep.py",
         "//:prismaquant/dag_federated_r2_meter.py",
         "//:prismaquant/dag_federated_relay.py",
