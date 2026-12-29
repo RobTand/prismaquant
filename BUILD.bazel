@@ -2046,6 +2046,19 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/federated_relay_client",
+    srcs = [
+        "prismaquant/federated_relay_client.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/dag_federated_protocol",
+        ":prismaquant/dag_federated_r2_meter",
+        ":prismaquant/dag_federated_relay",
+    ],
+)
+
+pq_py_library(
     name = "tools/reselect_mtp_fixed",
     srcs = [
         "tools/reselect_mtp_fixed.py",
