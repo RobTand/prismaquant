@@ -8507,6 +8507,20 @@ pq_py_library(
     ],
 )
 
+pq_py_library(
+    name = "prismaquant/pact_sparse_select",
+    srcs = [
+        "prismaquant/pact_sparse_select.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/contract_checks",
+        ":prismaquant/digests",
+        ":prismaquant/pact_routed_tiered_dp",
+        "@pq_pip//numpy",
+    ],
+)
+
 filegroup(
     name = "files/experiments",
     srcs = glob(["experiments/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
@@ -12665,6 +12679,29 @@ pq_py_library(
         ":prismaquant/kernels/__init__",
         ":prismaquant/kernels/joint_projection_reduce",
         "@pq_pip//pytest",
+    ],
+)
+
+pq_py_library(
+    name = "tools/pact_sparse_replay",
+    srcs = [
+        "tools/pact_sparse_replay.py",
+    ],
+    data = [
+        "tools/pact_sparse_replay.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/contract_checks",
+        ":prismaquant/digests",
+        ":prismaquant/pact_routed_tiered_dp",
+        ":prismaquant/pact_sparse_select",
+        ":prismaquant/pqx_schedule",
+        ":prismaquant/pqx_spec",
+        ":prismaquant/pqx_tiered_solve",
+        ":prismaquant/urtq_names",
+        ":prismaquant/urtq_spec",
+        "@pq_pip//numpy",
     ],
 )
 
