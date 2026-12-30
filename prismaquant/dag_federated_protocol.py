@@ -37,11 +37,15 @@ from .dag_federated_protocol_v2 import (
     _LeaseReport, LeaseYieldReport, LeaseFailureReportV2, RoleUploadEntry,
     UploadReceiptMeta, WorkerClaimEnvelope, _TRUSTED_MODES, ServerVerifiedReceipt,
     shipcard_eligible, SandboxInputFile, ChildCancellationPolicy, SandboxChildRequest,
-    SandboxChildResult, PublicCampaignStatusSnapshot,
+    SandboxChildResult, PublicCampaignStatusSnapshot, StartRejection, START_REJECTION_TYPE, MAX_SAFE_INTEGER,
 )
 
 class WorkerRefused(PermissionError):
     """The controller refused a credential or worker."""
+
+
+class RelayPermanentError(ValueError):
+    """The relay refused this publication. Repeating it cannot fix the request."""
 
 
 def worker_name(host):

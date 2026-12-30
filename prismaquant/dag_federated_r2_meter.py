@@ -151,8 +151,8 @@ class R2MeteredTokenMint:
         return self._sign(dict(op=op, object_key=object_key, expires_utc_s=expires_utc_s))
 
 
-class DurableObjectMeterSimulator:
-    """One SQLite authority. The in-memory bucket can survive a simulated DO restart."""
+class SQLiteReservationMeter:
+    """Share reservation and accounting rules between staging backends."""
 
     # Connections to the same simulated authority share in-flight operations.
     _lock = Lock()
@@ -163,6 +163,7 @@ class DurableObjectMeterSimulator:
         self.config, self.public_key, self.clock = config, controller_public_key, clock
         self._bucket = {} if bucket is None else bucket
         self.r2_calls = Counter()
+        self._readers = Counter()
         with self._lock:
             self._busy = set() if db_path == ":memory:" else self._inflight.setdefault(Path(db_path).resolve(), set())
         self.db = sqlite3.connect(db_path, check_same_thread=False, isolation_level=None)
@@ -260,6 +261,24 @@ class DurableObjectMeterSimulator:
         self.r2_calls[op] += 1
         return key, dict(utc_day=day, class_a_ops=a)
 
+    def _reclaim(self, key, size):
+        with self._lock, self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            # A delete can finish after midnight. Carry the pre-delete peak into that day.
+            day = int(self.clock()) // _DAY
+            # Retain the consumption key after deletion and across UTC rollovers.
+            removed = self.db.execute("UPDATE uploads SET state='gone',due=NULL,key=NULL WHERE key=? "
+                                      "AND state IN ('pending','ready','acked')", (key,))
+            if removed.rowcount > 0:
+                for table, identifier in (("meter", 1), ("campaign_meter", key.split("/")[1])):
+                    self.db.execute(f"UPDATE {table} SET day=?,uploaded=0,a=0,b=0,peak=staged WHERE id=? AND day<?",
+                                    (day, identifier, day))
+                    self.db.execute(f"UPDATE {table} SET staged=staged-? WHERE id=?", (size, identifier))
+
+
+class DurableObjectMeterSimulator(SQLiteReservationMeter):
+    """Model R2 with an in-memory bucket that can survive a simulated restart."""
+
     def access(self, op, token):
         """Simulate the authenticated read and reconciliation routes."""
         doc = verify_r2_capability_token(token, self.public_key, op, now=self.clock())
@@ -318,18 +337,7 @@ class DurableObjectMeterSimulator:
     def _delete(self, key, size):
         self.r2_calls["DELETE"] += 1
         self._bucket.pop(key, None)
-        with self._lock, self.db:
-            self.db.execute("BEGIN IMMEDIATE")
-            # A delete can finish after midnight. Carry the pre-delete peak into that day.
-            day = int(self.clock()) // _DAY
-            # Retain the consumption key after deletion and across UTC rollovers.
-            removed = self.db.execute("UPDATE uploads SET state='gone',due=NULL,key=NULL WHERE key=? "
-                                      "AND state IN ('pending','ready','acked')", (key,))
-            if removed.rowcount > 0:
-                for table, identifier in (("meter", 1), ("campaign_meter", key.split("/")[1])):
-                    self.db.execute(f"UPDATE {table} SET day=?,uploaded=0,a=0,b=0,peak=staged WHERE id=? AND day<?",
-                                    (day, identifier, day))
-                    self.db.execute(f"UPDATE {table} SET staged=staged-? WHERE id=?", (size, identifier))
+        self._reclaim(key, size)
 
 
 class R2StagingReaper:
@@ -345,16 +353,16 @@ class R2StagingReaper:
             if not updated.rowcount:
                 raise R2MeterError(409, "object is not ready")
 
-    def reap(self, limit=100):
+    def reap(self, limit=100, *, object_key=None):
         meter = self.meter
         wire.check.integer(limit, where="reap limit", minimum=1, maximum=100)
         with meter._lock:
-            keys = meter.db.execute("SELECT key,size FROM uploads WHERE due<=? ORDER BY due,key LIMIT ?",
-                                    (int(meter.clock()), limit)).fetchall()
+            keys = meter.db.execute("SELECT key,size FROM uploads WHERE due<=? AND (? IS NULL OR key=?) "
+                                    "ORDER BY due,key LIMIT ?", (int(meter.clock()), object_key, object_key, limit)).fetchall()
         removed = []
         for key, size in keys:
             with meter._lock:
-                if key in meter._busy or not meter.db.execute("SELECT 1 FROM uploads WHERE key=?", (key,)).fetchone():
+                if key in meter._busy or meter._readers[key] or not meter.db.execute("SELECT 1 FROM uploads WHERE key=?", (key,)).fetchone():
                     continue
                 meter._busy.add(key)
             try:
