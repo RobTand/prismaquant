@@ -229,7 +229,8 @@ def fleet(tmp_path, tls, monkeypatch, public_config, expert, approved_campaign, 
         jobs = [prepare(manifest, cell) for cell in (cells or [manifest.cell_id])]
         x.pump = RelayPump(x.controller, x.client, [job["manifest"] for job in jobs])
         offers = [x.controller.offer(**job) for job in jobs]
-        assert not x.pump.tick()["refused"]
+        for _ in jobs:
+            assert not x.pump.tick()["refused"]
         return offers
 
     def serve():
@@ -303,10 +304,10 @@ def status(x):
     return record
 
 
-def collect(x):
+def collect(x, *, expected_refused=0):
     x.now += 1
     result = x.pump.tick()
-    assert not result["refused"] and len(result["collected"]) == 6
+    assert len(result["refused"]) == expected_refused and len(result["collected"]) == 6
     assert len(result["claims"]) == 2 and not x.client.poll()
     keys = x.controller.pending_staging_acks(PUBLIC)
     assert len(keys) == 2 and set(keys) <= set(x.store.list_keys()["keys"])
@@ -520,6 +521,68 @@ def test_crash_after_grant_replays_saved_start_before_discovery(fleet, monkeypat
     assert paths.index("/v2/start") < next(i for i, path in enumerate(paths) if path.startswith("/v2/offers/"))
     assert [doc for path, _, doc in x.log if path == "/v2/start"] == [asdict(saved.start_request)]
     assert x.menus == [(1, 1.5)]
+    collect(x)
+
+
+@pytest.mark.parametrize("outcome", ["granted", "pending", "expired", "expired_granted"])
+def test_stale_saved_start_recovers_without_crash_loop(fleet, monkeypatch, outcome):
+    x = fleet
+    x.controller.offer_s = 10 if outcome.startswith("expired") else 180
+    x.controller.ttl = 180
+    offer, = x.publish()
+    post = sandbox.OriginRedirectPolicy.post
+
+    def interrupt(network, action, request):
+        assert action == "start"
+        if outcome in ("granted", "expired_granted"):
+            reply = post(network, action, request)
+            if "lease" in reply:
+                raise SystemExit("lost grant response")
+            return reply
+        raise SystemExit("crash before grant")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sandbox.OriginRedirectPolicy, "post", lambda network, action, record:
+                      interrupt(network, action, record) if action == "start" else post(network, action, record))
+        with pytest.raises(SystemExit):
+            x.serve()
+    saved = daemon._Attempt.load(x.worker.active_path, x.worker.launcher, x.manifest.binding.campaign_id)
+    assert saved.grant is None and saved.start_request is not None and not x.menus
+    x.now += 61
+    recovered_at = x.now
+    x.client.publish_time(x.now)
+    x.log.clear()
+    assert x.serve() == [5] and not x.worker.active_path.exists()
+    starts = [(doc["offer_id"], code, doc["requested_utc_s"])
+              for path, code, doc in x.log if path == "/v2/start"]
+    assert starts and all(code == 200 for _, code, _ in starts)
+    assert starts[0][0] == offer.offer_id and starts[0][2] == recovered_at >= saved.start_request.requested_utc_s + 61
+    if outcome == "expired":
+        assert len(starts) == 1 and not x.menus
+        result = x.pump.tick()
+        assert len(result["refused"]) == 1 and result["refused"][0]["kind"] == "start" and not x.client.poll()
+    else:
+        assert x.menus == [(1, 1.5)]
+        collect(x, expected_refused=1 if outcome in ("granted", "expired_granted") else 0)
+
+
+def test_renewal_refreshes_stale_start_while_offer_open(fleet):
+    x = fleet
+    x.controller.offer_s = 180
+    x.controller.ttl = 120
+    x.publish()
+
+    def execute(request):
+        x.now += 65
+        x.client.publish_time(x.now)
+        x.advance("RENEW")
+        return run_child(request)
+
+    x.run = execute
+    assert x.serve() == [5] and not x.worker.active_path.exists()
+    assert x.head.transition == "RENEW" and x.menus == [(1, 1.5)]
+    assert all(code == 200 for path, code, _ in x.log if path == "/v2/start")
+    assert any(path == "/v2/lease/tokens" and code == 200 for path, code, _ in x.log)
     collect(x)
 
 

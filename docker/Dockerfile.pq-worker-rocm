@@ -27,7 +27,7 @@ COPY prismaquant/__init__.py prismaquant/contract_checks.py prismaquant/digests.
      prismaquant/staged_whole_file.py prismaquant/mount_facts.py \
      prismaquant/checkpoint_read_scope.py prismaquant/artifact_store.py prismaquant/safetensors_header.py \
      prismaquant/dag_federated_protocol.py prismaquant/dag_federated_protocol_v2.py \
-     prismaquant/dag_federated_enrollment.py \
+     prismaquant/dag_federated_enrollment.py prismaquant/dag_federated_r2_meter.py \
      prismaquant/dag_federated_verify.py prismaquant/dag_federated_prep.py \
      prismaquant/dag_federated_contracts.py prismaquant/federated_release_contracts.py \
      prismaquant/dag_federated_compute_entry.py prismaquant/dag_boinc_adapter.py \

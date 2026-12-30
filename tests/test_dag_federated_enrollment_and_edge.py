@@ -1457,9 +1457,12 @@ def test_stale_start_can_retry_same_offer(pump_case, clock, expert, tmp_path, of
         return reply
 
     launcher = SimpleNamespace(worker_key=PUBLIC, worker_id=WORKER_ID, capability=cap, controller_key=MINT.public_key,
-                               preflight=lambda *_: None, clock=case.app.clock, sleep=pause)
+                               trust_class=case.queue, preflight=lambda *_: None, clock=case.app.clock, sleep=pause)
     supervisor = VolunteerSupervisorV2(launcher, SimpleNamespace(post=post), WORKER, progress_dir=tmp_path)
-    supervisor.execute(case.manifest, expert[1], consent, controller_utc_s=NOW, numeric_contract=expert[2], offer=case.offer)
+    with pytest.raises(ConnectionError, match="start interrupted"):
+        supervisor.execute(case.manifest, expert[1], consent, controller_utc_s=NOW, numeric_contract=expert[2],
+                           offer=case.offer)
+    assert supervisor.active_path.exists()
     grant, = case.pump.tick()["grants"]
     assert case.app.read("lease", grant.attempt_id).worker_key_id == WORKER_ID
 

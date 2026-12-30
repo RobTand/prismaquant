@@ -3,6 +3,7 @@ services:
   worker:
     image: ${PQ_WORKER_REPOSITORY:?Set the verified worker repository}@sha256:${PQ_WORKER_IMAGE_DIGEST:?Set the verified digest}
     user: "65532:65532"
+    stop_grace_period: 60s
     pid: host
     read_only: true
     cap_drop: [ALL]

@@ -1,5 +1,6 @@
 """CPU release checks. Each worker needs one CPU and 256 MiB. No network or GPU."""
 
+import ast
 from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
 import re
@@ -354,6 +355,41 @@ def test_even_a_signed_dynamic_or_invalid_elf_fails(data):
         verify_bundle(bundle, verified, data)
 
 
+def _dockerfile_copied_modules(path):
+    text = path.read_text().replace("\\\n", " ")
+    return set(re.findall(r"prismaquant/([A-Za-z0-9_]+\.py)\b", text))
+
+
+def _prismaquant_import_closure(roots):
+    pkg = ROOT / "prismaquant"
+    seen, stack = set(), list(roots)
+    while stack:
+        mod = stack.pop()
+        if mod in seen or not (pkg / mod).is_file():
+            continue
+        seen.add(mod)
+        for node in ast.walk(ast.parse((pkg / mod).read_text())):
+            if isinstance(node, ast.ImportFrom):
+                if node.level == 1:
+                    if node.module and (pkg / f"{node.module.split('.')[0]}.py").is_file():
+                        stack.append(f"{node.module.split('.')[0]}.py")
+                    for alias in node.names:
+                        cand = f"{alias.name.split('.')[0]}.py"
+                        if (pkg / cand).is_file():
+                            stack.append(cand)
+                elif node.level == 0 and node.module and node.module.startswith("prismaquant."):
+                    cand = f"{node.module.split('.')[1]}.py"
+                    if (pkg / cand).is_file():
+                        stack.append(cand)
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name.startswith("prismaquant."):
+                        cand = f"{alias.name.split('.')[1]}.py"
+                        if (pkg / cand).is_file():
+                            stack.append(cand)
+    return seen
+
+
 @pytest.mark.parametrize("path", [ROOT / "docker/Dockerfile.pq-worker", ROOT / "docker/Dockerfile.pq-worker-rocm"])
 def test_nonroot_offline_worker_images(path):
     text = path.read_text()
@@ -363,13 +399,20 @@ def test_nonroot_offline_worker_images(path):
                   "ENV PQ_WORKER_MODE=v2", 'CMD ["--v2-config", "/run/secrets/pq-worker.json"]',
                   "PQ_REQUIRE_HOST_PID=1", "bubblewrap", "bwrap --unshare-all --proc /proc", "PQ_WORKER_IMAGE_DIGEST",
                   "/etc/pq-worker-image-digest", "systempaths=unconfined", "pq_worker_sandbox.py", "pq_worker_daemon.py",
-                  "pq_worker_daemon_v2.py", "dag_federated_protocol_v2.py", "trust_policy_env.py",
-                  "vendored_pin_contract.py",
+                  "pq_worker_daemon_v2.py", "dag_federated_protocol_v2.py", "dag_federated_r2_meter.py",
+                  "trust_policy_env.py", "vendored_pin_contract.py",
                   "dag_boinc_adapter.py", "dag_federated_compute_entry.py", "dag_federated_contracts.py",
                   "dag_federated_enrollment.py", "mount_facts.py", "staged_launch.py",
                   "federated_release_contracts.py", "trust_policy.py", "site-packages/prismaquant/"):
         assert token in text
     assert "trust_remote_code" not in text.lower()
+    copied = _dockerfile_copied_modules(path)
+    required = _prismaquant_import_closure(("pq_worker_daemon_v2.py", "pq_worker_daemon.py",
+                                            "dag_federated_compute_entry.py"))
+    assert not (required - copied), f"{path.name} missing COPY modules: {sorted(required - copied)}"
+    relay_copied = _dockerfile_copied_modules(ROOT / "docker/Dockerfile.pq-relay")
+    relay_required = _prismaquant_import_closure(("dag_federated_relay.py",))
+    assert not (relay_required - relay_copied), f"Dockerfile.pq-relay missing: {sorted(relay_required - relay_copied)}"
     rocm = path.name.endswith("-rocm")
     for token in (("rocm-smi", "/dev/kfd", "/dev/dri", "--group-add") if rocm else ("nvidia-ml-py", "nvidia-smi")):
         assert token in text

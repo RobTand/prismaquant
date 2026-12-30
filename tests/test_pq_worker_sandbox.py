@@ -2,8 +2,10 @@
 
 from dataclasses import asdict, replace
 import io
+import json
 import os
 from pathlib import Path
+import re
 import signal
 import socket
 import subprocess
@@ -1247,7 +1249,9 @@ def test_worker_supervision_and_campaign_rollback(tmp_path):
     unit = (root / "worker/pq-worker.service").read_text()
     assert all(s in unit for s in ("Type=exec", "KillMode=mixed", "Restart=on-failure", "RestartSec=5", "--foreground"))
     assert "RemainAfterExit" not in unit and "ExecStop" not in unit
-    assert "PQ_CLIENT_VERSION: ${PQ_CLIENT_VERSION:?" in (root / "worker/compose.yml").read_text()
+    compose_text = (root / "worker/compose.yml").read_text()
+    assert "PQ_CLIENT_VERSION: ${PQ_CLIENT_VERSION:?" in compose_text
+    assert "stop_grace_period: 60s" in compose_text
     # Substitute the host device and kernel probes only. Run the actual snapshot and rollback code.
     script = tmp_path / "pq-deploy"
     source = (root / "pq-deploy").read_text().replace("/dev/nvidia$device", "/dev/null")
@@ -1260,9 +1264,13 @@ def test_worker_supervision_and_campaign_rollback(tmp_path):
 echo "$@" >> "$PQ_DEPLOY_STATE/commands"
 case $1 in
     container) [[ $EXISTING ]];;
-    inspect) if [[ $4 == candidate ]]; then echo candidate; else echo "$EXISTING"; fi;;
+    inspect)
+        if [[ $4 == candidate ]]; then echo candidate
+        elif [[ $EXISTING == owned && $3 == *deploy* ]]; then echo "$PQ_DEPLOY_STATE/pq-worker-0"
+        elif [[ $EXISTING == owned && $3 == *spec* ]]; then echo "true:$(readlink "$PQ_DEPLOY_STATE/pq-worker-0/current")"
+        else echo "$EXISTING"; fi;;
     create) echo candidate;;
-    wait) if [[ $SIGNAL ]]; then kill -TERM "$PPID"; else echo 17; fi;;
+    wait) if [[ $SIGNAL ]]; then kill -TERM "$PPID"; exec sleep 30; else echo 17; fi;;
 esac
 """)
     stub.chmod(0o755)
@@ -1285,15 +1293,20 @@ esac
         assert f"PQ_WORKER_CAMPAIGN={expected}" in creates[-1] and "PQ_CLIENT_VERSION=2.9.0" in creates[-1]
     commands = tmp_path / "commands"
     assert commands.read_text().endswith("wait candidate\n")
-    args = ["bash", script, "worker", "--catalog", catalog, "--foreground"]
-    for existing in ("foreign", ""):
+    base = ["bash", script, "worker", "--catalog", catalog, "--foreground"]
+    for existing, extra, expected_rc, expected_stops in (
+        ("foreign", ["--campaign", "c"], 2, []),
+        ("owned", ["--campaign", "c"], 0, ["stop -t 60 owned"]),
+        ("owned", [], 0, ["stop -t 60 owned", "stop -t 60 candidate"]),
+        ("", ["--campaign", "c"], 0, ["stop -t 60 candidate"]),
+    ):
         commands.write_text("")
-        run = subprocess.run(args, env=dict(env, SIGNAL="1", EXISTING=existing), capture_output=True, timeout=30)
+        run = subprocess.run([*base, *extra], env=dict(env, SIGNAL="1", EXISTING=existing),
+                             capture_output=True, timeout=5)
         stops = [line for line in commands.read_text().splitlines() if line.startswith("stop ")]
-        if existing:
-            assert run.returncode == 2 and b"another owner" in run.stderr and not stops
-        else:
-            assert run.returncode == 0 and stops == ["stop candidate"]
+        assert run.returncode == expected_rc and stops == expected_stops
+        if existing == "foreign":
+            assert b"another owner" in run.stderr
 
 
 @pytest.mark.parametrize("mode,args", [("v1", ["--v2-config", "client"]), ("v2", ["--config", "client"]),
@@ -1472,3 +1485,168 @@ def test_relisted_rejections_do_not_restart(job, cancelled, monkeypatch):
     assert daemon.serve_v2({"campaign": "campaign"}, stop) == 0
     assert job.network.fetch_offers.call_count == 2 and job.network.post.call_count == 1
     assert not job.launcher.test_runner.called
+
+
+_ROOT = Path(__file__).absolute().parents[1]
+
+
+@pytest.mark.parametrize("path", [_ROOT / "docker/Dockerfile.pq-worker", _ROOT / "docker/Dockerfile.pq-worker-rocm"])
+def test_worker_dockerfiles_copy_complete_importable_entrypoint(tmp_path, path):
+    text = path.read_text().replace("\\\n", " ")
+    modules = sorted(set(re.findall(r"prismaquant/([A-Za-z0-9_]+\.py)\b", text)))
+    assert "dag_federated_r2_meter.py" in modules
+    pkg = tmp_path / "prismaquant"
+    pkg.mkdir()
+    src_pkg = _ROOT / "prismaquant"
+    for mod in modules:
+        (pkg / mod).write_bytes((src_pkg / mod).read_bytes())
+    extra = [p for p in sys.path if p and not (Path(p) / "prismaquant").is_dir()]
+    probe = (
+        "import json, pathlib, sys; "
+        "stage = pathlib.Path(sys.argv[1]).resolve(); "
+        "base = [p for p in sys.path if p and not (pathlib.Path(p) / 'prismaquant').is_dir()]; "
+        "sys.path[:] = [str(stage)] + base + [p for p in json.loads(sys.argv[2]) if p not in base]; "
+        "import prismaquant.pq_worker_daemon_v2 as d; "
+        "mods = [m for n, m in sys.modules.items() if n == 'prismaquant' or n.startswith('prismaquant.')]; "
+        "assert mods and all(pathlib.Path(m.__file__).resolve().is_relative_to(stage) for m in mods); "
+        "print(d.main.__name__)"
+    )
+    run = subprocess.run(
+        [sys.executable, "-I", "-B", "-u", "-c", probe, str(tmp_path), json.dumps(extra)],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert run.returncode == 0 and run.stdout.strip() == "main", run.stderr
+
+
+def test_transient_background_lease_poll_error_preserves_live_child(job):
+    poll_failed = Event()
+    calls = []
+    advance = job.launcher.sleep
+
+    def fetch_status(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 2:
+            poll_failed.set()
+            raise ConnectionError("HTTP 503")
+        return job.grant
+
+    job.network.fetch_lease_status = fetch_status
+    proc = Process(None)
+    ticks = [0]
+
+    def tick(seconds):
+        advance(seconds)
+        ticks[0] += 1
+        if ticks[0] == 1:
+            assert poll_failed.wait(5)
+        elif ticks[0] >= 3 and proc.code is None:
+            write_results(proc.request)
+            proc.code = 0
+
+    def start(request):
+        proc.request = request
+        job.launcher.sleep = tick
+        advance(16)
+        return proc
+
+    job.launcher.test_runner = start
+    claims = job.run()
+    assert len(claims) == 2 and not proc.signals and len(calls) >= 3
+
+
+def test_forced_poll_waits_for_stale_poll_and_sees_cancel(job):
+    in_claim, started_stale, release_stale = Event(), Event(), Event()
+    cancelled = replace(wire.LeaseTransitionRecord.parse(asdict(job.grant)), transition="CANCEL",
+                        transition_seq=1, prev_lease_sha256_or_none=job.grant.sha256,
+                        issued_utc_s=1016, expires_utc_s=1616).signed(CONTROLLER)
+    status_calls = [0]
+
+    def status_for_cancel(*args, **kwargs):
+        status_calls[0] += 1
+        if status_calls[0] <= 2:
+            return job.grant
+        if status_calls[0] == 3:
+            started_stale.set()
+            assert release_stale.wait(5)
+            return job.grant
+        return cancelled
+
+    job.network.fetch_lease_status = status_for_cancel
+    orig_post = job.network.post
+
+    def refuse_claim(kind, payload, **kwargs):
+        if kind == "claim":
+            in_claim.set()
+            assert started_stale.wait(5)
+            release_stale.set()
+            raise wire.WorkerRefused("cancelled")
+        return orig_post(kind, payload, **kwargs)
+
+    job.network.post = refuse_claim
+    proc = Process(None)
+    advance = job.launcher.sleep
+    advanced = [False]
+
+    def tick_cancel(seconds):
+        advance(seconds)
+        if not advanced[0] and in_claim.wait(5):
+            advanced[0] = True
+            advance(16)
+
+    def start_cancel(request):
+        write_results(request)
+        job.launcher.sleep = tick_cancel
+        return proc
+
+    job.launcher.test_runner = start_cancel
+    assert job.run() is None and status_calls[0] >= 4 and not job.worker.active_path.exists()
+
+
+def test_retry_survives_transient_poll_errors_and_clears_pending(job):
+    report_calls = [0]
+
+    def status_flaky(*args, **kwargs):
+        report_calls[0] += 1
+        if report_calls[0] == 2:
+            raise sandbox.RetryableRelayError(503, "20")
+        if report_calls[0] == 3:
+            raise ConnectionError("HTTP 503 during backoff poll")
+        return job.grant
+
+    job.network.fetch_lease_status = status_flaky
+    job.probe.sample.return_value = replace(NORMAL, temp_c=150)
+    job.launcher.test_runner = Mock(side_effect=write_results)
+    report = job.run()
+    assert isinstance(report, wire.LeaseYieldReport) and report_calls[0] == 4
+
+
+@pytest.mark.parametrize("kind", ["image", "campaign", "corrupt"])
+def test_serve_clears_incompatible_attempt_and_rejects_corrupt_before_ready(job, kind, monkeypatch):
+    job.launcher.test_runner.side_effect = ConnectionError("interrupted")
+    with pytest.raises(ConnectionError):
+        job.run()
+    assert job.worker.active_path.exists()
+    ready_file = job.worker.progress / "ready"
+    monkeypatch.setattr(daemon, "_READY", ready_file)
+    monkeypatch.setattr(daemon, "bootstrap_worker", lambda *_: job.worker)
+    monkeypatch.setattr(daemon, "_controller_utc", lambda *_: 1000)
+    job.network.fetch_offers = Mock(return_value=dict(offers=[], next_cursor=None))
+    stop = daemon.Event()
+    monkeypatch.setattr(stop, "wait", lambda _: stop.set())
+
+    campaign = "campaign"
+    if kind == "image":
+        job.launcher.capability = replace(job.launcher.capability, image_or_wheel_sha256="b" * 64)
+    elif kind == "campaign":
+        campaign = "other-campaign"
+    else:
+        job.worker.active_path.write_text("{corrupt")
+
+    if kind == "corrupt":
+        with pytest.raises(ValueError):
+            daemon.serve_v2({"campaign": campaign}, stop)
+        assert not ready_file.exists() and job.worker.active_path.exists()
+    else:
+        assert daemon.serve_v2({"campaign": campaign}, stop) == 0
+        assert ready_file.exists() and not job.worker.active_path.exists()
+        assert job.network.fetch_offers.call_count == 1

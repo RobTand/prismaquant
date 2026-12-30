@@ -51,6 +51,10 @@ class _InvalidLease(ValueError):
     pass
 
 
+class _IncompatibleAttempt(ValueError):
+    pass
+
+
 def _initial_lease(doc):
     if check.mapping(doc, where="lease").get("transition") == wire.LeaseTransition.GRANT:
         return wire.ControllerSignedLeaseGrant.parse(doc)
@@ -83,10 +87,10 @@ class _Attempt:
     def load(cls, path, launcher, campaign):
         doc = loads(read_document(path, 7 * MAX_RELAY_METADATA_BYTES)[0])
         manifest = wire.WorkManifestV2.parse(doc["manifest"])
-        check.require(manifest.binding.campaign_id == campaign
+        check.require(manifest.authentic(launcher.controller_key)
                       and doc["input_manifest_sha256"] == manifest.input_manifest_sha256
                       and doc["numeric_contract_sha256"] == manifest.computation.numeric_contract_sha256,
-                      "wrong saved campaign or inputs")
+                      "invalid saved manifest or inputs")
         saved = cls(wire.BoincWorkOfferRef.parse(doc["offer"]) if doc["offer"] else None, manifest,
                     wire.VolunteerCampaignConsent.parse(doc["consent"]),
                     wire.HardwareCapabilityRecord.parse(doc["capability"]),
@@ -94,16 +98,21 @@ class _Attempt:
                     _initial_lease(doc["grant"]) if doc["grant"] else None,
                     wire.LeaseTransitionRecord.parse(doc["latest_lease"]) if doc["latest_lease"] else None,
                     check.mapping(doc["upload_tokens"], where="upload capabilities"))
+        check.require(saved.consent.covers(manifest.binding, launcher.worker_id, launcher.worker_key), "invalid consent")
         if saved.start_request is not None:
             saved.start_request.require_valid_start(saved.offer, manifest, saved.consent, saved.capability,
                                                     launcher.worker_key, launcher.controller_key)
-        launcher.require_runtime(manifest)
-        check.require(launcher.capability.gpu_isa == saved.capability.gpu_isa, "GPU ISA changed")
         if saved.grant is None:
             check.require(saved.start_request and not saved.latest_lease and not saved.upload_tokens, "invalid pending start")
         else:
             launcher.authorize(manifest, saved.consent, saved.grant, saved.offer, saved.grant.issued_utc_s)
             saved.validate_head(saved.grant, saved.latest_lease, launcher.controller_key)
+        try:
+            check.require(manifest.binding.campaign_id == campaign, "saved attempt belongs to another campaign")
+            launcher.require_runtime(manifest)
+            check.require(launcher.capability.gpu_isa == saved.capability.gpu_isa, "GPU ISA changed")
+        except ValueError as exc:
+            raise _IncompatibleAttempt(str(exc)) from exc
         return saved
 
     @staticmethod
@@ -134,7 +143,9 @@ class _Attempt:
         if head.sha256 != previous.sha256:
             launcher.authorize(self.manifest, self.consent, head, self.offer, max(now, head.issued_utc_s))
             tokens = {}
-            if not reporting and self.start_request and head.boinc_offer_id_or_none and now < self.offer.offer_expires_utc_s:
+            if (not reporting and self.start_request and head.boinc_offer_id_or_none
+                    and now < self.offer.offer_expires_utc_s
+                    and 0 <= now - self.start_request.requested_utc_s < wire.START_MAX_AGE_S // 2):
                 try:
                     reply = self.post_start(worker)
                 except wire.WorkerRefused as exc:
@@ -224,14 +235,14 @@ class VolunteerSupervisorV2:
     def _start(self, attempt, now):
         launcher, offer, manifest = self.launcher, attempt.offer, attempt.manifest
         check.require(type(offer) is wire.BoincWorkOfferRef, "missing start challenge")
-        def ensure_fresh_start():
+        def ensure_fresh_start(*, allow_expired=False):
             stamp = now()
             current = attempt.start_request
-            if current is not None and stamp - current.requested_utc_s < wire.START_MAX_AGE_S // 2:
+            if current is not None and 0 <= stamp - current.requested_utc_s < wire.START_MAX_AGE_S // 2:
                 return
-            if current is None and stamp < offer.offer_issued_utc_s:
+            if stamp < offer.offer_issued_utc_s:
                 raise ConnectionError("offer not yet valid")
-            if current is None and stamp >= offer.offer_expires_utc_s:
+            if not allow_expired and stamp >= offer.offer_expires_utc_s:
                 raise _LeaseEnded
             request = wire.SupervisorStartRequest(offer.offer_id, manifest.sha256, launcher.worker_id,
                 attempt.consent.sha256, attempt.capability.sha256, stamp, secrets.token_hex(16)).signed(self.signing_key)
@@ -241,13 +252,12 @@ class VolunteerSupervisorV2:
             attempt.save(self.active_path)
 
         replay = attempt.start_request is not None
-        ensure_fresh_start()
         delay = .25
         while replay or now() < offer.offer_expires_utc_s:
             if self.stop.is_set():
                 raise ConnectionError("start interrupted")
-            replay = False
-            ensure_fresh_start()
+            first, replay = replay, False
+            ensure_fresh_start(allow_expired=first)
             try:
                 reply = attempt.post_start(self)
             except wire.WorkerRefused as exc:
@@ -276,6 +286,8 @@ class VolunteerSupervisorV2:
                 attempt.grant = attempt.latest_lease = grant
                 attempt.upload_tokens = check.mapping(reply.get("upload_tokens", {}), where="upload capabilities")
                 return
+            if self.stop.is_set():
+                raise ConnectionError("start interrupted")
             if now() < offer.offer_expires_utc_s:
                 launcher.sleep(1)
         raise _LeaseEnded
@@ -352,40 +364,92 @@ class VolunteerSupervisorV2:
             head = attempt.latest_lease
             if background and now() >= head.expires_utc_s:
                 raise _LeaseEnded
-            with poll_lock:
-                if pending is not None and pending.done():
-                    pending.result()
-                    pending = None
-                if pending is None and (force or clock() >= next_poll or now() >= head.expires_utc_s
-                                        or token_expiry is not None and now() >= token_expiry):
-                    remaining = head.expires_utc_s - now()
-                    next_poll = clock() + min(self.lease_poll_s, max(1, remaining / 2))
-                    pending = poller.submit(refresh)
-                future = pending
-            if future is not None and not background:
-                return future.result()
-            return attempt.latest_lease
+
+            def poll_backoff():
+                remaining = attempt.latest_lease.expires_utc_s - now()
+                return clock() + min(self.lease_poll_s, max(1, remaining / 2))
+
+            def settle(future, *, ignore_transient):
+                nonlocal next_poll
+                try:
+                    return future.result()
+                except ConnectionError:
+                    if ignore_transient:
+                        with poll_lock:
+                            next_poll = max(next_poll, poll_backoff())
+                        return None
+                    raise
+
+            while True:
+                with poll_lock:
+                    settled = None
+                    if pending is not None and pending.done():
+                        settled, pending = pending, None
+                    in_flight = pending
+                if settled is not None:
+                    settle(settled, ignore_transient=background or force)
+                    head = attempt.latest_lease
+                    if background and now() >= head.expires_utc_s:
+                        raise _LeaseEnded
+                if in_flight is not None:
+                    if background:
+                        return attempt.latest_lease
+                    try:
+                        result = settle(in_flight, ignore_transient=force)
+                    finally:
+                        with poll_lock:
+                            if pending is in_flight:
+                                pending = None
+                    if not force:
+                        return result
+                    head = attempt.latest_lease
+                    continue
+                due = (force or clock() >= next_poll or now() >= head.expires_utc_s
+                       or (not background and token_expiry is not None and now() >= token_expiry))
+                if not due:
+                    return attempt.latest_lease
+                with poll_lock:
+                    if pending is not None:
+                        continue
+                    next_poll = poll_backoff()
+                    future = pending = poller.submit(refresh)
+                if background:
+                    return attempt.latest_lease
+                try:
+                    return future.result()
+                finally:
+                    with poll_lock:
+                        if pending is future:
+                            pending = None
 
         def retry(operation, *args, attempts=None):
             delay = .25
             while attempts != 0:
-                active()
                 try:
+                    active()
                     return operation(*args)
                 except wire.WorkerRefused:
                     # Cancellation can reach the relay between a status read and submission.
                     active(force=True)
                     raise
                 except ConnectionError as exc:
+                    if now() >= attempt.latest_lease.expires_utc_s:
+                        raise _LeaseEnded from exc
                     if attempts == 1:
                         raise
                     if attempts is not None:
                         attempts -= 1
                     until = clock() + (getattr(exc, "retry_after_s", None) or delay)
                     while (remaining := until - clock()) > 0:
-                        left = active().expires_utc_s - now()
+                        left = attempt.latest_lease.expires_utc_s - now()
+                        if left <= 0:
+                            raise _LeaseEnded from exc
                         launcher.sleep(max(0, min(remaining, left, self.lease_poll_s)))
-                        active()
+                        try:
+                            active()
+                        except ConnectionError:
+                            if now() >= attempt.latest_lease.expires_utc_s:
+                                raise _LeaseEnded from exc
                     delay = min(2., delay * 2)
             raise ConnectionError("transfer attempt limit reached")
 
@@ -813,15 +877,27 @@ def serve_v2(config, stop):
                        numeric_contract=contract, offer=offer, **options)
         skip(offer)
 
+    def load_saved():
+        if not worker.active_path.exists():
+            return None
+        try:
+            return _Attempt.load(worker.active_path, launcher, campaign)
+        except _IncompatibleAttempt:
+            worker.active_path.unlink(missing_ok=True)
+            return None
+
     while not stop.is_set():
         delay = 5
         try:
             if not ready:
+                saved = load_saved()
                 _controller_utc(worker)
                 _READY.touch()
                 ready = True
-            if worker.active_path.exists():
-                saved = _Attempt.load(worker.active_path, launcher, campaign)
+                if saved is not None:
+                    run(saved.offer, saved.manifest, saved.consent, recovered=saved)
+                    continue
+            elif (saved := load_saved()) is not None:
                 run(saved.offer, saved.manifest, saved.consent, recovered=saved)
                 continue
             page = network.fetch_offers(campaign, cursor)

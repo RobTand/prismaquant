@@ -184,17 +184,27 @@ if [[ $flux ]]; then
     stamp STAGED
     exec "$runtime" run --rm --name "$name" "${args[@]}" "$ref" "${command_args[@]}"
 fi
+supervised= wait_pid= wait_out=
 shutdown() {
     trap '' TERM INT
-    if [[ $candidate ]]; then "$runtime" stop "$candidate"; fi
+    if [[ $wait_pid ]]; then kill "$wait_pid" 2>/dev/null || true; fi
+    if [[ $wait_out ]]; then rm -f "$wait_out"; fi
+    if [[ $supervised ]]; then "$runtime" stop -t 60 "$supervised"; fi
     exit 0
 }
 supervise() {
+    supervised=$1
     if [[ $foreground ]]; then trap shutdown TERM INT; fi
     stamp READY
     if [[ $foreground ]]; then
         exec 9>&-
-        IFS= read -r status < <(exec "$runtime" wait "$1")
+        wait_out=$(mktemp)
+        "$runtime" wait "$supervised" >"$wait_out" &
+        wait_pid=$!
+        wait "$wait_pid" || true
+        status=$(<"$wait_out")
+        rm -f "$wait_out"
+        wait_pid= wait_out=
         [[ $status =~ ^[0-9]+$ ]] || fail 'Invalid container exit status'
         exit "$status"
     fi
@@ -243,7 +253,7 @@ trap 'exit 0' TERM INT
 if [[ $current ]]; then
     "$runtime" rename "$existing" "$name.prev"
     saved=1
-    if [[ $current == true:* ]]; then "$runtime" stop "$existing"; fi
+    if [[ $current == true:* ]]; then "$runtime" stop -t 60 "$existing"; fi
 fi
 "$runtime" rename "$candidate" "$name"
 "$runtime" start "$candidate"
@@ -251,6 +261,7 @@ wait_ready "$candidate"
 if [[ -n $previous && $previous != "$spec" ]]; then ln -sfn "$previous" "$state/previous"; fi
 ln -sfn "$spec" "$state/current"
 trap - EXIT
+supervised=$candidate
 if [[ $foreground ]]; then trap shutdown TERM INT; fi
 if [[ $saved ]]; then "$runtime" rm "$existing"; fi
 supervise "$candidate"
