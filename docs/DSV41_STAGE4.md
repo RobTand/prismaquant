@@ -110,7 +110,7 @@ The CPU verifier depends on both. Keep DAG telemetry on. Request one exclusive
 slot per Spark (`slot/[core=10;memory=108;gpu=4]`, one rank per host), a
 bounded walltime (for example 150 minutes), a clean environment and a unique
 shared results directory. Follow the current CAPS and SHAPE for admission.
-For TP2, include `--setattr=system.exec.exit-timeout=none` in the Flux
+For TP2, include `--setopt=exit-timeout=none` in the Flux
 submission. Keep the walltime. Otherwise the first rank to exit starts a
 30-second timeout that can kill the other rank during shutdown or publication.
 The backend supplies `PQ` (this source tree), `RUNNER` (the reviewed
