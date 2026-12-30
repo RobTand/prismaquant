@@ -758,6 +758,18 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/pact_selective_manifest",
+    srcs = [
+        "prismaquant/pact_selective_manifest.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/contract_checks",
+        ":prismaquant/digests",
+    ],
+)
+
+pq_py_library(
     name = "experiments/sparse_rate_context",
     srcs = [
         "experiments/sparse_rate_context.py",
@@ -7734,6 +7746,26 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/pqx_sparse_prices",
+    srcs = [
+        "prismaquant/pqx_sparse_prices.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+        ":prismaquant/pact_campaign_prices",
+        ":prismaquant/pact_routed_tiered_dp",
+        ":prismaquant/pact_sparse_select",
+        ":prismaquant/pqx_b2_pool",
+        ":prismaquant/pqx_dsv41_contract",
+        ":prismaquant/pqx_dsv41_pool",
+        ":prismaquant/pqx_dsv41_sparse",
+        ":prismaquant/urtq_names",
+        "@pq_pip//numpy",
+    ],
+)
+
+pq_py_library(
     name = "tools/ci/graph_impact_pq",
     srcs = [
         "tools/ci/graph_impact_pq.py",
@@ -8048,18 +8080,15 @@ pq_py_library(
         ":prismaquant/digests",
         ":prismaquant/io_engine",
         ":prismaquant/pact_campaign_io",
-        ":prismaquant/pact_campaign_prices",
         ":prismaquant/pact_routed_tiered_dp",
-        ":prismaquant/pact_sparse_select",
         ":prismaquant/pqx_dsv41_contract",
-        ":prismaquant/pqx_dsv41_dag",
+        ":prismaquant/pqx_dsv41_pool",
         ":prismaquant/pqx_dsv41_sparse",
         ":prismaquant/pqx_release_compiler",
         ":prismaquant/pqx_spec",
         ":prismaquant/safetensors_header",
         ":prismaquant/urtq_names",
         ":prismaquant/urtq_spec",
-        "@pq_pip//numpy",
         "@pq_pip//safetensors",
     ],
 )
@@ -8412,6 +8441,20 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/pqx_dsv41_pool",
+    srcs = [
+        "prismaquant/pqx_dsv41_pool.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/contract_checks",
+        ":prismaquant/digests",
+        ":prismaquant/pqx_pool",
+        ":prismaquant/urtq_names",
+    ],
+)
+
+pq_py_library(
     name = "experiments/alloc_lead_asd/qualify_tiny_glm",
     srcs = [
         "experiments/alloc_lead_asd/qualify_tiny_glm.py",
@@ -8519,9 +8562,8 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
-        ":prismaquant/contract_checks",
-        ":prismaquant/digests",
         ":prismaquant/pact_routed_tiered_dp",
+        ":prismaquant/pact_selective_manifest",
         "@pq_pip//numpy",
     ],
 )
@@ -11636,10 +11678,9 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/contract_checks",
         ":prismaquant/dag_federated_contracts",
-        ":prismaquant/dag_federated_protocol_v2",
         ":prismaquant/digests",
-        ":prismaquant/pact_sparse_select",
-        ":prismaquant/pqx_spec",
+        ":prismaquant/pact_selective_manifest",
+        ":prismaquant/pqx_dsv41_pool",
     ],
 )
 
@@ -13292,9 +13333,11 @@ pq_py_library(
     ],
     data = [
         "prismaquant/pact_routed_tiered_dp.py",
+        "prismaquant/pact_selective_manifest.py",
         "prismaquant/pact_sparse_select.py",
         "prismaquant/pqx_dsv41_contract.py",
         "prismaquant/pqx_dsv41_dag.py",
+        "prismaquant/pqx_dsv41_pool.py",
         "prismaquant/pqx_dsv41_sparse.py",
         "prismaquant/pqx_dsv41_workers.py",
         "prismaquant/pqx_rates.py",
@@ -13305,7 +13348,6 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
-        ":prismaquant/contract_checks",
         ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/dag_federated_contracts",
         ":prismaquant/dag_flux_backend",
@@ -13316,8 +13358,8 @@ pq_py_library(
         ":prismaquant/io_engine",
         ":prismaquant/pqx_dsv41_contract",
         ":prismaquant/pqx_dsv41_mode_a",
+        ":prismaquant/pqx_dsv41_pool",
         ":prismaquant/pqx_dsv41_sparse",
-        ":prismaquant/pqx_pool",
         ":prismaquant/urtq_names",
         ":prismaquant/urtq_spec",
     ],

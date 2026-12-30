@@ -1,10 +1,15 @@
 """Routed DSV4.1 work and storage. The fleet DAG owns the jobs and their grants."""
 from copy import deepcopy
 from itertools import product
+from pathlib import Path
 
 from .contract_checks import Contract
-from .digests import DIRECT_ASCII_STRICT as codec
-from .pact_sparse_select import NATIVE_MXFP4, manifest_sha256
+from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
+from .pact_selective_manifest import NATIVE_MXFP4, manifest_sha256
+from .pqx_dsv41_pool import (
+    _fmt_name, check, check_shared, dsv41_header, encode_dsv41_json, is_digest, is_sparse_plan,
+    load_dsv41_json, make_plan, need, plan_allows_v11,
+)
 
 PLAN = "dsv41.dag.v6"
 MANIFEST = "dsv41.pool_manifest.v2"
@@ -15,6 +20,12 @@ require = Contract(ValueError, "DSV4.1 sparse pool: ").require
 
 def rate(q):
     return q // 256 if q % 256 == 0 else q / 256
+
+
+def routed_unit(box, manifest_pin, source_pin):
+    return dict(id=box["unit_id"], kind="experts", layer=box["layer"], expert_ids=box["experts"],
+                rates=list(map(rate, box["rates_q256"])), manifest_sha256=manifest_pin,
+                source_tensors_sha256=source_pin, predicted_seconds=box["predicted_seconds"])
 
 
 def routed_layout(waves, layers, experts, source_tensors_sha256):
@@ -41,43 +52,110 @@ def routed_layout(waves, layers, experts, source_tensors_sha256):
                 row = states[str(layer)][e]
                 require(row[cols[q]] == MISSING, f"{name}: duplicate or native cell {(e, q)}")
                 row[cols[q]] = ENCODED
-            units.append(dict(id=name, kind="experts", layer=layer, expert_ids=box["experts"],
-                              rates=list(map(rate, box["rates_q256"])), manifest_sha256=pin,
-                              source_tensors_sha256=source_tensors_sha256, predicted_seconds=box["predicted_seconds"]))
+            units.append(routed_unit(box, pin, source_tensors_sha256))
     return units, states
+
+
+def make_sparse_plan(capture_plan, encode, waves, *, source_tensors_sha256):
+    """Build a static v6 pool plan. Only packed URTQ1 cells need encoder work."""
+    need(is_digest(source_tensors_sha256), "sparse plan requires the source tensor digest")
+    layers, experts = check.integer(capture_plan["layers"], where="layers", minimum=1), encode["experts"]
+    need(encode["menus"].keys() == {"head", "attn", "shared", "routed"}, "invalid sparse menus")
+    fixed = make_plan(capture_plan, dict(encode, experts_per_unit=experts))
+    units, states = routed_layout(waves, layers, experts, source_tensors_sha256)
+    wave = waves[0]
+    routed = [rate(q) for q in wave["tier_rungs"] if wave["codec_family"][str(q)] != NATIVE_MXFP4]
+    need(routed == fixed["menus"]["routed"], "sparse routed menu differs from the encoded rungs")
+    for menu in ("head", "shared", "attn"):
+        rates = fixed["menus"][menu]
+        need(isinstance(rates, list) and rates and len({_fmt_name(r, allow_v11=plan_allows_v11(fixed)) for r in rates}) == len(rates),
+             f"invalid sparse pool menu for {menu}")
+    return dict(fixed, schema=PLAN, waves=waves, cell_states=states, source_tensors_sha256=source_tensors_sha256,
+                units=[u for u in fixed["units"] if u["kind"] != "experts"] + units)
+
+
+def check_sparse_plan(plan, capture_plan):
+    encode = dict(experts=plan["experts"], o_groups=plan["groups"], menus=plan["menus"],
+                  depth_layers=plan["depth_layers"], allow_v11=plan_allows_v11(plan))
+    expected = make_sparse_plan(capture_plan, encode, plan.get("waves"), source_tensors_sha256=plan["source_tensors_sha256"])
+    need(codec.encoded(plan) == codec.encoded(expected), "sparse pool plan differs from selective manifests")
+    need(set(plan["waves"][0]["codec_family"].values()) <= {"URTQ1", NATIVE_MXFP4}, "unsupported sparse encoder family")
+    for r in plan["menus"]["routed"]:
+        _fmt_name(r, allow_v11=plan_allows_v11(plan))
+
+
+def check_sparse_manifest(m, plan):
+    need(is_sparse_plan(plan) and isinstance(m, dict) and m.get("schema") == MANIFEST and "base_pool" not in m
+         and m.get("native_fallback") == [] and m.get("plan") == plan
+         and bytes_sha256hex(encode_dsv41_json(m["plan"])) == m["bound"]["plan_sha256"]
+         and set(m["units"]) == {u["id"] for u in plan["units"]}, "invalid sparse pool binding")
+    check_sparse_plan(plan, plan)
+    need(m.get("anchor_candidates") == anchor_candidates(plan) and "C_0" not in m
+         and ("native_source" in m) == has_native(plan), "invalid frozen C_0 candidates or native source")
+
+
+def native_shapes(plan, source, index_sha256):
+    """Read each authenticated shard header once. The encoder verifies the tensor bytes as it reads them."""
+    need(isinstance(source, dict) and is_digest(index_sha256), "missing native source pins")
+    model = Path(source["shared"]["path"])
+    record, _ = load_dsv41_json(source["tensors"], plan["source_tensors_sha256"])
+    need(record.get("schema") == "dsv41.source_tensors.v1" and record.get("index_sha256") == index_sha256,
+         "native source tensor record differs from checkpoint")
+    index, _ = load_dsv41_json(model / "model.safetensors.index.json", index_sha256)
+    shards, shapes = {}, {}
+    for layer, expert, role in product(range(plan["layers"]), range(plan["experts"]), ("w1", "w2", "w3")):
+        leaf = f"layers.{layer}.ffn.experts.{expert}.{role}"
+        for suffix in (".weight", ".scale"):
+            key = leaf + suffix
+            file = index["weight_map"].get(key)
+            need(file in source["shared"]["shards"] and Path(file).name == file
+                 and is_digest(record["shards"].get(file)) and is_digest(record["tensors"].get(key)),
+                 f"{key}: missing native tensor or shard digest")
+            shards.setdefault(file, []).append(key)
+    for file, keys in shards.items():
+        header = dsv41_header(model / file)
+        for key in keys:
+            leaf, suffix = key.rsplit(".", 1)
+            dtype, group = ("I8", 2) if suffix == "weight" else ("F8_E8M0", 32)
+            row = header.get(key, {})
+            shape = row.get("shape")
+            need(row.get("dtype") == dtype and isinstance(shape, list) and len(shape) == 2
+                 and all(type(d) is int and d > 0 for d in shape), f"{key}: invalid native MXFP4 dtype or shape")
+            n, width = shape
+            a, b = row["data_offsets"]
+            logical = [n, width * group]
+            need(logical[1] % 32 == 0 and b - a == n * width and shapes.setdefault(leaf, logical) == logical,
+                 f"{key}: native MXFP4 needs two codes per byte and one scale per group of 32")
+    check_shared(source["shared"], model)
+    return shapes
 
 
 def expert_file(leaf, rate):
     return f"e{int(leaf.split('.')[4]):03d}-R{int(rate * 256)}.safetensors"
 
 
-def common_anchors(plan, cells, *, layer=None):
-    """Freeze the encoded projection-rungs that passed every expert guard in Wave 0."""
-    from .pqx_spec import resolve_moe_expert_role
-
+def anchor_candidates(plan):
+    """Only the B2 receipts can identify which experts are active for each projection."""
     wave = plan["waves"][0]
-    eligible = {q for q in wave["anchor_rungs"] if wave["codec_family"][str(q)] != NATIVE_MXFP4}
-    layers = wave["panel"] if layer is None else [str(layer)]
-    common = {l: set(product(("down", "gate", "up"), eligible)) for l in layers}
-    for leaf, r, admitted in cells:
-        if not admitted and ".ffn.experts." in leaf:
-            common[leaf.split(".")[1]].discard((resolve_moe_expert_role(leaf)[2], int(r * 256)))
-    require(all(common.values()), "no common encoded anchor for rate-shape fitting")
-    return {l: [list(c) for c in sorted(group)] for l, group in common.items()}
+    eligible = [q for q in wave["anchor_rungs"] if wave["codec_family"][str(q)] != NATIVE_MXFP4]
+    return [[p, q] for p in ("down", "gate", "up") for q in eligible]
+
+
+def has_native(plan):
+    return NATIVE_MXFP4 in plan["waves"][0]["codec_family"].values()
 
 
 def expert_rate_batch(manifest, unit_id):
     """One batch for a worker. Each entry identifies one rate of its v2 routed expert work manifest."""
     from .dag_federated_contracts import fed_format_urtq_name
-    from .dag_federated_protocol_v2 import EXPERT_ROLE_ORDER, validate_rate_menu
 
     pin = manifest_sha256(manifest)
     unit = next((u for u in manifest["units"] if u["unit_id"] == unit_id), None)
-    require(unit and manifest["projections_per_expert"] == len(EXPERT_ROLE_ORDER), "missing unit or wrong projection count")
+    require(unit and manifest["projections_per_expert"] == 3, "missing unit or wrong projection count")
     rates = unit["rates_q256"]
     require(all(manifest.get("codec_family", {}).get(str(q), "URTQ1") == "URTQ1" for q in rates),
             "unsupported federated codec family")
-    labels = dict(zip(rates, map(fed_format_urtq_name, validate_rate_menu(list(map(rate, rates)))), strict=True))
+    labels = {q: fed_format_urtq_name(rate(q)) for q in rates}
     kinds = {tuple(cell): kind for kind, pairs in unit["cells_by_kind"].items() for cell in pairs}
     jobs = [dict(layer=unit["layer"], expert=e, rate_q256=q, rate_label=labels[q], provenance=kinds[e, q])
             for e, q in product(unit["experts"], rates)]

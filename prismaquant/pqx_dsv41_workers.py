@@ -33,7 +33,7 @@ from types import SimpleNamespace
 import zipfile
 
 CHECKOUT_MODULES = ("dag_graph", "dag_identity", "dag_protocol", "dag_telemetry", "dag_worker_telemetry", "io_engine", "pqx_dsv41_contract", "pqx_dsv41_dag", "pqx_dsv41_workers",
-                    "pqx_dsv41_sparse", "pact_sparse_select", "pact_routed_tiered_dp")
+                    "pqx_dsv41_pool", "pqx_dsv41_sparse", "pact_selective_manifest")
 V11_B2_MODULES = ("pqx_rates", "pqx_spec", "urtq_names", "urtq_spec")
 V11_CODEC_MODULES = (*V11_B2_MODULES, "urtq_encode_fast")
 
@@ -150,8 +150,8 @@ def _container(spec, output, scratch, name, image, state):
     gpu = dict(spark=["--device", "nvidia.com/gpu=all", "--userns=keep-id", "--user=1000:1000"], trixie=["--device", "nvidia.com/gpu=all"],
                celestia=["--device=/dev/kfd", "--device=/dev/dri", "--group-add=keep-groups", "--security-opt=seccomp=unconfined"])[host["kind"]]
     other_ro = {checkout, *(Path(runtime[k]) for k in D.RUNTIME_MOUNTS), model, Path(spec["capture"]["root"])}
-    if spec["op"] == "encode" and "plan" in spec:
-        other_ro.add(Path(spec["plan"]["path"]))
+    if spec["op"] == "encode" and "selective_manifest" in spec:
+        other_ro.add(Path(spec["selective_manifest"]["path"]))
     if spec["op"] == "parity":
         other_ro |= {Path(ref["path"]).parent for ref in spec["units"].values()}
     if spec["op"] == "b2":
@@ -273,7 +273,7 @@ class SweepGate:
             staged = D.read(model / "staged.json")
             need(sorted(h for v in staged.values() for h in v["holes"]) == src["holes"] and all((model / n).stat().st_size == v["bytes"] and not (model / n).stat().st_mode & 0o222 for n, v in staged.items()), "a staged shard has another size or is not read-only")
         else:
-            check_shared(self.pins["shared_source"], model)
+            D.check_shared(self.pins["shared_source"], model)
         for name, want in src["retained_spans"].items():
             with open(model / name, "rb") as f:
                 f.seek(want["offset"])
@@ -301,14 +301,6 @@ def _b2_draw_identity(spec):
                     disjoint_provenance=D.b2_draw_disjoint_provenance(spec["capture"]["sha256"], spec["generation_id"]))
 
     return identity
-
-
-def check_shared(shared, model):
-    """No shard of the shared model was written since a job proved its SHA-256. The file server sets the change time at each write."""
-    need(Path(model) == Path(shared["path"]), f"{model}: this host reads the shared model {shared['path']}")
-    for name, want in shared["shards"].items():
-        s = (Path(model) / name).stat()
-        need(f"{s.st_size} {s.st_mtime_ns} {s.st_ctime_ns}" == want, f"{name}: changed after its SHA-256 was proved. Hash it again and pin it")
 
 
 def _attach(spec):
@@ -353,7 +345,7 @@ def _open_source(spec, common, layer):
     if production:
         SweepGate.verify_libraries(spec["harness"], spec["host"]["pins"], Path(spec["runtime"]["src"]) / "prismaquant", common.C.__file__, common.C.SIZING_PIN)
         if spec["host"]["model"] == "shared":
-            check_shared(spec["shared_source"], model)
+            D.check_shared(spec["shared_source"], model)
     return cfg["text_config"], _source_reader(common, model, rows, spec), digests, production
 
 
@@ -1162,7 +1154,8 @@ def parity(spec, output, telemetry, device="cuda:0", ext=None):
     source = lambda leaf: reader.fp32(leaves[leaf], source_device)
     units = D._units(spec["units"])
     listed = sorted(c for u in units.values() for c in u["cells"])
-    (rates, lost), picks, judged = D.picked(listed), {}, 0
+    sparse = any("expert_ids" in u["unit"] for u in units.values())
+    (rates, lost), picks, judged = D.picked(listed, sparse=sparse), {}, 0
     need(not lost, f"leaves without an admitted rate: {lost[:4]}")
     setup_s = time.perf_counter() - start
     with telemetry.span("compute"):
@@ -1182,7 +1175,7 @@ def parity(spec, output, telemetry, device="cuda:0", ext=None):
                         why, where = D.rejections(r["proxy_error"], g, spec["guard"]["max_row_rel_frob"]), f"stored render {r['leaf']} {r['rate']}"
                         need(not why and all(abs(g[k] - r["guard"][k]) <= 1e-3 * max(1.0, r["guard"][k]) for k in ("rel_frob", "max_row_rel_frob")), f"{where}: {why} {g} against the record {r['guard']}")
                         judged += 1
-                        if r["rate"] == rates[r["leaf"]]:
+                        if r["rate"] == rates.get(r["leaf"]):
                             picks[r["leaf"]] = r["rate"], {k: v.clone() for k, v in planes.items()}, r["scale_dtype"]
                 refs.clear()
                 del tensors
@@ -1625,7 +1618,7 @@ def b2(spec, output, telemetry, device="cuda:0", request=Path("/scratch/request.
     doc, last = D.read(output / name), part["layers"] is not None and part["layers"][0] == 0
     need(last or doc.get("handoff"), "no state for the next part")
     if spec["host"]["model"] == "shared":
-        check_shared(spec["pins"]["shared_source"], model)  # No shard was written while the job read it.
+        D.check_shared(spec["pins"]["shared_source"], model)  # No shard was written while the job read it.
     sample = gpu_memory(spec, common, doc["peaks"]["cuda_reserved"], doc["peaks"]["rss"])
     D.write_dsv41_json(output / "part.json", dict(schema="dsv41.b2_part.v2", part=part, files=files, sweep=name, env=_dsv41_environment(), state=dict(sha256=None if last else doc["handoff"]["sha256"], dir=spec["state_dir"]),
                                             draw_disjoint_provenance=doc["identity"]["draw"]["disjoint_provenance"],

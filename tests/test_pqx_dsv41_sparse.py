@@ -1,6 +1,7 @@
 """Sparse DSV4.1 jobs on a CPU. Two cores, under 2 GiB, synthetic weights and no network."""
 from contextlib import nullcontext
 from copy import deepcopy
+import os
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -11,10 +12,14 @@ import torch
 from safetensors.torch import load_file, save_file
 
 from prismaquant import pact_campaign_reconcile as controller, pact_sparse_select as select, pqx_b2_pool as b2, pqx_dsv41_dag as dag
-from prismaquant import pqx_dsv41_sparse as sparse, pqx_dsv41_workers as worker, urtq_spec
+from prismaquant import pqx_dsv41_sparse as sparse, pqx_dsv41_workers as worker, urtq_encode_fast as fast, urtq_spec
 from prismaquant.pact_campaign_prices import _validate_doc_routing_evidence, assemble_pqx_prices, verify_pqx_routing_prior
+from prismaquant.pqx_sparse_prices import sparse_pool_prices
 from tests import pqx_dsv41_fixtures as tensors
-from tests.dag_fixtures.pqx_dsv41_dag import A, GUARD, NUMERICS, fake_encode, make_world, pin, put, sample, shape_of
+from tests.dag_fixtures.pqx_dsv41_dag import (
+    A, GUARD, LIMITS, NUMERICS, fake_b2, fake_encode, make_world, pin, put, sample, write_capture,
+)
+from tests.urtq_tile_backend import TileBackend
 
 DIGESTS = dict(config_sha256="b" * 64, index_sha256="c" * 64)
 CAPTURE = dict(sha256="d" * 64)
@@ -24,18 +29,28 @@ METHOD = dict(draw_role="b2_fit", probe_distribution="rademacher", temperature=1
               seq_len=8, draw_sha256=A, mask_sha256=A, contract=b2.CONTRACT, writer_sha256=A)
 
 
-def plan_for(*, limit=16, fill=True, second=True, native=True):
+def shape_of(leaf):
+    return [32, 64] if leaf.endswith("w2") else [64, 32]
+
+
+def plan_for(*, limit=16, fill=True, second=True, native=True, source=A, mode=select.PRICE_MODE_POST_THETA, random=(3,)):
     rungs = (256, 384, 512, 640) + (1088,) * native
-    panel = select.Wave0Panel((0,), {0: tuple(range(6))}, {0: (0,)}, {0: (3,)}, rungs, (256,) + (1088,) * native, 42)
+    panel = select.Wave0Panel((0,), {0: tuple(range(6))}, {0: (0,)}, {0: random}, rungs, (256,) + (1088,) * native, 42)
     families = {q: "MXFP4_NATIVE" if q == 1088 else "URTQ1" for q in rungs}
     requests = [panel.cell_kind_map(0)]
     if second:
         requests.append({(1, 384): "winner", (2, 512): "guard_fallback"})
     packer = select.PackerConfig(max_experts_per_unit=limit, seconds_per_expert_rung=30.0, allow_fill=fill)
     waves = [select.build_selective_encode_manifest(wave=w, panel=panel, requested_cells_by_layer={0: req},
-                                                    packer=packer, codec_family=families) for w, req in enumerate(requests)]
+                                                    packer=packer, codec_family=families, price_mode=mode) for w, req in enumerate(requests)]
     encode = dict(experts=6, o_groups=1, depth_layers=[0], menus=dict(attn=[3], shared=[3], head=[5], routed=[1, 1.5, 2, 2.5]))
-    return dag.make_sparse_plan(dict(layers=1), encode, waves, source_tensors_sha256=A)
+    return dag.make_sparse_plan(dict(layers=1), encode, waves, source_tensors_sha256=source)
+
+
+def work_spec(root, plan, unit):
+    wave = next(w for w in plan["waves"] if any(u["unit_id"] == unit["id"] for u in w["units"]))
+    return dict(plan_doc={k: plan[k] for k in ("schema", "menus", "groups")}, unit=unit,
+                source_tensors_sha256=plan["source_tensors_sha256"], selective_manifest=put(root / "wave.json", wave))
 
 
 def test_sparse_plan_persists_strata_and_charges_only_real_encodes():
@@ -58,7 +73,7 @@ def test_sparse_plan_persists_strata_and_charges_only_real_encodes():
 def test_new_codec_metadata_cannot_dispatch_as_urtq1_or_change_source(tmp_path):
     plan = plan_for(native=False)
     unit = plan["units"][-1]
-    spec = dict(plan=put(tmp_path / "plan.json", plan), unit=unit, source_tensors_sha256=A)
+    spec = work_spec(tmp_path, plan, unit)
     assert plan["cell_states"]["0"][4] == ["encoded"] + ["not_encoded"] * 3
     with pytest.raises(ValueError, match="source"):
         dag.encode_plan(dict(spec, source_tensors_sha256="e" * 64))
@@ -73,13 +88,14 @@ def test_new_codec_metadata_cannot_dispatch_as_urtq1_or_change_source(tmp_path):
     encode = dict(menus=plan["menus"], experts=6, o_groups=1, depth_layers=[0])
     mixed = dag.make_sparse_plan(dict(layers=1), encode, plan["waves"], source_tensors_sha256=A)
     with pytest.raises(ValueError, match="unsupported sparse encoder"):
-        dag.encode_plan(dict(spec, plan=put(tmp_path / "mixed.json", mixed), unit=mixed["units"][-1]))
+        dag.encode_plan(work_spec(tmp_path, mixed, mixed["units"][-1]))
     with pytest.raises(ValueError, match="unsupported federated codec"):
         sparse.expert_rate_batch(mixed["waves"][1], unit["id"])
 
 
-@pytest.mark.parametrize("change", ["panel", "fill", "wave", "zero", "state", "unit", "name", "time", "family"])
-def test_sparse_work_refuses_mixed_identity_or_impossible_state(change, tmp_path):
+@pytest.mark.parametrize("change", ["panel", "fill", "wave", "zero", "state", "unit", "name", "time", "family",
+                                    "seed", "price_mode", "probes", "duplicate", "order", "roster"])
+def test_sparse_work_refuses_mixed_identity_or_impossible_state(change):
     plan = plan_for()
     w0, w1 = plan["waves"]
     unit = w1["units"][0]
@@ -100,10 +116,30 @@ def test_sparse_work_refuses_mixed_identity_or_impossible_state(change, tmp_path
     elif change == "time":
         w1["packer"]["seconds_per_expert_rung"] = 150
         unit["predicted_seconds"] = 612
+    elif change == "seed":
+        w1["panel_seed"] += 1
+    elif change == "price_mode":
+        w1["price_mode"] = select.PRICE_MODE_FROZEN_RANK1
+    elif change == "probes":
+        w1["b2_probes"] += 1
+    elif change == "duplicate":
+        w2 = deepcopy(dict(w1, wave=2))
+        w2["units"][0]["wave"] = 2
+        w2["units"][0]["unit_id"] = unit["unit_id"].replace("-w1-", "-w2-")
+        select.validate_selective_encode_manifest(w2)
+        plan["waves"].append(w2)
+    elif change == "order":
+        plan["waves"].reverse()
+    elif change == "roster":
+        plan["experts"] += 1
     else:
         w1["codec_family"]["384"] = "PAIR_W16"
+    if change in {"panel", "seed", "price_mode", "probes", "family", "duplicate", "order", "roster"}:
+        reason = {"order": "wave order", "duplicate": "duplicate or native", "roster": "incomplete"}.get(change, "frozen Wave-0")
+        with pytest.raises(ValueError, match=reason):
+            sparse.routed_layout(plan["waves"], 1, plan["experts"], A)
     with pytest.raises(ValueError):
-        dag.encode_plan(dict(plan=put(tmp_path / "plan.json", plan), unit=plan["units"][-1], source_tensors_sha256=A))
+        dag._check_pool_plan(plan, plan)
 
 
 def test_existing_dag_dispatches_one_pinned_pack_and_charges_its_time(tmp_path):
@@ -119,8 +155,32 @@ def test_existing_dag_dispatches_one_pinned_pack_and_charges_its_time(tmp_path):
     enc = dict(menus=dict(world.encode["menus"], routed=[1, 1.5, 2]), experts=6, o_groups=2, depth_layers=[0, 2],
                selective_manifests=[dict(r, path=Path(r["path"]).name) for r in refs])
     until = "dsv41_encode"
+    def build(encode):
+        _, docs, builder, *_ = controller._family(Path(world.recipe(encode=encode)), until)
+        return builder(docs, tmp_path / "out", until)
+
+    first = build(dict(enc, selective_manifests=enc["selective_manifests"][:1]))
     _, docs, builder, *_ = controller._family(Path(world.recipe(encode=enc)), until)
     graph = builder(docs, tmp_path / "out", until)
+    def keys(g):
+        bound, accepted = {}, {}
+        for name in g.nodes:
+            job = g.bind(name, bound, accepted)
+            bound[name] = job
+            accepted[name] = job.accepted({k: dict(path=f"/{job.spec.node_key}/{k}", sha256=job.spec.node_key)
+                                           for k in ("plan", "capture", "depth", "parity", "unit")})
+        return {name: job.spec.node_key for name, job in bound.items()}
+
+    before, after = keys(first), keys(graph)
+    assert before["dsv41_capture"] != after["dsv41_capture"] and before[until] != after[until]
+    assert before["dsv41_depth_gate"] != after["dsv41_depth_gate"]
+    old = [n for n in before if n.startswith("dsv41_encode[")]
+    assert len(old) >= 10 and all(before[n] == after[n] for n in old)
+    assert {graph.nodes[n].any_after for n in old} == {("dsv41_capture",), ("dsv41_depth_gate",)}
+    assert all("-r256_384_512-" in n for n in graph.parents["dsv41_parity[L00-spark]"] if "-w0-" in n)
+    pins = dict(docs["pins"], method=dict(docs["pins"]["method"], probes=2))
+    with pytest.raises(ValueError, match="sparse probe count"):
+        dag.make_plan_for_spec(dict(layers=3), dict(docs, pins=pins))
     plan = graph.prepare("dsv41_capture", {})["plan"]
     plan_pin = put(tmp_path / "accepted.json", plan)
     node, = [n for n in graph.parents[until] if "-w1-" in n]
@@ -128,11 +188,12 @@ def test_existing_dag_dispatches_one_pinned_pack_and_charges_its_time(tmp_path):
     assert graph.nodes[node].cache_group == "dsv41_source:L01"
     spec = graph.prepare(node, dict(dsv41_capture=dict(plan=plan_pin)))
     assert spec["unit"]["expert_ids"] == [1, 4] and spec["unit"]["rates"] == [1.5, 2]
-    assert dag.encode_plan(spec) == plan
+    assert dag.encode_plan(spec)["menus"] == plan["menus"]
     put(tmp_path / "accepted.json", dict(plan, waves=[w0]))
+    assert dag.encode_plan(spec)["groups"] == 2
+    put(tmp_path / "w1.json", w0)
     with pytest.raises(ValueError, match="SHA-256"):
         dag.encode_plan(spec)
-    put(tmp_path / "w1.json", w0)
     with pytest.raises(ValueError, match="SHA-256"):
         builder(docs, tmp_path / "out", until)
 
@@ -191,6 +252,9 @@ def encode(monkeypatch, tmp_path, request):
         return {x: (x, 0, tuple(shape_of(x)), x) for x in names}
 
     def batch(group):
+        if refused_leaf == "real":
+            return dict(w={x: real_input(x)[0] for x in group}, price=dict.fromkeys(group, (None, "unit (routed policy)")),
+                        gram={x: real_input(x)[1] for x in group})
         return dict(w={x: x for x in group}, price=dict.fromkeys(group, (None, "unit (routed policy)")),
                     gram=dict.fromkeys(group, (None, 1, None)))
 
@@ -203,17 +267,21 @@ def encode(monkeypatch, tmp_path, request):
             planes = {"ext.trellis": torch.randint(-32768, 32768, (k // 16, n // 16, int(16 * rate)), dtype=torch.int16, generator=g),
                       "urtq1": torch.tensor(urtq_spec.URTQ1_MARKER, dtype=torch.int32),
                       "su": torch.ones(k, dtype=torch.float16), "sv": torch.ones(n, dtype=torch.float16)}
-            worst = 2.5 if name == refused_leaf or (e == 2 and rate == 2 and name.endswith("w2")) else 0.2
+            worst = 2.5 if refused_leaf in (name, "all") or (e == 2 and rate == 2 and name.endswith("w2")) else 0.2
             yield SimpleNamespace(tensors=planes, scale_dtype="fp16", beta=1, sigma_reg=0, floored_rows=0, proxy_error=.5,
                                   guard=SimpleNamespace(record=lambda worst=worst: dict(rel_frob=.2, max_row_rel_frob=worst, reasons=[])))
 
     q = SimpleNamespace(COLLAPSE_REL_FROB=.5, COLLAPSE_ROW_REL_FROB=2., COLLAPSE_ROW_MIN_REL_FROB=.35,
                         factor_gram=lambda *a, **kw: None, DeviceEncoderContext=lambda *a, **kw: None,
                         encode_urtq_batch=lambda *a, **kw: list(encoded(*a, **kw)))
+    if refused_leaf == "real":
+        q = fast
+        context = fast.DeviceEncoderContext
+        monkeypatch.setattr(fast, "DeviceEncoderContext", lambda *a, **kw: context(*a, backend=TileBackend(), **kw))
     c = SimpleNamespace(strict_ieee_fp32_matmul=nullcontext, live_memory=lambda: (0, 0, 0, 1))
     common = SimpleNamespace(C=c, Q=q, Store=Store, leaves=leaves, Phases=lambda _: SimplePhases())
     monkeypatch.setattr(worker, "_attach", lambda _: (common, None))
-    monkeypatch.setattr(worker, "_open_source", lambda *_: ({}, None, DIGESTS, False))
+    monkeypatch.setattr(worker, "_open_source", lambda spec, *_: ({}, None, spec["digests"], False))
     monkeypatch.setattr(worker, "Inputs", lambda *_: SimpleNamespace(checked=[], bank=lambda _: None, batch=batch))
     monkeypatch.setattr(worker, "gpu_memory", lambda *_: dict(sample(BUDGET["booked_gib"]), budget=BUDGET))
     monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda: None)
@@ -222,9 +290,9 @@ def encode(monkeypatch, tmp_path, request):
     monkeypatch.setenv("WSC_IMAGE_ID", "fixture-image")
     monkeypatch.setenv("WSC_WHEEL_SHA", A)
 
-    def execute(output, plan, unit):
-        spec = dict(op="encode", plan=put(output.parent / "plan.json", plan), unit=unit, guard=GUARD, budget=BUDGET,
-                    digests=DIGESTS, source_tensors_sha256=A, capture=CAPTURE, harness={}, numerics_sha256=NUMERICS,
+    def execute(output, plan, unit, digests=DIGESTS, capture=CAPTURE):
+        spec = dict(work_spec(output.parent, plan, unit), op="encode", guard=GUARD, budget=BUDGET,
+                    digests=digests, capture=capture, harness={}, numerics_sha256=NUMERICS,
                     code_sha256=dag.encode_code_sha256(NUMERICS, {}, plan=plan), host=dict(name="sparky", batch=4, max_tiles=16),
                     host_pins=dict(spark=dict(image_id="fixture-image", wheel_sha256=A)),
                     policy={"sparky": dict(kind="spark", stages=["encode"], max_experts=4)})
@@ -243,6 +311,14 @@ class SimplePhases:
         return nullcontext()
 
 
+def real_input(leaf):
+    n, k = shape_of(leaf)
+    rng = torch.Generator().manual_seed(13 * int(leaf.split(".")[4]) + int(leaf[-1]))
+    x = torch.randn(192, k, generator=rng)
+    return torch.randn(n, k, generator=rng) * .1, (x.T @ x, 192, None)
+
+
+@pytest.mark.parametrize("encode", ["real"], indirect=True)
 def test_one_expert_has_identical_bytes_with_and_without_a_nonadjacent_peer(tmp_path, encode):
     def render(tag, limit):
         plan = plan_for(limit=limit, second=False)
@@ -253,18 +329,57 @@ def test_one_expert_has_identical_bytes_with_and_without_a_nonadjacent_peer(tmp_
     expected = {f"e003-R{q}.safetensors" for q in (256, 384, 512, 640)}
     assert single["files"].keys() == expected
     assert pair["files"].keys() == expected | {f.replace("003", "000") for f in expected}
+    ctx = fast.DeviceEncoderContext("cpu", max_tiles=7)
+    dense = {}
+    for role in ("w1", "w3", "w2"):
+        inputs = [real_input(f"{STACK}.{e}.{role}") for e in range(6)]
+        factors = [fast.factor_gram(h, n, is_moe_expert=True) for _, (h, n, _) in inputs]
+        for r in (1, 1.5, 2, 2.5):
+            batch = fast.encode_urtq_batch(ctx, [w for w, _ in inputs], factors, r)
+            assert not torch.equal(batch[0].tensors["ext.trellis"], batch[3].tensors["ext.trellis"])
+            dense.update({f"{STACK}.3.{role}|{urtq_spec.format_urtq_name(r)}.{k}": v for k, v in batch[3].tensors.items()})
     for file in expected:
         assert (tmp_path / "single" / file).read_bytes() == (tmp_path / "pair" / file).read_bytes()
         assert single["files"][file] == pair["files"][file]
-        assert len(load_file(tmp_path / "pair" / file)) == 12
+        data = load_file(tmp_path / "pair" / file)
+        assert len(data) == 12
+        for k, v in data.items():
+            assert tensors.raw(v) == tensors.raw(dense.pop(k))
+    assert not dense
 
 
 STACK = "layers.0.ffn.experts"
 
 
+def checkpoint(root, change=None):
+    cfg = tensors.text_config(hidden_size=32, moe_intermediate_size=64, n_routed_experts=6)
+    source = {k: v for k, v in tensors.source_tensors(cfg).items() if k.startswith(STACK + ".")}
+    if change:
+        key, dtype, shape = change
+        source[f"{STACK}.1.w1.{key}"] = dtype, shape, bytes(np.prod(shape))
+    tensors.write_source(root, cfg, source, shards=2)
+    sums = {p.name: dag.file_sha(p) for p in root.glob("*.safetensors")}
+    digests = dict(config_sha256=dag.file_sha(root / "config.json"), index_sha256=dag.file_sha(root / "model.safetensors.index.json"))
+    ref = put(root / "source_tensors.json", dict(schema="dsv41.source_tensors.v1", index_sha256=digests["index_sha256"],
+              shards=sums, tensors={k: tensors.sha(v[2]) for k, v in source.items()}))
+    shared = dict(path=str(root), shards={name: f"{s.st_size} {s.st_mtime_ns} {s.st_ctime_ns}"
+                                          for name in sums for s in [(root / name).stat()]})
+    return digests, ref, dict(shared=shared, tensors=ref["path"])
+
+
 @pytest.fixture
 def sealed(tmp_path, encode, request):
-    plan = plan_for(native=getattr(request, "param", True))
+    digests, source, native = checkpoint(tmp_path / "source")
+    options = getattr(request, "param", {})
+    plan = plan_for(source=source["sha256"], **(options if isinstance(options, dict) else dict(native=options)))
+    world = make_world(tmp_path)
+    pins = world.pins
+    pins.update(source=digests, source_tensors_sha256=source["sha256"])
+    world.runtime.update(model=native["shared"]["path"], source_tensors=source["path"])
+    pins["capture"].update(layers=1, fishers=[dict(rows=[0, 2], parts=[[0, 1]])])
+    gen, sha = write_capture(tmp_path / "capture", pins)
+    capture = dict(sha256=sha, root=str(tmp_path / "capture"))
+    code = dag.encode_code_sha256(NUMERICS, {}, plan=plan)
     refs, units = {}, {}
     generator = torch.Generator().manual_seed(11)
     renderer = SimpleNamespace(planes=lambda k, n, r: tensors.urtq1(generator, k, n, r),
@@ -275,22 +390,25 @@ def sealed(tmp_path, encode, request):
         for leaf, (n, k) in shapes.items():
             units[leaf] = dict(in_features=k, out_features=n, structure="routed_moe" if ".experts." in leaf else "dense")
         if unit["kind"] == "experts":
-            encode(output, plan, unit)
+            encode(output, plan, unit, digests, capture)
         else:
-            spec = dict(unit=unit, plan_doc=plan, digests=DIGESTS, capture=CAPTURE,
-                        code_sha256=dag.encode_code_sha256(NUMERICS, {}, plan=plan))
+            spec = dict(unit=unit, plan_doc=plan, digests=digests, capture=capture, code_sha256=code)
             fake_encode(spec, output, dict(WSC_HOST="sparky", WSC_JOB="cpu-fixture"), shapes=shapes, renderer=lambda: renderer)
         refs[unit["id"]] = pin(output / "unit.json")
     ref = put(tmp_path / "plan.json", plan)
-    binding = dict(plan=ref, capture=CAPTURE, generation_id="b" * 32)
-    dag.seal_pool(dict(binding, units=refs, depth=dict(sha256=A)), tmp_path)
-    pins = dict(capture=dict(layers=1), source=DIGESTS, guard=GUARD, source_tensors_sha256=A, method=METHOD)
-    spec = dict(binding, pool=pin(tmp_path / "pool/POOL_MANIFEST.json"), pins=pins, budget=BUDGET)
+    binding = dict(plan=ref, capture=capture, generation_id=gen["generation_id"], pins=pins)
+    seal = dict(binding, op="seal", units=refs, depth=dict(sha256=A), code_sha256=code)
+    if sparse.has_native(plan):
+        seal["native_source"] = native
+    dag.seal_pool(seal, tmp_path)
+    spec = dict(binding, **dag.accept_dsv41("dsv41_encode", seal, tmp_path), budget=BUDGET,
+                runtime=world.runtime, b2=world.tuning)
     _, pool = dag.open_pool(spec)
     release = dict(units=units, expert_units={x: dict(tensor=x + ".weight") for x in units if ".experts." in x},
                    source_keys={x: x + ".weight" for x in units if ".experts." not in x})
-    evidence = dict(DIGESTS, bound=pool.bound, pool_manifest_sha256=pool.sha256, guard=GUARD, source_tensors_sha256=A, b2=METHOD)
-    return SimpleNamespace(plan=plan, spec=spec, pool=pool, release=release, evidence=evidence)
+    evidence = dict(digests, bound=pool.bound, pool_manifest_sha256=pool.sha256, guard=GUARD,
+                    source_tensors_sha256=source["sha256"], b2=METHOD)
+    return SimpleNamespace(plan=plan, spec=spec, pool=pool, release=release, evidence=evidence, seal=seal, gen=gen)
 
 
 def test_seal_binds_plan_anchors_source_and_each_expert_file(sealed):
@@ -298,17 +416,21 @@ def test_seal_binds_plan_anchors_source_and_each_expert_file(sealed):
     path = pool.root / "POOL_MANIFEST.json"
     doc = dag.read(path)
     assert doc["schema"] == "dsv41.pool_manifest.v2" and doc["plan"] == sealed.plan
-    assert doc["C_0"] == {"0": [["down", 256], ["gate", 256], ["up", 256]]}
+    assert doc["anchor_candidates"] == [["down", 256], ["gate", 256], ["up", 256]]
     for change in (dict(source_tensors_sha256="f" * 64), dict(method=dict(METHOD, probes=2))):
         with pytest.raises(ValueError, match="source or probe"):
             dag.open_pool(dict(spec, pins=dict(spec["pins"], **change)))
     unit = sealed.plan["units"][-1]
     payload = pool.root / unit["id"] / "e001-R384.safetensors"
     data = payload.read_bytes()
+    previous = payload.stat()
     payload.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+    os.utime(payload, ns=(previous.st_atime_ns, previous.st_mtime_ns - 1_000_000_000))
     with pytest.raises(ValueError, match="tensor digest"):
-        pool.check_files(unit, pool.record(unit), preload=True)
-    doc["C_0"]["0"].append(["up", 384])
+        dag.accept_dsv41("dsv41_encode", sealed.seal, pool.root.parent)
+    with pytest.raises(ValueError, match="tensor digest"):
+        dag.seal_pool(sealed.seal, pool.root.parent / "again")
+    doc["anchor_candidates"].append(["up", 384])
     new = put(path, doc)
     with pytest.raises(ValueError, match="C_0"):
         dag.open_pool(dict(spec, pool=new))[1].layer(0)
@@ -366,7 +488,7 @@ def test_sparse_b2_scores_physical_cells_and_preserves_unknowns(sealed, scored):
     assert receipts[0]["b2"][leaf][R15] == float(weight[0, 0]) ** 2 / 2 > 0
     assert set(receipts[0]["b2"][f"{STACK}.4.w2"]) == {R1}
     assert R2 not in receipts[0]["b2"][f"{STACK}.2.w2"]
-    result = b2.sparse_pool_prices(doc)
+    result = sparse_pool_prices(doc)
     raw, prices, mask = result.observed_b2[0], result.planned_b2[0], result.available_mask[0]
     assert mask[:, :4].tolist() == [[True] * 4, [True, True, True, False], [True, True, False, False],
                                     [True] * 4, [True, False, False, False], [True, False, False, False]]
@@ -389,20 +511,23 @@ def test_no_admitted_encode_keeps_exposure_and_only_native_is_available(sealed, 
     assert receipts[0]["b2"][leaf] == {} and receipts[0]["contributing"][leaf] == 1
     doc = cost()
     assert doc["sparse_evidence"]["C_0"]["0"] == [["gate", 256], ["up", 256]]
-    prices = b2.sparse_pool_prices(doc)
+    prices = sparse_pool_prices(doc)
     assert prices.available_mask[0][4].tolist() == [False] * 4 + [True]
     assert np.isnan(prices.planned_b2[0][4, :4]).all() and prices.planned_b2[0][4, 4] == 0
+    for key in ("b2", "contributing"):
+        del receipts[0][key][leaf]
+    with pytest.raises(ValueError, match="each row"):
+        cost()
 
 
 def test_later_cells_never_change_wave0_and_fill_never_changes_theta(scored):
-    _, cost = scored
-    doc = cost()
-    first = b2.sparse_pool_prices(doc)
-    doc["per_unit"][f"{STACK}.1.w1"][R2]["b2"] = 1e8  # Padding.
-    filled = b2.sparse_pool_prices(doc)
+    receipts, cost = scored
+    first = sparse_pool_prices(cost())
+    receipts[0]["b2"][f"{STACK}.1.w1"][R2] = 1e8  # Padding.
+    filled = sparse_pool_prices(cost())
     np.testing.assert_array_equal(first.planned_b2[0], filled.planned_b2[0])
-    doc["per_unit"][f"{STACK}.1.w1"][R15]["b2"] = 1e7  # Requested winner.
-    updated = b2.sparse_pool_prices(doc)
+    receipts[0]["b2"][f"{STACK}.1.w1"][R15] = 1e7  # Requested winner.
+    updated = sparse_pool_prices(cost())
     assert updated.theta[0][1] > first.theta[0][1]
     assert first.surface.k_by_layer == updated.surface.k_by_layer
     np.testing.assert_array_equal(first.surface.s_tilde[0], updated.surface.s_tilde[0])
@@ -432,21 +557,30 @@ def test_sparse_document_cannot_add_zero_loss_change_visits_or_refreeze_anchors(
     doc = cost()
     bad = deepcopy(doc)
     bad["per_unit"][f"{STACK}.4.w2"][R2] = dict(b2=0, guard=dict(reasons=[]))
-    with pytest.raises(ValueError, match="sparse cells"):
-        b2.sparse_pool_prices(bad)
+    with pytest.raises(ValueError, match="unbound"):
+        sparse_pool_prices(bad)
     bad = deepcopy(doc)
     bad["routing_evidence"]["stacks"][STACK]["span_exposure"][0][0][1] += 1
-    with pytest.raises(ValueError, match="exposure"):
-        b2.sparse_pool_prices(bad)
+    with pytest.raises(ValueError, match="unbound"):
+        sparse_pool_prices(bad)
     bad = deepcopy(doc)
     bad["sparse_evidence"]["C_0"]["0"].pop()
     for field in ("cells", "span_cell_b2"):
         bad["routing_evidence"]["stacks"][STACK][field].pop()
     with pytest.raises(ValueError, match="unbound"):
-        b2.sparse_pool_prices(bad)
-    bad["evidence"]["pool_manifest_sha256"] = tensors.sha(dag.encode_dsv41_json(bad["sparse_evidence"]))
-    with pytest.raises(ValueError, match="frozen C_0"):
-        b2.sparse_pool_prices(bad)
+        sparse_pool_prices(bad)
+    bad = deepcopy(doc)
+    rejected = bad["per_unit"][f"{STACK}.2.w2"][R2]
+    assert rejected["guard"]["reasons"] and "b2" not in rejected
+    rejected["guard"]["reasons"].clear()
+    rejected["b2"] = 0.0
+    with pytest.raises(ValueError, match="unbound"):
+        sparse_pool_prices(bad)
+    doc["per_unit"][f"{STACK}.1.w1"][R15]["b2"] = 0.0
+    with pytest.raises(ValueError, match="unbound"):
+        sparse_pool_prices(doc)
+    with pytest.raises(ValueError, match="unbound"):
+        sparse_pool_prices(dict(doc))
 
 
 def test_full_grid_prior_and_replay_refuse_sparse_evidence(sealed, scored, tmp_path):
@@ -456,3 +590,266 @@ def test_full_grid_prior_and_replay_refuse_sparse_evidence(sealed, scored, tmp_p
         assemble_pqx_prices(spec, tmp_path, tmp_path)
     with pytest.raises(ValueError, match="executable sparse pricing"):
         verify_pqx_routing_prior({}, spec, tmp_path)
+
+
+@pytest.mark.parametrize("sealed", [dict(random=(3, 5))], indirect=True)
+@pytest.mark.parametrize("encode", [f"{STACK}.5.w2"], indirect=True)
+def test_inactive_panel_draw_and_rejected_expert_do_not_change_active_anchor_basis(sealed, scored):
+    _, cost = scored
+    doc = cost()
+    assert sealed.plan["waves"][0]["panel"]["0"]["random"] == [3, 5]
+    assert doc["routing_evidence"]["unit_exposure"][f"{STACK}.5.w2"] == 0
+    assert doc["sparse_evidence"]["C_0"]["0"] == [["down", 256], ["gate", 256], ["up", 256]]
+    prices = sparse_pool_prices(doc)
+    assert not prices.available_mask[0][5, :4].any() and prices.planned_b2[0][5, 4] == 0
+    assert np.isnan(prices.observed_b2[0][0, 5, :4]).all()
+
+
+@pytest.mark.parametrize("sealed", [dict(mode=select.PRICE_MODE_FROZEN_RANK1)], indirect=True)
+def test_frozen_prices_ignore_acquisitions_and_distinguish_unknown_from_lossless(scored):
+    receipts, cost = scored
+    receipts[0]["b2"][f"{STACK}.1.w1"][R15] = 1e7
+    prices = sparse_pool_prices(cost())
+    np.testing.assert_array_equal(prices.theta[0], prices.surface.theta_wave0[0])
+    assert np.isnan(prices.planned_b2[0][4, 1:4]).all() and prices.planned_b2[0][4, 4] == 0
+
+
+@pytest.mark.parametrize("change", [
+    ("weight", "U8", [64, 16]), ("scale", "U8", [64, 1]), ("weight", "I8", [64, 8]), ("scale", "F8_E8M0", [64, 2]),
+])
+def test_native_requires_physical_group32_and_authenticated_digest(tmp_path, change):
+    digests, ref, source = checkpoint(tmp_path / "model", change)
+    with pytest.raises(ValueError, match="native MXFP4"):
+        dag.native_shapes(plan_for(source=ref["sha256"]), source, digests["index_sha256"])
+    with pytest.raises(ValueError, match="SHA-256"):
+        dag.native_shapes(plan_for(source=A), source, digests["index_sha256"])
+
+
+@pytest.mark.parametrize("encode", [f"{STACK}.5.w2"], indirect=True)
+def test_sparse_decision_part_and_join_against_release_roster(tmp_path, sealed):
+    from prismaquant.pqx_topology import pool_roster_sha256
+
+    spec, plan, release = sealed.spec, sealed.plan, sealed.release
+    units, sources = deepcopy(release["units"]), deepcopy(release["source_keys"])
+    units["lm_head"] = units.pop("head")
+    sources["lm_head"] = sources.pop("head")
+    grouped = "layers.0.attn.wo_a.g0"
+    sources[grouped] = "layers.0.attn.wo_a.weight"
+    menus = {x: [urtq_spec.format_urtq_name(5 if x == "lm_head" else 3)] for x in sources}
+    menus[STACK] = [R1, R15, R2, R25]
+    digests = spec["pins"]["source"]
+    roster = pool_roster_sha256(digests["config_sha256"], digests["index_sha256"], units, sources,
+                                {grouped: [0, 64]}, release["expert_units"], menus)
+    spec["b2"].update(cuts=["0:1"], roster_sha256=roster)
+    evidence = dag.b2_facts(spec, plan, sealed.pool, sealed.gen["identity_sha256"], roster)
+    spec["decision"] = put(tmp_path / "decision.json", dict(schema=dag.DECISION_SCHEMA, plans=dict(tp1=A), evidence=evidence))
+    out = tmp_path / "decision"
+    out.mkdir()
+    dag.b2_decision(spec, out)
+    with pytest.raises(ValueError, match="roster"):
+        dag.b2_decision(dict(spec, b2=dict(spec["b2"], roster_sha256=A)), out)
+    expected = dag.read(out / "expected.json")
+    assert expected["0"]["menu"][f"{STACK}.4.w2"] == [R1]
+    assert expected["0"]["menu"][f"{STACK}.5.w2"] == []
+    assert R2 not in expected["0"]["menu"][f"{STACK}.2.w2"]
+    spec.update(expected=pin(out / "expected.json"), evidence_doc=dag.read(out / "evidence.json"), layers=1,
+                host=dict(name="sparky", pins=spec["pins"]["hosts"]["spark"]))
+    env = dict(WSC_HOST="sparky", WSC_IMAGE_ID=spec["host"]["pins"]["image_id"], WSC_WHEEL_SHA=spec["host"]["pins"]["wheel_sha256"])
+    shards = {}
+    for i, rows in enumerate(([0, 2], [2, 4])):
+        name = "{:03d}_{:03d}".format(*rows)
+        forward = tmp_path / A / str(i + 1) / "result"
+        here = tmp_path / name
+        here.mkdir()
+        reverse = dict(spec, part=dict(name=name, layers=[0, 1], rows=rows), forward=str(forward),
+                       state=dict(dir=dag.state_dir(forward), sha256=A))
+        fake_b2(reverse, here, env)
+        dag.check_part(reverse, here)
+        shards[name] = [pin(here / "part.json")]
+        changed = dag.read(here / "b2_00.json")
+        result = changed["b2"]
+        result["b2"][f"{STACK}.4.w2"][R15] = 0.0
+        del result["sha256"]
+        result["sha256"] = dag.digest(result)
+        with pytest.raises(ValueError, match="admitted cell"):
+            dag.check_layer(name, 0, changed, reverse["part"], evidence, expected, 1, 2)
+    *receipts, manifest = list(dag.joined_receipts(dict(spec, shards=shards)))
+    assert manifest[2]["active_targets"] == 9
+    assert manifest[2]["receipts"] == {Path(name).stem: tensors.sha(dag.encode_dsv41_json(doc)) for _, name, doc in receipts}
+    doc = b2.pool_cost_document(release, A, sealed.pool.root, [r for _, _, r in receipts], evidence, [2, 3, 1, 3], workers=1)
+    assert doc["per_unit"][f"{STACK}.1.w1"][R15]["b2"] == .25
+    assert R15 not in doc["per_unit"][f"{STACK}.4.w2"]
+
+
+@pytest.mark.parametrize("sealed,encode,verdict", [
+    (dict(random=(3, 5)), f"{STACK}.3.w2", "PASS"),
+    (dict(random=(3,)), f"{STACK}.3.w2", "missing"),
+    (dict(random=(3,)), "all", "empty"),
+], indirect=["sealed", "encode"])
+def test_sparse_worker_parity_and_depth_require_complete_live_rate_coverage(tmp_path, sealed, monkeypatch, verdict):
+    plan, seal = sealed.plan, sealed.seal
+    chosen = dag.pilots(plan)
+    unit = next(u for u in plan["units"] if u["id"] == chosen[0, "experts"])
+    assert unit["rates"] == [1, 1.5, 2, 2.5] and 3 in unit["expert_ids"]
+    policy = {h: dict(kind=h, stages=["parity"]) for h in dag.FAMILIES}
+    hosts = {h: dict(image_id=h, wheel_sha256=A) for h in dag.FAMILIES}
+    common = SimpleNamespace(read_tensors=lambda p, sha: load_file(p) if dag.dsv41_header(p, sha) else None,
+                             leaves=lambda *_: {x: (x,) for x in sealed.release["units"]}, artifact_name=lambda x: x)
+    config = dict(hidden_size=32, vocab_size=64, num_experts_per_tok=2, swiglu_limit=7.)
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    monkeypatch.setattr(worker, "_attach", lambda *_: (common, None))
+    monkeypatch.setattr(worker, "_open_source", lambda *_: (config, SimpleNamespace(fp32=lambda desc, _: desc[0])))
+    monkeypatch.setattr(worker, "gpu_memory", lambda *_: dict(sample(BUDGET["booked_gib"]), budget=BUDGET))
+
+    def guard(_, leaf, *args):
+        rel, worst = (.2, .2) if ".experts." in leaf else (.3, 1.)
+        return SimpleNamespace(record=lambda: dict(rel_frob=rel, max_row_rel_frob=worst, reasons=[]))
+
+    def live(_, picks, *args):
+        dense = {x: dict(rate=r, resident_delta=0, rel_m1=.001, rel_m32=.001) for x, (r, *_) in picks.items() if ".experts." not in x}
+        routed = set(picks) - dense.keys()
+        moe = None
+        if routed:
+            stems = {x.rpartition(".")[0] for x in routed}
+            assert routed == {f"{s}.{w}" for s in stems for w in ("w1", "w2", "w3")}
+            assert f"{STACK}.3" not in stems
+            errs = dict(rel_post_down=.001, rel_teacher_pre_down=.001)
+            moe = dict(experts=len(stems), rates=sorted({picks[x][0] for x in routed}), resident_delta=0, m6=errs, m64=errs)
+        return dict(linear=dense, moe=moe)
+
+    monkeypatch.setattr(worker, "_guard_render_chunked", guard)
+    monkeypatch.setattr(worker, "live", live)
+    depth = dict(plan=seal["plan"], capture=seal["capture"], code_sha256=seal["code_sha256"], depth_layers=[0],
+                 limits=LIMITS, parity={"0": {}, "-1": {}}, producers={})
+    for layer in (0, -1):
+        refs = {i: seal["units"][i] for (l, _), i in chosen.items() if l == layer}
+        for family in dag.FAMILIES:
+            spec = dict(units=refs, layer=layer, family=family, guard=GUARD, limits=LIMITS, policy=policy, hosts=hosts)
+            out = tmp_path / f"parity-{family}-{layer}"
+            out.mkdir()
+            monkeypatch.setenv("WSC_HOST", family)
+            monkeypatch.setenv("WSC_IMAGE_ID", family)
+            if verdict == "empty":
+                with pytest.raises(ValueError, match="no complete admitted expert"):
+                    worker.parity(spec, out, SimpleNamespace(span=nullcontext), device="cpu")
+                return
+            worker.parity(spec, out, SimpleNamespace(span=nullcontext), device="cpu")
+            depth["parity"][str(layer)][family] = dict(spec=spec, parity=pin(out / "parity.json"))
+    if verdict == "missing":
+        with pytest.raises(ValueError, match="planned routed rates"):
+            dag.check_depth(depth)
+    else:
+        assert dag.check_depth(depth)["verdict"] == "PASS"
+        item = depth["parity"]["0"]["celestia"]
+        receipt = dag.read(item["parity"]["path"])
+        assert receipt["live"]["moe"]["rates"] == [1, 1.5, 2, 2.5]
+        assert receipt["stored_guard_checked"] == 8 + 3 * 3 * 4 - 4
+        receipt["live"]["moe"]["rates"].pop()
+        item["parity"] = put(tmp_path / "bad.json", receipt)
+        with pytest.raises(ValueError, match="live MoE plan"):
+            dag.check_depth(depth)
+
+
+def test_federated_assembly_verifies_v6_work_and_signed_wires(tmp_path, encode):
+    from prismaquant import dag_federated_protocol as wire, pqx_dsv41_federated_unit as fed
+
+    plan = plan_for()
+    unit = plan["units"][-1]
+    root = tmp_path / "worker"
+    result = encode(root, plan, unit)
+    spec = dict(work_spec(tmp_path, plan, unit), digests=DIGESTS, guard=GUARD, bind=result["bind"], capture=CAPTURE,
+                code_sha256=result["code_sha256"], manifests={x: A for x in dag.leaves_of(unit, plan)})
+    software = wire.SoftwareProvenanceRef(A, "https://example.org", "fixture", A, 1, "1.0.0")
+    key = bytes(range(32))
+    digests = fed.unit_wire_digests(root, result)
+    receipts = []
+    for leaf, rate, ok in result["cells"]:
+        fmt = urtq_spec.format_urtq_name(rate)
+        receipts.append(wire.ServerVerifiedReceipt(A, A, "cell", leaf, leaf.split(".")[-1], 1, fmt,
+            digests[f"{leaf}|{fmt}"], .5, ok, "CANDIDATE", software).signed(key))
+    public = wire.ed25519_public_key(key)
+    fed.write_federated_unit(root, spec, receipts, verifier_key=public)
+    saved = dag.read(root / "unit.json")
+    assert saved["schema"] == "dsv41.federated_unit.v2" and saved["cells"] == result["cells"]
+    assert saved["verified"] == {f"{r.leaf_id}|{r.rate_label}": r.sha256 for r in receipts}
+    put(tmp_path / "wave.json", plan["waves"][0])
+    with pytest.raises(ValueError, match="SHA-256"):
+        fed.write_federated_unit(root, spec, receipts, verifier_key=public)
+
+
+def test_sparse_seal_refuses_foreign_unit_and_encoder(tmp_path, sealed):
+    seal = sealed.seal
+    refs = dict(seal["units"])
+    a, b = [u["id"] for u in sealed.plan["units"] if u["kind"] == "experts"][:2]
+    refs[a] = refs[b]
+    with pytest.raises(ValueError, match="foreign sparse unit"):
+        dag.seal_pool(dict(seal, units=refs), tmp_path / "foreign")
+    with pytest.raises(ValueError, match="encoder identity"):
+        dag.seal_pool(dict(seal, code_sha256=A), tmp_path / "code")
+    pool = sealed.pool
+    unit = pool.units[a]
+    record = pool.record(unit)
+    with pytest.raises(ValueError, match="guard summary"):
+        pool.check_files(unit, dict(record, without_rate=["foreign"]))
+    changed = put(pool.root / a / "COMPLETE.json", dict(record, code_sha256=A))
+    pool.records[a] = changed["sha256"]
+    with pytest.raises(ValueError, match="encoder identity"):
+        pool.record(unit)
+    with pytest.raises(ValueError, match="encoder identity"):
+        b2.read_unit(pool.root, sealed.evidence, a, changed["sha256"], sparse=True)
+
+
+def test_sparse_reader_checks_pins_unit_ownership_and_frozen_contract(sealed, monkeypatch):
+    def read(evidence):
+        return b2.read_pool(sealed.pool.root, sealed.release, evidence, workers=1)
+
+    for change in (dict(source_tensors_sha256=A), dict(b2=dict(METHOD, probes=3))):
+        with pytest.raises(ValueError, match="source, probes"):
+            read(dict(sealed.evidence, **change))
+    original = b2.ordered_process_map
+
+    def wrong_unit(mode):
+        def alter(*args, **kwargs):
+            parts = list(original(*args, **kwargs))
+            routed = next(rows for rows in parts if ".experts." in rows[0][0]["leaf"])
+            row, path, sha = routed.pop()
+            if mode == "unplanned":
+                routed.append((dict(row, leaf=f"{STACK}.99.w1"), path, sha))
+            return parts
+        return alter
+
+    for mode in ("missing", "unplanned"):
+        monkeypatch.setattr(b2, "ordered_process_map", wrong_unit(mode))
+        with pytest.raises(ValueError, match=f"{mode} sparse"):
+            read(sealed.evidence)
+
+
+@pytest.mark.parametrize("waves", [[], [{}], None, "absent"])
+def test_open_rejects_invalid_sparse_waves_before_probe_lookup(sealed, tmp_path, waves):
+    plan = dict(sealed.plan, waves=waves)
+    if waves == "absent":
+        del plan["waves"]
+    pin_plan = put(tmp_path / "bad-plan.json", plan)
+    path = sealed.pool.root / "POOL_MANIFEST.json"
+    doc = dag.read(path)
+    doc["bound"]["plan_sha256"] = pin_plan["sha256"]
+    with pytest.raises(ValueError, match="manifest"):
+        dag.open_pool(dict(sealed.spec, plan=pin_plan, pool=put(path, dict(doc, plan=plan))))
+
+
+def test_pricing_changes_only_b2_identity(monkeypatch):
+    plan = plan_for()
+    sha = dag.file_sha
+    files = set()
+
+    def changed(path):
+        files.add(path.name)
+        return A if path.name in {"pact_sparse_select.py", "pact_routed_tiered_dp.py"} else sha(path)
+
+    encoder = dag.encode_code_sha256(NUMERICS, {}, plan=plan)
+    writer = dag.writer_sha256(plan=plan)
+    monkeypatch.setattr(dag, "file_sha", changed)
+    assert dag.encode_code_sha256(NUMERICS, {}, plan=plan) == encoder
+    assert {"pqx_dsv41_sparse.py", "pqx_dsv41_pool.py", "pact_selective_manifest.py",
+            "pqx_dsv41_dag.py", "pqx_dsv41_workers.py"} <= files
+    assert dag.writer_sha256(plan=plan) != writer

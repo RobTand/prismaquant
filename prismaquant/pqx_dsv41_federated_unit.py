@@ -5,7 +5,7 @@ import os
 from .dag_federated_contracts import Dsv41CellPlane, compute_dsv41_cell_wire_sha256
 from .digests import IncrementalSha256
 from .pqx_dsv41_dag import (
-    PLANES, _POOL_DTYPES, _pool_file, check_unit_files, need, write_dsv41_json,
+    PLANES, _POOL_DTYPES, _pool_file, check_unit_files, encode_plan, need, write_dsv41_json,
 )
 from .safetensors_header import read_descriptor_header, safetensors_header_spans
 
@@ -60,10 +60,11 @@ def write_federated_unit(output, spec, receipts, *, verifier_key):
     """Check every assembled tensor against the verifier. The result has no native job or memory sample."""
     unit = spec["unit"]
     need(unit["kind"] == "experts", "only routed experts can use volunteer wires")
-    need(not spec.get("allow_v11") and not unit.get("delta") and not spec["plan_doc"].get("allow_v11"),
+    plan = encode_plan(spec)
+    need(not spec.get("allow_v11") and not unit.get("delta") and not plan.get("allow_v11"),
          "federated volunteer wires do not support v1.1 or delta units")
     groups, verified = {}, {}
-    got = check_unit_files(output, unit, spec["plan_doc"], spec["guard"], spec["digests"], spec["bind"], rows=groups)
+    got = check_unit_files(output, unit, plan, spec["guard"], spec["digests"], spec["bind"], rows=groups)
     for r in receipts:
         key = f"{r.leaf_id}|{r.rate_label}"
         need(r.verification_mode == "CANDIDATE" and r.authentic(verifier_key)

@@ -14959,30 +14959,44 @@ dtype-derived replay parity (`rtol = 2^-24`, zero matching only `+0.0`) inside `
 cuts and shards, and joins within each shard into standard `prismaquant.pqx_b2_pool.v2` receipts and `B2_MANIFEST.json`
 (`base_decision_sha256`) that `pqx_b2_pool` and downstream solve/export stages consume unchanged.
 
-**Sparse routed pools (#6635).** `pqx_dsv41_dag.make_sparse_plan` builds a static `dsv41.dag.v6` plan from
-ordered `prismaquant.selective_encode_manifest.v1` documents. Supply their file and SHA-256 pins in
+**Sparse routed pools (#6635).** `pqx_dsv41_sparse.make_sparse_plan` builds a static `dsv41.dag.v6` plan from
+ordered `prismaquant.selective_encode_manifest.v1` documents. The planner and workers share the validator in
+`pact_selective_manifest`. The DAG and B2 reader share the pool layout in `pqx_dsv41_pool`. Supply file and SHA-256 pins in
 `encode.selective_manifests`. This list replaces `experts_per_unit` and cannot be combined with a delta pool.
-The capture node publishes the plan. Each encode node reads that same plan by its pin. Each wave must retain the Wave-0 panel
+The capture node publishes the full plan. A routed encode node pins its own selective manifest and unit.
+Capture acceptance gates the pilots. Depth acceptance gates bulk work. The encode keys exclude both receipts,
+so adding a wave keeps the accepted Wave-0 jobs. The depth pilots use full-menu Wave-0 units. Both host families
+must exercise each planned routed rate on each depth layer. Parity checks the stored guard of each admitted
+projection and sends only complete expert triples to the live MoE plan. Each wave must retain the Wave-0 panel
 (`panel[L].expert_ids`, certainty and random strata, and seed), anchor rungs, codec families, probes and price mode.
 Rows of `cell_states[L]` follow the expert IDs. Columns follow `tier_rungs` in units of 1/256 bit per weight.
-The `dsv41.pool_manifest.v2` seal contains the plan, its SHA-256 binding, the unit records and the frozen
-`C_0` list of common admitted Wave-0 projection and rung pairs for each layer.
+The `dsv41.pool_manifest.v2` seal contains the plan, its SHA-256 binding, the unit records and the Wave-0
+`anchor_candidates`. The seal hashes each linked payload. If its size or timestamps change before acceptance,
+the controller verifies the bytes again.
 
 * An `encoded` cell has one file per expert and rate. Its marker binds the three URTQ1 projections to the tensor
   SHA-256. Each projection must pass its guard before B2 scores it.
 * A `not_encoded` cell has no file or score. The sparse price reader returns `available_mask=False` and `NaN`.
-* A `zero_encode_native` cell uses the pinned MXFP4 source at 4.25 bits per weight. This anchor has zero loss
-  and requires no encode work. Rate-shape fitting also needs a positive-loss encoded anchor for normalization.
+* A `zero_encode_native` cell uses the pinned MXFP4 source at 4.25 bits per weight. The seal and the cost reader
+  verify the pinned tensor record, index and shard headers. A matrix with width K requires K divisible by 32,
+  K/2 packed I8 bytes and K/32 F8_E8M0 scale bytes per row. This anchor has zero loss and requires no encode work.
+  Rate-shape fitting also needs a positive-loss encoded anchor for normalization.
 
 The existing encode worker takes a sorted expert list and a rate menu. Each packed unit has at most 16 experts
 and a predicted duration of at most 555 seconds. `pqx_dsv41_sparse.expert_rate_batch` maps one unit to one
 `EXPERT_RATE_ENCODE` batch with a descriptor for each expert and rate. The inverse checks the entire batch
 against the pinned manifest. The `codec_family` metadata describes each rung. The worker accepts only URTQ1
-encode work. The adapter uses the federation rate contract and creates no leases.
+encode work. The adapter uses the federation rate contract and creates no leases. The federated unit writer
+checks the same pinned v6 work as the native worker before it accepts signed candidate wires. Its v1.0
+rate gate still applies.
 
 `pqx_b2_pool.pool_cost_document` emits `prismaquant.pqx_routing_evidence.v2` with exposure by span and
-scores for `C_0`. The companion `sparse_evidence` retains the plan and cell provenance. `sparse_pool_prices`
-fits the population from the Wave-0 panel and anchors only. Under `post_theta`, a later observation can change
+scores for `C_0`. Once B2 has measured exposure, `sparse_evidence` records the seal and freezes `C_0` for each
+layer from the Wave-0 anchors admitted by all active experts of that projection. Panel draws with zero B2
+exposure stay in the capture record and leave the fitting strata. A nonempty random stratum still needs an
+active draw. `pqx_sparse_prices.sparse_pool_prices` verifies the in-memory cost digest from the seal and receipt checks.
+To reload costs, use `pool_prices` with the pinned inputs. A serialized cost document alone cannot authorize
+a cell. Under `post_theta`, a later observation can change
 the expert estimate. Padding cells marked `fill` cannot change it. Full-grid pricing refuses sparse evidence.
 These contracts add no campaign stages or serving formats.
 

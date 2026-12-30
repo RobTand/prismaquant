@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+from dataclasses import replace
 from fractions import Fraction
 from itertools import combinations
 import json
@@ -304,9 +305,9 @@ def test_select_wave0_panel_active_only_deterministic_and_inclusion_checks():
     with pytest.raises(ValueError, match="positive inclusion probability"):
         select_wave0_panel({0: np.array([3.0, 1.0, 2.0, 0.5, 0.0])}, RUNGS4, bad_cfg)
 
-    # fit_wave0_surface must also fail closed on zero-exposure panel member or zero random draws outside census.
+    # A capture hit can have zero B2 exposure. It must not count as a random draw.
     oracle, _, _ = _synthetic_world(n_layers=1, n_experts=6, rungs=RUNGS4, noise_sigma=0.04, unseen_experts=(5,))
-    bad_panel = Wave0Panel(
+    capture_panel = Wave0Panel(
         layers=(0,),
         experts_by_layer={0: (0, 1, 2, 3, 4, 5)},
         certainty_experts={0: (0, 1)},
@@ -315,12 +316,15 @@ def test_select_wave0_panel_active_only_deterministic_and_inclusion_checks():
         anchor_rungs=(384,),
         seed=1,
     )
-    with pytest.raises(ValueError, match="zero-exposure experts cannot belong"):
-        fit_wave0_surface(
-            oracle.reveal_wave0(bad_panel),
-            RUNGS4,
-            SparsePanelConfig(anchor_rungs=(384,), panel_certainty=2, panel_random=2, seed=1, use_depth_eb=False),
-        )
+    cfg = SparsePanelConfig(anchor_rungs=(384,), panel_certainty=2, panel_random=2, seed=1, use_depth_eb=False)
+    active = replace(capture_panel, random_experts={0: (2,)})
+    expected = fit_wave0_surface(oracle.reveal_wave0(active), RUNGS4, cfg)
+    for panel in (capture_panel, replace(active, certainty_experts={0: (0, 1, 5)})):
+        got = fit_wave0_surface(oracle.reveal_wave0(panel), RUNGS4, cfg)
+        np.testing.assert_array_equal(got.s_tilde[0], expected.s_tilde[0])
+        np.testing.assert_array_equal(got.frozen_planned_b2[0], expected.frozen_planned_b2[0])
+    with pytest.raises(ValueError, match="zero inclusion probability"):
+        fit_wave0_surface(oracle.reveal_wave0(replace(active, random_experts={0: (5,)})), RUNGS4, cfg)
 
     no_rand_panel = Wave0Panel(
         layers=(0,),
@@ -381,7 +385,8 @@ def test_structural_leak_freedom_poisoned_unobserved_cells():
         surf_nan, obs_huge, acq, adm, oracle.layer_exposures(), price_mode=PRICE_MODE_POST_THETA,
     )
     for layer in panel.layers:
-        assert np.array_equal(p_nan[layer], p_huge[layer])
+        assert (~av_nan[layer]).any() and np.isnan(p_nan[layer][~av_nan[layer]]).all()
+        np.testing.assert_array_equal(p_nan[layer], p_huge[layer])
         assert np.array_equal(av_nan[layer], av_huge[layer])
         assert np.array_equal(th_nan[layer], th_huge[layer])
 
