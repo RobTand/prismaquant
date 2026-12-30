@@ -183,7 +183,8 @@ def fleet(tmp_path, tls, monkeypatch, public_config, expert, approved_campaign, 
     binding = manifest.binding
     _, inputs, numeric, data, _ = expert
     x = SimpleNamespace(root=tmp_path, manifest=manifest, prepare=prepare, inputs=inputs, numeric=numeric, data=data,
-                        now=NOW, log=[], menus=[], sleeps=[], ranges=[], cancel=None, renew=False, head=None,
+                        now=NOW, log=[], menus=[], sleeps=[], ranges=[], expected_refused=[],
+                        cancel=None, renew=False, head=None,
                         weights=b"".join(data[role] for role in prep.WEIGHT_ROLES),
                         weight_path=f"/{binding.public_source_hf_repo}/resolve/{binding.source_commit_sha}/model.safetensors")
     class Poller(daemon.ThreadPoolExecutor):
@@ -204,7 +205,8 @@ def fleet(tmp_path, tls, monkeypatch, public_config, expert, approved_campaign, 
         x.now += seconds
         if seconds >= 1:
             result = x.pump.tick()
-            assert not result["refused"]
+            assert result["refused"] == x.expected_refused
+            x.expected_refused = []
             if result["grants"]:
                 x.grant, = result["grants"]
                 x.head = x.grant
@@ -490,9 +492,32 @@ signal.pause()
                     proc.kill()
 
 
-def test_crash_after_grant_replays_saved_start_before_discovery(fleet, monkeypatch):
+def test_fresh_start_recovers_grant_after_retry_at_offer_expiry(fleet, monkeypatch):
     x = fleet
-    x.publish()
+    offer, = x.publish()
+    assert not x.worker.active_path.exists()
+    starts = []
+    reply = RelayHandler.reply
+
+    def lose_grant(handler, status, headers, body):
+        if handler.path == "/v2/start":
+            starts.append((x.now, wire.loads(body).get("lease")))
+            if len(starts) == 2:
+                return reply(handler, 503, [("Retry-After", "300")], b"")
+        return reply(handler, status, headers, body)
+
+    monkeypatch.setattr(RelayHandler, "reply", lose_grant)
+    assert x.serve() == [5] and not x.worker.active_path.exists()
+    assert starts == [(NOW, None), (x.grant.issued_utc_s, asdict(x.grant)),
+                      (offer.offer_expires_utc_s, asdict(x.grant))]
+    assert x.menus == [(1, 1.5)]
+    collect(x)
+
+
+@pytest.mark.parametrize("retry_across_expiry", [False, True])
+def test_crash_after_grant_replays_saved_start_before_discovery(fleet, monkeypatch, retry_across_expiry):
+    x = fleet
+    offer, = x.publish()
     x.cap = replace(x.cap, gpu_isa="sm_120", uma_flag=False, host_spill_gib=64)
     post = sandbox.OriginRedirectPolicy.post
 
@@ -516,7 +541,19 @@ def test_crash_after_grant_replays_saved_start_before_discovery(fleet, monkeypat
     x.cap = replace(x.cap, host_spill_gib=8)
     x.client.publish_time(x.now)
     x.log.clear()
+    probes = []
+
+    def recover(network, action, record):
+        if action == "start":
+            assert x.worker.active_path.exists() and record == saved.start_request
+            probes.append(x.now)
+            if retry_across_expiry and len(probes) == 1:
+                raise sandbox.RetryableRelayError(503, "300")
+        return post(network, action, record)
+
+    monkeypatch.setattr(sandbox.OriginRedirectPolicy, "post", recover)
     assert x.serve() == [5] and not x.worker.active_path.exists()
+    assert probes == [x.grant.issued_utc_s] + ([offer.offer_expires_utc_s] if retry_across_expiry else [])
     paths = [path for path, _, _ in x.log]
     assert paths.index("/v2/start") < next(i for i, path in enumerate(paths) if path.startswith("/v2/offers/"))
     assert [doc for path, _, doc in x.log if path == "/v2/start"] == [asdict(saved.start_request)]
@@ -524,8 +561,11 @@ def test_crash_after_grant_replays_saved_start_before_discovery(fleet, monkeypat
     collect(x)
 
 
-@pytest.mark.parametrize("outcome", ["granted", "pending", "expired", "expired_granted"])
-def test_stale_saved_start_recovers_without_crash_loop(fleet, monkeypatch, outcome):
+@pytest.mark.parametrize("outcome,delivered", [
+    ("granted", True), ("expired_granted", True), ("pending", False), ("pending", True),
+    ("expired", False), ("expired", True),
+])
+def test_stale_saved_start_recovers_without_crash_loop(fleet, monkeypatch, outcome, delivered):
     x = fleet
     x.controller.offer_s = 10 if outcome.startswith("expired") else 180
     x.controller.ttl = 180
@@ -534,11 +574,13 @@ def test_stale_saved_start_recovers_without_crash_loop(fleet, monkeypatch, outco
 
     def interrupt(network, action, request):
         assert action == "start"
-        if outcome in ("granted", "expired_granted"):
+        if delivered:
             reply = post(network, action, request)
             if "lease" in reply:
                 raise SystemExit("lost grant response")
-            return reply
+            if outcome.endswith("granted"):
+                return reply
+            assert reply == {"id": request.sha256}
         raise SystemExit("crash before grant")
 
     with monkeypatch.context() as patch:
@@ -548,19 +590,26 @@ def test_stale_saved_start_recovers_without_crash_loop(fleet, monkeypatch, outco
             x.serve()
     saved = daemon._Attempt.load(x.worker.active_path, x.worker.launcher, x.manifest.binding.campaign_id)
     assert saved.grant is None and saved.start_request is not None and not x.menus
+    stale = []
+    if delivered and outcome in ("pending", "expired"):
+        assert any(msg["id"] == saved.start_request.sha256 for msg in x.client.poll())
+        stale = [dict(id=saved.start_request.sha256, kind="start", error="stale or future start")]
+        if outcome == "pending":
+            x.expected_refused = stale
     x.now += 61
     recovered_at = x.now
     x.client.publish_time(x.now)
     x.log.clear()
-    assert x.serve() == [5] and not x.worker.active_path.exists()
+    assert x.serve() == [5] and not x.worker.active_path.exists() and not x.expected_refused
     starts = [(doc["offer_id"], code, doc["requested_utc_s"])
               for path, code, doc in x.log if path == "/v2/start"]
     assert starts and all(code == 200 for _, code, _ in starts)
     assert starts[0][0] == offer.offer_id and starts[0][2] == recovered_at >= saved.start_request.requested_utc_s + 61
     if outcome == "expired":
         assert len(starts) == 1 and not x.menus
-        result = x.pump.tick()
-        assert len(result["refused"]) == 1 and result["refused"][0]["kind"] == "start" and not x.client.poll()
+        request, = [doc for path, _, doc in x.log if path == "/v2/start"]
+        expired = dict(id=wire.codec.sha256(request), kind="start", error="outside offer interval")
+        assert x.pump.tick()["refused"] == [*stale, expired] and not x.client.poll()
     else:
         assert x.menus == [(1, 1.5)]
         collect(x, expected_refused=1 if outcome in ("granted", "expired_granted") else 0)

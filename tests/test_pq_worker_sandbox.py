@@ -1,5 +1,6 @@
 """One CPU, three bounded input readers and less than 256 MiB per test. No network or GPU."""
 
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, replace
 import io
 import json
@@ -11,6 +12,7 @@ import socket
 import subprocess
 import sys
 from threading import Event
+import time
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -480,6 +482,111 @@ def test_network_fault_retries_without_penalty(job, action, fault):
     assert all(not url.endswith("/fail") for url, _ in job.http.posts)
 
 
+@pytest.mark.parametrize("action", ["start", "upload"])
+def test_stop_wakes_retry_after(job, action):
+    job.launcher.sleep = time.sleep
+    job.worker.lease_poll_s = 300
+    offer = replace(job.args["offer"], offer_expires_utc_s=1400).signed(CONTROLLER)
+    stop = job.worker.stop
+    waiting, wait = Future(), stop.wait
+    reports = []
+
+    def wait_for_stop(seconds):
+        waiting.set_result(seconds)
+        return wait(seconds)
+
+    def send(method, url, headers, body):
+        if url.endswith("/" + action):
+            return response(503, **{"Retry-After": "300"})
+        if url.endswith("/yield"):
+            reports.append(body)
+            if len(reports) == 1:
+                return response(503)
+        return job.http(method, url, headers, body)
+
+    stop.wait = wait_for_stop
+    job.network.transport = send
+    with ThreadPoolExecutor(1) as pool:
+        task = pool.submit(job.run, offer=offer, grant=None if action == "start" else job.grant)
+        try:
+            assert waiting.result(timeout=5) == 300
+        finally:
+            stop.set()
+        if action == "start":
+            with pytest.raises(ConnectionError, match="start interrupted"):
+                task.result(timeout=5)
+            saved = daemon._Attempt.load(job.worker.active_path, job.launcher, "campaign")
+            assert saved.start_request.offer_id == offer.offer_id and saved.grant is None
+        else:
+            report = task.result(timeout=5)
+            report.require_for(job.grant, KEY)
+            assert report.reason == "HOST_YIELD" and reports == [report.canonical_bytes()] * 2
+            assert not job.worker.active_path.exists()
+
+
+@pytest.mark.parametrize("during_backoff", [False, True])
+@pytest.mark.parametrize("renew", [False, True])
+def test_retry_checks_for_missed_renewal_at_expiry(job, during_backoff, renew):
+    polls = []
+    renewed = replace(wire.LeaseTransitionRecord.parse(asdict(job.grant)), transition="RENEW", transition_seq=1,
+                      prev_lease_sha256_or_none=job.grant.sha256, issued_utc_s=1590, expires_utc_s=1800).signed(CONTROLLER)
+
+    def send(method, url, headers, body):
+        if method == "PUT":
+            if not polls:
+                job.launcher.sleep(599 if during_backoff else 601)
+                return response(503, **{"Retry-After": "2"})
+            assert wire.loads(job.worker.active_path.read_bytes())["latest_lease"] == asdict(renewed)
+        if url.endswith("/lease") and (stamp := wire.loads(body)["issued_utc_s"]) >= 1600:
+            polls.append(stamp)
+            if during_backoff and (len(polls) == 1 or not renew):
+                return response(503)
+            if renew:
+                job.http.grant = renewed
+        return job.http(method, url, headers, body)
+
+    job.network.transport = send
+    claims = job.run(grant=job.grant)
+    assert not job.worker.active_path.exists()
+    if renew:
+        assert polls[0] == (1600 if during_backoff else 1601)
+        assert [claim.upload.rate_label for claim in claims] == [format_urtq_name(rate) for rate in RATES]
+        for claim in claims:
+            claim.require_for(job.grant, job.args["manifest"], KEY)
+    else:
+        assert polls == ([1600, 1600] if during_backoff else [1601])
+        assert claims is None and not job.http.uploads and not job.http.posts
+
+
+def test_retry_keeps_renewal_when_token_fetch_fails_at_expiry(job):
+    renewed = replace(wire.LeaseTransitionRecord.parse(asdict(job.grant)), transition="RENEW", transition_seq=1,
+                      prev_lease_sha256_or_none=job.grant.sha256, issued_utc_s=1590, expires_utc_s=1800).signed(CONTROLLER)
+    job.http.tokens = job.worker.tokens(renewed)
+    old = job.worker.tokens(job.grant) | {format_urtq_name(RATES[0]): "original"}
+    attempt = daemon._Attempt(job.args["offer"], job.args["manifest"], job.args["consent"], job.launcher.capability,
+                              grant=job.grant, latest_lease=job.grant, upload_tokens=old)
+    attempt.save(job.worker.active_path)
+    token_reads = []
+
+    def send(method, url, headers, body):
+        if method == "PUT" and job.http.grant == job.grant:
+            job.launcher.sleep(600)
+            job.http.grant = renewed
+            return response(503, **{"Retry-After": "2"})
+        if url.endswith("/lease/tokens"):
+            token_reads.append(wire.loads(body)["issued_utc_s"])
+            if len(token_reads) == 1:
+                return response(503)
+            assert attempt.latest_lease == renewed and attempt.upload_tokens == old
+        return job.http(method, url, headers, body)
+
+    job.network.transport = send
+    claims = job.run(recovered=attempt)
+    assert token_reads == [1600, 1602] and attempt.upload_tokens == job.http.tokens
+    assert [claim.upload.rate_label for claim in claims] == [format_urtq_name(rate) for rate in RATES]
+    assert not job.worker.active_path.exists()
+
+
 @pytest.mark.parametrize("legacy", [False, True])
 def test_put_stops_after_three_attempts_without_claim_or_failure(job, legacy):
     def unavailable(method, url, headers, body):
@@ -870,7 +977,7 @@ def installed_boinc(job, tmp_path, monkeypatch, device, binding):
                              probe="nvidia-smi", client_version="2.10.0", transfer_limit_bytes=1000,
                              controller_origin=API, meter_origin=METER))
     save("worker.seed", WORKER)
-    monkeypatch.setattr(daemon, "time", SimpleNamespace(monotonic=lambda: 10.))
+    monkeypatch.setattr(daemon, "time", SimpleNamespace(monotonic=lambda: 10., sleep=time.sleep))
     stamp = {"monotonic_s": 5} if binding else {"boottime_s": 7}
     save("controller_clock.json", dict(boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
                                        utc_s=995, **stamp))
@@ -1488,12 +1595,13 @@ def test_relisted_rejections_do_not_restart(job, cancelled, monkeypatch):
 
 
 _ROOT = Path(__file__).absolute().parents[1]
+_RELAY_DOCKERFILE = _ROOT / "docker/Dockerfile.pq-relay"
 
 
-@pytest.mark.parametrize("path", [_ROOT / "docker/Dockerfile.pq-worker", _ROOT / "docker/Dockerfile.pq-worker-rocm"])
-def test_worker_dockerfiles_copy_complete_importable_entrypoint(tmp_path, path):
+def _check_docker_imports(tmp_path, path, imports):
     text = path.read_text().replace("\\\n", " ")
-    modules = sorted(set(re.findall(r"prismaquant/([A-Za-z0-9_]+\.py)\b", text)))
+    copies = "\n".join(re.findall(r"^COPY .+$", text, re.M))
+    modules = sorted(set(re.findall(r"prismaquant/([A-Za-z0-9_]+\.py)\b", copies)))
     assert "dag_federated_r2_meter.py" in modules
     pkg = tmp_path / "prismaquant"
     pkg.mkdir()
@@ -1501,21 +1609,37 @@ def test_worker_dockerfiles_copy_complete_importable_entrypoint(tmp_path, path):
     for mod in modules:
         (pkg / mod).write_bytes((src_pkg / mod).read_bytes())
     extra = [p for p in sys.path if p and not (Path(p) / "prismaquant").is_dir()]
-    probe = (
-        "import json, pathlib, sys; "
-        "stage = pathlib.Path(sys.argv[1]).resolve(); "
-        "base = [p for p in sys.path if p and not (pathlib.Path(p) / 'prismaquant').is_dir()]; "
-        "sys.path[:] = [str(stage)] + base + [p for p in json.loads(sys.argv[2]) if p not in base]; "
-        "import prismaquant.pq_worker_daemon_v2 as d; "
-        "mods = [m for n, m in sys.modules.items() if n == 'prismaquant' or n.startswith('prismaquant.')]; "
-        "assert mods and all(pathlib.Path(m.__file__).resolve().is_relative_to(stage) for m in mods); "
-        "print(d.main.__name__)"
-    )
+    probe = """
+import json, pathlib, sys
+stage = pathlib.Path(sys.argv[1]).resolve()
+base = [p for p in sys.path if p and not (pathlib.Path(p) / 'prismaquant').is_dir()]
+sys.path[:] = [str(stage)] + base + [p for p in json.loads(sys.argv[2]) if p not in base]
+""" + imports + """
+copied = {stage / 'prismaquant' / name for name in sys.argv[3:]}
+for name, module in sys.modules.copy().items():
+    if name == 'prismaquant' or name.startswith('prismaquant.'):
+        assert pathlib.Path(module.__file__).resolve() in copied, (name, module.__file__)
+print(main.__name__)
+"""
     run = subprocess.run(
-        [sys.executable, "-I", "-B", "-u", "-c", probe, str(tmp_path), json.dumps(extra)],
+        [sys.executable, "-I", "-B", "-u", "-c", probe, str(tmp_path), json.dumps(extra), *modules],
         capture_output=True, text=True, timeout=30,
     )
     assert run.returncode == 0 and run.stdout.strip() == "main", run.stderr
+
+
+@pytest.mark.parametrize("path", [_ROOT / "docker/Dockerfile.pq-worker", _ROOT / "docker/Dockerfile.pq-worker-rocm"])
+def test_worker_dockerfiles_copy_complete_importable_entrypoint(tmp_path, path):
+    _check_docker_imports(tmp_path, path, """
+import prismaquant.wire_producer_contract
+from prismaquant.pq_worker_daemon_v2 import main
+from prismaquant.dag_federated_compute_entry import run_compute_child
+assert callable(run_compute_child)
+""")
+
+
+def test_relay_dockerfile_copy_complete_importable_entrypoint(tmp_path):
+    _check_docker_imports(tmp_path, _RELAY_DOCKERFILE, "from prismaquant.dag_federated_relay import main")
 
 
 def test_transient_background_lease_poll_error_preserves_live_child(job):

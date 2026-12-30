@@ -165,10 +165,20 @@ def test_range_before_charge(live, op):
     method, path = next(route for route, name in staging._ROUTES.items() if name == op)
     auth = token() if op == "PUT" else MINT.authorize(op, 200, "" if op in ("LIST", "REAP") else key)
     before = request.store.db.total_changes
-    invalid = ["bytes=2-1", "bad", "bytes=0-9007199254740991", "bytes=0-00009007199254740992", "bytes=0-" + "9" * 5000]
+    invalid = ["bytes=2-1", "bad", "bytes=0-9007199254740991", "bytes=0-00009007199254740992",
+               "bytes=9007199254740992-9007199254740992", "bytes=0-" + "9" * 5000, "bytes=" + "9" * 5000 + "-1"]
     for value in invalid if op == "GET" else ["bytes=0-1"]:
         request(method, path, 416, auth, Range=value)
     assert request.store.db.total_changes == before
+
+
+def test_range_safe_integer_boundary():
+    assert staging._parse_range("bytes=9007199254740990-9007199254740991") == (9007199254740990, 9007199254740991)
+    assert staging._parse_range("bytes=1-9007199254740991") == (1, 9007199254740991)
+    with pytest.raises(R2MeterError) as error:
+        staging._parse_range("bytes=0-9007199254740991")
+    assert error.value.status_code == 416
+
 
 def put(store, n=1, data=DATA):
     return store.put(token(3, str(n) * 32), data, content_length=3, wire_sha256=UPLOAD.wire_sha256)["object_key"]
@@ -239,8 +249,9 @@ def test_pages_and_paths(tmp_path):
                 store.list_keys(cursor)
             assert error.value.status_code == 400
 
+
 def test_asgi(tmp_path):
-    async def call(auth, status, method="PUT", scheme="https", trust=False, duplicate=False):
+    async def call(auth, status, method="PUT", scheme="https", trust=False, duplicate=False, byte_range=None):
         messages = []
         receive = AsyncMock(side_effect=[dict(type="http.request", body=b"a", more_body=True),
                                          dict(type="http.request", body=b"bc") if status else dict(type="http.disconnect")])
@@ -252,12 +263,16 @@ def test_asgi(tmp_path):
             messages.append(event)
         headers = [(b"authorization", b"Bearer " + auth.encode()), (b"x-forwarded-proto", b"https"),
                    (b"content-length", b"3"), (b"x-pq-wire-sha256", UPLOAD.wire_sha256.encode())]
+        if byte_range is not None:
+            headers.append((b"range", byte_range.encode()))
         path = "/v2/upload" if method == "PUT" else "/v2/object"
         scope = dict(type="http", method=method, path=path, scheme=scheme, headers=headers + headers[:int(duplicate)])
         await staging.LocalStagingASGI(store, trust_proxy_https=trust)(scope, receive, send)
         if status in (400, 403):
             receive.assert_not_awaited()
         assert messages[0]["status"] == status if status else len(messages) == int(method == "GET")
+        if status == 206:
+            assert dict(messages[0]["headers"])[b"content-range"] == b"bytes 1-2/3"
         return b"".join(m["body"] for m in messages[1:])
 
     with closing(store_at(tmp_path)) as store:
@@ -271,6 +286,9 @@ def test_asgi(tmp_path):
         key = json.loads(asyncio.run(call(token(), 200, scheme="http", trust=True)))["object_key"]
         auth = MINT.authorize("GET", 200, key)
         assert asyncio.run(call(auth, 200, "GET")) == DATA
+        for value in ("bytes=000000000000000001-000000000000000002", "bytes=" + "0" * 5000 + "1-" + "0" * 5000 + "2"):
+            assert asyncio.run(call(auth, 206, "GET", byte_range=value)) == b"bc"
+        asyncio.run(call(auth, 416, "GET", byte_range="bytes=0-3"))
         asyncio.run(call(auth, None, "GET"))
         store.ack(key)
         assert not store._readers and store.reap() == [key]

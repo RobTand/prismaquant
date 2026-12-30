@@ -357,7 +357,8 @@ def test_even_a_signed_dynamic_or_invalid_elf_fails(data):
 
 def _dockerfile_copied_modules(path):
     text = path.read_text().replace("\\\n", " ")
-    return set(re.findall(r"prismaquant/([A-Za-z0-9_]+\.py)\b", text))
+    copies = "\n".join(re.findall(r"^COPY .+$", text, re.M))
+    return set(re.findall(r"prismaquant/([A-Za-z0-9_]+\.py)\b", copies))
 
 
 def _prismaquant_import_closure(roots):
@@ -370,24 +371,27 @@ def _prismaquant_import_closure(roots):
         seen.add(mod)
         for node in ast.walk(ast.parse((pkg / mod).read_text())):
             if isinstance(node, ast.ImportFrom):
-                if node.level == 1:
-                    if node.module and (pkg / f"{node.module.split('.')[0]}.py").is_file():
-                        stack.append(f"{node.module.split('.')[0]}.py")
-                    for alias in node.names:
-                        cand = f"{alias.name.split('.')[0]}.py"
-                        if (pkg / cand).is_file():
-                            stack.append(cand)
+                if node.level == 1 and node.module:
+                    stack.append(f"{node.module.split('.')[0]}.py")
+                if node.level == 1 or (node.level == 0 and node.module == "prismaquant"):
+                    stack.extend(f"{alias.name.split('.')[0]}.py" for alias in node.names)
                 elif node.level == 0 and node.module and node.module.startswith("prismaquant."):
-                    cand = f"{node.module.split('.')[1]}.py"
-                    if (pkg / cand).is_file():
-                        stack.append(cand)
+                    stack.append(f"{node.module.split('.')[1]}.py")
             elif isinstance(node, ast.Import):
                 for alias in node.names:
                     if alias.name.startswith("prismaquant."):
-                        cand = f"{alias.name.split('.')[1]}.py"
-                        if (pkg / cand).is_file():
-                            stack.append(cand)
+                        stack.append(f"{alias.name.split('.')[1]}.py")
     return seen
+
+
+def test_import_closure_follows_package_aliases(tmp_path, monkeypatch):
+    monkeypatch.setitem(globals(), "ROOT", tmp_path)
+    pkg = tmp_path / "prismaquant"
+    pkg.mkdir()
+    (pkg / "entry.py").write_text("from prismaquant import first as renamed, second")
+    (pkg / "first.py").write_text("from . import entry")
+    (pkg / "second.py").touch()
+    assert _prismaquant_import_closure(["entry.py"]) == {"entry.py", "first.py", "second.py"}
 
 
 @pytest.mark.parametrize("path", [ROOT / "docker/Dockerfile.pq-worker", ROOT / "docker/Dockerfile.pq-worker-rocm"])
@@ -408,7 +412,7 @@ def test_nonroot_offline_worker_images(path):
     assert "trust_remote_code" not in text.lower()
     copied = _dockerfile_copied_modules(path)
     required = _prismaquant_import_closure(("pq_worker_daemon_v2.py", "pq_worker_daemon.py",
-                                            "dag_federated_compute_entry.py"))
+                                            "dag_federated_compute_entry.py", "wire_producer_contract.py"))
     assert not (required - copied), f"{path.name} missing COPY modules: {sorted(required - copied)}"
     relay_copied = _dockerfile_copied_modules(ROOT / "docker/Dockerfile.pq-relay")
     relay_required = _prismaquant_import_closure(("dag_federated_relay.py",))

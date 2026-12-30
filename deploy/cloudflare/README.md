@@ -47,7 +47,6 @@ Both stores accept `GET /v2/list?limit=1` through `limit=1000` and default to
 - **Documented differences from `deploy/cloudflare/r2_upload_meter_worker.js`:**
   - **Duplicate `Range` headers:** Local staging rejects duplicate `Range` headers fail-closed with `400` (anti-smuggling header check) before accounting; the Worker uses Fetch `Headers.get()` where comma-combined duplicates fail its regex with `416`.
   - **Raw `Range` header length bounds:** Neither adapter enforces an in-app raw header length cap. Local `ThreadingHTTPServer` relies on Python stdlib `http.client._MAXLINE` (65,536 bytes); `LocalStagingASGI` relies on the external ASGI server/reverse proxy; the Worker relies on Cloudflare ingress limits.
-  - **Untested synthetic edge cases noted in review:** ASGI-adapter padded-range path, 5,000 leading zeros followed by a valid range value, oversized first operand alone, and acceptance at the exact `MAX_SAFE_INTEGER` numeric boundary.
 - **Mandatory deployment prerequisites (not yet provisioned live):**
   - Isolated VLAN 10 DMZ VM (`br-dmz`) + firewall/VPN configuration (WAN-IP exposure depends on actual VPN/DNS/network config and is not established as zero).
   - External TLS reverse proxy with total request deadlines, header/body/connection limits, rate limiting, and `X-Forwarded-Proto` scrubbing at the trusted boundary (socket idle timeouts do not establish total request deadlines).

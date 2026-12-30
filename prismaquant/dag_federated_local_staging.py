@@ -212,6 +212,19 @@ class LocalStagingStore(SQLiteReservationMeter):
         return dict(keys=keys[:limit], cursor=keys[limit - 1] if len(keys) > limit else None)
 
 
+def _parse_range(value, *, op="GET"):
+    match = re.fullmatch(r"bytes=([0-9]+)-([0-9]+)", value)
+    if op != "GET" or not match:
+        raise R2MeterError(416, "invalid range")
+    a, b = (digits.lstrip("0") or "0" for digits in match.groups())
+    if len(a) > 16 or len(b) > 16:
+        raise R2MeterError(416, "invalid range")
+    first, last = int(a), int(b)
+    if first > last or last > wire.MAX_SAFE_INTEGER or last - first + 1 > wire.MAX_SAFE_INTEGER:
+        raise R2MeterError(416, "invalid range")
+    return first, last
+
+
 def _serve_staging(endpoint, method, path, query, fields, secure, body, start, write):
     store = endpoint.store
 
@@ -238,19 +251,7 @@ def _serve_staging(endpoint, method, path, query, fields, secure, body, start, w
         auth = headers.get("authorization", "")
         token = auth[7:] if auth.startswith("Bearer ") else ""
         doc = verify_r2_capability_token(token, store.public_key, op, now=store.clock())
-        bounds = None
-        if "range" in headers:
-            match = re.fullmatch(r"bytes=([0-9]+)-([0-9]+)", headers["range"])
-            if op != "GET" or not match:
-                raise R2MeterError(416, "invalid range")
-            a = match[1].lstrip("0") or "0"
-            b = match[2].lstrip("0") or "0"
-            if len(a) > 16 or len(b) > 16:
-                raise R2MeterError(416, "invalid range")
-            first, last = int(a), int(b)
-            if first > last or last > wire.MAX_SAFE_INTEGER or last - first + 1 > wire.MAX_SAFE_INTEGER:
-                raise R2MeterError(416, "invalid range")
-            bounds = first, last
+        bounds = _parse_range(headers["range"], op=op) if "range" in headers else None
         if op == "PUT":
             length = headers.get("content-length", "")
             if "transfer-encoding" in headers or not re.fullmatch("[0-9]{1,16}", length):

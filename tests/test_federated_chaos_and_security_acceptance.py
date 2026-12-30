@@ -200,7 +200,7 @@ def serve(x, method, url, headers, body):
             x.lease = x.controller.start(request, x.consent, x.cap, from_relay=True)
             assert x.controller.reconcile_outbound(x.send)
             x.install_tokens(x.lease)
-        return response(200, wire.codec.encoded(reply))
+        return response(404) if reply is None else response(200, wire.codec.encoded(reply))
     if method == "PUT":
         assert url == METER + "/v2/upload"
         if x.offline:

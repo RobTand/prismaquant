@@ -33,6 +33,7 @@ from .staged_manifest import open_directory, open_regular, read_document, replac
 
 
 _READY = Path("/tmp/pq-worker-ready")
+_REAL_SLEEP = time.sleep
 
 
 def solve_pow_challenge(challenge, worker_public_key_hex, *, max_attempts=1 << 24):
@@ -232,9 +233,23 @@ class VolunteerSupervisorV2:
         consent = self._consent(binding, controller_utc_s)
         return consent, self.network.post_enrollment("consent", consent)
 
+    def _sleep(self, seconds):
+        if seconds <= 0 or self.stop.is_set():
+            return
+        if self.launcher.sleep is _REAL_SLEEP:
+            self.stop.wait(seconds)
+        else:
+            self.launcher.sleep(seconds)
+
     def _start(self, attempt, now):
         launcher, offer, manifest = self.launcher, attempt.offer, attempt.manifest
         check.require(type(offer) is wire.BoincWorkOfferRef, "missing start challenge")
+
+        def wait(seconds):
+            self._sleep(seconds)
+            if self.stop.is_set():
+                raise ConnectionError("start interrupted")
+
         def ensure_fresh_start(*, allow_expired=False):
             stamp = now()
             current = attempt.start_request
@@ -251,13 +266,12 @@ class VolunteerSupervisorV2:
             attempt.start_request = request
             attempt.save(self.active_path)
 
-        replay = attempt.start_request is not None
+        need_probe = attempt.start_request is not None
         delay = .25
-        while replay or now() < offer.offer_expires_utc_s:
+        while need_probe or now() < offer.offer_expires_utc_s:
             if self.stop.is_set():
                 raise ConnectionError("start interrupted")
-            first, replay = replay, False
-            ensure_fresh_start(allow_expired=first)
+            ensure_fresh_start(allow_expired=need_probe)
             try:
                 reply = attempt.post_start(self)
             except wire.WorkerRefused as exc:
@@ -266,9 +280,11 @@ class VolunteerSupervisorV2:
                 remaining = offer.offer_expires_utc_s - now()
                 if remaining <= 0:
                     raise
-                launcher.sleep(min(getattr(exc, "retry_after_s", None) or delay, remaining))
+                need_probe = True
+                wait(min(getattr(exc, "retry_after_s", None) or delay, remaining))
                 delay = min(2., delay * 2)
                 continue
+            need_probe = False
             if "rejected" in reply:
                 rejection = wire.StartRejection.parse(reply["rejected"])
                 check.require(rejection.authentic(launcher.controller_key)
@@ -286,10 +302,7 @@ class VolunteerSupervisorV2:
                 attempt.grant = attempt.latest_lease = grant
                 attempt.upload_tokens = check.mapping(reply.get("upload_tokens", {}), where="upload capabilities")
                 return
-            if self.stop.is_set():
-                raise ConnectionError("start interrupted")
-            if now() < offer.offer_expires_utc_s:
-                launcher.sleep(1)
+            wait(min(1, offer.offer_expires_utc_s - now()))
         raise _LeaseEnded
 
     def execute(self, manifest, inputs, consent, *, controller_utc_s, numeric_contract, offer=None, grant=None,
@@ -349,12 +362,15 @@ class VolunteerSupervisorV2:
         def refresh():
             nonlocal token_expiry
             required = needed
-            snapshot = replace(attempt)
+            # After a failed refresh, keep the old tokens out of the next lease check.
+            snapshot = replace(attempt, upload_tokens={} if token_expiry == 0 else attempt.upload_tokens)
             try:
                 head = snapshot.refresh(self, now(), reporting=required is None)
+                attempt.latest_lease = head
                 if required:
+                    token_expiry = 0
                     token_expiry = snapshot.ensure_tokens(self, required, now())
-                attempt.upload_tokens, attempt.latest_lease = snapshot.upload_tokens, head
+                attempt.upload_tokens = snapshot.upload_tokens
                 return head
             except ValueError as exc:
                 raise _InvalidLease(str(exc)) from exc
@@ -422,7 +438,17 @@ class VolunteerSupervisorV2:
                         if pending is future:
                             pending = None
 
-        def retry(operation, *args, attempts=None):
+        def lease_remaining():
+            left = attempt.latest_lease.expires_utc_s - now()
+            if left <= 0:
+                with suppress(ConnectionError):
+                    active(force=True)
+                left = attempt.latest_lease.expires_utc_s - now()
+                if left <= 0:
+                    raise _LeaseEnded
+            return left
+
+        def retry(operation, *args, attempts=None, interruptible=True):
             delay = .25
             while attempts != 0:
                 try:
@@ -433,23 +459,25 @@ class VolunteerSupervisorV2:
                     active(force=True)
                     raise
                 except ConnectionError as exc:
-                    if now() >= attempt.latest_lease.expires_utc_s:
-                        raise _LeaseEnded from exc
+                    if interruptible and self.stop.is_set():
+                        raise CancelledError from exc
+                    left = lease_remaining()
                     if attempts == 1:
                         raise
                     if attempts is not None:
                         attempts -= 1
                     until = clock() + (getattr(exc, "retry_after_s", None) or delay)
                     while (remaining := until - clock()) > 0:
-                        left = attempt.latest_lease.expires_utc_s - now()
-                        if left <= 0:
-                            raise _LeaseEnded from exc
-                        launcher.sleep(max(0, min(remaining, left, self.lease_poll_s)))
-                        try:
+                        self._sleep(min(remaining, left, self.lease_poll_s))
+                        if self.stop.is_set():
+                            if interruptible:
+                                raise CancelledError from exc
+                            # Make one last report attempt without spinning on a set stop event.
+                            attempts = 1
+                            break
+                        with suppress(ConnectionError):
                             active()
-                        except ConnectionError:
-                            if now() >= attempt.latest_lease.expires_utc_s:
-                                raise _LeaseEnded from exc
+                        left = lease_remaining()
                     delay = min(2., delay * 2)
             raise ConnectionError("transfer attempt limit reached")
 
@@ -564,7 +592,7 @@ class VolunteerSupervisorV2:
                 network.post(action, report)
             return report
 
-        return retry(send_report)
+        return retry(send_report, interruptible=False)
 
 
 def _resolve_gpu_device_num(slot_dir):
