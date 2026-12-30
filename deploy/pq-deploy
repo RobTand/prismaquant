@@ -7,7 +7,10 @@ root=$(cd -- "$(dirname -- "$0")" && pwd)
 role=${1:-}
 case $role in worker|relay|boinc) shift;; *) fail 'Use pq-deploy worker|relay|boinc [options]';; esac
 catalog=${PQ_CATALOG:-https://github.com/RobTand/prismaquant/releases/latest/download/deploy-catalog.json}
-runtime= device=0 campaign= preflight= rollback= flux=
+if [[ $role == relay && ( -v PQ_CONTROLLER_PUBLIC_KEY_HEX || -v PQ_RELAY_PORT ) ]]; then
+    fail 'Remove legacy PQ_CONTROLLER_PUBLIC_KEY_HEX and PQ_RELAY_PORT'
+fi
+runtime= device=0 campaign= preflight= rollback= flux= foreground=
 while (($#)); do
     case $1 in
         --runtime) runtime=${2:?}; shift;;
@@ -16,6 +19,7 @@ while (($#)); do
         --catalog) catalog=${2:?}; shift;;
         --preflight-only) preflight=1;;
         --flux-job) flux=1;;
+        --foreground) foreground=1;;
         --rollback) rollback=1;;
         *) fail "Unknown option $1";;
     esac
@@ -36,7 +40,7 @@ fi
 if [[ $role == boinc ]]; then
     [[ -z $rollback ]] || fail 'BOINC uses offline project recovery'
     stamp PREPARED
-    exec "$root/boinc/init-project.sh" "$runtime" "$preflight"
+    exec "$root/boinc-server/init-project.sh" "$runtime" "$preflight"
 fi
 name=pq-$role
 backend=$role
@@ -67,7 +71,6 @@ if [[ $role == worker ]]; then
     else
         fail 'No supported GPU device or driver'
     fi
-    if [[ $campaign ]]; then args+=(-e "PQ_WORKER_CAMPAIGN=$campaign"); fi
     command_args=(--v2-config /run/secrets/pq-worker.json)
     ready=(test -f /tmp/pq-worker-ready)
 else
@@ -75,13 +78,7 @@ else
     if [[ $preflight ]]; then
         args+=(--tmpfs /var/lib/prismaquant/relay:uid=65532,gid=65532)
     else
-        if [[ $runtime == docker ]]; then
-            gateway=$("$runtime" network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')
-        else
-            gateway=$("$runtime" network inspect podman --format '{{(index .Subnets 0).Gateway}}')
-        fi
-        python3 -c 'import ipaddress,sys; ipaddress.ip_address(sys.argv[1])' "$gateway"
-        args+=(--network bridge -e "FORWARDED_ALLOW_IPS=$gateway" -p 127.0.0.1:8443:8443
+        args+=(--network pq-relay-net -e FORWARDED_ALLOW_IPS=172.31.254.1 -p 127.0.0.1:8443:8443
                -v pq-relay-state:/var/lib/prismaquant/relay)
     fi
 fi
@@ -97,6 +94,14 @@ trap 'rm -rf "$tmp"' EXIT
 if [[ $rollback ]]; then
     catalog=$state/previous/deploy-catalog.json
     config=$state/previous/config.json
+    if [[ -z $campaign && -f $state/previous/campaign ]]; then
+        campaign=$(<"$state/previous/campaign")
+    fi
+fi
+if [[ $role == worker && $campaign ]]; then
+    [[ $campaign =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]] || fail 'Invalid campaign'
+    args+=(-e "PQ_WORKER_CAMPAIGN=$campaign")
+    printf '%s\n' "$campaign" > "$tmp/campaign"
 fi
 if [[ -z $preflight || $role == relay ]]; then
     [[ -f $config ]] || fail "Missing $config"
@@ -151,6 +156,20 @@ if [[ $preflight ]]; then
     stamp READY
     exit
 fi
+if [[ $role == relay ]]; then
+    if ! "$runtime" network inspect pq-relay-net >/dev/null 2>&1; then
+        "$runtime" network create --driver bridge --subnet 172.31.254.0/29 --gateway 172.31.254.1 pq-relay-net
+    fi
+    "$runtime" network inspect pq-relay-net | python3 -c '
+import json, sys
+net, = json.load(sys.stdin)
+if "IPAM" in net:
+    driver, ranges = net["Driver"], [(x["Subnet"], x["Gateway"]) for x in net["IPAM"]["Config"]]
+else:
+    driver, ranges = net["driver"], [(x["subnet"], x["gateway"]) for x in net["subnets"]]
+if driver != "bridge" or ranges != [("172.31.254.0/29", "172.31.254.1")]:
+    sys.exit("Unexpected pq-relay-net configuration")'
+fi
 config_sha=$(sha256sum < "$tmp/config.json")
 spec=$(printf '%s\0' "$ref" "${args[@]}" "${command_args[@]}" "$config_sha" | sha256sum | cut -d' ' -f1)
 snapshot=$state/$spec/config.json
@@ -165,19 +184,35 @@ if [[ $flux ]]; then
     stamp STAGED
     exec "$runtime" run --rm --name "$name" "${args[@]}" "$ref" "${command_args[@]}"
 fi
+shutdown() {
+    trap '' TERM INT
+    if [[ $candidate ]]; then "$runtime" stop "$candidate"; fi
+    exit 0
+}
+supervise() {
+    if [[ $foreground ]]; then trap shutdown TERM INT; fi
+    stamp READY
+    if [[ $foreground ]]; then
+        exec 9>&-
+        IFS= read -r status < <(exec "$runtime" wait "$1")
+        [[ $status =~ ^[0-9]+$ ]] || fail 'Invalid container exit status'
+        exit "$status"
+    fi
+}
 previous=$(readlink "$state/current" || true)
-current=
+current= candidate=
 if "$runtime" container inspect "$name" >/dev/null 2>&1; then
-    owner=$("$runtime" inspect --format '{{ index .Config.Labels "io.prismaquant.deploy" }}' "$name")
+    existing=$("$runtime" inspect --format '{{.Id}}' "$name")
+    owner=$("$runtime" inspect --format '{{ index .Config.Labels "io.prismaquant.deploy" }}' "$existing")
     [[ $owner == "$state" ]] || fail "Existing container $name has another owner"
-    current=$("$runtime" inspect --format '{{.State.Running}}:{{ index .Config.Labels "io.prismaquant.spec" }}' "$name")
-    if [[ $current == "true:$spec" ]] && "$runtime" exec "$name" "${ready[@]}"; then stamp READY; exit; fi
+    current=$("$runtime" inspect --format '{{.State.Running}}:{{ index .Config.Labels "io.prismaquant.spec" }}' "$existing")
+    if [[ $current == "true:$spec" ]] && "$runtime" exec "$existing" "${ready[@]}"; then supervise "$existing"; exit; fi
 fi
 
 wait_ready() {
     local deadline=$((SECONDS + ready_timeout))
-    until "$runtime" exec "$name" "${ready[@]}" 2>/dev/null; do
-        if [[ $("$runtime" inspect --format '{{.State.Running}}' "$name") != true ]]; then
+    until "$runtime" exec "$1" "${ready[@]}" 2>/dev/null; do
+        if [[ $("$runtime" inspect --format '{{.State.Running}}' "$1") != true ]]; then
             echo 'Container startup failed' >&2
             return 1
         fi
@@ -192,9 +227,9 @@ wait_ready() {
 restore() {
     "$runtime" rm -f "$candidate"
     if [[ $saved ]]; then
-        "$runtime" rename "$name.prev" "$name"
+        "$runtime" rename "$existing" "$name"
         if [[ $current == true:* ]]; then
-            "$runtime" start "$name" && wait_ready || fail 'Rollback failed. Previous container is not ready'
+            "$runtime" start "$existing" && wait_ready "$existing" || fail 'Rollback failed. Previous container is not ready'
             echo 'Rollback verified. Previous container is ready' >&2
         fi
     fi
@@ -202,17 +237,20 @@ restore() {
 saved=
 candidate=$("$runtime" create --label "io.prismaquant.deploy=$state" --label "io.prismaquant.spec=$spec" \
     "${args[@]}" "$ref" "${command_args[@]}")
+[[ $candidate && $("$runtime" inspect --format '{{.Id}}' "$candidate") == "$candidate" ]] || fail 'Invalid container ID'
 trap restore EXIT
+trap 'exit 0' TERM INT
 if [[ $current ]]; then
-    "$runtime" rename "$name" "$name.prev"
+    "$runtime" rename "$existing" "$name.prev"
     saved=1
-    if [[ $current == true:* ]]; then "$runtime" stop "$name.prev"; fi
+    if [[ $current == true:* ]]; then "$runtime" stop "$existing"; fi
 fi
 "$runtime" rename "$candidate" "$name"
-"$runtime" start "$name"
-wait_ready
+"$runtime" start "$candidate"
+wait_ready "$candidate"
 if [[ -n $previous && $previous != "$spec" ]]; then ln -sfn "$previous" "$state/previous"; fi
 ln -sfn "$spec" "$state/current"
 trap - EXIT
-if [[ $saved ]]; then "$runtime" rm "$name.prev"; fi
-stamp READY
+if [[ $foreground ]]; then trap shutdown TERM INT; fi
+if [[ $saved ]]; then "$runtime" rm "$existing"; fi
+supervise "$candidate"

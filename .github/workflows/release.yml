@@ -388,15 +388,21 @@ jobs:
           echo "${digest#sha256:}  handoff/$subject" | sha256sum --check
           echo "SUBJECT=$subject" >> "$GITHUB_ENV"
 
-      - name: Attest the launcher or OCI index with keyless Cosign and verify SLSA provenance
+      - &attest-runtime
+        name: Attest the launcher or OCI index with keyless Cosign and verify SLSA provenance
         env:
           IDENTITY: ${{ github.server_url }}/${{ github.workflow_ref }}
           ISSUER: https://token.actions.githubusercontent.com
         run: |
           set -euo pipefail
           cosign="$RUNNER_TEMP/cosign"
-          curl -fsSL https://github.com/sigstore/cosign/releases/download/v3.1.7/cosign-linux-amd64 -o "$cosign"
-          echo "51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe  $cosign" | sha256sum --check
+          case "$RUNNER_ARCH" in
+            ARM64) binary=cosign-linux-arm64; sha=c84ae4e7cf6e53144927a255cc74f160d737d916332d2e78eec681ec33b90977 ;;
+            X64) binary=cosign-linux-amd64; sha=51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe ;;
+            *) exit 1 ;;
+          esac
+          curl -fsSL "https://github.com/sigstore/cosign/releases/download/v3.1.7/$binary" -o "$cosign"
+          echo "$sha  $cosign" | sha256sum --check
           chmod 755 "$cosign"
           cd handoff
           jq -n '{
@@ -442,6 +448,12 @@ jobs:
   # Reuse the two amd64 worker handoffs above. Each new image also uses a native runner.
   volunteer-runtime-native:
     needs: build
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      ARTIFACT: ${{ matrix.target }}
+      VERSION: ${{ needs.build.outputs.version }}
     if: github.repository == 'RobTand/prismaquant' && !github.event.repository.private && vars.PQ_FREE_PUBLIC_RELEASE == 'true'
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -460,15 +472,20 @@ jobs:
         run: |
           set -euo pipefail
           docker buildx create --driver docker-container --use
+          mkdir handoff
           docker buildx bake -f docker/docker-bake.hcl "$TARGET" --sbom=true --provenance=mode=max \
-            --set "$TARGET.output=type=oci,dest=oci,tar=false" --metadata-file metadata.json
-          jq -e --arg target "$TARGET" '.[$target]' metadata.json > build.json
+            --set "$TARGET.output=type=oci,dest=handoff/oci,tar=false" --metadata-file metadata.json
+          jq -e --arg target "$TARGET" '.[$target]' metadata.json > handoff/build.json
+          digest=$(jq -er '."containerimage.digest" | select(test("^sha256:[a-f0-9]{64}$"))' handoff/build.json)
+          subject="pq-${TARGET%-*}"
+          cp "handoff/oci/blobs/sha256/${digest#sha256:}" "handoff/$subject"
+          echo "${digest#sha256:}  handoff/$subject" | sha256sum --check
+          echo "SUBJECT=$subject" >> "$GITHUB_ENV"
+      - *attest-runtime
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: volunteer-${{ matrix.target }}-handoff
-          path: |
-            build.json
-            oci/
+          path: handoff/
           retention-days: 1
           compression-level: 0
           if-no-files-found: error

@@ -1,7 +1,9 @@
 """V2 volunteer supervisor and BOINC offer entrypoint."""
 
 import argparse
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from contextlib import suppress
+from dataclasses import asdict, dataclass, field, replace
 from functools import partial
 import os
 from pathlib import Path
@@ -10,14 +12,16 @@ import signal
 import stat
 import subprocess
 import sys
-from threading import Event
+from threading import Event, Lock
 import time
 import xml.etree.ElementTree as ET
 
 from . import dag_federated_protocol as wire
 from . import pq_worker_sandbox as sandbox
 from .artifact_store import publish_atomic
-from .dag_federated_enrollment import EnrollmentRequest, PowSolution
+from .dag_federated_enrollment import CapabilityUpdateRequest, EnrollmentConflict, EnrollmentRequest, PowSolution
+from .dag_federated_protocol_v2 import MAX_RELAY_METADATA_BYTES
+from .dag_federated_r2_meter import R2MeterError, verify_r2_capability_token
 from .dag_federated_protocol import (
     TrustClass, VolunteerCampaignConsent, check, codec, ed25519_public_key, federated_number, loads,
 )
@@ -25,7 +29,10 @@ from .pq_worker_daemon import (
     GpuSample, NvidiaSmiProbe, NvmlProbe, RocmSmiProbe, _MAX_POWER_WATTS, _MAX_TEMP_C,
     main as _v1_main,
 )
-from .staged_manifest import open_directory, open_regular, read_document
+from .staged_manifest import open_directory, open_regular, read_document, replace_private_file
+
+
+_READY = Path("/tmp/pq-worker-ready")
 
 
 def solve_pow_challenge(challenge, worker_public_key_hex, *, max_attempts=1 << 24):
@@ -36,14 +43,158 @@ def solve_pow_challenge(challenge, worker_public_key_hex, *, max_attempts=1 << 2
     raise RuntimeError("proof of work attempt limit reached")
 
 
+class _LeaseEnded(Exception):
+    pass
+
+
+class _InvalidLease(ValueError):
+    pass
+
+
+def _initial_lease(doc):
+    if check.mapping(doc, where="lease").get("transition") == wire.LeaseTransition.GRANT:
+        return wire.ControllerSignedLeaseGrant.parse(doc)
+    return wire.LeaseTransitionRecord.parse(doc)
+
+
+@dataclass
+class _Attempt:
+    offer: wire.BoincWorkOfferRef | None
+    manifest: wire.WorkManifestV2
+    consent: wire.VolunteerCampaignConsent
+    capability: wire.HardwareCapabilityRecord
+    start_request: wire.SupervisorStartRequest | None = None
+    grant: wire.LeaseTransitionRecord | None = None
+    latest_lease: wire.LeaseTransitionRecord | None = None
+    upload_tokens: dict = field(default_factory=dict)
+
+    def save(self, path):
+        replace_private_file(path, codec.encoded(dict(asdict(self),
+            input_manifest_sha256=self.manifest.input_manifest_sha256,
+            numeric_contract_sha256=self.manifest.computation.numeric_contract_sha256)))
+
+    def post_start(self, worker):
+        attachments = {}
+        if worker.launcher.trust_class == TrustClass.TRUSTED_REMOTE_FLEET:
+            attachments = dict(capability=asdict(self.capability), consent=asdict(self.consent))
+        return worker.network.post("start", self.start_request, **attachments)
+
+    @classmethod
+    def load(cls, path, launcher, campaign):
+        doc = loads(read_document(path, 7 * MAX_RELAY_METADATA_BYTES)[0])
+        manifest = wire.WorkManifestV2.parse(doc["manifest"])
+        check.require(manifest.binding.campaign_id == campaign
+                      and doc["input_manifest_sha256"] == manifest.input_manifest_sha256
+                      and doc["numeric_contract_sha256"] == manifest.computation.numeric_contract_sha256,
+                      "wrong saved campaign or inputs")
+        saved = cls(wire.BoincWorkOfferRef.parse(doc["offer"]) if doc["offer"] else None, manifest,
+                    wire.VolunteerCampaignConsent.parse(doc["consent"]),
+                    wire.HardwareCapabilityRecord.parse(doc["capability"]),
+                    wire.SupervisorStartRequest.parse(doc["start_request"]) if doc["start_request"] else None,
+                    _initial_lease(doc["grant"]) if doc["grant"] else None,
+                    wire.LeaseTransitionRecord.parse(doc["latest_lease"]) if doc["latest_lease"] else None,
+                    check.mapping(doc["upload_tokens"], where="upload capabilities"))
+        if saved.start_request is not None:
+            saved.start_request.require_valid_start(saved.offer, manifest, saved.consent, saved.capability,
+                                                    launcher.worker_key, launcher.controller_key)
+        launcher.require_runtime(manifest)
+        check.require(launcher.capability.gpu_isa == saved.capability.gpu_isa, "GPU ISA changed")
+        if saved.grant is None:
+            check.require(saved.start_request and not saved.latest_lease and not saved.upload_tokens, "invalid pending start")
+        else:
+            launcher.authorize(manifest, saved.consent, saved.grant, saved.offer, saved.grant.issued_utc_s)
+            saved.validate_head(saved.grant, saved.latest_lease, launcher.controller_key)
+        return saved
+
+    @staticmethod
+    def validate_head(previous, head, key):
+        check.require(head.authentic(key) and head.attempt_id == previous.attempt_id
+                      and head.worker_key_id == previous.worker_key_id and head.trust_class == previous.trust_class
+                      and head.manifest_sha256 == previous.manifest_sha256 and head.cell_id == previous.cell_id
+                      and head.campaign_id == previous.campaign_id and head.upload_token_id == previous.upload_token_id
+                      and head.boinc_offer_id_or_none == previous.boinc_offer_id_or_none
+                      and head.expected_rate_bytes_map == previous.expected_rate_bytes_map
+                      and (head.sha256 == previous.sha256 or head.transition_seq > previous.transition_seq
+                           and head.issued_utc_s >= previous.issued_utc_s
+                           and (head.transition_seq != previous.transition_seq + 1
+                                or head.prev_lease_sha256_or_none == previous.sha256)), "invalid lease head")
+
+    def refresh(self, worker, now, *, reporting=False):
+        launcher = worker.launcher
+        previous = self.latest_lease
+        head = worker.network.fetch_lease_status(launcher.worker_id, previous.attempt_id, worker.signing_key,
+                                                 issued_utc_s=now)
+        if head is None:
+            if now >= previous.expires_utc_s:
+                raise _LeaseEnded
+            raise ConnectionError("lease unavailable")
+        self.validate_head(previous, head, launcher.controller_key)
+        if head.transition not in (wire.LeaseTransition.GRANT, wire.LeaseTransition.RENEW) or now >= head.expires_utc_s:
+            raise _LeaseEnded
+        if head.sha256 != previous.sha256:
+            launcher.authorize(self.manifest, self.consent, head, self.offer, max(now, head.issued_utc_s))
+            tokens = {}
+            if not reporting and self.start_request and head.boinc_offer_id_or_none and now < self.offer.offer_expires_utc_s:
+                try:
+                    reply = self.post_start(worker)
+                except wire.WorkerRefused as exc:
+                    raise _LeaseEnded from exc
+                if reply.get("lease") != asdict(head):
+                    raise ConnectionError("lease changed during token refresh")
+                tokens = check.mapping(reply.get("upload_tokens", {}), where="renewed capabilities")
+            self.latest_lease, self.upload_tokens = head, tokens
+            self.save(worker.active_path)
+        return head
+
+    def ensure_tokens(self, worker, needed, now):
+        head = self.latest_lease
+
+        def expiry(tokens):
+            if not tokens or not needed <= tokens.keys():
+                return 0
+            until = head.expires_utc_s
+            for label in needed:
+                token = tokens[label]
+                if not isinstance(token, str) or not token:
+                    return 0
+                if "." in token:
+                    op = "PUT" if label in head.expected_rate_bytes_map else "GET"
+                    try:
+                        cap = verify_r2_capability_token(token, worker.launcher.controller_key, op, now=now)
+                    except R2MeterError:
+                        return 0
+                    until = min(until, cap["expires_utc_s"])
+            return until
+
+        if until := expiry(self.upload_tokens):
+            return until
+        reply = worker.network.fetch_lease_tokens(head, worker.signing_key, issued_utc_s=now)
+        if reply is None:
+            try:
+                tokens = worker.tokens(head) if worker.tokens else None
+            except FileNotFoundError as exc:
+                raise ConnectionError("missing meter capabilities") from exc
+        else:
+            if reply.get("lease") != asdict(head):
+                raise ConnectionError("lease changed during token refresh")
+            tokens = check.mapping(reply.get("upload_tokens"), where="renewed capabilities")
+        if not (until := expiry(tokens)):
+            raise ConnectionError("incomplete meter capabilities")
+        self.upload_tokens = tokens
+        self.save(worker.active_path)
+        return until
+
+
 class VolunteerSupervisorV2:
-    """Execute one authorized expert. The controller supplies UTC and per-lease R2 capabilities."""
+    """Execute one authorized expert with controller UTC and per-lease staging capabilities."""
 
     def __init__(self, launcher, network, signing_key, *, progress_dir, meter_tokens=None, stop_event=None, cache=None,
-                 max_gpu_temp_c=_MAX_TEMP_C, max_power_watts=_MAX_POWER_WATTS):
+                 max_gpu_temp_c=_MAX_TEMP_C, max_power_watts=_MAX_POWER_WATTS, lease_poll_s=15):
         check.require(ed25519_public_key(signing_key) == launcher.worker_key, "wrong supervisor signing key")
         self.launcher, self.network, self.signing_key = launcher, network, signing_key
         self.progress, self.tokens = Path(progress_dir).absolute(), meter_tokens
+        self.active_path = self.progress / "active-attempt.json"
+        self.lease_poll_s = federated_number(lease_poll_s, positive=True)
         self.stop = stop_event or Event()
         self.cache = cache
         self.max_gpu_temp_c, self.max_power_watts = max_gpu_temp_c, max_power_watts
@@ -55,137 +206,246 @@ class VolunteerSupervisorV2:
 
     def enroll(self, binding, *, mode="ANONYMOUS_POW", account_key_digest_sha256=None, controller_utc_s,
                max_pow_attempts=1 << 24):
+        check.require(self.launcher.trust_class == TrustClass.PUBLIC_VOLUNTEER, "public enrollment only")
+        check.require(type(self.launcher.capability) is wire.HardwareCapabilityRecord, "missing worker capability")
         consent = self._consent(binding, controller_utc_s)
         public, solution = self.launcher.worker_key.hex(), None
         if mode == "ANONYMOUS_POW":
             solution = solve_pow_challenge(self.network.request_enrollment_challenge(), public,
                                            max_attempts=max_pow_attempts)
-        cap = getattr(self.launcher, "capability", None)
-        extra = dict(capability=cap) if "capability" in EnrollmentRequest.__dataclass_fields__ else {}
-        request = EnrollmentRequest(public, TrustClass.PUBLIC_VOLUNTEER, mode, consent,
-                                    account_key_digest_sha256, solution, **extra).signed(self.signing_key)
+        request = EnrollmentRequest(public, self.launcher.trust_class, mode, consent, account_key_digest_sha256,
+                                    solution, capability=self.launcher.capability).signed(self.signing_key)
         return request, consent, self.network.post_enrollment("register", request)
 
     def submit_consent(self, binding, *, controller_utc_s):
         consent = self._consent(binding, controller_utc_s)
         return consent, self.network.post_enrollment("consent", consent)
 
-    def execute(self, manifest, inputs, consent, *, controller_utc_s, numeric_contract, offer=None, grant=None):
-        """Use a fresh controller clock sample. Resume only with the same active signed grant."""
-        from concurrent.futures import CancelledError
+    def _start(self, attempt, now):
+        launcher, offer, manifest = self.launcher, attempt.offer, attempt.manifest
+        check.require(type(offer) is wire.BoincWorkOfferRef, "missing start challenge")
+        replay = attempt.start_request is not None
+        if not replay:
+            if now() < offer.offer_issued_utc_s:
+                raise ConnectionError("offer not yet valid")
+            if now() >= offer.offer_expires_utc_s:
+                raise _LeaseEnded
+            request = wire.SupervisorStartRequest(offer.offer_id, manifest.sha256, launcher.worker_id,
+                attempt.consent.sha256, attempt.capability.sha256, now(), secrets.token_hex(16)).signed(self.signing_key)
+            request.require_valid_start(offer, manifest, attempt.consent, attempt.capability,
+                                        launcher.worker_key, launcher.controller_key)
+            attempt.start_request = request
+            attempt.save(self.active_path)
+        delay = .25
+        while replay or now() < offer.offer_expires_utc_s:
+            if self.stop.is_set():
+                raise ConnectionError("start interrupted")
+            replay = False
+            try:
+                reply = attempt.post_start(self)
+            except wire.WorkerRefused as exc:
+                raise _LeaseEnded from exc
+            except ConnectionError as exc:
+                remaining = offer.offer_expires_utc_s - now()
+                if remaining <= 0:
+                    raise
+                launcher.sleep(min(getattr(exc, "retry_after_s", None) or delay, remaining))
+                delay = min(2., delay * 2)
+                continue
+            if "rejected" in reply:
+                rejection = wire.StartRejection.parse(reply["rejected"])
+                check.require(rejection.authentic(launcher.controller_key)
+                              and rejection.worker_key_id == launcher.worker_id and rejection.offer_id == offer.offer_id
+                              and rejection.manifest_sha256 == manifest.sha256, "invalid start rejection")
+                raise _LeaseEnded
+            if "lease" in reply:
+                grant = _initial_lease(reply["lease"])
+                expected = offer.offer_id if launcher.trust_class == TrustClass.PUBLIC_VOLUNTEER else None
+                check.require(grant.authentic(launcher.controller_key) and grant.worker_key_id == launcher.worker_id
+                              and grant.trust_class == launcher.trust_class and grant.manifest_sha256 == manifest.sha256
+                              and grant.boinc_offer_id_or_none == expected, "wrong signed grant")
+                if grant.transition not in (wire.LeaseTransition.GRANT, wire.LeaseTransition.RENEW) or now() >= grant.expires_utc_s:
+                    raise _LeaseEnded
+                attempt.grant = attempt.latest_lease = grant
+                attempt.upload_tokens = check.mapping(reply.get("upload_tokens", {}), where="upload capabilities")
+                return
+            if now() < offer.offer_expires_utc_s:
+                launcher.sleep(1)
+        raise _LeaseEnded
 
+    def execute(self, manifest, inputs, consent, *, controller_utc_s, numeric_contract, offer=None, grant=None,
+                recovered=None):
+        """Resume the same attempt and rate journal across renewals and process restarts."""
+        launcher = self.launcher
+        clock = launcher.clock
+        anchor = clock()
+        check.integer(controller_utc_s, where="controller UTC", minimum=1)
+        attempt = recovered or _Attempt(offer, manifest, consent, launcher.capability)
+
+        def now():
+            nonlocal controller_utc_s, anchor
+            stamp = controller_utc_s + int(clock() - anchor)
+            if attempt.start_request and attempt.latest_lease and stamp < attempt.latest_lease.issued_utc_s:
+                controller_utc_s, anchor = attempt.latest_lease.issued_utc_s, clock()
+                return controller_utc_s
+            return stamp
+
+        launcher.preflight(manifest, inputs, consent, numeric_contract)
+        try:
+            if attempt.grant is None:
+                if grant is None:
+                    self._start(attempt, now)
+                else:
+                    if isinstance(grant, dict):
+                        reply = dict(grant)
+                        attempt.upload_tokens = check.mapping(reply.pop("upload_tokens", {}), where="upload capabilities")
+                        grant = _initial_lease(reply.get("lease", reply))
+                    attempt.grant = attempt.latest_lease = grant
+                launcher.authorize(manifest, consent, attempt.grant, offer, now())
+                attempt.save(self.active_path)
+            with ThreadPoolExecutor(1, thread_name_prefix="lease") as poller:
+                result = self._run_attempt(attempt, inputs, numeric_contract, now, poller)
+        except _LeaseEnded:
+            result = None
+        self.active_path.unlink(missing_ok=True)
+        return result
+
+    def _run_attempt(self, attempt, inputs, numeric_contract, now, poller):
         from .urtq_names import format_urtq_name, parse_urtq_format_name
 
         launcher, network = self.launcher, self.network
         worker, clock = launcher.worker_id, launcher.clock
-        anchor = clock()
-        check.integer(controller_utc_s, where="controller UTC", minimum=1)
+        manifest, grant, consent = attempt.manifest, attempt.grant, attempt.consent
+        journal = self.progress / grant.attempt_id
+        previous = self.progress / grant.sha256
+        if previous.is_dir() and not journal.exists():
+            previous.rename(journal)
+        rates = manifest.computation.candidate_rate_menu
+        completed, needed = {}, set()
+        token_expiry = None
+        poll_lock = Lock()
+        next_poll = clock()
+        pending = None
 
-        def now():
-            return controller_utc_s + int(clock() - anchor)
+        def refresh():
+            nonlocal token_expiry
+            required = needed
+            snapshot = replace(attempt)
+            try:
+                head = snapshot.refresh(self, now(), reporting=required is None)
+                if required:
+                    token_expiry = snapshot.ensure_tokens(self, required, now())
+                attempt.upload_tokens, attempt.latest_lease = snapshot.upload_tokens, head
+                return head
+            except ValueError as exc:
+                raise _InvalidLease(str(exc)) from exc
 
-        def retry(deadline, operation, *args, attempts=None, **kwargs):
+        def active(*, force=False, background=False):
+            nonlocal pending, next_poll
+            head = attempt.latest_lease
+            if background and now() >= head.expires_utc_s:
+                raise _LeaseEnded
+            with poll_lock:
+                if pending is not None and pending.done():
+                    pending.result()
+                    pending = None
+                if pending is None and (force or clock() >= next_poll or now() >= head.expires_utc_s
+                                        or token_expiry is not None and now() >= token_expiry):
+                    remaining = head.expires_utc_s - now()
+                    next_poll = clock() + min(self.lease_poll_s, max(1, remaining / 2))
+                    pending = poller.submit(refresh)
+                future = pending
+            if future is not None and not background:
+                return future.result()
+            return attempt.latest_lease
+
+        def retry(operation, *args, attempts=None):
             delay = .25
-            while attempts != 0 and now() < deadline:
+            while attempts != 0:
+                active()
                 try:
-                    return operation(*args, **kwargs)
-                except ConnectionError:
-                    remaining = deadline - now()
-                    if attempts == 1 or remaining <= 0:
+                    return operation(*args)
+                except wire.WorkerRefused:
+                    # Cancellation can reach the relay between a status read and submission.
+                    active(force=True)
+                    raise
+                except ConnectionError as exc:
+                    if attempts == 1:
                         raise
                     if attempts is not None:
                         attempts -= 1
-                    launcher.sleep(min(delay, remaining))
+                    until = clock() + (getattr(exc, "retry_after_s", None) or delay)
+                    while (remaining := until - clock()) > 0:
+                        left = active().expires_utc_s - now()
+                        launcher.sleep(max(0, min(remaining, left, self.lease_poll_s)))
+                        active()
                     delay = min(2., delay * 2)
-            raise ConnectionError("transfer deadline or attempt limit reached")
-
-        launcher.preflight(manifest, inputs, consent, numeric_contract)
-        tokens = {}
-        if grant is None:
-            check.require(type(offer) is wire.BoincWorkOfferRef, "missing start challenge")
-            request = wire.SupervisorStartRequest(offer.offer_id, manifest.sha256, worker, consent.sha256,
-                                                  launcher.capability.sha256, now(), secrets.token_hex(16))
-            request = request.signed(self.signing_key)
-            request.require_valid_start(offer, manifest, consent, launcher.capability,
-                                        launcher.worker_key, launcher.controller_key)
-            while True:
-                check.require(offer.offer_issued_utc_s <= now() < offer.offer_expires_utc_s, "inactive offer")
-                reply = retry(offer.offer_expires_utc_s, network.post, "start", request)
-                if "lease" in reply:
-                    grant = reply
-                    break
-                if self.stop.is_set():
-                    return None
-                launcher.sleep(1)
-        from_relay = isinstance(grant, dict)
-        if from_relay:
-            reply = dict(grant)
-            tokens = check.mapping(reply.pop("upload_tokens", {}), where="upload capabilities")
-            grant = wire.ControllerSignedLeaseGrant.parse(reply.get("lease", reply))
-            check.require(grant.authentic(launcher.controller_key), "controller signature")
-            controller_utc_s, anchor = max(now(), grant.issued_utc_s), clock()
-        check.require(type(grant) is wire.ControllerSignedLeaseGrant, "expected signed grant")
-        journal = self.progress / grant.sha256
-        rates = manifest.computation.candidate_rate_menu
-        completed = {}
+            raise ConnectionError("transfer attempt limit reached")
 
         def staging():
             if self.stop.is_set():
                 raise CancelledError
-            check.require(now() < grant.expires_utc_s, "lease expired")
+            active()
+
+        def mark(path, suffix):
+            target = path.rename(path.with_suffix(suffix))
+            directory = open_directory(journal)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+            return target
 
         def submit(claim, path):
-            retry(grant.expires_utc_s, network.post, "claim", claim)
-            path.rename(path.with_suffix(".done"))
+            active(force=True)
+            retry(network.post, "claim", claim, attempts=3)
+            mark(path, ".done")
 
         def record(claim):
             completed[parse_urtq_format_name(claim.upload.rate_label)] = claim
             network.accounting.progress(len(completed) / len(rates))
 
         def fetch(entry):
-            headers = {}
-            if entry.gram_packing != wire.GramPacking.NONE:
-                headers["Authorization"] = "Bearer " + tokens[entry.role]
-            download = partial(retry, grant.expires_utc_s, network.fetch, entry, manifest.binding,
-                               headers=headers, active=staging, attempts=3)
+            def read():
+                headers = {}
+                if entry.gram_packing != wire.GramPacking.NONE:
+                    headers["Authorization"] = "Bearer " + attempt.upload_tokens[entry.role]
+                return network.fetch(entry, manifest.binding, headers=headers, active=staging)
+
+            download = partial(retry, read, attempts=3)
+            staging()
             if self.cache is None:
                 return download()
-            staging()
             return _cached(self.cache, entry.sha256, entry.byte_size, download)
 
         def publish(upload, data):
             label = upload.rate_label
             upload.require_budget(grant.expected_rate_bytes_map)
             claim = wire.WorkerClaimEnvelope(worker, grant.sha256, manifest.software, upload).signed(self.signing_key)
-            # Keep the attempt count across restarts. Only a verified receipt permits a claim.
             paths = [journal / f"{label}.put{i}" for i in range(4)]
-            attempt = next((i for i in (3, 2, 1) if paths[i].exists()), 0)
-            publish_atomic(journal, claim.canonical_bytes(), name=paths[attempt].name)
+            count = next((i for i in (3, 2, 1) if paths[i].exists()), 0)
+            publish_atomic(journal, claim.canonical_bytes(), name=paths[count].name)
 
             def put():
-                nonlocal attempt
-                paths[attempt].rename(paths[attempt + 1])
-                attempt += 1
-                network.upload(tokens[label], grant, upload, data)
+                nonlocal count
+                mark(paths[count], paths[count + 1].suffix)
+                count += 1
+                network.upload(attempt.upload_tokens[label], grant, upload, data)
 
-            retry(grant.expires_utc_s, put, attempts=3 - attempt)
-            path = paths[attempt]
-            submit(claim, path.rename(path.with_suffix(".pending")))
+            retry(put, attempts=3 - count)
+            path = paths[count]
+            submit(claim, mark(path, ".pending"))
             record(claim)
 
-        identity = worker, grant.sha256, grant.attempt_id
-        authorized = False
+        active(force=True)
         try:
-            launcher.authorize(manifest, consent, grant, offer, now())
-            authorized = True
             for rate in rates:
                 label = format_urtq_name(rate)
                 path = journal / (label + ".pending")
                 if not path.exists():
                     path = path.with_suffix(".done")
                 if path.exists():
-                    with os.fdopen(open_regular(path), "rb") as stream:
-                        claim = wire.WorkerClaimEnvelope.parse(loads(stream.read(65536)))
+                    claim = wire.WorkerClaimEnvelope.parse(loads(read_document(path, MAX_RELAY_METADATA_BYTES)[0]))
                     claim.require_for(grant, manifest, launcher.worker_key)
                     check.require(claim.upload.rate_label == label, "wrong saved rate")
                     if path.suffix == ".pending":
@@ -196,38 +456,44 @@ class VolunteerSupervisorV2:
                 return tuple(completed.values())
             needed = {format_urtq_name(rate) for rate in remaining}
             needed.update(e.role for e in inputs.entries if e.gram_packing != wire.GramPacking.NONE)
-            if not needed <= tokens.keys():
-                try:
-                    tokens = {**self.tokens(grant), **tokens} if self.tokens else tokens
-                except FileNotFoundError as exc:
-                    raise ConnectionError("missing meter capabilities") from exc
-                if not needed <= tokens.keys():
-                    raise ConnectionError("incomplete meter capabilities")
-            result = launcher.run(manifest, inputs, consent, grant, numeric_contract=numeric_contract,
-                                  offer=offer, controller_utc_s=now,
+            if any((journal / f"{format_urtq_name(rate)}.put3").exists() for rate in remaining):
+                raise CancelledError
+            token_expiry = attempt.ensure_tokens(self, needed, now())
+            result = launcher.run(manifest, inputs, consent, active(), numeric_contract=numeric_contract,
+                                  offer=attempt.offer, controller_utc_s=now, active_lease=active,
+                                  max_gpu_temp_c=self.max_gpu_temp_c, max_power_watts=self.max_power_watts,
                                   rates=remaining, fetch=fetch, publish=publish, stop=self.stop)
             if result is None:
                 return tuple(completed[rate] for rate in rates)
-            report = wire.LeaseYieldReport(*identity, result.reason, result.requested, result.exited,
-                                           result.released, tuple(completed))
+            details = result.reason, result.requested, result.exited, result.released, tuple(completed)
             action = "yield"
         except CancelledError:
             stamp = clock()
-            report = wire.LeaseYieldReport(*identity, "HOST_YIELD", stamp, stamp, stamp, tuple(completed))
+            details = "HOST_YIELD", stamp, stamp, stamp, tuple(completed)
             action = "yield"
-        except ConnectionError:
+        except (ConnectionError, wire.WorkerRefused, _InvalidLease):
             raise
         except (ValueError, TypeError, KeyError, RuntimeError, subprocess.SubprocessError, OSError) as exc:
-            if (authorized or from_relay) and now() >= grant.expires_utc_s:
-                return None
-            if not authorized:
-                raise
             code = exc.returncode if isinstance(exc, subprocess.CalledProcessError) else 1
-            report = wire.LeaseFailureReportV2(*identity, type(exc).__name__, code, clock())
+            details = type(exc).__name__, code, clock()
             action = "fail"
-        report = report.signed(self.signing_key)
-        retry(grant.expires_utc_s, network.post, action, report)
-        return report
+        needed = token_expiry = None
+        cls = wire.LeaseYieldReport if action == "yield" else wire.LeaseFailureReportV2
+
+        def send_report():
+            head = active(force=True)
+            report = cls(worker, head.sha256, head.attempt_id, *details).signed(self.signing_key)
+            try:
+                network.post(action, report)
+            except wire.WorkerRefused:
+                latest = active(force=True)
+                if latest.sha256 == head.sha256:
+                    raise
+                report = cls(worker, latest.sha256, latest.attempt_id, *details).signed(self.signing_key)
+                network.post(action, report)
+            return report
+
+        return retry(send_report)
 
 
 def _resolve_gpu_device_num(slot_dir):
@@ -302,10 +568,13 @@ def run_boinc_offer(bundle, api, stop, *, state=Path("/var/lib/prismaquant/volun
                                      advisory=partial(_boinc_advisory, slot))
     network = sandbox.OriginRedirectPolicy(config["controller_origin"], config["meter_origin"],
                                    hf_origins=config.get("hf_origins", sandbox.HF_ORIGINS), accounting=accounting)
-    worker = VolunteerSupervisorV2(launcher, network, seed, progress_dir=state / "progress", stop_event=stop,
-                                   meter_tokens=lambda lease: document(f"tokens/{lease.sha256}.json"))
     inputs = wire.ComputeInputManifestV2.parse(document(f"inputs/{manifest.input_manifest_sha256}.json"))
     consent = wire.VolunteerCampaignConsent.parse(document(f"consent/{manifest.binding.sha256}.json"))
+    worker = VolunteerSupervisorV2(launcher, network, seed, progress_dir=state / "progress", stop_event=stop,
+        max_gpu_temp_c=min(config.get("max_gpu_temp_c", _MAX_TEMP_C), consent.max_gpu_temp_c),
+        max_power_watts=min(config.get("max_power_watts", _MAX_POWER_WATTS), consent.max_power_watts),
+        meter_tokens=lambda lease: document(f"tokens/{lease.sha256}.json"))
+    worker.active_path = worker.progress / f"device-{device}" / offer.offer_id / worker.active_path.name
     numeric = read_document(state / "contracts" / manifest.computation.numeric_contract_sha256, 16 << 20)[0]
     sample = document("controller_clock.json")
     check.require(sample["boot_id"] == Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
@@ -315,25 +584,41 @@ def run_boinc_offer(bundle, api, stop, *, state=Path("/var/lib/prismaquant/volun
     elapsed = federated_number(launcher.clock() - sample["boottime_s"] if "boottime_s" in sample
                                else time.monotonic() - sample["monotonic_s"])
     try:
+        saved = None
+        if worker.active_path.exists():
+            saved = _Attempt.load(worker.active_path, launcher, manifest.binding.campaign_id)
+            check.require(saved.offer == offer and saved.manifest == manifest, "wrong saved BOINC offer")
+            consent = saved.consent
         result = worker.execute(manifest, inputs, consent, controller_utc_s=sample["utc_s"] + int(elapsed),
-                                numeric_contract=numeric, offer=offer)
+                                numeric_contract=numeric, offer=offer, recovered=saved)
     except ConnectionError:
         return 75
     if isinstance(result, tuple):
         _boinc_advisory(slot)
         return 0
-    return 75 if result is None else result.exit_code
+    return 1 if result is None else result.exit_code
 
 
 def load_v2_config(path=None):
     config = loads(read_document(Path(path).absolute(), 1 << 20)[0]) if path else {}
-    for key in ("controller_origin", "meter_origin", "input_origin", "controller_public_key", "campaign", "state_dir", "probe"):
+    for key in ("controller_origin", "meter_origin", "input_origin", "contract_origin", "controller_public_key",
+                "trust_class", "campaign", "state_dir", "probe"):
         if value := os.getenv("PQ_WORKER_" + key.upper()):
             config[key] = value
+    if (private := os.getenv("PQ_WORKER_ALLOW_PRIVATE_FLEET_ORIGINS")) is not None:
+        config["allow_private_fleet_origins"] = loads(private)
     if policy := os.getenv("PQ_WORKER_CONSENT"):
         config["consent"] = loads(policy)
     config["device"] = sandbox.parse_gpu_device_num(os.getenv("GPU_DEVICE_NUM", str(config.get("device", 0))))
+    _check_worker_policy(config)
     return config
+
+
+def _check_worker_policy(config):
+    check.require(type(config.get("allow_private_fleet_origins", False)) is bool, "expected boolean allow_private_fleet_origins")
+    trust = TrustClass(config.get("trust_class", TrustClass.PUBLIC_VOLUNTEER))
+    check.require(trust in (TrustClass.PUBLIC_VOLUNTEER, TrustClass.TRUSTED_REMOTE_FLEET), "unsupported worker trust class")
+    return trust
 
 
 def open_worker_state(root, device=0):
@@ -412,6 +697,7 @@ def preflight_worker(config):
 
 
 def bootstrap_worker(config, stop=None):
+    trust = _check_worker_policy(config)
     campaign = check.string(config.get("campaign"), where="campaign", pattern=wire._ID)
     policy = check.mapping(config.get("consent"), where="local consent")
     allowed = policy.get("campaigns")
@@ -421,17 +707,17 @@ def bootstrap_worker(config, stop=None):
     controller = bytes.fromhex(config["controller_public_key"])
     network = sandbox.OriginRedirectPolicy(
         config["controller_origin"], config["meter_origin"],
-        input_origin=check.string(config.get("input_origin"), where="fleet input origin"),
+        input_origin=config.get("input_origin"), contract_origin=config.get("contract_origin"),
+        allow_private_fleet_origins=config.get("allow_private_fleet_origins", False),
         accounting=sandbox.BoincAccountingHook(transfer_limit_bytes=limit))
     cap, probe = preflight_worker(config)
     state, seed = open_worker_state(config.get("state_dir", "/var/lib/prismaquant/volunteer"), config["device"])
-    launcher = sandbox.SandboxLauncher(controller, ed25519_public_key(seed), cap, probe, gpu_device_num=config["device"],
-                               client_version=os.getenv("PQ_CLIENT_VERSION", "1.0.0"))
-    worker = VolunteerSupervisorV2(launcher, network, seed, progress_dir=state / "progress", stop_event=stop,
-                                   cache=state / "cache", max_gpu_temp_c=temp, max_power_watts=power)
-    if os.getenv("PQ_REQUIRE_HOST_PID"):
-        Path("/tmp/pq-worker-ready").touch()
-    return worker
+    launcher = sandbox.SandboxLauncher(controller, ed25519_public_key(seed), cap, probe,
+                                       gpu_device_num=config["device"], trust_class=trust,
+                                       client_version=os.getenv("PQ_CLIENT_VERSION", "1.0.0"))
+    return VolunteerSupervisorV2(launcher, network, seed, progress_dir=state / "progress", stop_event=stop,
+                                 cache=state / "cache", max_gpu_temp_c=temp, max_power_watts=power,
+                                 lease_poll_s=config.get("lease_poll_s", 15))
 
 
 def _controller_utc(worker):
@@ -458,12 +744,15 @@ def _cached(directory, digest, limit, fetch):
 
 def _enroll(worker, binding, now):
     launcher = worker.launcher
+    if launcher.trust_class == TrustClass.TRUSTED_REMOTE_FLEET:
+        return worker._consent(binding, now)
+    check.require(launcher.trust_class == TrustClass.PUBLIC_VOLUNTEER, "public enrollment only")
     identity = codec.sha256([worker.network.controller, launcher.controller_key.hex(), launcher.worker_id])
     state = worker.progress.parent / "enrolled"
     accepted = state / "consent"
     name = codec.sha256([launcher.worker_id, binding.campaign_id])
     try:
-        saved = loads(read_document(accepted / name, 65536)[0])
+        saved = loads(read_document(accepted / name, MAX_RELAY_METADATA_BYTES)[0])
     except FileNotFoundError:
         check.require(not (state / identity).exists() or accepted.is_dir(), "missing original campaign consent")
         # Pin before the first network write, even if the acknowledgment is lost.
@@ -475,28 +764,59 @@ def _enroll(worker, binding, now):
     check.require(saved["controller"] == launcher.controller_key.hex() and saved["digest"] == original.sha256
                   and wire.PublicCampaignBinding.parse(saved["binding"]) == binding
                   and original.covers(binding, launcher.worker_id, launcher.worker_key), "campaign consent changed")
-    if not (state / identity).exists():
-        try:
-            _, consent, _ = worker.enroll(binding, controller_utc_s=now)
-        except wire.WorkerRefused:
-            # A lost acknowledgment can leave the worker registered with no local record.
-            consent = worker.submit_consent(binding, controller_utc_s=now)[0]
-        publish_atomic(state, launcher.worker_key, name=identity)
-        return consent
-    if "capability" in EnrollmentRequest.__dataclass_fields__:
-        from .dag_federated_enrollment import CapabilityUpdateRequest
+
+    def update():
         record = CapabilityUpdateRequest(launcher.worker_key.hex(), launcher.capability, now)
         worker.network.post_enrollment("capability", record.signed(worker.signing_key))
-    return worker.submit_consent(binding, controller_utc_s=now)[0]
+        return worker.submit_consent(binding, controller_utc_s=now)[0]
+
+    if (state / identity).exists():
+        return update()
+    try:
+        _, consent, _ = worker.enroll(binding, controller_utc_s=now)
+    except EnrollmentConflict:
+        consent = update()
+    publish_atomic(state, launcher.worker_key, name=identity)
+    return consent
 
 
 def serve_v2(config, stop):
+    _READY.unlink(missing_ok=True)
     worker = bootstrap_worker(config, stop)
     network, launcher = worker.network, worker.launcher
     cache = worker.cache
     campaign, cursor, consent, binding = config["campaign"], 0, None, None
+    skipped = {}
+    ready = False
+
+    def skip(offer):
+        if offer is None:
+            return
+        skipped[offer.offer_id] = None
+        if len(skipped) > 1024:
+            del skipped[next(iter(skipped))]
+
+    def run(offer, manifest, consent, **options):
+        sha = manifest.input_manifest_sha256
+        inputs = wire.ComputeInputManifestV2.parse(loads(_cached(cache, sha, 1 << 20,
+            lambda: network.fetch_input_manifest(sha).canonical_bytes())))
+        sha = manifest.computation.numeric_contract_sha256
+        contract = _cached(cache, sha, 16 << 20, lambda: network.fetch_contract(sha))
+        worker.execute(manifest, inputs, consent, controller_utc_s=_controller_utc(worker),
+                       numeric_contract=contract, offer=offer, **options)
+        skip(offer)
+
     while not stop.is_set():
+        delay = 5
         try:
+            if not ready:
+                _controller_utc(worker)
+                _READY.touch()
+                ready = True
+            if worker.active_path.exists():
+                saved = _Attempt.load(worker.active_path, launcher, campaign)
+                run(saved.offer, saved.manifest, saved.consent, recovered=saved)
+                continue
             page = network.fetch_offers(campaign, cursor)
             for item in page["offers"]:
                 if stop.is_set():
@@ -506,6 +826,8 @@ def serve_v2(config, stop):
                 check.require(manifest.binding.campaign_id == campaign and manifest.authentic(launcher.controller_key),
                               "wrong campaign or controller")
                 wire._require_offer(offer, offer.offer_id, manifest, launcher.controller_key)
+                if offer.offer_id in skipped:
+                    continue
                 try:
                     launcher.require_runtime(manifest)
                 except (ValueError, wire.WorkerRefused):
@@ -518,29 +840,30 @@ def serve_v2(config, stop):
                     consent = _enroll(worker, binding, now)
                 check.require(binding == manifest.binding and consent.covers(binding, launcher.worker_id, launcher.worker_key),
                               "campaign consent changed")
-                sha = manifest.input_manifest_sha256
-                inputs = wire.ComputeInputManifestV2.parse(loads(_cached(cache, sha, 1 << 20,
-                    lambda: network.fetch_input_manifest(sha).canonical_bytes())))
-                sha = manifest.computation.numeric_contract_sha256
-                contract = _cached(cache, sha, 16 << 20, lambda: network.fetch_contract(sha))
-                worker.execute(manifest, inputs, consent, controller_utc_s=_controller_utc(worker),
-                               numeric_contract=contract, offer=offer)
+                run(offer, manifest, consent)
             prior, cursor = cursor, page["next_cursor"] or 0
             if cursor > prior and page["offers"]:
                 continue
         except ConnectionError as exc:
             print(f"Relay unavailable. {exc}", file=sys.stderr)
-        stop.wait(5)
+            delay = getattr(exc, "retry_after_s", None) or delay
+        stop.wait(delay)
     return 0
 
 
 def main():
     if "--boinc-offer" not in sys.argv[1:]:
-        if not (os.getenv("PQ_WORKER_MODE") == "v2" or "--preflight-only" in sys.argv
-                or any(a.split("=")[0] == "--v2-config" for a in sys.argv[1:])):
+        mode = os.getenv("PQ_WORKER_MODE")
+        flags = {a.split("=")[0] for a in sys.argv[1:]}
+        if mode == "v1":
+            sys.argv[1:] = [a.replace("--v2-config", "--config", 1) if a.split("=")[0] == "--v2-config" else a
+                            for a in sys.argv[1:]]
+            return _v1_main()
+        if flags & {"--config", "--run-child-spec", "--parent-pid", "--encoder"} or (
+                mode != "v2" and not flags & {"--v2-config", "--preflight-only"}):
             return _v1_main()
         parser = argparse.ArgumentParser(allow_abbrev=False)
-        parser.add_argument("--v2-config", "--config", default=os.getenv("PQ_WORKER_CONFIG"))
+        parser.add_argument("--v2-config", default=os.getenv("PQ_WORKER_CONFIG"))
         parser.add_argument("--preflight-only", action="store_true")
         args = parser.parse_args()
         config = load_v2_config(args.v2_config)

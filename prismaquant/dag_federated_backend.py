@@ -222,10 +222,12 @@ class FederatedControllerV2:
         self.public = {q: wire.ed25519_public_key(key) for q, key in self.keys.items()}
         self.staging_store = staging_store
         if staging_store is not None:
+            staging_queue = (wire.TrustClass.PUBLIC_VOLUNTEER
+                             if allow_public_enrollment or wire.TrustClass.PUBLIC_VOLUNTEER in self.public
+                             else wire.TrustClass.TRUSTED_REMOTE_FLEET)
             check.require((allow_public_enrollment or mint_upload_tokens)
-                          and wire.TrustClass.PUBLIC_VOLUNTEER in self.public
-                          and staging_store.public_key == self.public[wire.TrustClass.PUBLIC_VOLUNTEER],
-                          "wrong staging key or disabled public policy")
+                          and staging_queue in self.public and staging_store.public_key == self.public[staging_queue],
+                          "wrong staging key or disabled staging policy")
         check.require(self.keys and self.keys.keys() <= QUEUES.keys()
                       and len(set(self.public.values())) == len(self.keys), "distinct queue keys required")
         self.workers = {}
@@ -661,10 +663,17 @@ class FederatedControllerV2:
                     check.require(msg_id == record.sha256, "mismatched message id")
                     result["enrolled"].append(self.ingest_enrollment(record, from_relay=True))
                 elif kind == "start":
-                    request = wire.SupervisorStartRequest.parse(doc)
+                    direct = queue == wire.TrustClass.TRUSTED_REMOTE_FLEET
+                    request = wire.SupervisorStartRequest.parse(doc["request"] if direct else doc)
                     check.require(msg_id == request.sha256, "mismatched message id")
                     start = request
-                    result["grants"].append(self._consume_start(queue, start, capability_lookup))
+                    if direct:
+                        check.require(self.workers[start.worker_key_id][0].trust_class == queue, "wrong worker queue")
+                        grant = self.start(start, wire.VolunteerCampaignConsent.parse(doc["consent"]),
+                                           wire.HardwareCapabilityRecord.parse(doc["capability"]), from_relay=True)
+                    else:
+                        grant = self._consume_start(queue, start, capability_lookup)
+                    result["grants"].append(grant)
                 elif kind in reports:
                     record = reports[kind].parse(doc)
                     check.require(msg_id == record.sha256, "mismatched message id")

@@ -7,11 +7,9 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import suppress
 import math
 import os
 from pathlib import Path
-from secrets import token_hex
 import signal
 import sys
 import time
@@ -30,7 +28,7 @@ from .dag_federated_protocol import (
 )
 from .digests import bytes_sha256hex
 from .io_engine import BoundedAsyncWriter, ordered_thread_map
-from .staged_manifest import open_directory, read_document
+from .staged_manifest import read_document, replace_private_file
 from .urtq_spec import codeword_table, collapse_reasons, urtq_linear_bytes
 
 Inputs = Mapping[InputRole, np.ndarray]
@@ -189,27 +187,6 @@ class UrtqGpuBackend:
         return encode
 
 
-def _publish_child_file(path: Path, raw: bytes) -> None:
-    """Replace one file in the private output directory without following directory links."""
-    directory = open_directory(path.parent, create=True)
-    temporary = ".tmp-" + token_hex(16)
-    try:
-        fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=directory)
-        try:
-            with os.fdopen(fd, "wb") as stream:
-                stream.write(raw)
-                stream.flush()
-                os.fsync(fd)
-            os.replace(temporary, path.name, src_dir_fd=directory, dst_dir_fd=directory)
-            os.fsync(directory)
-        except BaseException:
-            with suppress(FileNotFoundError):
-                os.unlink(temporary, dir_fd=directory)
-            raise
-    finally:
-        os.close(directory)
-
-
 def run_compute_child(request_path: Path, result_path: Path, *, backend: ExpertEncoderBackend | None = None,
                       monotonic: Callable[[], float] = time.monotonic) -> int:
     """Return 75 on yield. Publish a complete JSON list after each durable rate."""
@@ -238,14 +215,23 @@ def run_compute_child(request_path: Path, result_path: Path, *, backend: ExpertE
         completed = []
 
         def publish(raw, result):
-            _publish_child_file(Path(result.output_path(request)), raw)
+            replace_private_file(Path(result.output_path(request)), raw)
             completed.append(result.canonical_bytes())
-            _publish_child_file(result_path, b"[" + b",".join(completed) + b"]")
+            replace_private_file(result_path, b"[" + b",".join(completed) + b"]")
 
         def stop():
-            return cancelled or monotonic() >= request.deadline_monotonic_s
+            if cancelled:
+                return True
+            if monotonic() < request.deadline_monotonic_s:
+                return False
+            # The supervisor alone can extend the deadline in this read-only mount.
+            try:
+                raw, _ = read_document(request_path.parent / "lease" / "deadline", 64)
+            except FileNotFoundError:
+                return True
+            return monotonic() >= float(raw)
 
-        _publish_child_file(result_path, b"[]")
+        replace_private_file(result_path, b"[]")
         if stop():
             return request.cancellation.yield_exit_code
         arrays = _verified_inputs(request)

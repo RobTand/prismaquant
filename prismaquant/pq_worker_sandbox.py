@@ -6,6 +6,7 @@ from ipaddress import IPv4Address, ip_address, ip_network
 import os
 from pathlib import Path
 import re
+import secrets
 import signal
 import socket
 import subprocess
@@ -18,9 +19,11 @@ from urllib.request import getproxies, proxy_bypass
 import xml.etree.ElementTree as ET
 
 from . import dag_federated_protocol as wire
+from .dag_federated_enrollment import EnrollmentConflict
 from .dag_federated_protocol import check
+from .dag_federated_protocol_v2 import MAX_RELAY_METADATA_BYTES, RELAY_LEASE_TYPE, RELAY_TOKENS_TYPE, retry_after
 from .digests import bytes_sha256hex
-from .staged_manifest import open_regular
+from .staged_manifest import open_regular, replace_private_file
 from .urtq_names import format_urtq_name
 
 
@@ -30,7 +33,7 @@ HF_ORIGINS = frozenset("https://" + name for name in (
 
 
 def _origin(url, *, pin=False):
-    check.require(url.isascii() and not re.search(r"[\x00-\x20\x7f\\#]", url), "invalid URL")
+    check.require(type(url) is str and url.isascii() and not re.search(r"[\x00-\x20\x7f\\#]", url), "invalid URL")
     parsed = urlsplit(url)
     host = parsed.hostname
     check.require(parsed.scheme == "https" and host and parsed.username is None
@@ -48,13 +51,18 @@ def strip_pq_headers_for_origin(url, headers, *, pq_origins):
             and k.lower() not in ("authorization", "proxy-authorization", "cookie")}
 
 
-def _public(address):
+_FLEET_NETWORKS = tuple(map(ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7")))
+
+
+def _public(address, *, private=False):
     ip = ip_address(address)
     if ip.version == 6:
         if ip in ip_network("64:ff9b::/96"):
             ip = IPv4Address(int(ip) & 0xffffffff)
         else:
             ip = ip.ipv4_mapped or ip
+    if private and (ip.is_loopback or any(ip in net for net in _FLEET_NETWORKS)):
+        return
     check.require(ip.is_global and not ip.is_multicast, "non-public address")
 
 
@@ -69,7 +77,7 @@ def _connection_errors():
 
 
 @_connection_errors()
-def _https(method, url, headers, body):
+def _https(method, url, headers, body, *, private=False):
     """Pin the checked address on direct connections. The configured proxy owns CONNECT resolution."""
     import urllib3
 
@@ -79,7 +87,7 @@ def _https(method, url, headers, body):
     if not addresses:
         raise ConnectionError("no addresses")
     for address in addresses:
-        _public(address)
+        _public(address, private=private)
     ca = next((os.environ[name] for name in ("REQUESTS_CA_BUNDLE", "SSL_CERT_FILE", "CURL_CA_BUNDLE")
                if os.environ.get(name)), None)
     tls = dict(cert_reqs="CERT_REQUIRED", ca_certs=ca)
@@ -164,27 +172,40 @@ class BoincAccountingHook:
             self.advisory(fraction)
 
 
+class RetryableRelayError(ConnectionError):
+    def __init__(self, status, value):
+        super().__init__(f"HTTP {status}")
+        self.status = status
+        delay = retry_after(value, time.time())
+        self.retry_after_s = None if delay is None else min(300, max(1, delay))
+
+
 class OriginRedirectPolicy:
     """Only GET may redirect. Keep controller and upload bodies on their own origins."""
 
     def __init__(self, controller_origin, meter_origin, *, hf_origins=HF_ORIGINS, transport=_https,
-                 accounting=None, input_origin=None):
+                 accounting=None, input_origin=None, contract_origin=None, allow_private_fleet_origins=False):
+        check.require(type(allow_private_fleet_origins) is bool, "expected boolean allow_private_fleet_origins")
         self.controller = _origin(controller_origin, pin=True)
         self.meter = _origin(meter_origin, pin=True)
+        self.contract_origin = self.controller if contract_origin is None else _origin(contract_origin, pin=True)
         self.input_origin = _origin(input_origin, pin=True) if input_origin is not None else None
-        if self.input_origin:
-            check.require(self.input_origin not in HF_ORIGINS and self.controller != self.meter,
-                          "use separate fleet storage and coordination origins")
-            hf_origins = (self.input_origin,)
-        self.hf = frozenset(_origin(url, pin=True) for url in hf_origins)
-        self.pq_origins = frozenset((self.controller, self.meter))
+        self.pq_origins = frozenset((self.controller, self.meter, self.contract_origin))
+        mirrors = {self.input_origin} if self.input_origin else set()
+        self.hf = frozenset(mirrors or (_origin(url, pin=True) for url in hf_origins))
         self.transport, self.accounting = transport, accounting or BoincAccountingHook()
-        check.require(not self.pq_origins & (self.hf | HF_ORIGINS), "overlapping PQ and HF origins")
-        for origin in self.pq_origins | self.hf:
-            host = urlsplit(origin).hostname
-            check.require(host != "localhost" and not host.endswith(".localhost"), "loopback origin")
+        check.require(not self.pq_origins & (self.hf - mirrors)
+                      and self.input_origin not in (self.controller, self.meter)
+                      and (not mirrors or self.controller != self.meter), "overlapping PQ and HF origins")
+        fleet = self.pq_origins | mirrors
+        self.private_origins = fleet if allow_private_fleet_origins else frozenset()
+        for origin in fleet | self.hf:
+            host = urlsplit(origin).hostname.rstrip(".")
+            private = origin in self.private_origins
+            check.require(origin not in fleet or "https://" + host not in HF_ORIGINS, "overlapping PQ and HF origins")
+            check.require(private or not (host == "localhost" or host.endswith(".localhost")), "loopback origin")
             if ":" in host or re.fullmatch(r"[0-9.]+", host):
-                _public(host)
+                _public(host, private=private)
 
     def validate(self, url):
         origin = _origin(url)
@@ -202,13 +223,18 @@ class OriginRedirectPolicy:
             headers = strip_pq_headers_for_origin(url, headers, pq_origins=self.pq_origins)
             if active:
                 active()
-            with closing(self.transport(method, url, headers, body)) as response:
+            options = {"private": True} if self.transport is _https and origin in self.private_origins else {}
+            with closing(self.transport(method, url, headers, body, **options)) as response:
                 status = response.status
-                if status == 403 and url == self.controller + "/v2/enroll/register":
-                    raise wire.WorkerRefused("enrollment refused")
-                if status in (408, 429) or 500 <= status < 600:
-                    raise ConnectionError(f"HTTP {status}")
                 meta = {k.lower(): v for k, v in response.headers.items()}
+                if status == 409 and url == self.controller + "/v2/enroll/register":
+                    raise EnrollmentConflict("duplicate enrollment")
+                if status == 403 and origin == self.controller:
+                    raise wire.WorkerRefused(f"HTTP 403 on {urlsplit(url).path}")
+                if status == 404 and url in (self.controller + "/v2/lease", self.controller + "/v2/lease/tokens"):
+                    return None
+                if status in (408, 429) or 500 <= status < 600:
+                    raise RetryableRelayError(status, meta.get("retry-after"))
                 if status in (301, 302, 303, 307, 308):
                     check.require(method == "GET" and meta.get("location"), "refused redirect")
                     url = urljoin(url, meta["location"])
@@ -271,7 +297,7 @@ class OriginRedirectPolicy:
         check.integer(cursor, where="offer cursor", minimum=0)
         check.integer(limit, where="offer limit", minimum=1, maximum=64)
         url = f"{self.controller}/v2/offers/{campaign_id}?cursor={cursor}&limit={limit}"
-        page = check.mapping(wire.loads(self._request("GET", url, limit=4 << 20)), where="offer page")
+        page = check.mapping(wire.loads(self._request("GET", url, limit=MAX_RELAY_METADATA_BYTES)), where="offer page")
         check.require(type(page.get("offers")) is list and len(page["offers"]) <= limit, "invalid offer page")
         if page["next_cursor"] is not None:
             check.integer(page["next_cursor"], where="next cursor", minimum=0)
@@ -286,8 +312,7 @@ class OriginRedirectPolicy:
 
     def fetch_contract(self, sha256):
         check.sha256(sha256, where="numeric contract")
-        origin = self.input_origin or self.controller
-        raw = self._request("GET", origin + "/v2/contracts/" + sha256, limit=16 << 20)
+        raw = self._request("GET", self.contract_origin + "/v2/contracts/" + sha256, limit=16 << 20)
         check.require(bytes_sha256hex(raw) == sha256, "wrong numeric contract")
         return bytes(raw)
 
@@ -297,7 +322,7 @@ class OriginRedirectPolicy:
     def request_enrollment_challenge(self):
         from .dag_federated_enrollment import PowChallenge
 
-        raw = self._request("POST", self.controller + "/v2/enroll/challenge", limit=1 << 20,
+        raw = self._request("POST", self.controller + "/v2/enroll/challenge", limit=MAX_RELAY_METADATA_BYTES,
                             body=b"{}", headers={"Content-Type": "application/json"})
         return PowChallenge.parse(wire.loads(raw))
 
@@ -307,12 +332,31 @@ class OriginRedirectPolicy:
         check.require(reply.get("worker_key_id") == record.worker_key_id, "enrollment worker mismatch")
         return reply
 
-    def post(self, action, record):
-        body = record.canonical_bytes()
-        check.require(len(body) <= 65536, "oversized relay request")
-        raw = self._request("POST", self.controller + "/v2/" + action, limit=1 << 20,
+    def _post_json(self, action, body):
+        check.require(len(body) <= MAX_RELAY_METADATA_BYTES, "oversized relay request")
+        raw = self._request("POST", self.controller + "/v2/" + action, limit=MAX_RELAY_METADATA_BYTES,
                             body=body, headers={"Content-Type": "application/json"})
-        reply = check.mapping(wire.loads(raw), where="relay response")
+        return None if raw is None else check.mapping(wire.loads(raw), where="relay response")
+
+    def _lease_read(self, action, domain, worker_key_id, attempt_id, signing_key, issued_utc_s):
+        payload = dict(protocol=wire.PROTOCOL_V2, issued_utc_s=issued_utc_s, nonce=secrets.token_hex(16),
+                       worker_key_id=worker_key_id, attempt_id=attempt_id)
+        signature = wire.sign_dsse_ed25519(domain, wire.codec.encoded(payload), signing_key)
+        return self._post_json(action, wire.codec.encoded(dict(payload, signature=signature)))
+
+    def fetch_lease_tokens(self, lease, signing_key, *, issued_utc_s):
+        return self._lease_read("lease/tokens", RELAY_TOKENS_TYPE, lease.worker_key_id, lease.attempt_id,
+                                signing_key, issued_utc_s)
+
+    def fetch_lease_status(self, worker_key_id, attempt_id, signing_key, *, issued_utc_s):
+        doc = self._lease_read("lease", RELAY_LEASE_TYPE, worker_key_id, attempt_id, signing_key, issued_utc_s)
+        return None if doc is None else wire.LeaseTransitionRecord.parse(doc)
+
+    def post(self, action, record, **attachments):
+        body = record.canonical_bytes()
+        if attachments:
+            body = wire.codec.encoded(dict(request=wire.loads(body), **attachments))
+        reply = self._post_json(action, body)
         check.require(reply.get("id") == record.sha256, "relay acknowledgment mismatch")
         return reply
 
@@ -327,7 +371,7 @@ class OriginRedirectPolicy:
                     count(len(chunk))
                     yield chunk
 
-            raw = self._request("PUT", url, limit=65536, headers=headers, body=chunks())
+            raw = self._request("PUT", url, limit=MAX_RELAY_METADATA_BYTES, headers=headers, body=chunks())
         receipt = wire.loads(raw)
         key = "/".join(("candidate", lease.campaign_id, lease.cell_id, lease.upload_token_id, upload.rate_label))
         check.require(receipt["object_key"] == key and receipt["byte_size"] == upload.byte_size
@@ -450,9 +494,12 @@ class SandboxLauncher:
 
     def authorize(self, manifest, consent, lease, offer, controller_utc_s):
         worker = wire.WorkerIdentity(self.worker_id, self.trust_class, (manifest.operation,))
+        check.require(isinstance(lease, wire.LeaseTransitionRecord), "expected signed lease")
         if self.trust_class == wire.TrustClass.PUBLIC_VOLUNTEER:
             check.require(type(offer) is wire.BoincWorkOfferRef, "public worker requires signed BOINC offer")
-        check.require(type(lease) is wire.ControllerSignedLeaseGrant, "expected signed grant")
+        else:
+            check.require(lease.binding_mode == "DIRECT", "fleet worker requires direct grant")
+            offer = None
         lease.require_authorized(manifest, worker, self.controller_key, controller_utc_s=controller_utc_s,
                                  offer=offer, consent=consent, worker_public_key=self.worker_key)
 
@@ -484,6 +531,7 @@ class SandboxLauncher:
             args.extend(("--ro-bind", item.local_path, item.local_path))
         return [*args, "--ro-bind", str(spec), "/request.json",
                 "--ro-bind", str(spec.with_name("numeric_contract.json")), "/numeric_contract.json",
+                "--ro-bind", str(spec.with_name("lease")), "/lease",
                 "--bind", request.output_dir, "/out",
                 "--", *self.python_command()]
 
@@ -510,7 +558,7 @@ class SandboxLauncher:
         check.require(sample is not None, "missing device sample")
         return sample
 
-    def _watch(self, proc, child_pid, request, consent, stop, publish, deadline):
+    def _watch(self, proc, child_pid, request, must_yield, publish, check_lease):
         from .io_engine import ENGINE
 
         pids = {child_pid}
@@ -519,14 +567,12 @@ class SandboxLauncher:
         try:
             while True:
                 code = proc.poll()
-                check.require(self.clock() < deadline, "lease expired")
                 sample = self._sample()
                 for pid, _ in sample.processes:
                     with suppress(ProcessLookupError):
                         if os.getpgid(pid) == proc.pid:
                             pids.add(pid)
-                if (stop.is_set() or code == 75 or wire.federated_number(sample.temp_c) > consent.max_gpu_temp_c
-                        or wire.federated_number(sample.power_watts) > consent.max_power_watts):
+                if code == 75 or must_yield(sample):
                     requested = self.clock()
                     if code is None:
                         self._stop(proc, child_pid)
@@ -541,6 +587,8 @@ class SandboxLauncher:
                     while pending and (result := _completed_rate(request, pending.pop(0))):
                         publish(*result)
                     return MeasuredYield("HOST_YIELD", requested, exited, released)
+                if code is None:
+                    check_lease()
                 if code:
                     raise subprocess.CalledProcessError(code, "sandbox")
                 if upload is not None and (code == 0 or upload.done()):
@@ -564,12 +612,18 @@ class SandboxLauncher:
                 upload.result()
 
     def run(self, manifest, inputs, consent, lease, *, numeric_contract, offer, controller_utc_s,
-            rates, fetch, publish, stop):
+            rates, fetch, publish, stop, active_lease, max_gpu_temp_c, max_power_watts):
         from .io_engine import ordered_thread_map
 
         self.preflight(manifest, inputs, consent, numeric_contract)
         self.authorize(manifest, consent, lease, offer, controller_utc_s())
-        deadline = self.clock() + (lease.expires_utc_s - controller_utc_s())
+        temp = min(max_gpu_temp_c, consent.max_gpu_temp_c)
+        power = min(max_power_watts, consent.max_power_watts)
+
+        def must_yield(sample):
+            return (stop.is_set() or wire.federated_number(sample.temp_c) > temp
+                    or wire.federated_number(sample.power_watts) > power)
+
         comp = manifest.computation
         check.require(set(rates) <= set(comp.candidate_rate_menu), "unsigned rate")
         with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
@@ -586,7 +640,19 @@ class SandboxLauncher:
 
             files = tuple(ordered_thread_map(stage, inputs.entries, max_workers=3))
             # The visibility mask maps the assigned physical card to logical device zero.
-            child_deadline = time.monotonic() + (deadline - self.clock())
+            lease = active_lease()
+            deadline = root / "lease" / "deadline"
+            deadline.parent.mkdir(mode=0o700)
+            child_deadline = time.monotonic() + lease.expires_utc_s - controller_utc_s()
+
+            def check_lease():
+                nonlocal lease
+                head = active_lease(background=True)
+                if head != lease:
+                    until = time.monotonic() + head.expires_utc_s - controller_utc_s()
+                    replace_private_file(deadline, str(until).encode())
+                    lease = head
+
             request = wire.SandboxChildRequest(manifest.operation, files, str(out), 0, child_deadline,
                                                manifest.k, manifest.n, rates, comp.numeric_contract_sha256,
                                                comp.encoder_contract_version, self.cancellation)
@@ -594,14 +660,12 @@ class SandboxLauncher:
             spec.write_bytes(replace(request, output_dir="/out").canonical_bytes())
             (root / "numeric_contract.json").write_bytes(numeric_contract)
             self.authorize(manifest, consent, lease, offer, controller_utc_s())
-            sample = self._sample()
-            if (stop.is_set() or wire.federated_number(sample.temp_c) > consent.max_gpu_temp_c
-                    or wire.federated_number(sample.power_watts) > consent.max_power_watts):
+            if must_yield(self._sample()):
                 now = self.clock()
                 return MeasuredYield("HOST_YIELD", now, now, now)
             if self.test_runner is not None:
                 proc = self.test_runner(request)
-                return self._watch(proc, proc.pid, request, consent, stop, publish, deadline)
+                return self._watch(proc, proc.pid, request, must_yield, publish, check_lease)
             # Signal the actual child. Terminating the outer bwrap process would skip its grace period.
             reader, writer = os.pipe()
             with os.fdopen(reader, "rb") as info:
@@ -611,7 +675,7 @@ class SandboxLauncher:
                                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 try:
                     child_pid = check.integer(wire.loads(info.read(4096))["child-pid"], where="child PID", minimum=2)
-                    return self._watch(proc, child_pid, request, consent, stop, publish, deadline)
+                    return self._watch(proc, child_pid, request, must_yield, publish, check_lease)
                 finally:
                     if proc.poll() is None:
                         proc.kill()

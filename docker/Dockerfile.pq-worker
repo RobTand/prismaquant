@@ -9,6 +9,7 @@
 # Use --security-opt systempaths=unconfined to unmask /proc. This exposes host paths with --pid=host.
 # Mount /cache and /tmp writable by 65532.
 FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
+ENV PQ_WORKER_MODE=v2
 ENV PQ_REQUIRE_HOST_PID=1 PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/tmp \
     HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 PATH=/opt/prismaquant/bin:$PATH \
     NVIDIA_DRIVER_CAPABILITIES=compute,utility
@@ -53,4 +54,4 @@ RUN chmod -R a-w ./lib/python3.12/site-packages/prismaquant
 USER 65532:65532
 VOLUME ["/cache", "/tmp", "/var/lib/prismaquant/volunteer"]
 ENTRYPOINT ["python", "-I", "-B", "-u", "-m", "prismaquant.pq_worker_daemon_v2"]
-CMD ["--config", "/run/secrets/pq-worker.json"]
+CMD ["--v2-config", "/run/secrets/pq-worker.json"]

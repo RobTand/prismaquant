@@ -4,11 +4,12 @@ After=network-online.target docker.service
 Wants=network-online.target
 
 [Service]
-Type=oneshot
-RemainAfterExit=yes
+Type=exec
+KillMode=mixed
+Restart=on-failure
+RestartSec=5
 EnvironmentFile=/etc/prismaquant/deploy.env
-ExecStart=/opt/prismaquant/deploy/pq-deploy worker --runtime ${PQ_RUNTIME} --device ${GPU_DEVICE_NUM}
-ExecStop=/usr/bin/env ${PQ_RUNTIME} stop pq-worker-${GPU_DEVICE_NUM}
+ExecStart=/opt/prismaquant/deploy/pq-deploy worker --foreground --runtime ${PQ_RUNTIME} --device ${GPU_DEVICE_NUM}
 
 [Install]
 WantedBy=multi-user.target

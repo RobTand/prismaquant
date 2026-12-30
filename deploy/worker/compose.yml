@@ -10,6 +10,7 @@ services:
     gpus: all
     environment:
       PQ_WORKER_MODE: v2
+      PQ_CLIENT_VERSION: ${PQ_CLIENT_VERSION:?Set the verified worker client version}
       PQ_WORKER_IMAGE_DIGEST: ${PQ_WORKER_IMAGE_DIGEST}
       GPU_DEVICE_NUM: ${GPU_DEVICE_NUM:-0}
     command: ["--v2-config", "/run/secrets/pq-worker.json"]

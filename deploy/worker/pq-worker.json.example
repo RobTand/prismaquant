@@ -1,6 +1,7 @@
 {
   "controller_origin": "https://relay.example.org",
-  "input_origin": "https://storage.example.org",
+  "trust_class": "PUBLIC_VOLUNTEER",
+  "allow_private_fleet_origins": false,
   "meter_origin": "https://meter.example.org",
   "controller_public_key": "REPLACE_WITH_CONTROLLER_PUBLIC_KEY_HEX",
   "campaign": "example",

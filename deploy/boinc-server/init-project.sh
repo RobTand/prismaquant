@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-cd -- "$(dirname -- "$0")"
+cd -- "$(dirname -- "$0")/../boinc"
 runtime=${1:-docker}
 : "${FLUX_JOB_ID:?BOINC requires a time-limited Flux job}" "${BOINC_PUBLIC_ORIGIN:?Set the HTTPS origin}"
 : "${MARIADB_PASSWORD:?Set the project password}" "${MARIADB_ROOT_PASSWORD:?Set the administrator password}"
@@ -10,17 +10,35 @@ compose=("$runtime" compose -f docker-compose.boinc.yml)
 "${compose[@]}" config --quiet
 "$runtime" volume inspect pq_boinc_upload_private >/dev/null
 echo "VERIFIED ${SECONDS}s"
-if [[ ${2:-} ]]; then echo "READY ${SECONDS}s"; exit; fi
-for volume in pq_boinc_project pq_boinc_database; do
-    "$runtime" volume inspect "$volume" >/dev/null 2>&1 || "$runtime" volume create "$volume"
-done
-server=("${compose[@]}" run -T --rm --no-deps --entrypoint sh server -ec)
-python3 - <<'PY' | "${server[@]}" '
-    cd /home/boincadm/project
+checks='
     cd /run/boinc/keys
     test -s upload_private
     test -s upload_public
     echo "'"$BOINC_CODE_SIGN_SHA256"'  code_sign_public" | sha256sum --check
+    test -s /home/boincadm/boinc/db/schema.sql
+    test -s /home/boincadm/boinc/db/constraints.sql
+'
+if [[ ${2:-} ]]; then
+    # Do not mount or create project and database volumes during inspection.
+    "$runtime" compose -f - run -T --rm --no-deps --entrypoint sh server -ec "$checks" <<'YAML'
+name: pq-boinc-check
+services:
+  server:
+    image: ${BOINC_SERVER_REPOSITORY}@sha256:${BOINC_SERVER_SHA256}
+    read_only: true
+    network_mode: none
+    volumes: [upload_private:/run/boinc/keys:ro]
+volumes:
+  upload_private: {external: true, name: pq_boinc_upload_private}
+YAML
+    echo "READY ${SECONDS}s"
+    exit
+fi
+for volume in pq_boinc_project pq_boinc_database; do
+    "$runtime" volume inspect "$volume" >/dev/null 2>&1 || "$runtime" volume create "$volume"
+done
+server=("${compose[@]}" run -T --rm --no-deps --entrypoint sh server -ec)
+python3 - <<'PY' | "${server[@]}" "$checks"'
     cd /home/boincadm/project
     umask 077
     mkdir -p upload download apps log_pqboinc

@@ -1,6 +1,8 @@
 """Closed JSON v2 records and Ed25519/DSSE primitives for pull workers."""
 
 from dataclasses import asdict, dataclass, field as dataclass_field, fields, replace
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 from enum import StrEnum
 import math
 import re
@@ -13,6 +15,9 @@ from .dag_federated_contracts import (
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, bytes_sha512digest
 
 check = Contract()
+MAX_RELAY_METADATA_BYTES = 65536
+RELAY_LEASE_TYPE = "application/vnd.prismaquant.relay-lease-read.v2+json"
+RELAY_TOKENS_TYPE = "application/vnd.prismaquant.relay-lease-tokens.v2+json"
 ROUTED_ONLY_OPERATIONS = frozenset(("routed_moe_encode", "routed_expert_quantize", "routed_expert_cost_eval"))
 TIER_A_ONLY_OPERATIONS = frozenset(("dense_linear_encode", "output_head_encode", "embedding_encode",
                                     "parity_verify", "canary_eval"))
@@ -31,6 +36,20 @@ def loads(raw):
     doc = strict_json_loads(raw, duplicate=ValueError, constant=ValueError)
     codec.encoded(doc)  # Also reject overflow such as 1e999.
     return doc
+
+
+def retry_after(value, now):
+    if value:
+        try:
+            if value.isdecimal():
+                return int(value)
+            date = parsedate_to_datetime(value)
+            if date.tzinfo is None:
+                date = date.replace(tzinfo=timezone.utc)
+            return max(0, date.timestamp() - now)
+        except (ValueError, TypeError, OverflowError, OSError):
+            pass
+    return None
 
 
 def federated_number(x, *, positive=False):
@@ -244,6 +263,7 @@ class TrustClass(StrEnum):
 class LeaseTransition(StrEnum):
     GRANT = "GRANT"
     RENEW = "RENEW"
+    CANCEL = "CANCEL"
     REVOKE = "REVOKE"
     EXPIRE = "EXPIRE"
     SUPERSEDE = "SUPERSEDE"

@@ -2,7 +2,6 @@
 
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict
-from email.utils import parsedate_to_datetime
 import fcntl
 from http.client import HTTPException
 from itertools import islice
@@ -16,6 +15,7 @@ from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_ope
 
 from . import dag_federated_protocol as wire
 from .dag_federated_protocol import RelayPermanentError
+from .dag_federated_protocol_v2 import retry_after
 from .dag_federated_r2_meter import R2MeterError, R2MeteredTokenMint, R2SpendCeilingConfig
 from .dag_federated_relay import (
     ControllerContract, ControllerInput, ControllerTime, MAX_RELAY_METADATA_BYTES, OfferCancellation, RELAY_POLL_TYPE,
@@ -25,15 +25,6 @@ from .dag_federated_relay import (
 class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *args):
         return None
-
-
-def _retry_after(value, now):
-    if value:
-        try:
-            return int(value) if value.isdecimal() else max(0, parsedate_to_datetime(value).timestamp() - now)
-        except (ValueError, TypeError, OverflowError):
-            pass
-    return None
 
 
 class _HTTPS:
@@ -73,7 +64,7 @@ class _HTTPS:
                 if 400 <= status < 500 and status not in (408, 429):
                     raise RelayPermanentError(message)
                 error = ConnectionError(message)
-                error.retry_after_s = _retry_after(getattr(response, "headers", {}).get("Retry-After"), self.clock())
+                error.retry_after_s = retry_after(getattr(response, "headers", {}).get("Retry-After"), self.clock())
                 raise error
             try:
                 yield response

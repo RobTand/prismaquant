@@ -20489,10 +20489,13 @@ BOINC results are `ADVISORY_ONLY`. Host yields do not count toward the
 failure limit for trusted Flux fallback.
 
 **Worker isolation.** The supervisor checks signatures and fetches pinned
-ranges. `pq_worker_sandbox.py` restricts HTTPS origins and redirects,
-rejects nonpublic addresses including private IPv4 targets through NAT64,
-and removes PQ credentials from Hub and CDN requests. The compute child
-runs under `bwrap --unshare-net` with `HF_HUB_OFFLINE=1` and
+ranges. `pq_worker_sandbox.py` restricts HTTPS origins and redirects.
+By default, it rejects private addresses, including IPv4 targets through NAT64.
+Only fleet deployments and local tests can set `allow_private_fleet_origins`
+to `true` for the configured controller, staging server, contract server and
+input mirror. TLS checks still apply. Hugging Face and its CDN must always
+use public addresses. The worker removes PQ credentials from their requests.
+The compute child runs under `bwrap --unshare-net` with `HF_HUB_OFFLINE=1` and
 `TRANSFORMERS_OFFLINE=1`. The protocol accepts only listed operations.
 `trust_policy.py` rejects remote code execution and `auto_map` in campaign
 inputs. The audited DeepSeek profile permits digest checks on inert

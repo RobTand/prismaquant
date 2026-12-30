@@ -395,3 +395,10 @@ def test_expired_deadline_yields_without_work(sandbox):
     request, path, result, backend, _ = sandbox
     assert child.run_compute_child(path, result, backend=backend, monotonic=lambda: request.deadline_monotonic_s) == 75
     assert wire.loads(result.read_bytes()) == [] and not list(result.parent.glob("*.bin"))
+
+
+def test_supervisor_renewal_extends_child_deadline(sandbox):
+    request, path, result, backend, _ = sandbox
+    child.replace_private_file(path.parent / "lease/deadline", b"40")
+    assert child.run_compute_child(path, result, backend=backend, monotonic=lambda: 25.) == 0
+    assert len(wire.loads(result.read_bytes())) == len(request.rate_menu)

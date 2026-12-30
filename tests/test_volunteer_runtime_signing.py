@@ -360,6 +360,7 @@ def test_nonroot_offline_worker_images(path):
     assert re.search(r"^FROM \S+@sha256:[0-9a-f]{64}$", text, re.M)
     assert re.findall(r"^USER (.+)$", text, re.M) == ["65532:65532"]
     for token in ("HF_HUB_OFFLINE=1", "TRANSFORMERS_OFFLINE=1", "PYTHONDONTWRITEBYTECODE=1",
+                  "ENV PQ_WORKER_MODE=v2", 'CMD ["--v2-config", "/run/secrets/pq-worker.json"]',
                   "PQ_REQUIRE_HOST_PID=1", "bubblewrap", "bwrap --unshare-all --proc /proc", "PQ_WORKER_IMAGE_DIGEST",
                   "/etc/pq-worker-image-digest", "systempaths=unconfined", "pq_worker_sandbox.py", "pq_worker_daemon.py",
                   "pq_worker_daemon_v2.py", "dag_federated_protocol_v2.py", "trust_policy_env.py",
@@ -397,7 +398,20 @@ def test_release_job_and_keyless_handoff():
     assert all(x in job["if"] for x in ("RobTand/prismaquant", "refs/tags/v", "PQ_FREE_PUBLIC_RELEASE", "!github.event.repository.private"))
     assert job["permissions"]["id-token"] == "write"
     assert all(x in str(job) for x in ("ghcr.io/robtand/pq-worker-cuda", "imagetools create", "sign-blob", "deploy-catalog.json"))
-    assert "ubuntu-24.04-arm" in str(jobs["volunteer-runtime-native"])
+    native = jobs["volunteer-runtime-native"]
+    assert native["permissions"] == {"contents": "read", "id-token": "write"}
+    assert {row["target"]: row["runner"] for row in native["strategy"]["matrix"]["include"]} == {
+        "worker-cuda-arm64": "ubuntu-24.04-arm", "relay-arm64": "ubuntu-24.04-arm", "relay-amd64": "ubuntu-24.04"}
+    assert native["steps"][-1]["with"]["path"] == "handoff/"
+    assert native["steps"][-2] == jobs["volunteer-runtime"]["steps"][-2]
+    commands = "\n".join(step.get("run", "") for step in native["steps"])
+    for token in ("cosign-linux-arm64", "cosign-linux-amd64", "sha256sum --check", "handoff/oci/blobs/sha256/",
+                  "attest-blob", "verify-blob-attestation", "slsaprovenance1", "provenance.json", "sigstore.json",
+                  "slsa.dsse.json", "SHA256SUMS", "target.json"):
+        assert token in commands
+    for sha in ("c84ae4e7cf6e53144927a255cc74f160d737d916332d2e78eec681ec33b90977",
+                "51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe"):
+        assert sha in commands
 
 
 def test_native_image_pins():
