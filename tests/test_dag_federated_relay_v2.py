@@ -29,7 +29,7 @@ TOKEN_ID = "a" * 32
 RATE = "URTQ1_KA2_MAAAA"
 SHA_ABC = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
 KEY = f"candidate/campaign/cell/{TOKEN_ID}/{RATE}"
-NOW = 1800000300
+NOW = 1800000000
 
 
 @pytest.fixture
@@ -320,6 +320,7 @@ def test_refuse_private_config(config):
 
 
 def test_published_signatures_freshness_and_revalidation(relay, golden, clock):
+    clock[0] = golden["status"]["as_of_utc_s"]
     for kind, name in (("manifest", "manifest"), ("offer", "boinc_offer"), ("lease", "lease_grant"), ("status", "status")):
         doc = golden[name]
         with pytest.raises(wire.WorkerRefused):
@@ -338,7 +339,7 @@ def test_published_signatures_freshness_and_revalidation(relay, golden, clock):
 
 
 def test_verified_cache_and_forward_skew(relay, golden, clock, monkeypatch):
-    clock[0] -= 61
+    clock[0] = golden["status"]["as_of_utc_s"] - 61
     with pytest.raises(ValueError, match="future"):
         relay.push("status", golden["status"])
     clock[0] += 1
@@ -363,6 +364,17 @@ def test_poll_reserves_enrollment_capacity_under_start_load(relay, golden):
     page = relay.poll(signed(20, ack=[]))
     assert [m["id"] for m in page] == starts[:48] + updates[:16]
     assert [m["id"] for m in relay.poll(signed(21, ack=updates))] == starts
+
+
+def test_start_age_checked_before_enqueue(relay, golden):
+    start = wire.SupervisorStartRequest.parse(golden["supervisor_start"])
+    for stamp in (NOW - 61, NOW + 1):
+        with pytest.raises(ValueError, match="stale or future start"):
+            relay.submit("start", asdict(replace(start, requested_utc_s=stamp).signed(WORKER)))
+    assert relay.poll(signed(1, ack=[])) == []
+    valid = replace(start, requested_utc_s=NOW - 60).signed(WORKER)
+    relay.submit("start", asdict(valid))
+    assert [row["id"] for row in relay.poll(signed(2, ack=[]))] == [valid.sha256]
 
 
 def test_outbound_poll_ack_grant_and_cancel(relay, golden):
@@ -463,7 +475,7 @@ def test_queue_priority_caps_and_retention(relay, golden, clock):
 def test_asgi_timeout_dispatch_and_total_cap(relay, golden, monkeypatch):
     main_thread = get_ident()
     with closing(KeylessRelayV2(relay.controller_public_key, relay.worker_public_keys, max_pending_total=1,
-                                body_timeout_s=0.3, max_concurrency=1)) as app:
+                                body_timeout_s=0.3, max_concurrency=1, clock=relay.clock)) as app:
         dispatch = app.dispatch
 
         def in_thread(*args):
@@ -564,8 +576,9 @@ def test_relay_http_failure_classification(status):
 
     client = RelayClient("https://relay.example.org", CONTROLLER, transport=transport)
     if status in (400, 403, 404, 409):
-        with pytest.raises(RelayPermanentError, match=str(status)):
+        with pytest.raises(RelayPermanentError, match=str(status)) as error:
             client.poll()
+        assert error.value.status_code == status
     elif status == 410:
         denied(410, client.send, client.queue, 1, "grant", {})
     else:

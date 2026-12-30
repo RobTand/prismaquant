@@ -691,6 +691,7 @@ class KeylessRelayV2:
                 self.enrollment.require_start(record, manifest.binding)
         if kind != "start":
             return dict(id=self._queue(kind, doc, record.worker_key_id))
+        wire.require_fresh_start(record, self.clock())
         result = dict(id=record.sha256)
         with self._lock, self.db:
             self.db.execute("BEGIN IMMEDIATE")

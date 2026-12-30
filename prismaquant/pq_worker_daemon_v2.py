@@ -224,23 +224,30 @@ class VolunteerSupervisorV2:
     def _start(self, attempt, now):
         launcher, offer, manifest = self.launcher, attempt.offer, attempt.manifest
         check.require(type(offer) is wire.BoincWorkOfferRef, "missing start challenge")
-        replay = attempt.start_request is not None
-        if not replay:
-            if now() < offer.offer_issued_utc_s:
+        def ensure_fresh_start():
+            stamp = now()
+            current = attempt.start_request
+            if current is not None and stamp - current.requested_utc_s < wire.START_MAX_AGE_S // 2:
+                return
+            if current is None and stamp < offer.offer_issued_utc_s:
                 raise ConnectionError("offer not yet valid")
-            if now() >= offer.offer_expires_utc_s:
+            if current is None and stamp >= offer.offer_expires_utc_s:
                 raise _LeaseEnded
             request = wire.SupervisorStartRequest(offer.offer_id, manifest.sha256, launcher.worker_id,
-                attempt.consent.sha256, attempt.capability.sha256, now(), secrets.token_hex(16)).signed(self.signing_key)
+                attempt.consent.sha256, attempt.capability.sha256, stamp, secrets.token_hex(16)).signed(self.signing_key)
             request.require_valid_start(offer, manifest, attempt.consent, attempt.capability,
                                         launcher.worker_key, launcher.controller_key)
             attempt.start_request = request
             attempt.save(self.active_path)
+
+        replay = attempt.start_request is not None
+        ensure_fresh_start()
         delay = .25
         while replay or now() < offer.offer_expires_utc_s:
             if self.stop.is_set():
                 raise ConnectionError("start interrupted")
             replay = False
+            ensure_fresh_start()
             try:
                 reply = attempt.post_start(self)
             except wire.WorkerRefused as exc:

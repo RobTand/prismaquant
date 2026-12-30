@@ -62,7 +62,7 @@ class _HTTPS:
                 if status == 410:
                     raise R2MeterError(status, message)
                 if 400 <= status < 500 and status not in (408, 429):
-                    raise RelayPermanentError(message)
+                    raise RelayPermanentError(message, status)
                 error = ConnectionError(message)
                 error.retry_after_s = retry_after(getattr(response, "headers", {}).get("Retry-After"), self.clock())
                 raise error
@@ -192,27 +192,41 @@ class RelayClient(_HTTPS):
         except OSError:
             return controller.retry_staging_ack(self.queue, key)
         except (R2MeterError, RelayPermanentError) as exc:
-            if isinstance(exc, R2MeterError) and (exc.status_code in (408, 410, 429) or exc.status_code >= 500):
+            if isinstance(exc, R2MeterError) and exc.retryable:
                 return controller.retry_staging_ack(self.queue, key)
             logging.warning("Staging refused collection ACK: %s", exc)
         controller.staging_acked(self.queue, key)
 
     def collect_claim(self, controller, claim, *, fetch_chunk):
         """fetch_chunk(object_key, get_token) returns bytes or an iterable of chunks."""
-        lease = controller.claim_lease(claim, self.queue)
+        try:
+            lease = controller.claim_lease(claim, self.queue)
+        except ValueError:
+            controller._ack_id(self.queue, claim.sha256)
+            raise
         key = "/".join(("candidate", lease.campaign_id, lease.cell_id, lease.upload_token_id, claim.upload.rate_label))
         token = self.mint.authorize("GET", int(self.clock()) + 60, key)
-        return controller.collect(lease, claim, fetch_chunk(key, token),
+
+        def chunks():
+            data = fetch_chunk(key, token)
+            yield from (data,) if isinstance(data, bytes) else data
+
+        return controller.collect(lease, claim, chunks(),
                                   staging_key=key if controller.staging_store is not None else None)
 
     def tick(self, controller, *, fetch_chunk=None, capability_lookup=None, send=None, refresh_time=True):
         self._check_controller(controller)
         if refresh_time:
             self.publish_time(int(self.clock()))
-        controller.reconcile_outbound(send or self.send, batch_acks=True)
+
+        def flush(max_offers=0):
+            return controller.reconcile_outbound(send or self.send, max_offers=max_offers)
+
+        flush()
         result = controller.consume_relay_messages(self.poll(), queue=self.queue, capability_lookup=capability_lookup)
         result["collected"] = []
-        if fetch_chunk:
+        if fetch_chunk and result["claims"]:
+            flush()
             for claim in result["claims"]:
                 try:
                     result["collected"].extend(self.collect_claim(controller, claim, fetch_chunk=fetch_chunk))
@@ -220,7 +234,7 @@ class RelayClient(_HTTPS):
                     continue
                 except ValueError as exc:
                     result["refused"].append(dict(id=claim.sha256, kind="claim", error=str(exc)))
-        result["flushed"] = controller.reconcile_outbound(send or self.send, batch_acks=True)
+        result["flushed"] = flush(max_offers=1)
         return result
 
 
@@ -235,7 +249,7 @@ class RelayPump:
                            and client.mint.public_key == controller.public[client.queue] == self.store.public_key
                            and client.origin != getattr(self.store, "origin", None), "invalid public relay binding")
         controller.bind_relay(self.campaign_id, client.origin)
-        self.last_status = None
+        self.last_status = self.last_time = None
         self.failure = None
         self.boinc = None
         if boinc_submitter is not None:
@@ -244,7 +258,7 @@ class RelayPump:
             self.boinc = outbound_sender(boinc_submitter, boinc_project_url=controller.project_url,
                 controller_public_key=client.mint.public_key, clock=client.clock, relay_send=client.send)
 
-    def _publish_inputs(self, manifest, generation):
+    def _stage_inputs(self, manifest, generation):
         from .dag_federated_prep import public_metadata, sidecars_for_offer, stage_sidecars
 
         pins, expected = self.controller.publication(manifest)
@@ -252,8 +266,7 @@ class RelayPump:
         wire.check.require(keys == expected, "wrong staged sidecars")
         stage_sidecars(self.store, self.client.mint, inputs, sidecars_for_offer(keys, generation),
                        pins, int(self.client.clock()) + 300)
-        self.client.publish_input(inputs.canonical_bytes())
-        self.client.publish_contract(contract)
+        return inputs, contract
 
     def send(self, queue, seq, kind, message):
         if queue != self.client.queue:
@@ -261,31 +274,54 @@ class RelayPump:
         if kind == "offer":
             manifest = wire.WorkManifestV2.parse(message["manifest"])
             wire.check.require(manifest.sha256 in self.manifests, "offer outside approved pilot")
-            if self.controller.clock() >= message["offer"]["offer_expires_utc_s"]:
+            offer = message["offer"]
+            if self.controller.clock() >= offer["offer_expires_utc_s"]:
                 self.controller.sweep(manifest.sha256)
                 return True
             try:
-                self._publish_inputs(manifest, message["offer"]["offer_generation"])
-            except R2MeterError as exc:
-                if exc.status_code in (408, 410, 429) or exc.status_code >= 500:
+                inputs, contract = self._stage_inputs(manifest, offer["offer_generation"])
+            except (R2MeterError, RelayPermanentError) as exc:
+                if exc.status_code == 409:
+                    self.controller.sweep(manifest.sha256, failed_offer_id=offer["offer_id"])
+                    return True
+                if isinstance(exc, R2MeterError) and exc.retryable:
                     raise ConnectionError("staging unavailable") from exc
-                raise RelayPermanentError("staging refused sidecar") from exc
-            except (ValueError, PermissionError, FileNotFoundError, NotADirectoryError, KeyError) as exc:
-                raise RelayPermanentError("invalid offer inputs") from exc
+                raise RelayPermanentError("staging refused sidecar", exc.status_code) from exc
+            except (PermissionError, FileNotFoundError, NotADirectoryError) as exc:
+                raise ValueError("invalid offer inputs") from exc
+            self.client.publish_input(inputs.canonical_bytes())
+            self.client.publish_contract(contract)
         if not self.client.send(queue, seq, kind, message):
             return False
         if self.boinc and kind in ("offer", "offer_cancel"):
             return self.boinc(queue, seq, kind, message)
         return True
 
+    @staticmethod
+    def _publish_latest(last, stamp, publish, record):
+        if stamp <= (last or 0):
+            return last
+        try:
+            publish(record)
+        except RelayPermanentError as exc:
+            if exc.status_code != 400:
+                raise
+            logging.warning("Relay skipped telemetry at %s: %s", stamp, exc)
+        return stamp
+
+    def publish_time(self):
+        now = int(self.client.clock())
+        self.last_time = self._publish_latest(self.last_time, now, self.client.publish_time, now)
+
     def publish_status(self):
         snapshot = self.controller.public_status(self.campaign_id, len(self.manifests))
-        if snapshot.as_of_utc_s != self.last_status:
-            self.client.publish_status(snapshot)
-            self.last_status = snapshot.as_of_utc_s
+        self.last_status = self._publish_latest(self.last_status, snapshot.as_of_utc_s,
+                                                self.client.publish_status, snapshot)
 
     def tick(self, *, refresh_time=True):
-        result = self.client.tick(self.controller, send=self.send, refresh_time=refresh_time,
+        if refresh_time:
+            self.publish_time()
+        result = self.client.tick(self.controller, send=self.send, refresh_time=False,
                                   fetch_chunk=lambda key, token: self.store.access("GET", token))
         self.publish_status()
         return result
@@ -308,7 +344,7 @@ class RelayPump:
         with ExitStack() as services:
             owner = services.enter_context((self.controller.state_dir / "relay-pump.lock").open("a"))
             fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            schedule(lambda: self.client.publish_time(int(self.client.clock())), 15, "relay-time")
+            schedule(self.publish_time, 15, "relay-time")
             schedule(lambda: self.client.flush_staging_ack(self.controller), 1, "staging-ack")
             schedule(lambda: self.tick(refresh_time=False), 2, "relay-pump")
             stack.enter_context(services.pop_all())

@@ -1176,7 +1176,7 @@ def _accept_assembly(pins, request, public, dsv):
         require(catalog[r.rate_label][r.leaf_id] == entry, "wrong federated wire receipts")
 
 
-def federated_pilot_graph(base, pilot, *, controller=None, max_failures=3, max_row_rel_frob=None):
+def federated_pilot_graph(base, pilot, *, controller=None, staging_store=None, max_failures=3, max_row_rel_frob=None):
     """Splice collection into the native producer rows. A failed verification advances to the next DAG round."""
     from . import pact_campaign_wire
     from .dag_federated_backend import CAMPAIGNS, collection_node
@@ -1184,7 +1184,7 @@ def federated_pilot_graph(base, pilot, *, controller=None, max_failures=3, max_r
     from .dag_federated_protocol import ed25519_public_key
 
     dsv = pilot.family == DagModelFamily.DSV41_UNIT_JSON
-    store = controller.staging_store if controller else pilot.staging_store
+    store = controller.staging_store if controller else (staging_store or pilot.staging_store)
     maximum = store.config.max_single_upload_bytes if store is not None else MAX_SAFE_INTEGER
     family = pqx_dsv41_dag if dsv else pact_campaign_wire
     capture, depth, seal, score, solve = (("dsv41_capture", "dsv41_depth_gate", "dsv41_encode", "dsv41_b2", "dsv41_solve")
@@ -2168,8 +2168,9 @@ def _public_relay(pilot, settings):
 
 
 def _fleet_backend(stack, local, profile, state_dir, *, dry_run=False, pilot=None):
+    """Return the fleet backend and the validated staging store for graph construction."""
     if state_dir is None and "federated" not in profile and pilot is None:
-        return local
+        return local, None
     from .dag_federated_backend import CompositeFleetBackend, FederatedPullBackend, local_state_dir
     from .dag_federated_protocol import federated_number
     from .dag_federated_verify import AsymmetricVerifier
@@ -2201,13 +2202,13 @@ def _fleet_backend(stack, local, profile, state_dir, *, dry_run=False, pilot=Non
             state_dir = configured
     if state_dir is None:
         require(client is None, "v2 relay requires local controller state")
-        return local
+        return local, None
     root = local_state_dir(check.absolute_posix_path(str(state_dir), where="federated state directory"))
     blobs = blob_root or root / "blobs"
     if blob_root is None:
         require(not blobs.is_symlink() and (not blobs.exists() or blobs.is_dir()), "invalid default blob_root")
     if dry_run:
-        return local
+        return local, config["staging_store"] if client is not None else None
     if blob_root is None:
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         blobs.mkdir(mode=0o700, exist_ok=True)
@@ -2221,7 +2222,7 @@ def _fleet_backend(stack, local, profile, state_dir, *, dry_run=False, pilot=Non
     if relay:
         address, settings = relay
         _start_relay(stack, fed, address, blob_root=blobs, max_body_bytes=cap, **settings)
-    return CompositeFleetBackend(local, fed)
+    return CompositeFleetBackend(local, fed), fed.v2.staging_store if fed.v2 else None
 
 
 def run_campaign(spec, out, *, until=None, dry_run=False, backend=None, ledger=LEDGER, records=RECORDS,
@@ -2251,7 +2252,7 @@ def _run_campaign(stack, spec, out, until, dry_run, backend, ledger, records, fe
             from copy import copy
             backend = copy(backend)  # An injected backend can serve another recipe later.
         backend.admission = admission
-    backend = _fleet_backend(stack, backend, profile, federated_state_dir, dry_run=dry_run, pilot=pilot)
+    backend, staging_store = _fleet_backend(stack, backend, profile, federated_state_dir, dry_run=dry_run, pilot=pilot)
     capacities = getattr(backend, "host_capacity", dict)() or None
     limits = _limits(profile, capacities is not None)
     if "host_yield_threshold" in profile:
@@ -2260,7 +2261,8 @@ def _run_campaign(stack, spec, out, until, dry_run, backend, ledger, records, fe
     graph = build(docs, out, until, capacities)
     if pilot:
         require(dry_run or getattr(getattr(backend, "federated", None), "v2", None), "missing v2 pull backend")
-        graph = federated_pilot_graph(graph, pilot, controller=None if dry_run else backend.federated.v2,
+        graph = federated_pilot_graph(graph, pilot, staging_store=staging_store,
+            controller=None if dry_run else backend.federated.v2,
             max_row_rel_frob=docs["pins"]["guard"]["max_row_rel_frob"] if pilot.family == DagModelFamily.DSV41_UNIT_JSON else None,
             max_failures=profile.get("federated", {}).get("max_unit_failures", 3))
     if native and any(node.resource_req.gpus for node in graph.nodes.values()):
@@ -2351,7 +2353,7 @@ def resolve_campaign(out, node, *, backend=None, ledger=LEDGER, records=RECORDS,
     if backend is None:
         backend = dag_flux_backend.FluxBackend(Path(__file__).resolve().parents[1], records, ordered_map=ordered_map)
     with ExitStack() as stack, closing(ControllerLedger(ledger)) as db:
-        backend = _fleet_backend(stack, backend, {}, federated_state_dir)
+        backend, _ = _fleet_backend(stack, backend, {}, federated_state_dir)
         saved = campaign_status(out)
         attempt = saved["attempts"][node]
         job = Reconciler(None, backend, db, records / "pins", out=out).abandon(node, attempt, out / "objects")

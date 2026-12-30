@@ -349,6 +349,8 @@ def test_signed_capability_update_and_controller_tick(approved_campaign, expert,
         assert not get("/v2/inputs/" + "0" * 64, 404)
         offer = controller.offer(**prepare(manifest))
         other = controller.offer(**prepare(manifest, "second"))
+        assert not client.tick(controller)["flushed"]
+        assert app.read("offer", offer.offer_id) == offer and app.read("offer", other.offer_id) is None
         assert client.tick(controller)["flushed"]
         path = "/v2/offers/" + binding.campaign_id
         assert not get(path, 400, b"limit=65")
@@ -1287,10 +1289,11 @@ def test_consume_relay_messages_isolates_refusals_and_drains_inbox(
         assert {r["id"] for r in res["refused"]} == {orphan_start.sha256, blocked_start.sha256}
         assert all("stale" in r["error"] for r in res["refused"])
         assert controller.reconcile_outbound(send) and not poll_now()
-        for request in (s_a2, blocked_start):
-            reply = app.submit("start", asdict(request))
-            assert wire.StartRejection.parse(reply["rejected"]).authentic(MINT.public_key)
-        assert not poll_now()
+        reply = app.submit("start", asdict(replace(s_a2, requested_utc_s=now()).signed(seed2)))
+        assert wire.StartRejection.parse(reply["rejected"]).authentic(MINT.public_key)
+        fresh = replace(blocked_start, requested_utc_s=now()).signed(WORKER)
+        assert app.submit("start", asdict(fresh)) == dict(id=fresh.sha256)
+        assert [m["id"] for m in poll_now()] == [fresh.sha256]
 
 
 def test_admission_checks_actual_gram_geometry_and_store_limit(tmp_path, expert):
@@ -1333,7 +1336,7 @@ def test_public_policy_needs_validated_staging(switch, public_config, staging, t
 
 
 @pytest.fixture
-def pump_case(public_config, approved_campaign, prepare, golden, tmp_path, clock):
+def pump_case(public_config, approved_campaign, prepare, golden, tmp_path, clock, request):
     from prismaquant.dag_federated_backend import FederatedPullBackend
     from prismaquant.dag_federated_local_staging import LocalStagingStore
 
@@ -1346,26 +1349,30 @@ def pump_case(public_config, approved_campaign, prepare, golden, tmp_path, clock
             R2SpendCeilingConfig(staging_ttl_s=10), clock=now)))
         client = relay_client(app)
 
-        def open_pump(work=manifest, relay=client, staging=store):
+        def open_pump(work=manifest, relay=client, staging=store, *, extra=()):
             config = dict(public_config, staging_store=staging, allow_public_enrollment=True,
-                          mint_upload_tokens=True, offer_s=10)
+                          mint_upload_tokens=True, offer_s=getattr(request, "param", 10))
             backend = stack.enter_context(closing(FederatedPullBackend(tmp_path / "state", clock=now, v2=config)))
-            return RelayPump(backend.v2, relay, [work])
+            return RelayPump(backend.v2, relay, [work, *extra])
 
-        def start(pump, offer):
+        def enroll_worker(pump):
             cap = wire.HardwareCapabilityRecord.parse(golden["capability"])
             consent = replace(wire.VolunteerCampaignConsent.parse(golden["consent"]),
                               campaign_id=manifest.binding.campaign_id, accepted_utc_s=now()).signed(WORKER)
             pump.controller.ingest_enrollment(enroll.EnrollmentRequest(
                 PUBLIC.hex(), queue, "BOINC_WEAK_KEY", consent, "d" * 64, capability=cap).signed(WORKER))
-            request = wire.SupervisorStartRequest(offer.offer_id, manifest.sha256, WORKER_ID, consent.sha256,
-                                                  cap.sha256, now(), "2" * 32).signed(WORKER)
+            return consent, cap
+
+        def start(pump, offer, nonce="2" * 32):
+            consent, cap = enroll_worker(pump)
+            request = wire.SupervisorStartRequest(offer.offer_id, offer.manifest_sha256, WORKER_ID, consent.sha256,
+                                                  cap.sha256, now(), nonce).signed(WORKER)
             app.submit("start", asdict(request))
             return request
 
         pump = open_pump()
         offer = pump.controller.offer(**prepare(manifest))
-        yield SimpleNamespace(pump=pump, open=open_pump, start=start, app=app, store=store,
+        yield SimpleNamespace(pump=pump, open=open_pump, start=start, enroll=enroll_worker, app=app, store=store,
                               manifest=manifest, offer=offer, queue=queue)
 
 
@@ -1375,6 +1382,191 @@ def queue_staging_ack(case):
     with controller.db:
         controller.sql("INSERT INTO v2_staging_acks(queue,object_key) VALUES(?,?)", (case.queue, key))
     return key
+
+
+def test_exhausted_sidecar_reoffers_without_revocation(pump_case, monkeypatch):
+    case = pump_case
+    put = case.store.put
+
+    def interrupted(token, body, **headers):
+        def chunks():
+            yield body[:1]
+            raise ConnectionError
+
+        return put(token, chunks(), **headers)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(case.store, "put", interrupted)
+        for _ in range(case.store.config.max_upload_attempts):
+            assert not case.pump.tick()["flushed"]
+    assert not case.pump.tick()["flushed"]
+    row = case.pump.controller._cell(case.manifest.sha256)
+    offer = wire.BoincWorkOfferRef.parse(wire.loads(row["offer"]))
+    assert row["revoked_reason"] is None and row["failures"] == 0
+    assert offer.offer_generation == 2 and offer.supersedes_offer_id_or_none == case.offer.offer_id
+    assert case.pump.tick()["flushed"] and case.app.read("offer", offer.offer_id) == offer
+    assert case.app.read("offer", case.offer.offer_id) is None
+
+
+@pytest.mark.parametrize("pump_case", [180], indirect=True)
+def test_slow_sidecars_cannot_delay_start_after_restart(pump_case, prepare, clock, monkeypatch):
+    case = pump_case
+    assert case.pump.tick()["flushed"]
+    work = [prepare(case.manifest, name) for name in ("second", "third")]
+    offers = [case.pump.controller.offer(**cell) for cell in work]
+    pump = case.open(extra=[cell["manifest"] for cell in work])
+    request = case.start(pump, case.offer)
+    put = case.store.put
+
+    def slow(*args, **kwargs):
+        if clock[0] == NOW:
+            assert case.app.submit("start", asdict(request))["lease"]["issued_utc_s"] == NOW
+            clock[0] += 61
+        return put(*args, **kwargs)
+
+    monkeypatch.setattr(case.store, "put", slow)
+    result = pump.tick()
+    assert result["grants"] and not result["flushed"] and clock[0] == NOW + 61
+    assert case.app.read("offer", offers[0].offer_id) == offers[0]
+    assert case.app.read("offer", offers[1].offer_id) is None
+
+
+@pytest.mark.parametrize("offline", [False, True])
+@pytest.mark.parametrize("pump_case", [180], indirect=True)
+def test_stale_start_can_retry_same_offer(pump_case, clock, expert, tmp_path, offline):
+    from prismaquant.pq_worker_daemon_v2 import VolunteerSupervisorV2
+
+    case = pump_case
+    assert case.pump.tick()["flushed"]
+    consent, cap = case.enroll(case.pump)
+
+    def pause(_):
+        clock[0] += 61
+        result = case.pump.tick()
+        assert result["refused"] and all(r["error"] == "stale or future start" for r in result["refused"])
+        assert not case.pump.client.poll()
+
+    def post(kind, record):
+        reply = case.app.submit(kind, asdict(record))
+        if record.requested_utc_s == NOW:
+            if offline:
+                raise ConnectionError
+        else:
+            assert reply == dict(id=record.sha256)
+            supervisor.stop.set()
+        return reply
+
+    launcher = SimpleNamespace(worker_key=PUBLIC, worker_id=WORKER_ID, capability=cap, controller_key=MINT.public_key,
+                               preflight=lambda *_: None, clock=case.app.clock, sleep=pause)
+    supervisor = VolunteerSupervisorV2(launcher, SimpleNamespace(post=post), WORKER, progress_dir=tmp_path)
+    supervisor.execute(case.manifest, expert[1], consent, controller_utc_s=NOW, numeric_contract=expert[2], offer=case.offer)
+    grant, = case.pump.tick()["grants"]
+    assert case.app.read("lease", grant.attempt_id).worker_key_id == WORKER_ID
+
+
+def candidate(lease, manifest, label):
+    size = lease.expected_rate_bytes_map[label]
+    raw = bytes(size)
+    leaf = bytes_sha256hex(bytes(size // 3))
+    roles = tuple(wire.RoleUploadEntry(role, "leaf." + role, size // 3, leaf, False) for role in wire.EXPERT_ROLE_ORDER)
+    upload = wire.UploadReceiptMeta(label, size, bytes_sha256hex(raw), roles)
+    return wire.WorkerClaimEnvelope(WORKER_ID, lease.sha256, manifest.software, upload).signed(WORKER), raw
+
+
+@pytest.fixture
+def pending_claim(pump_case):
+    case = pump_case
+    assert case.pump.tick()["flushed"]
+    case.start(case.pump, case.offer)
+    lease, = case.pump.tick()["grants"]
+    claim, raw = candidate(lease, case.manifest, next(iter(lease.expected_rate_bytes_map)))
+    case.app.submit("claim", asdict(claim))
+    return case, lease, claim, raw
+
+
+@pytest.mark.parametrize("http", [True, False])
+def test_missing_claim_revokes_lease_and_acks(pending_claim, monkeypatch, http):
+    case, lease, claim, _ = pending_claim
+    if http:
+        staging = StagingClient("https://stage.example.org", MINT.public_key, transport=pytest.fail)
+        refuse_route(staging, "object", 404, monkeypatch)
+        monkeypatch.setattr(case.store, "access", staging.access)
+    result = case.pump.tick()
+    assert [r["id"] for r in result["refused"]] == [claim.sha256] and not case.pump.client.poll()
+    assert case.app.read("lease", lease.attempt_id).transition == "REVOKE"
+    row = case.pump.controller._cell(case.manifest.sha256)
+    assert row["failures"] == 1 and row["attempt"] is None and row["revoked_reason"] is None
+
+
+@pytest.mark.parametrize("status", [408, 410, 429, 503])
+def test_meter_error_retries_claim_without_penalty(pending_claim, status):
+    case, lease, claim, raw = pending_claim
+    pump = case.pump
+
+    def busy(key, token):
+        raise R2MeterError(status, "try again")
+
+    result = pump.client.tick(pump.controller, fetch_chunk=busy)
+    assert not result["refused"] and not result["collected"]
+    assert [m["id"] for m in pump.client.poll()] == [claim.sha256]
+    assert pump.controller.claim_lease(claim).sha256 == lease.sha256
+    assert pump.controller._cell(case.manifest.sha256)["failures"] == 0
+    assert len(pump.client.tick(pump.controller, fetch_chunk=lambda *_: raw)["collected"]) == 3
+    assert not pump.client.poll()
+
+
+def test_grant_precedes_download_and_duplicate_claim_is_acked(pending_claim, prepare):
+    case, lease, claim, raw = pending_claim
+    work = prepare(case.manifest, "second")
+    pump = case.open(extra=[work["manifest"]])
+    offer = pump.controller.offer(**work)
+    assert pump.controller.reconcile_outbound(pump.send)
+    start = case.start(pump, offer, "3" * 32)
+    duplicate = replace(claim, upload=replace(claim.upload, wire_sha256="f" * 64)).signed(WORKER)
+    case.app.submit("claim", asdict(duplicate))
+
+    def download(key, token):
+        assert case.app.submit("start", asdict(start))["lease"]["manifest_sha256"] == offer.manifest_sha256
+        return raw
+
+    result = pump.client.tick(pump.controller, fetch_chunk=download)
+    assert len(result["collected"]) == 3 and not pump.client.poll()
+    assert result["refused"] == [dict(id=duplicate.sha256, kind="claim", error="upload token replay")]
+    assert case.app.read("lease", lease.attempt_id).transition == "GRANT"
+    assert pump.controller._cell(case.manifest.sha256)["failures"] == 0
+
+
+def test_batched_acks_and_durable_start_rejection(pump_case, monkeypatch):
+    case = pump_case
+    pump = case.pump
+    assert pump.tick()["flushed"]
+    start = case.start(pump, case.offer)
+    grant, = pump.tick()["grants"]
+    requests = [replace(start, offer_id=offer, nonce=f"{i:032x}").signed(WORKER)
+                for i, offer in enumerate((start.offer_id, "a" * 32, start.offer_id), 3)]
+    for request in requests:
+        case.app.submit("start", asdict(request))
+    sent = []
+    send = pump.client.send
+
+    def trace(queue, seq, kind, message):
+        sent.append((kind, message))
+        return send(queue, seq, kind, message)
+
+    monkeypatch.setattr(pump.client, "send", trace)
+    assert len(pump.tick()["refused"]) == 3 and not pump.client.poll()
+    assert [m["offer_id"] for kind, m in sent if kind == "start_reject"] == [start.offer_id, "a" * 32]
+    assert [m["ack"] for kind, m in sent if kind == "ack"] == [[r.sha256 for r in requests]]
+    other = case.open()
+    sent.clear()
+    other.controller.consume_relay_messages([dict(kind="start", record=asdict(requests[0]))])
+    ids = [f"{i:064x}" for i in range(64)]
+    with other.controller.db:
+        for digest in ids:
+            other.controller._emit(case.queue, "ack", dict(ack=[digest]))
+    assert other.tick()["flushed"] and all(k != "start_reject" for k, _ in sent)
+    assert [m["ack"] for k, m in sent if k == "ack"] == [[requests[0].sha256, *ids[:63]], ids[63:]]
+    assert case.app.read("lease", grant.attempt_id).transition == "GRANT"
 
 
 def test_foreign_pilot_cannot_retire_public_deliveries(pump_case):
@@ -1419,6 +1611,8 @@ def test_sidecar_generation_survives_retry_and_reap(pump_case, clock, monkeypatc
 
     with monkeypatch.context() as patch:
         patch.setattr(case.pump.client, "publish_input", unavailable)
+        if not published:
+            assert not case.pump.tick()["flushed"]
         assert not case.pump.tick()["flushed"]
     restaged = set(case.store.list_keys()["keys"])
     assert len(restaged) == 2 and restaged.isdisjoint(original)
@@ -1474,6 +1668,83 @@ def test_ack_timeout_cannot_delay_start(pump_case, schedules, clock, monkeypatch
         assert clock[0] == NOW + 61 and case.pump.controller.pending_staging_acks(case.queue) == [key]
 
 
+def refuse_route(client, route, status, monkeypatch):
+    transport = client.transport
+
+    def respond(method, url, headers, body):
+        if url.endswith("/" + route):
+            response = BytesIO()
+            response.status = status
+            return response
+        return transport(method, url, headers, body)
+
+    monkeypatch.setattr(client, "transport", respond)
+
+
+@pytest.mark.parametrize("route,status", [("input", 401), ("offer", 403), ("offer_cancel", 404), ("contract", 409)])
+def test_proxy_refusal_stops_pump_and_preserves_outbox(pump_case, schedules, monkeypatch, route, status):
+    case = pump_case
+    controller = case.pump.controller
+    if route == "offer_cancel":
+        with controller.db:
+            controller._emit(case.queue, route, dict(kind=route, offer_id="a" * 32, workunit_name="pq_" + "a" * 32))
+    pending = "SELECT * FROM v2_outbound ORDER BY seq"
+    rows = controller.sql(pending).fetchall()
+    with ExitStack() as stack, monkeypatch.context() as patch:
+        refuse_route(case.pump.client, route, status, patch)
+        case.pump.start(stack)
+        assert schedules["relay-pump"][0]() is False
+        assert isinstance(case.pump.failure, wire.RelayPermanentError) and case.pump.failure.status_code == status
+    assert controller.sql(pending).fetchall() == rows
+    assert controller._cell(case.manifest.sha256)["revoked_reason"] is None
+    assert case.open().tick()["flushed"] and case.app.read("offer", case.offer.offer_id) == case.offer
+
+
+def test_telemetry_restart_and_backward_clock(pump_case, schedules, clock, monkeypatch, caplog):
+    case = pump_case
+    assert case.pump.tick()["flushed"]
+    case.start(case.pump, case.offer)
+    pump = case.open()
+    calls = []
+    transport = pump.client.transport
+
+    def trace(method, url, headers, body):
+        calls.append(url.rsplit("/", 1)[1])
+        return transport(method, url, headers, body)
+
+    monkeypatch.setattr(pump.client, "transport", trace)
+    with ExitStack() as stack:
+        pump.start(stack)
+        heartbeat = schedules["relay-time"][0]
+        heartbeat()
+        schedules["relay-pump"][0]()
+        assert pump.failure is None and "status returned HTTP 400" in caplog.text
+        assert not case.app.read("status", case.offer.campaign_id).active_hardware_class_counts
+        calls.clear()
+        for clock[0] in (NOW, NOW - 1):
+            heartbeat()
+            pump.publish_status()
+        assert calls == [] and pump.last_time == pump.last_status == NOW
+    pump = case.open()
+    pump.tick()
+    assert "time returned HTTP 400" in caplog.text and pump.failure is None
+    clock[0] = NOW + 1
+    pump.tick()
+    status = case.app.read("status", case.offer.campaign_id)
+    assert status.as_of_utc_s == case.app.read("time", "clock").utc_s == NOW + 1
+    assert status.active_hardware_class_counts == {"sm_121a": 1}
+
+
+@pytest.mark.parametrize("route,status", [("time", 401), ("status", 403)])
+def test_telemetry_auth_failure_stops_pump(pump_case, schedules, monkeypatch, route, status):
+    pump = pump_case.pump
+    refuse_route(pump.client, route, status, monkeypatch)
+    with ExitStack() as stack:
+        pump.start(stack)
+        assert schedules["relay-time" if route == "time" else "relay-pump"][0]() is False
+        assert isinstance(pump.failure, wire.RelayPermanentError) and pump.failure.status_code == status
+
+
 def test_pump_lock_covers_startup_and_shutdown(pump_case, schedules, monkeypatch):
     from prismaquant import io_spans
 
@@ -1500,7 +1771,8 @@ def test_pump_lock_covers_startup_and_shutdown(pump_case, schedules, monkeypatch
         assert "relay-pump" in schedules
 
 
-def test_permanent_offer_refusal_does_not_block_other_outbox_rows(approved_campaign, public_config, tmp_path):
+@pytest.mark.parametrize("status", [400, 413])
+def test_permanent_offer_refusal_does_not_block_other_outbox_rows(approved_campaign, public_config, tmp_path, status):
     from prismaquant.dag_federated_backend import FederatedPullBackend
 
     _, manifest = approved_campaign
@@ -1515,7 +1787,7 @@ def test_permanent_offer_refusal_does_not_block_other_outbox_rows(approved_campa
         def refuse_once(method, url, headers, body):
             if wire.loads(body)["offer"]["offer_id"] == first.offer_id:
                 response = BytesIO()
-                response.status = 403
+                response.status = status
                 return response
             return transport(method, url, headers, body)
 
@@ -1526,19 +1798,11 @@ def test_permanent_offer_refusal_does_not_block_other_outbox_rows(approved_campa
         assert controller._cell(second.manifest_sha256)["revoked_reason"] is None
 
 
-@pytest.mark.parametrize("expert", ["priors"], indirect=True)
-@pytest.mark.parametrize("boinc", [False, True])
-def test_public_pilot_stages_before_offer_and_publishes_only_aggregates(
-        approved_campaign, expert, golden, tmp_path, clock, boinc, schedules, public_config, prepare):
+@pytest.fixture
+def public_pilot(approved_campaign, tmp_path, public_config, prepare):
     from prismaquant import pact_campaign_reconcile as campaign
-    from prismaquant.dag_federated_local_staging import LocalStagingStore
 
     _, manifest = approved_campaign
-    _, inputs, numeric, data, _ = expert
-    queue, binding = wire.TrustClass.PUBLIC_VOLUNTEER, manifest.binding
-    config = dict(public_config, max_generations=1)
-    roles = {"GRAM_H13", "GRAM_H2", "PRIOR_H13", "PRIOR_H2"}
-
     pins = prepare(manifest)["publication"]
     edges = {"capture": (), "wire[pilot]": ("capture",), "wire[expert]": ("capture",),
              "wire": ("wire[pilot]", "wire[expert]"), "stage1": ("wire",), "solve": ("stage1",),
@@ -1546,6 +1810,60 @@ def test_public_pilot_stages_before_offer_and_publishes_only_aggregates(
     base = campaign.CampaignGraph({n: campaign.Node(("worker", n), p) for n, p in edges.items()}, root=tmp_path,
         prepare=lambda n, p: p, accept=campaign.accept, store=campaign.CampaignStore)
     jobs = ("qwen_depth_gate", "expert_prep", "verify_queue", "trusted_fallback", "mode_a")
+    pilot = campaign.FederatedPilot(family=campaign.DagModelFamily.QWEN4_WIRE_CATALOG, depth_pilots=("wire[pilot]",),
+        experts={"wire[expert]": manifest}, nodes={n: campaign.Node(("trusted", n)) for n in jobs},
+        controller=dict(public_config, max_generations=1), verifier_public_key=PUBLIC,
+        prepare=lambda *_: {}, accept=lambda *_: pins)
+
+    def bind(graph, *_):
+        prep, name = f"expert_prep[{manifest.sha256}]", f"federated_collect[{manifest.sha256}.0]"
+        accepted = graph.accept("expert_prep", dict(manifest=asdict(manifest)), tmp_path)
+        parent = SimpleNamespace(spec=SimpleNamespace(node_key="a" * 64))
+        return graph.bind(name, {prep: parent}, {prep: accepted})
+
+    return base, pilot, bind
+
+
+def test_dry_run_uses_live_collection_key_and_staging_ceiling(public_pilot, tmp_path, monkeypatch):
+    from prismaquant import pact_campaign_reconcile as campaign
+
+    base, pilot, bind = public_pilot
+    state = tmp_path / "state"
+    settings = dict(origin="https://relay.example.org", staging_origin="https://stage.example.org",
+                    max_single_upload_bytes=544)
+    profile = dict(federated=dict(relay_v2=settings, max_unit_failures=1))
+    docs = dict(execution=profile, gpu_admission=None)
+    monkeypatch.setattr(campaign, "_family", lambda *_: (b"{}", docs, lambda *_: base, "verify", ["verify"]))
+    monkeypatch.setattr(campaign.dag_flux_backend.flux, "_source_git", lambda *_: "a" * 40)
+    monkeypatch.setattr(campaign, "_preview_campaign", bind)
+
+    def preview():
+        return campaign.run_campaign(tmp_path / "recipe", tmp_path / "out", dry_run=True,
+                                     federated_state_dir=state, pilot=pilot)
+
+    job = preview()
+    assert "numeric_contract" in job.request["spec"]["publication"] and not state.exists()
+    with ExitStack() as stack:
+        fleet, _ = campaign._fleet_backend(stack, None, profile, state, pilot=pilot)
+        live = bind(campaign.federated_pilot_graph(base, pilot, controller=fleet.federated.v2, max_failures=1))
+    assert job.spec.node_key == live.spec.node_key and job.request == live.request
+    settings["max_single_upload_bytes"] = 543
+    with pytest.raises(ValueError, match="Gram exceeds staging ceiling"):
+        preview()
+
+
+@pytest.mark.parametrize("expert", ["priors"], indirect=True)
+@pytest.mark.parametrize("boinc", [False, True])
+def test_public_pilot_stages_before_offer_and_publishes_only_aggregates(
+        approved_campaign, expert, golden, tmp_path, clock, boinc, schedules, public_pilot):
+    from prismaquant import pact_campaign_reconcile as campaign
+    from prismaquant.dag_federated_local_staging import LocalStagingStore
+
+    base, pilot, bind = public_pilot
+    _, manifest = approved_campaign
+    _, inputs, numeric, data, _ = expert
+    queue, binding = wire.TrustClass.PUBLIC_VOLUNTEER, manifest.binding
+    roles = {"GRAM_H13", "GRAM_H2", "PRIOR_H13", "PRIOR_H2"}
     mode, digest = "BOINC_WEAK_KEY", "d" * 64
     calls, submitted = [], []
     with ExitStack() as stack:
@@ -1568,14 +1886,11 @@ def test_public_pilot_stages_before_offer_and_publishes_only_aggregates(
         client.transport = traced
         submitter = SimpleNamespace(submit_workunit=lambda argv, bundle: submitted.append(wire.loads(bundle)),
                                     cancel_workunit=submitted.append)
-        pilot = campaign.FederatedPilot(family=campaign.DagModelFamily.QWEN4_WIRE_CATALOG, depth_pilots=("wire[pilot]",),
-            experts={"wire[expert]": manifest}, nodes={n: campaign.Node(("trusted", n)) for n in jobs},
-            controller=config, verifier_public_key=PUBLIC, prepare=lambda *_: {}, accept=lambda *_: pins,
-            staging_store=store, relay_client=client, boinc_submitter=submitter if boinc else None)
+        pilot = replace(pilot, staging_store=store, relay_client=client, boinc_submitter=submitter if boinc else None)
         with pytest.raises(ValueError, match="staging store"):
             campaign._public_relay(replace(pilot, staging_store=None), {})
         with pytest.raises(ValueError, match="signing key"):
-            campaign._public_relay(replace(pilot, controller=config | dict(keys={queue: WORKER})), {})
+            campaign._public_relay(replace(pilot, controller=pilot.controller | dict(keys={queue: WORKER})), {})
         remote = replace(pilot, staging_store=None)
         opts = dict(staging_origin="https://staging.example.org")
         for settings, limit in ((opts, 256 << 20), (opts | dict(staging_kind="r2"), 100 << 20),
@@ -1584,15 +1899,12 @@ def test_public_pilot_stages_before_offer_and_publishes_only_aggregates(
             assert resolved["staging_store"].config.max_single_upload_bytes == limit
         with pytest.raises(ValueError, match="staging binding"):
             campaign._public_relay(remote, dict(staging_origin="https://RELAY.example.org:443"))
-        backend = campaign._fleet_backend(stack, None, {}, tmp_path / "state", pilot=pilot).federated
+        fleet, _ = campaign._fleet_backend(stack, None, {}, tmp_path / "state", pilot=pilot)
+        backend = fleet.federated
         controller, pump = backend.v2, backend.relay_pump
         controller.clock = now
         assert controller.allow_public_enrollment and controller.mint_upload_tokens
-        graph = campaign.federated_pilot_graph(base, pilot, controller=controller, max_failures=1)
-        prep, name = f"expert_prep[{manifest.sha256}]", f"federated_collect[{manifest.sha256}.0]"
-        accepted = graph.accept("expert_prep", dict(manifest=asdict(manifest)), tmp_path)
-        parent = SimpleNamespace(spec=SimpleNamespace(node_key="a" * 64))
-        bound = graph.bind(name, {prep: parent}, {prep: accepted})
+        bound = bind(campaign.federated_pilot_graph(base, pilot, controller=controller, max_failures=1))
         keys = bound.request["spec"]["sidecar_keys"]
         assert set(keys) == roles and len(set(keys.values())) == 4
         backend.submit(bound.attempt(1, write=True), after=("a" * 64 + "/1/prep",))
@@ -1603,7 +1915,7 @@ def test_public_pilot_stages_before_offer_and_publishes_only_aggregates(
             assert 0 < interval <= 20
             heartbeat()
             schedules["relay-pump"][0]()
-            assert pump.failure is None and calls[:4] == ["time", "input", "contract", "offer"]
+            assert pump.failure is None and calls[:5] == ["time", "poll", "input", "contract", "offer"]
         assert not schedules
         offer = app.dispatch("GET", "/v2/offers/" + binding.campaign_id)["offers"][0]["offer"]
         assert [s["offer_ref"] for s in submitted] == ([offer] if boinc else [])
@@ -1636,14 +1948,9 @@ def test_public_pilot_stages_before_offer_and_publishes_only_aggregates(
             assert app.read("offer_cancel", offer["offer_id"]).authentic(MINT.public_key)
             assert submitted[-1:] == [offer["boinc_wu_name"]]
         else:
-            for label, size in lease.expected_rate_bytes_map.items():
-                raw = bytes(size)
-                leaf = hashlib.sha256(bytes(size // 3)).hexdigest()
-                roles_meta = tuple(wire.RoleUploadEntry(role, "leaf." + role, size // 3, leaf, False)
-                                   for role in wire.EXPERT_ROLE_ORDER)
-                upload = wire.UploadReceiptMeta(label, size, hashlib.sha256(raw).hexdigest(), roles_meta)
-                store.put(reply["upload_tokens"][label], raw, content_length=size, wire_sha256=upload.wire_sha256)
-                claim = wire.WorkerClaimEnvelope(WORKER_ID, lease.sha256, manifest.software, upload).signed(WORKER)
+            for label in lease.expected_rate_bytes_map:
+                claim, raw = candidate(lease, manifest, label)
+                store.put(reply["upload_tokens"][label], raw, content_length=len(raw), wire_sha256=claim.upload.wire_sha256)
                 app.submit("claim", asdict(claim))
             clock[0] += 15
             assert len(pump.tick()["collected"]) == 6 and not client.poll()

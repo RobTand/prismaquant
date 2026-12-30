@@ -32,8 +32,9 @@ def store_at(path, **limits):
 
 
 @pytest.fixture
-def live(tmp_path):
-    with closing(store_at(tmp_path, max_single_upload_bytes=4, max_unreaped_staged_bytes=4,
+def live(tmp_path, request):
+    limit = getattr(request, "param", 4)
+    with closing(store_at(tmp_path, max_single_upload_bytes=limit, max_unreaped_staged_bytes=limit,
                           max_reads_per_object=4)) as store:
         with staging.LocalStagingHTTPServer(("127.0.0.1", 0), store, require_https=False) as server:
             thread = Thread(target=server.serve_forever)
@@ -78,6 +79,34 @@ def test_loopback(live):
     assert request.store.db.execute("SELECT staged FROM meter").fetchone() == (0,)
     assert json.loads(request("POST", "/v2/reap", 200, MINT.authorize("REAP", 200))[0]) == []
     request("GET", "/v2/object", 404, auth)
+
+
+@pytest.mark.parametrize("live", [16 << 20], indirect=True)
+def test_loopback_large_sidecar_replay(live):
+    request, _ = live
+    body = bytes(16 << 20)
+    auth = MINT.mint(**vars(LEASE), kind="sidecar", rate_label=UPLOAD.rate_label,
+                     expected_byte_size=len(body), expires_utc_s=200)
+    headers = {"X-PQ-Wire-SHA256": bytes_sha256hex(body)}
+    receipt, _ = request("PUT", "/v2/upload", 200, auth, body, **headers)
+    assert request("PUT", "/v2/upload", 200, auth, body, **headers)[0] == receipt
+    request("PUT", "/v2/upload", 409, auth, b"x" * len(body), **headers)
+    assert request.store.r2_put_calls == 1
+    assert request.store._path(json.loads(receipt)["object_key"]).read_bytes() == body
+
+
+def test_busy_upload_is_retryable(live):
+    request, _ = live
+    headers = {"X-PQ-Wire-SHA256": UPLOAD.wire_sha256}
+
+    def chunks():
+        yield DATA[:1]
+        request("PUT", "/v2/upload", 503, token(), DATA, **headers)
+        yield DATA[1:]
+
+    key = put(request.store, data=chunks())
+    assert json.loads(request("PUT", "/v2/upload", 200, token(), DATA, **headers)[0])["object_key"] == key
+    assert request.store.r2_put_calls == 1
 
 
 def test_list_limits_and_authenticated_collection(tmp_path, live):

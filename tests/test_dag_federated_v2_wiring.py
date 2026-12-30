@@ -158,7 +158,8 @@ def test_direct_queue_and_distinct_signing_keys(ctx):
 def test_restart_replays_outbound_and_preserves_tokens_and_nonce(ctx, tmp_path):
     first = ctx.backend()
     sid, offer = submit(ctx, first, tmp_path / "job")
-    lease = first.v2.start(*request(ctx, offer), from_relay=True)
+    start = request(ctx, offer)
+    lease = first.v2.start(*start, from_relay=True)
     rate, *rest = lease.expected_rate_bytes_map
     claim, parts = upload(ctx, lease, rate)
     records = first.v2.collect(lease, claim, iter(parts))
@@ -180,9 +181,10 @@ def test_restart_replays_outbound_and_preserves_tokens_and_nonce(ctx, tmp_path):
 
     assert not c.reconcile_outbound(lambda *_: False)
     assert c.reconcile_outbound(deliver)
-    assert [kind for _, kind, _ in sent] == ["offer", "grant", "ack", "ack"]
+    assert [kind for _, kind, _ in sent] == ["offer", "grant", "ack"]
     assert sent[1][2] == wire.loads(lease.canonical_bytes())
-    assert c.reconcile_outbound(deliver) and len(sent) == 4
+    assert sent[2][2] == dict(ack=[start[0].sha256, claim.sha256])
+    assert c.reconcile_outbound(deliver) and len(sent) == 3
     with pytest.raises(ValueError, match="nonce replay"):
         c.start(*request(ctx, offer))
     with pytest.raises(ValueError, match="token replay"):
