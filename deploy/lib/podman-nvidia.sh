@@ -40,6 +40,7 @@ pq_podman_nvidia_libs() {
     if [[ $reset_nullglob ]]; then shopt -u nullglob; fi
     [[ ${mounted[libcuda.so.1]+set} && ${mounted[libnvidia-ml.so.1]+set} ]] ||
         fail 'Missing host NVIDIA userspace driver libraries'
+    args+=(-e "TRITON_LIBCUDA_PATH=/usr/lib/$multiarch")
 }
 
 pq_podman_nvidia_args() {

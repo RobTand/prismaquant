@@ -1481,7 +1481,8 @@ def test_podman_worker_mounts_selected_gpu_and_host_drivers(tmp_path, machine, t
     assert not any("nvidia.com/gpu" in arg for arg in args)
     assert devices(args) == ["/dev/nvidiactl", "/dev/nvidia-uvm", "/dev/nvidia-uvm-tools", "/dev/nvidia0", "/dev/nvidia1"]
     assert {"--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pid=host"} <= set(args)
-    assert {"GPU_DEVICE_NUM=1", "CUDA_DEVICE_ORDER=PCI_BUS_ID"} <= {v for k, v in zip(args, args[1:]) if k == "-e"}
+    assert {"GPU_DEVICE_NUM=1", "CUDA_DEVICE_ORDER=PCI_BUS_ID", f"TRITON_LIBCUDA_PATH=/usr/lib/{triplet}"} <= {
+        v for k, v in zip(args, args[1:]) if k == "-e"}
     assert [v for k, v in zip(args, args[1:]) if k == "--security-opt"] == [
         f"seccomp={tmp_path}/worker/bwrap-seccomp.json", "systempaths=unconfined"]
     mounts = [v for k, v in zip(args, args[1:]) if k == "-v"]
@@ -1614,13 +1615,18 @@ def test_flux_run_podman_nvidia_profiles(flux_run, tmp_path, profile):
                for arg in ("--device", str(dev / name))]
     base = [*_FLUX_PODMAN, "--cpuset-cpus=2-5,8,10-12", *_FLUX_USER, *network]
     devices += ["-v", f"{tmp_path.resolve()}/libcuda:/usr/lib/aarch64-linux-gnu/libcuda.so.1:ro",
-                "-v", f"{tmp_path.resolve()}/libnvidia-ml:/usr/lib/aarch64-linux-gnu/libnvidia-ml.so.1:ro"]
+                "-v", f"{tmp_path.resolve()}/libnvidia-ml:/usr/lib/aarch64-linux-gnu/libnvidia-ml.so.1:ro",
+                "-e", "TRITON_LIBCUDA_PATH=/usr/lib/aarch64-linux-gnu"]
     assert flux_run("--device", "1", profile=profile) == [
         *base, "-e", "CUDA_DEVICE_ORDER=PCI_BUS_ID", "-e", "GPU_DEVICE_NUM=1", "-e", "CUDA_VISIBLE_DEVICES=1",
         *devices, _FLUX_ID, *_FLUX_COMMAND]
     assert flux_run("--env", "CUDA_VISIBLE_DEVICES=0,1", profile=profile) == [
         *base, "-e", "CUDA_DEVICE_ORDER=PCI_BUS_ID", *devices, "-e", "CUDA_VISIBLE_DEVICES=0,1",
         _FLUX_ID, *_FLUX_COMMAND]
+    (tmp_path / "uname").write_text("#!/bin/sh\necho x86_64\n")
+    (tmp_path / "usr/lib/aarch64-linux-gnu").rename(tmp_path / "usr/lib/x86_64-linux-gnu")
+    args = flux_run(profile=profile)
+    assert "TRITON_LIBCUDA_PATH=/usr/lib/x86_64-linux-gnu" in {v for k, v in zip(args, args[1:]) if k == "-e"}
 
 
 @pytest.mark.parametrize("profile", ["gpu-eval", "tp2-serve-ib"])
@@ -1811,7 +1817,7 @@ def test_flux_run_requires_flux_cpu_affinity_and_command(flux_run, tmp_path):
 
 @pytest.mark.parametrize("key", [
     "LD_PRELOAD", "LD_LIBRARY_PATH", "PATH", "BASH_ENV", "ENV", "PYTHONSTARTUP",
-    "CUDA_DEVICE_ORDER", "GPU_DEVICE_NUM", "FLUX_JOB_ID", "PQX_", "NCCL_bad",
+    "CUDA_DEVICE_ORDER", "GPU_DEVICE_NUM", "TRITON_LIBCUDA_PATH", "FLUX_JOB_ID", "PQX_", "NCCL_bad",
 ])
 def test_flux_run_rejects_environment_overrides(flux_run, key):
     flux_run("--env", f"{key}=test", error="not allowed")
