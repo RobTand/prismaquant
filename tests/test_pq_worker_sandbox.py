@@ -1351,18 +1351,13 @@ fi
                "2"*64, "sha256sum --check", "schema.sql", "constraints.sql", "read_only: true", "network_mode: none"))
 
 
-def test_worker_supervision_and_campaign_rollback(tmp_path):
+def _worker_deploy(tmp_path, machine):
     root = Path(__file__).absolute().parents[1] / "deploy"
-    unit = (root / "worker/pq-worker.service").read_text()
-    assert all(s in unit for s in ("Type=exec", "KillMode=mixed", "Restart=on-failure", "RestartSec=5", "--foreground"))
-    assert "RemainAfterExit" not in unit and "ExecStop" not in unit
-    compose_text = (root / "worker/compose.yml").read_text()
-    assert "PQ_CLIENT_VERSION: ${PQ_CLIENT_VERSION:?" in compose_text
-    assert "stop_grace_period: 60s" in compose_text
-    # Substitute the host device and kernel probes only. Run the actual snapshot and rollback code.
     script = tmp_path / "pq-deploy"
-    source = (root / "pq-deploy").read_text().replace("/dev/nvidia$device", "/dev/null")
+    source = (root / "pq-deploy").read_text().replace("/dev/nvidia", f"{tmp_path}/dev/nvidia")
     source = source.replace("/proc/driver/nvidia/version", "/dev/null").replace("/proc/sys/", str(tmp_path) + "/")
+    (tmp_path / "dev").mkdir()
+    (tmp_path / "dev/nvidia0").symlink_to("/dev/null")
     (tmp_path / "user").mkdir()
     (tmp_path / "user/max_user_namespaces").write_text("1")
     script.write_text(source)
@@ -1385,18 +1380,108 @@ esac
     config, catalog = tmp_path / "config", tmp_path / "catalog"
     config.write_text("{}")
     identity = "https://github.com/RobTand/prismaquant/.github/workflows/release.yml@refs/tags/v2.9.0"
-    arch = "arm64" if os.uname().machine == "aarch64" else "amd64"
+    arch = "arm64" if machine in ("aarch64", "arm64") else "amd64"
     row = dict(backend="cuda", platform="linux/" + arch, registry_ref="ghcr.io/robtand/pq-worker-cuda@sha256:" + PIN,
                digest="sha256:" + PIN, oidc_identity=identity, oidc_issuer="https://token.actions.githubusercontent.com")
     catalog.write_bytes(wire.codec.encoded(dict(schema="prismaquant.deploy.v1", tag="v2.9.0", images=[row])))
     Path(str(catalog) + ".sigstore.json").touch()
     env = dict(PATH=f"{tmp_path}:/usr/bin:/bin", PQ_DEPLOY_STATE=str(tmp_path), PQ_WORKER_CONFIG=str(config))
+    return script, catalog, env
+
+
+@pytest.mark.parametrize("machine,triplet", [("aarch64", "aarch64-linux-gnu"), ("x86_64", "x86_64-linux-gnu")])
+def test_podman_worker_mounts_selected_gpu_and_host_drivers(tmp_path, machine, triplet):
+    script, catalog, env = _worker_deploy(tmp_path, machine)
+    (tmp_path / "podman").symlink_to("docker")
+    uname = tmp_path / "uname"
+    uname.write_text(f"#!/bin/sh\necho {machine}\n")
+    uname.chmod(0o755)
+    dev = tmp_path / "dev"
+    for name in ("nvidiactl", "nvidia-uvm", "nvidia-uvm-tools", "nvidia1", "nvidia-modeset", "nvidia1extra"):
+        (dev / name).symlink_to("/dev/null")
+    (dev / "nvidia2").symlink_to(script)
+    smi, binary = tmp_path / "nvidia-smi", tmp_path / "nvidia-smi.595"
+    binary.touch(mode=0o755)
+    smi.symlink_to(binary.name)
+    source = script.read_text().replace(" /usr/bin/nvidia-smi", f" {smi}")
+    for prefix in ("/usr/lib/$multiarch", "/lib/$multiarch", "/usr/lib64"):
+        source = source.replace(f'"{prefix}"', f'"{tmp_path}{prefix}"')
+    script.write_text(source)
+    usr, lib, lib64 = tmp_path / "usr/lib" / triplet, tmp_path / "lib" / triplet, tmp_path / "usr/lib64"
+    for directory in (usr, lib, lib64):
+        directory.mkdir(parents=True)
+    cuda, nvml = usr / "libcuda.so.1", lib64 / "libnvidia-ml.so.1"
+    driver = usr / "libcuda.so.595"
+    driver.touch()
+    cuda.symlink_to(driver.name)
+    (lib / driver.name).symlink_to(driver)
+    (usr / "libcuda.so.broken").symlink_to("missing")
+    (usr / "libcuda.so.dir").mkdir()
+    (usr / "libnvidia-other.so.1").touch()
+    libs = [nvml, lib / "libnvidia-cfg.so.1"]
+    libs += [usr / f"libnvidia-{name}.so.1" for name in ("ptxjitcompiler", "nvvm", "gpucomp", "allocator")]
+    for path in libs:
+        path.touch()
+    commands = tmp_path / "commands"
+
+    def deploy(error=None, device="1"):
+        commands.write_text("")
+        run = subprocess.run(["bash", script, "worker", "--runtime", "podman", "--device", device, "--catalog", catalog],
+                             env=env, capture_output=True, text=True)
+        creates = [line.split() for line in commands.read_text().splitlines() if line.startswith("create ")]
+        if error:
+            assert run.returncode != 0 and error in run.stderr and not creates
+        else:
+            assert run.returncode == 0, run.stderr
+            args, = creates
+            return args
+
+    def devices(args):
+        return [v.removeprefix(str(tmp_path)) for k, v in zip(args, args[1:]) if k == "--device"]
+
+    args = deploy()
+    assert args == deploy()
+    assert not any("nvidia.com/gpu" in arg for arg in args)
+    assert devices(args) == ["/dev/nvidiactl", "/dev/nvidia-uvm", "/dev/nvidia-uvm-tools", "/dev/nvidia0", "/dev/nvidia1"]
+    assert {"--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pid=host"} <= set(args)
+    assert {"GPU_DEVICE_NUM=1", "CUDA_DEVICE_ORDER=PCI_BUS_ID"} <= {v for k, v in zip(args, args[1:]) if k == "-e"}
+    assert [v for k, v in zip(args, args[1:]) if k == "--security-opt"] == [
+        f"seccomp={tmp_path}/worker/bwrap-seccomp.json", "systempaths=unconfined"]
+    mounts = [v for k, v in zip(args, args[1:]) if k == "-v"]
+    assert f"{binary.resolve()}:/usr/bin/nvidia-smi:ro" in mounts
+    assert sorted(m for m in mounts if ":/usr/lib/" in m) == sorted(
+        f"{path.resolve()}:/usr/lib/{triplet}/{path.name}:ro" for path in [driver, cuda, *libs])
+    deploy("Missing NVIDIA GPU device 2", device="2")
+    binary.chmod(0o644)
+    (dev / "nvidia-uvm-tools").unlink()
+    (dev / "nvidia1").rename(dev / "nvidia7")
+    (dev / "nvidia10").symlink_to("/dev/null")
+    args = deploy()
+    assert devices(args) == ["/dev/nvidiactl", "/dev/nvidia-uvm", "/dev/nvidia0", "/dev/nvidia10", "/dev/nvidia7"]
+    assert "GPU_DEVICE_NUM=1" in args and not any("nvidia-smi" in arg or "nvidia-uvm-tools" in arg for arg in args)
+    for path in (cuda, nvml, dev / "nvidiactl", dev / "nvidia-uvm"):
+        saved = path.rename(tmp_path / "missing")
+        deploy("Missing host NVIDIA userspace driver libraries" if path in (cuda, nvml)
+               else "Missing NVIDIA control or UVM device")
+        saved.rename(path)
+
+
+def test_worker_supervision_and_campaign_rollback(tmp_path):
+    root = Path(__file__).absolute().parents[1] / "deploy"
+    unit = (root / "worker/pq-worker.service").read_text()
+    assert all(s in unit for s in ("Type=exec", "KillMode=mixed", "Restart=on-failure", "RestartSec=5", "--foreground"))
+    assert "RemainAfterExit" not in unit and "ExecStop" not in unit
+    compose_text = (root / "worker/compose.yml").read_text()
+    assert "PQ_CLIENT_VERSION: ${PQ_CLIENT_VERSION:?" in compose_text
+    assert "stop_grace_period: 60s" in compose_text
+    script, catalog, env = _worker_deploy(tmp_path, os.uname().machine)
     for expected, args in (("a", ["--campaign", "a"]), ("b", ["--campaign", "b"]),
                            ("a", ["--rollback"]), ("c", ["--rollback", "--campaign", "c", "--foreground"])):
         run = subprocess.run(["bash", script, "worker", "--catalog", catalog, *args], env=env, capture_output=True)
         assert run.returncode == (17 if "--foreground" in args else 0), run.stderr
         assert (tmp_path / "pq-worker-0/current/campaign").read_text().strip() == expected
         creates = [s for s in (tmp_path / "commands").read_text().splitlines() if s.startswith("create ")]
+        assert "--gpus all" in creates[-1] and "-e CUDA_DEVICE_ORDER=PCI_BUS_ID" in creates[-1]
         assert f"PQ_WORKER_CAMPAIGN={expected}" in creates[-1] and "PQ_CLIENT_VERSION=2.9.0" in creates[-1]
     commands = tmp_path / "commands"
     assert commands.read_text().endswith("wait candidate\n")

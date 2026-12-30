@@ -2,7 +2,8 @@
 
 import asyncio
 from contextlib import ExitStack, closing
-from dataclasses import asdict
+from dataclasses import asdict, replace
+from functools import partial
 from hashlib import sha256
 from http.client import HTTPSConnection
 import json
@@ -27,7 +28,7 @@ from prismaquant.dag_federated_enrollment import EnrollmentRegistry
 from prismaquant.dag_federated_local_staging import configured_server
 from prismaquant.dag_federated_r2_meter import R2MeteredTokenMint
 from prismaquant.dag_federated_relay import (
-    ControllerContract, ControllerTime, KeylessRelayV2, _validated_forwarded_allow_ips, create_relay_app, main,
+    ControllerContract, ControllerTime, KeylessRelayV2, _validated_forwarded_allow_ips, create_relay_app, main, wire,
 )
 from prismaquant.federated_relay_client import StagingClient
 from prismaquant.pq_worker_sandbox import OriginRedirectPolicy
@@ -82,9 +83,13 @@ def _write_cfg(path, doc):
     return path
 
 
-def test_relay_config_valid_and_programmatic_compatibility(tmp_path, monkeypatch):
+@pytest.fixture
+def golden():
     root = Path(__file__).resolve().parents[1]
-    golden = json.loads((root / "tests/dag_fixtures/dag_federated_v2_golden.json").read_text())
+    return json.loads((root / "tests/dag_fixtures/dag_federated_v2_golden.json").read_text())
+
+
+def test_relay_config_valid_and_programmatic_compatibility(tmp_path, monkeypatch, golden):
     binding = golden["manifest"]["binding"]
     mint = R2MeteredTokenMint(secrets.token_bytes(32))
     state_dir = tmp_path / "persistent-relay"
@@ -130,9 +135,81 @@ def test_relay_config_valid_and_programmatic_compatibility(tmp_path, monkeypatch
         create_relay_app(":memory:", controller_keys=mint.public_key)
 
 
-def test_relay_config_fail_closed_invalid_conflicts_and_permissions(tmp_path, monkeypatch):
-    root = Path(__file__).resolve().parents[1]
-    golden = json.loads((root / "tests/dag_fixtures/dag_federated_v2_golden.json").read_text())
+def _relay_request(app, method, path, status=200, scheme="https", body=b"{}"):
+    headers = [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())]
+    scope = dict(type="http", method=method, path=path, scheme=scheme, headers=headers, client=("192.0.2.1", 1))
+    receive, send = AsyncMock(return_value=dict(type="http.request", body=body)), AsyncMock()
+    asyncio.run(app(scope, receive, send))
+    head, reply = send.await_args_list
+    assert head.args[0]["status"] == status
+    return reply.args[0]["body"]
+
+
+@pytest.fixture
+def fleet_config(tmp_path, monkeypatch, golden):
+    cfg, db = tmp_path / "pq-relay.json", tmp_path / "relay.db"
+    public, worker = (bytes.fromhex(golden["public_keys"][name]) for name in ("controller", "worker"))
+    wid = golden["supervisor_start"]["worker_key_id"]
+    base = dict(db_path=str(db), controller_public_key=public.hex(), bindings=[], worker_keys={wid: worker.hex().upper()})
+    _write_cfg(cfg, base)
+    for name in ("PQ_CONTROLLER_PUBLIC_KEY_HEX", "PQ_RELAY_PORT", "FORWARDED_ALLOW_IPS"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(relay_module, "_DEPLOYED_RELAY_STATE_DIR", tmp_path)
+    monkeypatch.setenv("PQ_RELAY_CONFIG", str(cfg))
+    return SimpleNamespace(cfg=cfg, db=db, public=public, worker=worker, wid=wid, base=base)
+
+
+def test_static_fleet_relay_config_and_direct_start(fleet_config, golden):
+    workers = {fleet_config.wid: fleet_config.worker}
+    with pytest.raises(ValueError, match="cannot combine"):
+        create_relay_app(worker_keys=workers)
+    remote = wire.TrustClass.TRUSTED_REMOTE_FLEET
+    with closing(create_relay_app(clock=lambda: golden["lease_grant"]["issued_utc_s"])) as app:
+        assert isinstance(app, KeylessRelayV2) and app.enrollment is None and app._owns_registry is False
+        assert app.worker_public_keys == workers and app.controller_public_key == fleet_config.public
+        assert app.rate_limiter and app.controller_rate_limiter and app.rate_limiter is not app.controller_rate_limiter
+        for path in ("/v2/enroll", "/v2/enroll/challenge"):
+            _relay_request(app, "POST", path, 404)
+        request = golden["supervisor_start"]
+        offer = dict(offer=golden["boinc_offer"], manifest=golden["manifest"])
+        assert app.push("offer", offer) == request["offer_id"]
+        start = dict(request=request, consent=golden["consent"], capability=golden["capability"])
+        assert app.submit("start", start) == {"id": wire.codec.sha256(request)}
+        grant = replace(wire.LeaseTransitionRecord.parse(golden["lease_grant"]), trust_class=remote,
+                        boinc_offer_id_or_none=None, binding_mode="DIRECT").signed(bytes(range(32)))
+        app.push("grant", asdict(grant))
+        assert app.submit("start", start)["lease"] == asdict(grant)
+    with closing(create_relay_app(fleet_config.db, controller_keys={remote: fleet_config.public}, worker_keys=workers)) as app:
+        assert app.enrollment is None and app._owns_registry is False and app.worker_public_keys == workers
+        assert app.read("lease", grant.attempt_id) == grant
+
+
+def test_static_fleet_relay_rejects_invalid_keys_and_enrollment(fleet_config, golden):
+    db, public = fleet_config.db, fleet_config.public
+    wid, worker = fleet_config.wid, fleet_config.worker
+    link = ["BOINC_WEAK_KEY", "1" * 64, wid]
+    binding = golden["manifest"]["binding"]
+    for change in (dict(worker_keys={}), dict(worker_keys=None), dict(worker_keys=[]),
+                   dict(worker_keys={"bad": worker.hex()}), dict(worker_keys={wid: "z" * 64}),
+                   dict(worker_keys={wid: 12}), dict(worker_keys={wid: "abcd"}),
+                   dict(worker_keys={wire.worker_key_id_from_public_key(bytes(32)): "00" * 32}),
+                   dict(worker_keys={"wk-" + "a" * 32: worker.hex()}),
+                   dict(worker_keys={wire.worker_key_id_from_public_key(public): public.hex()}),
+                   dict(bindings=[binding]), dict(account_links=[]), dict(account_links=[link])):
+        _write_cfg(fleet_config.cfg, fleet_config.base | change)
+        with pytest.raises(ValueError):
+            create_relay_app()
+    for keys in ({}, [], {wid: worker.hex()}, {wid: bytearray(worker)}, {wid: bytes(32)},
+                 {wire.worker_key_id_from_public_key(public): public}):
+        with pytest.raises(ValueError):
+            create_relay_app(db, controller_keys=public, worker_keys=keys)
+    for options in (dict(bindings=[wire.PublicCampaignBinding.parse(binding)]), dict(account_links=[link])):
+        with pytest.raises(ValueError, match="cannot combine"):
+            create_relay_app(db, controller_keys=public, worker_keys={wid: worker}, **options)
+    assert not db.exists()
+
+
+def test_relay_config_fail_closed_invalid_conflicts_and_permissions(tmp_path, monkeypatch, golden):
     binding = golden["manifest"]["binding"]
     mint = R2MeteredTokenMint(secrets.token_bytes(32))
     for name in ("PQ_CONTROLLER_PUBLIC_KEY_HEX", "PQ_RELAY_PORT", "FORWARDED_ALLOW_IPS", "PQ_RELAY_CONFIG"):
@@ -325,16 +402,9 @@ def test_relay_coordination_and_local_staging_tls_plane_split(tmp_path):
     seed, now = secrets.token_bytes(32), int(time.time())
     mint = R2MeteredTokenMint(seed)
     with closing(create_relay_app(tmp_path / "relay.db", controller_keys=mint.public_key, clock=lambda: now)) as app:
-        def relay(method, path, status=200, scheme="https", body=b"{}"):
-            headers = [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())]
-            scope = dict(type="http", method=method, path=path, scheme=scheme, headers=headers, client=("192.0.2.1", 1))
-            receive, send = AsyncMock(return_value=dict(type="http.request", body=body)), AsyncMock()
-            asyncio.run(app(scope, receive, send))
-            head, reply = send.await_args_list
-            assert head.args[0]["status"] == status
-            return reply.args[0]["body"]
-
+        relay = partial(_relay_request, app)
         relay("GET", "/healthz", 200, "http")
+        relay("POST", "/v2/enroll", 404)
         relay("POST", "/v2/enroll/challenge", 403, "http")
         challenge = json.loads(relay("POST", "/v2/enroll/challenge"))
         assert challenge["challenge_id"] and challenge["issued_utc_s"] == now < challenge["expires_utc_s"]

@@ -239,16 +239,20 @@ class RelayClient(_HTTPS):
 
 
 class RelayPump:
-    """Deliver one approved public campaign from the existing DAG controller."""
+    """Deliver one DAG campaign to a public volunteer or trusted remote fleet relay."""
 
     def __init__(self, controller, client, manifests, *, boinc_submitter=None):
         self.controller, self.client, self.store = controller, client, controller.staging_store
         self.manifests = {m.sha256: m for m in manifests}
         self.campaign_id, = {m.binding.campaign_id for m in self.manifests.values()}
-        wire.check.require(client.queue == wire.TrustClass.PUBLIC_VOLUNTEER and self.store is not None
+        wire.check.require(client.queue in (wire.TrustClass.PUBLIC_VOLUNTEER, wire.TrustClass.TRUSTED_REMOTE_FLEET)
+                           and self.store is not None
                            and client.mint.public_key == controller.public[client.queue] == self.store.public_key
-                           and client.origin != getattr(self.store, "origin", None), "invalid public relay binding")
-        controller.bind_relay(self.campaign_id, client.origin)
+                           and client.origin != getattr(self.store, "origin", None), "invalid relay binding")
+        if client.queue == wire.TrustClass.PUBLIC_VOLUNTEER:
+            controller.bind_relay(self.campaign_id, client.origin)
+        else:
+            wire.check.require(boinc_submitter is None, "BOINC requires the public volunteer queue")
         self.last_status = self.last_time = None
         self.failure = None
         self.boinc = None
@@ -314,6 +318,8 @@ class RelayPump:
         self.last_time = self._publish_latest(self.last_time, now, self.client.publish_time, now)
 
     def publish_status(self):
+        if self.client.queue != wire.TrustClass.PUBLIC_VOLUNTEER:
+            return
         snapshot = self.controller.public_status(self.campaign_id, len(self.manifests))
         self.last_status = self._publish_latest(self.last_status, snapshot.as_of_utc_s,
                                                 self.client.publish_status, snapshot)
@@ -342,7 +348,10 @@ class RelayPump:
             services.enter_context(PeriodicSampler(run, interval_s=interval, name=name))
 
         with ExitStack() as services:
-            owner = services.enter_context((self.controller.state_dir / "relay-pump.lock").open("a"))
+            queue = self.client.queue
+            lock = ("relay-pump.lock" if queue == wire.TrustClass.PUBLIC_VOLUNTEER
+                    else f"relay-pump-{queue.value.lower()}.lock")
+            owner = services.enter_context((self.controller.state_dir / lock).open("a"))
             fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
             schedule(self.publish_time, 15, "relay-time")
             schedule(lambda: self.client.flush_staging_ack(self.controller), 1, "staging-ack")

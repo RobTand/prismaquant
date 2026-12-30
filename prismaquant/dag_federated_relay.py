@@ -806,8 +806,8 @@ class KeylessRelayV2:
         if method != "POST":
             raise KeyError(path)
         check.mapping(doc, where="metadata")
-        if path.startswith("/v2/enroll/"):
-            if not self.enrollment:
+        if path == "/v2/enroll" or path.startswith("/v2/enroll/"):
+            if not self.enrollment or path == "/v2/enroll":
                 raise KeyError(path)
             if path == "/v2/enroll/challenge":
                 check.require(not doc, "expected empty challenge request")
@@ -925,7 +925,7 @@ class KeylessRelayV2:
 
 
 _RELAY_CONFIG_REQUIRED = frozenset(("db_path", "controller_public_key", "bindings"))
-_RELAY_CONFIG_OPTIONAL = frozenset(("account_links",))
+_RELAY_CONFIG_OPTIONAL = frozenset(("account_links", "worker_keys"))
 _RELAY_CONFIG_KEYS = _RELAY_CONFIG_REQUIRED | _RELAY_CONFIG_OPTIONAL
 _LEGACY_RELAY_ENV_VARS = ("PQ_CONTROLLER_PUBLIC_KEY_HEX", "PQ_RELAY_PORT")
 _RELAY_CONFIG_MAX_BYTES = 1 << 20
@@ -1041,6 +1041,21 @@ def _read_bounded_regular_file(path_str, max_bytes):
         os.close(fd)
 
 
+def _validated_worker_keys(raw_worker_keys, controller_key, *, hex_values=False) -> dict[str, bytes]:
+    check.require(type(raw_worker_keys) is dict and raw_worker_keys, "worker_keys must be a non-empty object")
+    workers = {}
+    for wid, pub in raw_worker_keys.items():
+        check.string(wid, where="worker key id", pattern=_WORKER_KEY_ID)
+        if hex_values:
+            pub = bytes.fromhex(check.string(pub, where="worker public key", pattern=_HEX_64))
+        check.require(type(pub) is bytes, "worker public key must be bytes")
+        wire.check_ed25519_public_key(pub)
+        check.require(wire.worker_key_id_from_public_key(pub) == wid, "wrong worker key id")
+        check.require(pub != controller_key, "controller key cannot be a worker key")
+        workers[wid] = pub
+    return workers
+
+
 def _load_relay_config(environ=None, *, state_dir=None):
     """Load and strictly validate PQ_RELAY_CONFIG JSON for deployed process startup."""
     env = os.environ if environ is None else environ
@@ -1077,6 +1092,11 @@ def _load_relay_config(environ=None, *, state_dir=None):
     raw_bindings = config["bindings"]
     check.require(type(raw_bindings) is list, "relay config bindings must be a list")
     bindings = tuple(wire.PublicCampaignBinding.parse(item) for item in raw_bindings)
+    worker_keys = None
+    if "worker_keys" in config:
+        check.require(not bindings and "account_links" not in config,
+                      "cannot combine worker_keys with bindings or account_links")
+        worker_keys = _validated_worker_keys(config["worker_keys"], controller_key, hex_values=True)
     raw_links = config.get("account_links", ())
     if "account_links" in config:
         check.require(type(raw_links) is list, "relay config account_links must be a list")
@@ -1089,37 +1109,34 @@ def _load_relay_config(environ=None, *, state_dir=None):
         check.sha256(digest, where="account link digest")
         check.string(worker_id, where="account link worker_key_id", pattern=_WORKER_KEY_ID)
         account_links.append((mode, digest, worker_id))
-    return str(resolved_db), controller_key, bindings, tuple(account_links)
+    return str(resolved_db), controller_key, bindings, tuple(account_links), worker_keys
 
 
-def create_relay_app(db_path=None, *, bindings=(), controller_keys=None, account_links=(), clock=time.time,
-                     difficulty_bits=18, **limits):
-    """Use one durable SQLite database for enrollment and the inbox. Load public pins for Uvicorn.
+def create_relay_app(db_path=None, *, bindings=(), controller_keys=None, account_links=(), worker_keys=None,
+                     clock=time.time, difficulty_bits=18, **limits):
+    """Create a durable relay with public enrollment or static remote fleet keys.
 
-    Precedence:
-    - Programmatic call (db_path is not None): uses explicit arguments; KeylessRelayV2 and
-      EnrollmentRegistry remain usable directly with ':memory:' for unit tests, while
-      create_relay_app requires a file path shared between both handles.
-    - Process startup (db_path is None): loads strictly validated JSON from PQ_RELAY_CONFIG
-      and requires db_path to resolve inside the persistent state directory
-      (/var/lib/prismaquant/relay). Rejects combining with explicit bindings/controller_keys/
-      account_links or legacy env vars. Note: when launched via an external ASGI server
-      factory rather than main(), FORWARDED_ALLOW_IPS is validated from the environment,
-      while external CLI proxy flags remain outside the factory's control.
+    Omit db_path to load all keys and bindings from PQ_RELAY_CONFIG.
+    The deployed database must stay in the persistent relay directory.
     """
     if db_path is None:
-        check.require(bindings == () and controller_keys is None and account_links == (),
-                      "cannot combine PQ_RELAY_CONFIG with explicit bindings, controller_keys, or account_links")
-        cfg_db_path, cfg_key, cfg_bindings, cfg_links = _load_relay_config()
-        return create_relay_app(cfg_db_path, controller_keys=cfg_key, bindings=cfg_bindings,
-                                account_links=cfg_links, clock=clock, difficulty_bits=difficulty_bits, **limits)
+        check.require(bindings == () and controller_keys is None and account_links == () and worker_keys is None,
+                      "cannot combine PQ_RELAY_CONFIG with explicit bindings, controller_keys, account_links "
+                      "or worker_keys")
+        db_path, controller_keys, bindings, account_links, worker_keys = _load_relay_config()
     check.require(str(db_path) != ":memory:", "relay needs a shared database file")
+    limits.setdefault("rate_limiter", EdgeRateLimiter())
+    limits.setdefault("controller_rate_limiter", EdgeRateLimiter())
+    if worker_keys is not None:
+        check.require(not bindings and not account_links, "cannot combine worker_keys with bindings or account_links")
+        public = (controller_keys[wire.TrustClass.TRUSTED_REMOTE_FLEET]
+                  if isinstance(controller_keys, dict) else controller_keys)
+        validated_workers = _validated_worker_keys(worker_keys, public)
+        return KeylessRelayV2(public, validated_workers, enrollment=None, db_path=db_path, clock=clock, **limits)
     public = (controller_keys[wire.TrustClass.PUBLIC_VOLUNTEER]
               if isinstance(controller_keys, dict) else controller_keys)
     registry = EnrollmentRegistry(db_path, bindings=bindings, account_links=account_links,
                                   difficulty_bits=difficulty_bits, clock=clock)
-    limits.setdefault("rate_limiter", EdgeRateLimiter())
-    limits.setdefault("controller_rate_limiter", EdgeRateLimiter())
     try:
         app = KeylessRelayV2(public, {}, enrollment=registry, db_path=db_path, clock=clock, **limits)
     except Exception:
@@ -1132,14 +1149,10 @@ def create_relay_app(db_path=None, *, bindings=(), controller_keys=None, account
 def main(argv=None):
     """Run pq-relay behind the local HTTPS proxy.
 
-    Configuration contract and precedence (fail-closed):
-    - Config JSON: PQ_RELAY_CONFIG (container default /run/secrets/pq-relay.json; required
-      keys: db_path, controller_public_key, bindings; optional: account_links). Legacy env
-      vars PQ_CONTROLLER_PUBLIC_KEY_HEX and PQ_RELAY_PORT are rejected.
-    - Listen address: CLI --host (default 127.0.0.1) and --port (default 8080; container
-      entrypoint passes --host 0.0.0.0 --port 8443).
-    - Proxy header trust: FORWARDED_ALLOW_IPS (defaults to 127.0.0.1 when unset; validated
-      for exact IPs and explicit canonical bounded CIDRs).
+    PQ_RELAY_CONFIG requires db_path, controller_public_key and bindings.
+    Public enrollment permits account_links. Static fleet worker_keys require
+    empty bindings and no account_links. Set the listener with --host and --port.
+    FORWARDED_ALLOW_IPS limits trusted proxies and defaults to 127.0.0.1.
     """
     import argparse
 

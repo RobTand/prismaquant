@@ -1,8 +1,9 @@
 """Real loopback HTTPS only. Budget one CPU, three listeners and 1 GiB per test worker."""
 
 import asyncio
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import asdict, replace
+import fcntl
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -36,6 +37,7 @@ from tests.dag_fixtures.federated_expert import (
 
 WORKER, VERIFIER = bytes(range(32, 64)), bytes(range(64, 96))
 PUBLIC = wire.TrustClass.PUBLIC_VOLUNTEER
+REMOTE = wire.TrustClass.TRUSTED_REMOTE_FLEET
 ADDRESS = ("127.0.0.1", 0)
 LEAVES = {role: role for role in wire.EXPERT_ROLE_ORDER}
 
@@ -178,9 +180,19 @@ class UntilIdle(Event):
 
 
 @pytest.fixture
-def fleet(tmp_path, tls, monkeypatch, public_config, expert, approved_campaign, prepare, golden):
+def fleet(request, tmp_path, tls, monkeypatch, public_config, expert, approved_campaign, prepare, golden):
     _, manifest = approved_campaign
     binding = manifest.binding
+    queue = getattr(request, "param", PUBLIC)
+    worker_key = wire.ed25519_public_key(WORKER)
+    if queue == PUBLIC:
+        relay_config = dict(bindings=[binding], difficulty_bits=3)
+        controller_config = dict(public_config, allow_public_enrollment=True)
+    else:
+        worker = wire.WorkerIdentity(wire.worker_key_id_from_public_key(worker_key), queue, (manifest.operation,))
+        relay_config = dict(worker_keys={worker.worker_key_id: worker_key})
+        controller_config = dict(public_config, keys={queue: CONTROLLER}, workers=[(worker, worker_key)],
+                                 campaign_registry=None)
     _, inputs, numeric, data, _ = expert
     x = SimpleNamespace(root=tmp_path, manifest=manifest, prepare=prepare, inputs=inputs, numeric=numeric, data=data,
                         now=NOW, log=[], menus=[], sleeps=[], ranges=[], expected_refused=[],
@@ -220,7 +232,7 @@ def fleet(tmp_path, tls, monkeypatch, public_config, expert, approved_campaign, 
         def child(request):
             x.menus.append(request.rate_menu)
             return x.run(request)
-        launcher = sandbox.SandboxLauncher(MINT.public_key, wire.ed25519_public_key(WORKER), x.cap, probe,
+        launcher = sandbox.SandboxLauncher(MINT.public_key, worker_key, x.cap, probe, trust_class=queue,
             client_version="2.1.0", gpu_device_num=0, test_runner=child, clock=now, sleep=tick)
         network = sandbox.OriginRedirectPolicy(x.relay, x.meter, input_origin=x.mirror, allow_private_fleet_origins=True)
         x.worker = daemon.VolunteerSupervisorV2(launcher, network, WORKER, progress_dir=tmp_path / "progress",
@@ -230,7 +242,7 @@ def fleet(tmp_path, tls, monkeypatch, public_config, expert, approved_campaign, 
     def publish(*cells):
         jobs = [prepare(manifest, cell) for cell in (cells or [manifest.cell_id])]
         x.pump = RelayPump(x.controller, x.client, [job["manifest"] for job in jobs])
-        offers = [x.controller.offer(**job) for job in jobs]
+        offers = [x.controller.offer(queue=queue, **job) for job in jobs]
         for _ in jobs:
             assert not x.pump.tick()["refused"]
         return offers
@@ -249,8 +261,8 @@ def fleet(tmp_path, tls, monkeypatch, public_config, expert, approved_campaign, 
     with ExitStack() as stack:
         stack.callback(torch.set_num_threads, torch.get_num_threads())
         torch.set_num_threads(1)
-        x.app = stack.enter_context(closing(create_relay_app(tmp_path / "relay.db", bindings=[binding],
-            controller_keys=MINT.public_key, clock=now, difficulty_bits=3)))
+        x.app = stack.enter_context(closing(create_relay_app(tmp_path / "relay.db", controller_keys=MINT.public_key,
+                                                           clock=now, **relay_config)))
         x.store = stack.enter_context(closing(LocalStagingStore(tmp_path / "staging", MINT.public_key, clock=now)))
         def origin(handler):
             server = ThreadingHTTPServer(ADDRESS, handler)
@@ -258,10 +270,10 @@ def fleet(tmp_path, tls, monkeypatch, public_config, expert, approved_campaign, 
             return stack.enter_context(listen(server, tls))
         x.relay, x.mirror = origin(RelayHandler), origin(Weights)
         x.meter = stack.enter_context(listen(LocalStagingHTTPServer(ADDRESS, x.store, ssl_context=tls, max_connections=6)))
-        x.client = RelayClient(x.relay, CONTROLLER, clock=now)
+        x.client = RelayClient(x.relay, CONTROLLER, queue=queue, clock=now)
         store = StagingClient(x.meter, MINT.public_key, clock=now)
         backend = stack.enter_context(closing(FederatedPullBackend(tmp_path / "controller", clock=now, lease_s=20,
-            v2=dict(public_config, allow_public_enrollment=True, mint_upload_tokens=True, staging_store=store,
+            v2=dict(controller_config, mint_upload_tokens=True, staging_store=store,
                     max_generations=1, offer_s=10))))
         x.controller = backend.v2
         x.worker = bootstrap({}, Event())
@@ -311,7 +323,7 @@ def collect(x, *, expected_refused=0):
     result = x.pump.tick()
     assert len(result["refused"]) == expected_refused and len(result["collected"]) == 6
     assert len(result["claims"]) == 2 and not x.client.poll()
-    keys = x.controller.pending_staging_acks(PUBLIC)
+    keys = x.controller.pending_staging_acks(x.client.queue)
     assert len(keys) == 2 and set(keys) <= set(x.store.list_keys()["keys"])
     weights = {role: np.full((16, 16), 2**i, dtype=np.float32) for i, role in enumerate(wire.EXPERT_ROLE_ORDER)}
     verifier = ExpertVerifier(manifest=x.manifest, controller_public_key=MINT.public_key, leaf_ids=LEAVES,
@@ -335,14 +347,41 @@ def collect(x, *, expected_refused=0):
         assert x.store._path(key).exists()
         x.client.flush_staging_ack(x.controller)
         assert not x.store._path(key).exists()
-    assert not x.controller.pending_staging_acks(PUBLIC)
+    assert not x.controller.pending_staging_acks(x.client.queue)
     assert not set(keys) & set(x.store.list_keys()["keys"])
     token = MINT.authorize("REAP", x.now + 30)
     assert read_json(x.meter + "/v2/reap", method="POST", data=b"", headers={"Authorization": "Bearer " + token}) == []
     x.now += 1
     x.pump.publish_status()
-    final = status(x)
-    assert final.verified_cells == final.completed_cells == 1 and not final.active_hardware_class_counts
+    if x.client.queue == PUBLIC:
+        final = status(x)
+        assert final.verified_cells == final.completed_cells == 1 and not final.active_hardware_class_counts
+
+
+@pytest.mark.parametrize("fleet", [REMOTE], indirect=True)
+def test_trusted_remote_fleet_zero_r2_lifecycle(fleet, monkeypatch):
+    x = fleet
+    with pytest.raises(ValueError, match="BOINC"):
+        RelayPump(x.controller, x.client, [x.manifest], boinc_submitter=object())
+    offer, = x.publish()
+    assert x.controller.relay_origin is None and x.app.enrollment is None
+    assert x.serve() == [5] and not x.worker.active_path.exists()
+    assert x.grant.trust_class == REMOTE and x.grant.binding_mode == "DIRECT" and x.grant.boinc_offer_id_or_none is None
+    assert x.grant.worker_key_id == x.worker.launcher.worker_id
+    assert x.menus == [(1, 1.5)] and sorted(x.ranges) == [(0, 511), (512, 1023), (1024, 1535)]
+    starts = [doc for path, code, doc in x.log if path == "/v2/start" and code == 200]
+    assert len(starts) == 2 and starts[0] == starts[1] and starts[0]["request"]["offer_id"] == offer.offer_id
+    collect(x)
+    assert not any(path.startswith("/v2/enroll") or path == "/v2/controller/status" for path, _, _ in x.log)
+    assert x.app.read("status", x.manifest.binding.campaign_id) is None
+
+    monkeypatch.setattr("prismaquant.io_spans.PeriodicSampler", lambda *args, **kwargs: nullcontext())
+    with (x.controller.state_dir / "relay-pump.lock").open("a") as public, ExitStack() as stack:
+        fcntl.flock(public, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        x.pump.start(stack)
+        assert (x.controller.state_dir / "relay-pump-trusted_remote_fleet.lock").is_file()
+        with pytest.raises(BlockingIOError):
+            x.pump.start(stack)
 
 
 def test_signed_zero_r2_lifecycle(fleet):
