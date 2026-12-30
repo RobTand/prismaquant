@@ -48,6 +48,7 @@ Three things older docs get wrong and this index does not:
 |---|---|---|
 | [compressed-tensors](../prismaquant/lane_specs/compressed_tensors.json) | Stock vLLM | Pipeline default |
 | [pqx](../prismaquant/lane_specs/pqx.json) | vLLM with `vllm-pqx` and `pqx-ext` | PACT default. URTQ1 is a PQX codec. |
+| [DSV4.1 Stage 4](DSV41_STAGE4.md) | PQX memory and serving checks on Spark | Current validation procedure |
 | [GGUF](lanes/gguf.md) | Historical record | Deprecated and frozen |
 
 ---

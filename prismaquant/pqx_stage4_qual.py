@@ -9,11 +9,13 @@ from pathlib import Path
 from . import pqx_runtime
 from .contract_checks import Contract, exact_json_equals
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
-from .model_profiles.registry import resolve_profile
+from .model_profiles.structure import load_structure_spec
 from .pqx_export import SCHEMA, serve_modes
-from .pqx_tiered_solve import deployment, rank_budget
-from .spark_mem_probe import GRAPH
+from .pqx_tiered_solve import deployment, engine_settings, rank_budget
+from .pqx_topology import native_wkv
+from .spark_mem_probe import GRAPH, PARITY_PROMPTS, WINDOWS
 from .spark_mem_profile import HEADER, PHASES, PYNCCL, profile_json
+from .urtq_spec import MOE_BOUNDARY_TOKENS, PQX_V11_TOKENS, URTQ1_QUARTER_RATES_TOKEN
 
 check = Contract(prefix="PQX Stage 4: ")
 _positive = partial(check.integer, where="count", minimum=1)
@@ -39,16 +41,24 @@ def _contract(export):
     topology, cond, weights = spec["topology"], spec["conditions"], spec["resident_by_rank"]
     check.require(topology in ("tp1", "tp2") and len(weights) == int(topology[-1]), "wrong world")
     _equal(spec["delta_bytes"], [0] * (len(weights) + 1), "export bytes")
-    memory = resolve_profile("deepseek_v41", ["DeepseekV41ForCausalLM"]).release().memory
+    release_spec = load_structure_spec("deepseek_v41").release
+    memory = release_spec.memory
     tp1 = topology == "tp1"
     budget = cond | dict(runtime=True, mem_available_bytes=max(cond["required_mem_available_bytes"]))
     if cond["free_floor_bytes"] != memory["free_floor_bytes"]:
         _equal(spec["use"], "experiment", "lower floor arm use")
         budget["target_resident_bytes"] = [int(spec["arm"].removeprefix("pact-"))]
         check.require(spec["arm"].startswith("pact-") and weights[0] <= budget["target_resident_bytes"][0], "wrong experiment")
-    _, outside, _ = rank_budget(budget, {"release_topology": topology}, memory)
+    caps, outside, _ = rank_budget(budget, {"release_topology": topology}, memory)
     required = [_positive(w) + extra + cond["free_floor_bytes"] for w, extra in zip(weights, outside, strict=True)]
     _equal(cond["required_mem_available_bytes"], required, "rank budget")
+    check.require(all(w <= cap for w, cap in zip(weights, caps, strict=True)), "rank exceeds admission_limit_bytes")
+    check.require(cond["context_tokens"] < cond["max_model_len"] and all(sum(w) <= cond["max_model_len"] for w in WINDOWS.values()),
+                  "engine cannot hold the probe workload")
+    tokens = spec["must_understand"]
+    check.require(isinstance(tokens, list) and len(set(tokens)) == len(tokens) and {"urtq1", URTQ1_QUARTER_RATES_TOKEN} <= set(tokens) <= PQX_V11_TOKENS
+                  and set(tokens) & MOE_BOUNDARY_TOKENS == {dict(release_spec.moe_boundaries)[topology]}, "unsupported PQX 1.1 must_understand")
+    wkv = (157_440_000 if native_wkv(tokens) else 314_572_800) // len(weights)
     tables = [dict(tensor=k, tier=v) for k, v in spec["tables"].items()]
     modes = serve_modes(tables, "embed.weight")
     _equal(cond["embed_mode"], modes["PQX_EMBED_MODE"], "export embed_mode")
@@ -58,13 +68,13 @@ def _contract(export):
     start = deployment(cond, topology, memory)
     env = start["env"] | modes | dict(PQX_RELEASE_SHA256=release)
     _equal(spec["serve"], dict(env=env, args=["--load-format", "pqx", "--language-model-only", *start["args"]]), "serve contract")
-    live = PINS | dict(release_sha256=release, max_model_len=cond.get("max_model_len", cond["context_tokens"]),
+    live = PINS | dict(release_sha256=release, max_model_len=cond["max_model_len"], admission_limit_bytes=cond["admission_limit_bytes"],
                        sequences=cond["sequences"], tp=len(weights), expert_parallel=False, prefix_caching=False,
                        kv_cache_bytes=cond["kv_cache_bytes"], num_blocks=cond["kv_cache_bytes"] // memory["v1_pages"]["block_bytes"],
                        free_floor_bytes=cond["free_floor_bytes"], embed_mode=cond["embed_mode"], engram_mode=modes["PQX_ENGRAM_MODE"],
-                       **memory["engine"])
+                       **engine_settings(topology, memory))
     buffers = (memory["envelopes"]["tp1"] if tp1 else memory["tp2_projection"])["runtime_buffer_bytes"]
-    return spec, bytes_sha256hex(raw), live, buffers
+    return spec, bytes_sha256hex(raw), live, buffers, wkv
 
 
 def _memory(raw, floor, required):
@@ -85,7 +95,9 @@ def _memory(raw, floor, required):
         peak_anon, minimum = max(peak_anon, anon - anon0), min(minimum, avail)
     check.require(count >= 2, "empty or incomplete memory trace")
     check.require(minimum >= floor, "free floor breached")
-    return dict(start=start, end=end, min_mem_available_bytes=minimum, peak_uma_used_bytes=peak, peak_anon_bytes=peak_anon)
+    check.require(peak <= required - floor, "peak UMA exceeds rank budget")
+    return dict(start=start, end=end, baseline_bytes=baseline, swap_free_start=swap0, min_mem_available_bytes=minimum,
+                peak_uma_used_bytes=peak, peak_anon_bytes=peak_anon)
 
 
 def _series(series, start, end, power):
@@ -105,12 +117,22 @@ def _series(series, start, end, power):
     check.require(samples[0][0] <= start and last >= end, "Netdata outside profile")
 
 
+def _workload(work, requests, prompt, completion):
+    _equal([work["requests"], work["prompt_tokens"], work["completion_tokens"]], [requests, prompt, completion], "observed workload")
+    start, end = _number(work["t_start"]), _number(work["t_end"])
+    check.require(start < end, "invalid workload interval")
+    return start, end
+
+
 def _power(boards, windows):
     check.require(windows["prefill"]["t_end"] <= windows["decode"]["t_start"], "overlapping power windows")
     report = {}
-    for phase in ("prefill", "decode"):
+    for phase, (size, generated) in WINDOWS.items():
         win = windows[phase]
-        a, b, tokens = _number(win["t_start"]), _number(win["t_end"]), _positive(win["tokens"])
+        requests = _positive(win["requests"])
+        a, b = _workload(win, requests, size * requests, generated * requests)
+        tokens = win["prompt_tokens" if phase == "prefill" else "completion_tokens"]
+        _equal(win["tokens"], tokens, "window tokens")
         check.require(b - a >= 45, "short power window")
         energy = [0., 0.]
         for board, trace in boards:
@@ -122,8 +144,8 @@ def _power(boards, windows):
                 energy[edge] += math.fsum(w * max(0, min(t + step, b) - max(t, a))
                                           for t, w in ((s - edge * step, v) for s, v in data)) / (1000 if board["units"] == "mW" else 1)
         check.require(min(energy) > 0 and math.isfinite(max(energy)), "invalid power integral")
-        report[phase] = dict(tokens=tokens, tok_per_joule=tokens / max(energy), energy_j_range=sorted(energy),
-                             envelope_fraction=max(energy) / ((b - a) * 140 * len(boards)))
+        report[phase] = win | dict(tok_per_joule=tokens / max(energy), energy_j_range=sorted(energy),
+                                   envelope_fraction=max(energy) / ((b - a) * 140 * len(boards)))
     return report
 
 
@@ -143,10 +165,25 @@ def _inspect(doc, worker, expected, routes):
     _equal(doc["urtq1_routes"], routes["urtq1"], "URTQ1 census")
 
 
+def _pynccl_phases(groups, tp):
+    if tp == 1:
+        _equal(groups, None, "TP1 PyNCCL")
+        return ()
+    owners = groups["owners"]
+    if groups["disabled"] is True:
+        _equal(owners, {"tp": None, "ep": None}, "disabled PyNCCL")
+        return ()
+    check.require(groups["disabled"] is False and owners["tp"] == "tp" and owners["ep"] in ("tp", "ep", None),
+                  "invalid PyNCCL owners")
+    return PYNCCL if owners["ep"] == "ep" else PYNCCL[:2]
+
+
 def _communicators(phases):
     """Signed deltas across each synchronized communicator warmup. Host and CUDA scopes can overlap."""
     result = {}
     for role in ("tp", "ep"):
+        if f"{role}_pynccl_start" not in phases:
+            continue
         first, last = (phases[f"{role}_pynccl_{suffix}"] for suffix in ("start", "warmup"))
         check.require(first["group"].startswith(role + ":") and _positive(first["world_size"]) == 2, "wrong PyNCCL group")
         _equal([first["group"], first["nccl_version"], first["world_size"]],
@@ -160,26 +197,33 @@ def _communicators(phases):
     return result
 
 
-def _qualify_rank(root, rank, eager, spec, digest, live, buffers):
+def _qualify_rank(root, rank, eager, spec, digest, live, buffers, wkv, probe, proof):
     def read(kind):
         return profile_json((root / f"{kind}_rank{rank}.json").read_bytes())
 
     receipt = read("trace")
     memory, profile = ((root / f"{k}_rank{rank}.{ext}").read_bytes() for k, ext in (("memory", "csv"), ("profile", "jsonl")))
-    trace = _memory(memory, live["free_floor_bytes"], spec["conditions"]["required_mem_available_bytes"][rank])
+    required = spec["conditions"]["required_mem_available_bytes"][rank]
+    limit = required - live["free_floor_bytes"]
+    trace = _memory(memory, live["free_floor_bytes"], required)
     host, job = (check.string(receipt[k], where=k) for k in ("host_id", "job_id"))
     identity = dict(host_id=host, job_id=job, rank=rank, export_sha256=digest, release_sha256=live["release_sha256"])
     _equal(receipt, identity | dict(exit_code=0, memory_sha256=bytes_sha256hex(memory), profile_sha256=bytes_sha256hex(profile)), "trace receipt")
     rows = [profile_json(line) for line in profile.splitlines()]
-    sequence = PHASES[:1] + (PYNCCL if live["tp"] == 2 else ()) + PHASES[1:]
-    _equal([r["phase"] for r in rows], [p for p in sequence if not eager or p != "graph_capture"], "profile phases")
     phases = {r["phase"]: r for r in rows}
+    groups = phases["nccl_init"]["pynccl"]
+    sequence = PHASES[:1] + _pynccl_phases(groups, live["tp"]) + PHASES[1:]
+    _equal([r["phase"] for r in rows], [p for p in sequence if not eager or p != "graph_capture"], "profile phases")
     expected = spec["resident_by_rank"][rank] + buffers
     worker, last = None, trace["start"]
     for row in rows:
         _equal({k: row[k] for k in identity}, identity, "profile identity")
         trace["min_mem_available_bytes"] = min(trace["min_mem_available_bytes"], _positive(row["available"]))
         check.require(trace["min_mem_available_bytes"] >= live["free_floor_bytes"], "phase crossed free floor")
+        swap = check.integer(row["swap_free"], where="phase free swap", minimum=0)
+        used = trace["baseline_bytes"] - row["available"] + max(0, trace["swap_free_start"] - swap)
+        trace["peak_uma_used_bytes"] = max(trace["peak_uma_used_bytes"], used)
+        check.require(used <= limit, "phase peak UMA exceeds rank budget")
         check.require(last <= _number(row["start"]) <= _number(row["end"]) <= trace["end"], "phase outside memory trace")
         last = row["end"]
         owner, = [p for p in row["processes"] if p["pid"] == row["pid"]]
@@ -193,14 +237,12 @@ def _qualify_rank(root, rank, eager, spec, digest, live, buffers):
         model = 0 if row["phase"] in ("startup", *PYNCCL, "nccl_init") else expected
         cache = live["kv_cache_bytes"] if model and row["phase"] != "weight_load" else 0
         _equal([cuda["model_bytes"], cuda["kv_bytes"], cuda["unique_bytes"]], [model, cache, model + cache], "unique CUDA bytes")
-        limit = spec["conditions"]["required_mem_available_bytes"][rank] - live["free_floor_bytes"]
+        check.integer(cuda["workspace_bytes"], where="workspace bytes", minimum=0, maximum=cuda["allocated"])
         pqx_runtime.require_reserved_delta(cuda["reserved"], cuda["allocated"], resident_bytes=model + cache,
                                            max_reserved_delta_bytes=limit - cuda["allocated"])
     load = phases["weight_load"]
     _equal(load["runtime"], spec["runtime"], "runtime identity")
-    wkv = load["engram_wkv_bytes"]
-    check.require(set(wkv) == {"layers.1.engram.wkv", "layers.14.engram.wkv"} and all(_positive(n) for n in wkv.values()),
-                  "missing Engram WKV census")
+    _equal(load["engram_wkv_bytes"], {f"layers.{i}.engram.wkv": wkv for i in (1, 14)}, "Engram WKV census")
     routes = load["routes"]
     for counts in routes.values():
         _equal([counts["fallback"], counts["plain"]], [0, 0], "non-native routes")
@@ -209,13 +251,19 @@ def _qualify_rank(root, rank, eager, spec, digest, live, buffers):
                   "activation census mismatch")
     pqx_runtime.require_census(load["cuda"]["model_bytes"], routes, expected, urtq_selected=True)
     _equal(phases["kv_init"]["live"], live | dict(eager=eager), "live serve contract")
-    prefill = phases["prefill"]
-    proof = profile_json((root / "memory_proof.json").read_bytes())
+    prefill, decode = phases["prefill"], phases["decode"]
     prompt = _positive(proof["memory_prompt_tokens"])
     check.require(spec["conditions"]["context_tokens"] <= prompt < live["max_model_len"], "prompt does not prove the declared context")
     _equal(prefill["memory_prompt_tokens"], prompt, "worker prompt count")
+    sequences = live["sequences"]
+    _equal([proof["requests"], prefill["requests"]], [sequences, sequences], "concurrent requests")
+    start, end = _workload(probe["memory"], sequences, sequences * prompt, sequences)
+    a, b = _workload(probe["parity"], len(PARITY_PROMPTS), sum(PARITY_PROMPTS), 16 * len(PARITY_PROMPTS))
+    check.require(trace["start"] <= start <= prefill["start"] <= prefill["end"] <= end <= a
+                  <= _number(decode["t_start"]) < _number(decode["t_end"]) <= decode["start"] <= decode["end"] <= b <= trace["end"],
+                  "worker outside request interval")
     if rank == 0:
-        _equal(proof, identity | dict(pid=worker[0], memory_prompt_tokens=prompt, end=prefill["end"]), "proof identity")
+        _equal(proof, identity | dict(pid=worker[0], memory_prompt_tokens=prompt, requests=sequences, end=prefill["end"]), "proof identity")
     h16 = None
     if eager:
         doc = read("inspect")
@@ -228,17 +276,17 @@ def _qualify_rank(root, rank, eager, spec, digest, live, buffers):
                           and _number(h16["fp32_small_m_bit_equal_pct"]) == 100 and 0 <= _number(h16["h16_rel_l2_error"]) <= 0.005, "H16 parity")
     else:
         _equal(phases["graph_capture"]["graph"], GRAPH, "graph configuration")
-        graph = read("graph_replays")
-        _equal([graph["pid"], graph["rank"]], [worker[0], rank], "graph worker")
-        _positive(graph["replays"])
-        check.require(phases["graph_capture"]["end"] <= _number(graph["first_replay_ts"])
-                      <= _number(graph["last_replay_ts"]) <= trace["end"], "replay outside graph run")
+        before = check.integer(decode["replays_before"], where="replays before", minimum=0)
+        after = check.integer(decode["replays_after"], where="replays after", minimum=0)
+        check.require(after > before, "no graph replay during real decode")
+        check.require(b <= _number(probe["windows"]["prefill"]["t_start"]), "power window overlaps parity")
+        trace.update(replays_before=before, replays_after=after, replay_delta=after - before)
     board = read("netdata")
     _equal([board["host_id"], board["job_id"], board["rank"]], [host, job, rank], "Netdata identity")
     for key in ("memory", "power"):
         _series(board[key], trace["start"], trace["end"], key == "power")
-    comms = _communicators(phases) if live["tp"] == 2 else {}
-    summary = receipt | trace | dict(resident_bytes=expected, routes=routes, memory_prompt_tokens=prompt, pynccl=comms, engram_wkv_bytes=wkv)
+    summary = receipt | trace | dict(resident_bytes=expected, routes=routes, memory_prompt_tokens=prompt, requests=sequences,
+                                     pynccl_groups=groups, pynccl=_communicators(phases), engram_wkv_bytes=load["engram_wkv_bytes"])
     return summary, h16, board["power"]
 
 
@@ -254,20 +302,24 @@ def _probe_parity(eager, graph):
 
 
 def qualify(export, results):
-    spec, digest, live, buffers = _contract(export)
+    spec, digest, live, buffers, wkv = _contract(export)
     runs = {}
     for mode in ("eager", "graph"):
         root = results / mode
-        ranks, h16, boards = zip(*(_qualify_rank(root, r, mode == "eager", spec, digest, live, buffers) for r in range(live["tp"])))
-        check.require(len({row["host_id"] for row in ranks}) == len(ranks) and len({row["job_id"] for row in ranks}) == 1, "rank hosts or jobs differ")
         probe = profile_json((root / "probe.json").read_bytes())
+        proof = profile_json((root / "memory_proof.json").read_bytes())
+        ranks, h16, boards = zip(*(_qualify_rank(root, r, mode == "eager", spec, digest, live, buffers, wkv, probe, proof)
+                                   for r in range(live["tp"])))
+        check.require(len({row["host_id"] for row in ranks}) == len(ranks) and len({row["job_id"] for row in ranks}) == 1, "rank hosts or jobs differ")
+        _equal(ranks[-1]["pynccl_groups"], ranks[0]["pynccl_groups"], "rank PyNCCL owners")
         _equal([probe["job_id"], probe["mode"], probe["export_sha256"]], [ranks[0]["job_id"], mode, digest], "probe identity")
-        runs[mode] = dict(ranks=list(ranks))
+        runs[mode] = dict(ranks=list(ranks), memory=probe["memory"], parity_work=probe["parity"])
         if mode == "eager":
             runs[mode]["h16"] = h16[0]
             eager_probe = probe
         else:
             _equal([r["host_id"] for r in ranks], [r["host_id"] for r in runs["eager"]["ranks"]], "host placement")
+            _equal(ranks[0]["pynccl_groups"], runs["eager"]["ranks"][0]["pynccl_groups"], "mode PyNCCL owners")
             runs[mode].update(parity=_probe_parity(eager_probe, probe), power=_power(list(zip(boards, ranks)), probe["windows"]))
     return dict(schema="prismaquant.pqx_stage4_serve.v1", status="PASS", use=spec["use"], export_sha256=digest,
                 context_tokens=spec["conditions"]["context_tokens"], runtime=spec["runtime"], serve=live, runs=runs)

@@ -1,5 +1,6 @@
 """One Stage 4 workload inside a reserved rank. The DAG assigns ranks and modes."""
 import argparse
+from collections import Counter
 import os
 from pathlib import Path
 from signal import SIGTERM
@@ -11,6 +12,8 @@ from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
 from .spark_mem_profile import check, profile_json
 
 GRAPH = dict(cudagraph_mode="PIECEWISE", use_breakable_cudagraph=True, cudagraph_capture_sizes=[1, 2, 4, 8])
+PARITY_PROMPTS = (300, 40, 64, 17)
+WINDOWS = {"prefill": (2048, 1), "decode": (64, 256)}
 
 
 def probe_argv(spec, rank, mode, port):
@@ -26,41 +29,54 @@ def probe_argv(spec, rank, mode, port):
             "--no-enable-flashinfer-autotune", *frontend, *flags]
 
 
-def measure_probe(complete, length, mode, clock=time.time):
-    """The first request belongs to the memory proof. Later requests do not change it."""
-    complete(42, length, 1)
+def measure_probe(complete, length, mode, clock=time.time, sequences=1):
+    """Keep HTTP usage and wall-clock intervals separate for the memory batch, parity requests and power windows."""
+    def issue(totals, seed, size, count, batch=1):
+        response = complete(seed, size, count, batch)
+        usage, choices = response["usage"], response["choices"]
+        check.require(len(choices) == batch and sorted(c["index"] for c in choices) == list(range(batch)), "missing completions")
+        prompt, generated = (check.integer(usage[k], where=k, minimum=1) for k in ("prompt_tokens", "completion_tokens"))
+        check.require((prompt, generated) == (batch * size, batch * count), "token usage drift")
+        totals.update(requests=len(choices), prompt_tokens=prompt, completion_tokens=generated)
+        return response
+
+    memory, parity = Counter(), Counter()
+    start = clock()
+    issue(memory, 42, length, 1, sequences)
+    report = dict(memory=dict(t_start=start, t_end=clock(), **memory))
+    start = clock()
     tokens, logprobs = [], []
-    for seed, size in enumerate((300, 40, 64, 17)):
-        ids, scores = complete(seed, size, 16)
+    for seed, size in enumerate(PARITY_PROMPTS):
+        ids, scores = issue(parity, seed, size, 16)["parity"]
         check.require(len(ids) == len(scores) == 16, "short parity response")
         tokens.extend(ids)
         logprobs.extend(scores)
-    report = dict(tokens=tokens, logprobs=logprobs)
+    report.update(tokens=tokens, logprobs=logprobs, parity=dict(t_start=start, t_end=clock(), **parity))
     if mode == "graph":
         windows = {}
-        for phase, size, generated, work in (("prefill", 2048, 1, 2048), ("decode", 64, 256, 256)):
-            complete(500, size, 1)
-            count, start = 0, clock()
+        for phase, (size, generated) in WINDOWS.items():
+            issue(Counter(), 500, size, 1)
+            work, start = Counter(), clock()
             while clock() - start < 60:
-                complete(600 + count, size, generated)
-                count += 1
-            windows[phase] = dict(t_start=start, t_end=clock(), tokens=count * work)
+                issue(work, 600 + work["requests"], size, generated)
+            windows[phase] = dict(t_start=start, t_end=clock(), tokens=work["prompt_tokens" if phase == "prefill" else "completion_tokens"], **work)
         report["windows"] = windows
     return report
 
 
-def _client(endpoint, mode, length):
+def _client(endpoint, mode, cond):
     # The pinned Stage 4 kit supplies only the deterministic prompt and HTTP helpers.
     from spark_2x_client import det_prompt_ids, extract_tokens_and_logprobs, post_completion
 
-    def complete(seed, size, count):
-        response = post_completion(endpoint, "dsv41", det_prompt_ids(seed, size), max_tokens=count,
+    def complete(seed, size, count, batch):
+        prompts = [det_prompt_ids(seed + i, size) for i in range(batch)]
+        response = post_completion(endpoint, "dsv41", prompts[0] if batch == 1 else prompts, max_tokens=count,
                                    logprobs=1 if count == 16 else None, timeout=3600)
-        usage = response["usage"]
-        check.require((usage["prompt_tokens"], usage["completion_tokens"]) == (size, count), "token usage drift")
-        return extract_tokens_and_logprobs(response) if count == 16 else None
+        if count == 16:
+            response["parity"] = extract_tokens_and_logprobs(response)
+        return response
 
-    return measure_probe(complete, length, mode)
+    return measure_probe(complete, cond["context_tokens"], mode, sequences=cond["sequences"])
 
 
 def main():
@@ -73,13 +89,11 @@ def main():
     raw = Path("/export/export.json").read_bytes()
     spec = profile_json(raw)
     cond = spec["conditions"]
-    check.require(cond["context_tokens"] < cond.get("max_model_len", cond["context_tokens"]), "reserve an output slot in max_model_len")
+    check.require(cond["context_tokens"] < cond["max_model_len"], "reserve an output slot in max_model_len")
     check.require(spec["topology"] in ("tp1", "tp2") and rank in range(len(spec["resident_by_rank"])), "invalid rank")
     env = os.environ.copy()
-    if args.mode == "graph":
-        env["DSV41_GRAPH_COUNT_OUT"] = str(root / "graph_replays_rank{rank}.json")
-    else:
-        env["DSV41_INSPECT_OUT"] = str(root / "inspect_rank{rank}.json")
+    if args.mode == "eager":
+        env["DSV41_INSPECT_OUT"] = str(Path(env["DSV41_LOCAL_DIR"]) / "inspect_rank{rank}.json")
     endpoint = f"http://127.0.0.1:{args.port}/v1"
     done = root / "probe.json"
     check.require(not done.exists(), "reuse of probe output")
@@ -100,7 +114,7 @@ def main():
                         pass
                 time.sleep(1)
             if not rank:
-                report = _client(endpoint, args.mode, cond["context_tokens"])
+                report = _client(endpoint, args.mode, cond)
                 report.update(job_id=env["FLUX_JOB_ID"], export_sha256=bytes_sha256hex(raw), mode=args.mode)
                 check.require(server.poll() is None, "server exited during probe")
                 pending = done.with_suffix(".tmp")

@@ -101,7 +101,7 @@ def solved_bridge(world, broker, *, runtime=False):
     pool = dict(root="pool", decision=pin(root / "decision.json"), receipts=receipts, draw=pin(draw),
                 capture_manifest=pin(world.root / "CAPTURE_MANIFEST.json"), source_tensors=tensors, source_sha256=sources)
     solve = dict(lane="pqx", plan_inputs=approved, topology=topology, tier_rungs=list(F.RUNGS), min_rung_q256=256,
-                 target_rungs=[336], b2_pool=pool, mem_available_bytes=F.IDLE, context_tokens=8192, sequences=1, kv_cache_bytes=F.KV, workers=1)
+                 target_rungs=[336], b2_pool=pool, mem_available_bytes=F.IDLE, admission_limit_bytes=108 << 30, context_tokens=8192, sequences=1, kv_cache_bytes=F.KV, workers=1)
     if runtime:
         solve["runtime"] = "vllm-pqx"
     pact_campaign.main(["solve", put(root / "solve.json", solve)["path"], str(root / "solved")])

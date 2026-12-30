@@ -249,7 +249,7 @@ def solve_spec(root, docs, **change):
     return dict(lane="pqx", plan_inputs=pins("plan/plan_inputs.json"), topology=pins("plan/topology.json"), tier_rungs=list(RUNGS), min_rung_q256=256, target_rungs=targets,
                 b2_pool=dict(root="pool", receipts=receipts, decision=pins("decision.json"), draw=pins("draw.safetensors"), capture_manifest=pins("CAPTURE_MANIFEST.json"),
                              source_tensors=pins("source_tensors.json"), source_sha256=pins("source_sha256.json")),
-                uniform_rungs=[384] if one else [384, 640], mem_available_bytes=IDLE, context_tokens=8192, sequences=1, kv_cache_bytes=KV,
+                uniform_rungs=[384] if one else [384, 640], mem_available_bytes=IDLE, admission_limit_bytes=108 << 30, context_tokens=8192, sequences=1, kv_cache_bytes=KV,
                 runtime="vllm-pqx", workers=1, **({} if one else dict(reserve_bytes=18 << 30 if topology == "tp2" else RESERVE))) | change
 
 

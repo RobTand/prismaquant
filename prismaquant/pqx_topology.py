@@ -49,23 +49,36 @@ def unit_shard_shape(unit, topology):
     return unit["in_features"] // (n if axis == "row" else 1), unit["out_features"] // (n if axis == "column" else 1)
 
 
+MX_TOKEN = "dsv41_native_mx_v1"
+
+
+def native_wkv(must_understand):
+    """Stage 0 checks producer support before testing the pinned reader's separate MX contract."""
+    if MX_TOKEN not in must_understand:
+        return False
+    from . import pqx_runtime
+
+    mx = getattr(pqx_runtime.contract_v2(), "DSV41_NATIVE_CONTRACT", {})
+    fmt = "mxfp8_32x32"
+    check.require(mx.get("schema") == "vllm_pqx.dsv41_native.v1" and mx.get("capability_token") == MX_TOKEN
+                  and "sm_121a" in mx.get("targets", ()) and mx.get("routes", {}).get(fmt) == "native"
+                  and mx.get("planes", {}).get(fmt) == ("F8_E4M3[N,K]", "F8_E8M0[N/32,K/32]"),
+                  "the pinned runtime lacks mxfp8_32x32 for engram.wkv")
+    return True
+
+
 def fixed_conversions(sizes, pairs, must_understand):
     """The same widening decisions drive the budget and the fixed tensor copy plan.
 
     Stage 0 validates producer tokens first. Only a pinned reader with the named role
     can keep a source pair. A preserved pair has two ordinary fixed tensor owners.
     """
-    from . import pqx_runtime
-
-    roles = ()
-    if "mxfp8_32x32" in must_understand:
-        roles = pqx_runtime.contract_v2().URTQ1_RUNTIME_CONTRACT_V2.get("native_roles", {}).get("mxfp8_32x32", ())
-        check.require(isinstance(roles, (list, tuple)) and "engram.wkv" in roles, "the pinned runtime lacks mxfp8_32x32 for engram.wkv")
+    preserve = native_wkv(must_understand)
     widened = {}
     for key in sizes.keys() & pairs.keys():
         desc = pairs[key]
         check.require(desc.scale_key in sizes, f"{key}: missing fixed scale")
-        if roles and key.endswith(".engram.wkv.weight"):
+        if preserve and key.endswith(".engram.wkv.weight"):
             check.require(desc.scale_key == key.removesuffix("weight") + "scale"
                           and (desc.weight_dtype, desc.scale_dtype, desc.block_shape, desc.scale_direction)
                           == ("F8_E4M3", "F8_E8M0", (32, 32), "multiply"), f"{key}: expected mxfp8_32x32")
@@ -98,8 +111,9 @@ def kv_layout(text, count, release, topology):
 
 
 def v1_cache_bytes(pages, tokens, sequences):
-    """Full-context blocks and fixed groups per request, plus one null block per rank."""
-    blocks = -(-tokens // pages["block_tokens"]) + pages["fixed_blocks_per_sequence"]
+    """V1 SlidingWindowManager charges one extra block for alignment. Each request has one compressor state."""
+    sliding = min(pages["max_sliding_blocks"], -(-tokens // pages["sliding_block_tokens"]) + 1)
+    blocks = -(-tokens // pages["block_tokens"]) + pages["sliding_groups"] * sliding + 1
     return (sequences * blocks + 1) * pages["block_bytes"]
 
 

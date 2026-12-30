@@ -67,10 +67,10 @@
     },
     "memory": {
       "free_floor_bytes": 6442450944,
-      "v1_pages": {"block_tokens": 64, "block_bytes": 116928, "fixed_blocks_per_sequence": 932},
+      "v1_pages": {"block_tokens": 64, "block_bytes": 116928, "sliding_groups": 7, "sliding_block_tokens": 32, "max_sliding_blocks": 133},
       "tp2_projection": {"max_context_tokens": 1048576, "reserve_floor_bytes": 19327352832, "runtime_buffer_bytes": 537716544},
-      "tp1_experiment": {"context_tokens": 131072, "target_resident_bytes": [109000000000], "free_floor_bytes": 3221225472},
-      "engine": {"allocator": "expandable_segments:True", "gpu_memory_utilization": 0.9, "max_num_batched_tokens": 2048},
+      "tp1_experiment": {"context_tokens": 131071, "max_model_len": 131072, "target_resident_bytes": [109000000000], "free_floor_bytes": 3221225472},
+      "engine": {"allocator": "expandable_segments:True", "gpu_memory_utilization": {"tp1": 0.9, "tp2": 0.86, "ep2": 0.9, "pp2": 0.9}, "max_num_batched_tokens": 2048},
       "envelopes": {
         "tp1": {
           "receipt_sha256": "c076ca56bdb15e47e829d2299f317b960a560ea91660a8a3ba056f0615c4a325",
@@ -78,7 +78,7 @@
           "runtime_buffer_bytes": 537716544,
           "contexts": [
             {"tokens": 8192, "kv_bytes": 124060608, "reserve_bytes": 7953770432, "basis": "MEASURED", "measured_q256": [346, 371], "max_routed_q256": 371, "control_q256": 384},
-            {"tokens": 131072, "kv_bytes": 348562368, "reserve_bytes": 9915301312, "basis": "MEASURED", "measured_q256": [346], "max_routed_q256": 371},
+            {"tokens": 131072, "kv_bytes": 348562368, "reserve_bytes": 10478232896, "basis": "MEASURED", "measured_q256": [346], "max_routed_q256": 371},
             {"tokens": 1048576, "kv_bytes": 2024842176, "reserve_bytes": 12020527467, "basis": "PROJECTED", "measured_q256": [], "max_routed_q256": 346}
           ]
         }

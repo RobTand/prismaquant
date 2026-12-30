@@ -6874,6 +6874,18 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/spark_mem_probe",
+    srcs = [
+        "prismaquant/spark_mem_probe.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+        ":prismaquant/spark_mem_profile",
+    ],
+)
+
+pq_py_library(
     name = "archive/pq_experiments_2026-11-09/tests/test_pq87_physical_ab",
     srcs = [
         "archive/pq_experiments_2026-11-09/tests/test_pq87_physical_ab.py",
@@ -7537,6 +7549,30 @@ pq_py_library(
     ],
     data = [
         "archive/refactor_2026-10-16/tools/refactor_inventory.py",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/pqx_stage4_qual",
+    srcs = [
+        "prismaquant/pqx_stage4_qual.py",
+    ],
+    data = [
+        ":files/prismaquant/data",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/contract_checks",
+        ":prismaquant/digests",
+        ":prismaquant/model_profiles/__init__",
+        ":prismaquant/model_profiles/structure/__init__",
+        ":prismaquant/pqx_export",
+        ":prismaquant/pqx_runtime",
+        ":prismaquant/pqx_tiered_solve",
+        ":prismaquant/pqx_topology",
+        ":prismaquant/spark_mem_probe",
+        ":prismaquant/spark_mem_profile",
+        ":prismaquant/urtq_spec",
     ],
 )
 
@@ -8513,6 +8549,19 @@ filegroup(
 )
 
 pq_py_library(
+    name = "prismaquant/spark_mem_worker",
+    srcs = [
+        "prismaquant/spark_mem_worker.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+        ":prismaquant/pqx_runtime",
+        ":prismaquant/spark_mem_profile",
+    ],
+)
+
+pq_py_library(
     name = "experiments/alloc_lead_asd/cpu_check_backward_policy",
     srcs = [
         "experiments/alloc_lead_asd/cpu_check_backward_policy.py",
@@ -8675,6 +8724,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/contract_checks",
         ":prismaquant/digests",
+        ":prismaquant/pqx_runtime",
     ],
 )
 
@@ -12943,6 +12993,24 @@ pq_py_library(
     ],
     deps = [
         "@pq_pip//numpy",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/spark_mem_profile",
+    srcs = [
+        "prismaquant/spark_mem_profile.py",
+    ],
+    data = [
+        ":files/prismaquant/data",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/contract_checks",
+        ":prismaquant/digests",
+        ":prismaquant/io_spans",
+        "@pq_pip//psutil",
+        "@pq_pip//torch",
     ],
 )
 

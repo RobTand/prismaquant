@@ -2,6 +2,7 @@
 from collections import Counter
 import os
 import sys
+import time
 
 import vllm
 from vllm.v1.worker.gpu_worker import Worker
@@ -40,6 +41,44 @@ def _profile_collectives(init_device, communicator):
         monitor.free_tool_id(tool)
 
 
+def _pynccl_owners():
+    """Name each live communicator once, even if TP and EP share it."""
+    from vllm import envs
+    from vllm.distributed.parallel_state import get_ep_group, get_tp_group
+
+    seen, owners = {}, {}
+    for role, group in (("tp", get_tp_group()), ("ep", get_ep_group())):
+        comm = getattr(getattr(group, "device_communicator", None), "pynccl_comm", None)
+        owners[role] = seen.setdefault(id(comm), role) if comm is not None and comm.available else None
+    return dict(disabled=envs.VLLM_DISABLE_PYNCCL, owners=owners)
+
+
+def _replay_counter():
+    """Count completed replay calls with captured CUDA graphs, from warmup exit through the first real decode."""
+    from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
+
+    monitor = sys.monitoring
+    tool, code = monitor.PROFILER_ID, BreakableCUDAGraphCapture.replay.__code__
+    count = 0
+
+    def replayed(code, offset, result):
+        nonlocal count
+        if sys._getframe(1).f_locals["self"].num_graphs:
+            count += 1
+
+    def snapshot(stop=False):
+        if stop:
+            monitor.set_local_events(tool, code, 0)
+            monitor.register_callback(tool, monitor.events.PY_RETURN, None)
+            monitor.free_tool_id(tool)
+        return count
+
+    monitor.use_tool_id(tool, "Spark real decode")
+    monitor.register_callback(tool, monitor.events.PY_RETURN, replayed)
+    monitor.set_local_events(tool, code, monitor.events.PY_RETURN)
+    return snapshot
+
+
 class ProfileWorker(Worker):
     def init_device(self):
         check.require(self.rank == int(os.environ["DSV41_PROFILE_RANK"]), "wrong rank")
@@ -48,9 +87,11 @@ class ProfileWorker(Worker):
             from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
 
             result = _profile_collectives(super().init_device, PyNcclCommunicator)
+            groups = _pynccl_owners()
         else:
             result = super().init_device()
-        mark("nccl_init", None, ())
+            groups = None
+        mark("nccl_init", None, (), pynccl=groups)
         return result
 
     def load_model(self, **kwargs):
@@ -73,6 +114,7 @@ class ProfileWorker(Worker):
         live = dict(release_sha256=env["PQX_RELEASE_SHA256"], image_digest=env["DSV41_IMAGE_DIGEST"],
                     wheel_sha256=file_sha256hex(env["DSV41_WHEEL"]), vllm_version=vllm.__version__,
                     max_model_len=self.model_config.max_model_len, sequences=config.scheduler_config.max_num_seqs,
+                    admission_limit_bytes=int(env["DSV41_ADMISSION_BYTES"]),
                     max_num_batched_tokens=config.scheduler_config.max_num_batched_tokens,
                     tp=self.parallel_config.tensor_parallel_size, expert_parallel=self.parallel_config.enable_expert_parallel,
                     eager=self.model_config.enforce_eager, prefix_caching=self.cache_config.enable_prefix_caching,
@@ -104,28 +146,41 @@ class ProfileWorker(Worker):
         if self.model_config.enforce_eager:
             self._mark("warmup")
 
-        # Complete the first fresh prompt, including every chunk. Count no decode tokens as prompt.
-        request, completed, length = None, 0, None
+        sequences = self.vllm_config.scheduler_config.max_num_seqs
+        lengths, completed = {}, Counter()
+        snapshot = None if self.model_config.enforce_eager else _replay_counter()
+        proved = False
 
         def observe(scheduler_output, *args, **kwargs):
-            nonlocal request, completed, length
-            output = execute(scheduler_output, *args, **kwargs)
+            nonlocal proved
             cached = scheduler_output.scheduled_cached_reqs
-            if length is not None and completed == length:
-                if any(n > 0 for n in cached.num_output_tokens):
-                    self._mark("decode")
-                    runner.execute_model = execute
-            elif scheduler_output.num_scheduled_tokens:
-                if request is None:
-                    first, = scheduler_output.scheduled_new_reqs
-                    request, length, offset = first.req_id, first.prompt_len, first.num_computed_tokens
-                else:
-                    offset = cached.num_computed_tokens[cached.req_ids.index(request)]
-                check.require(offset == completed, "noncontiguous memory proof")
-                completed += scheduler_output.num_scheduled_tokens[request]
-                check.require(completed <= length, "unexpected decode during prefill")
-                if completed == length:
-                    self._mark("prefill", memory_prompt_tokens=length)
+            scheduled = scheduler_output.num_scheduled_tokens
+            decoding = proved and any(n > 0 and scheduled.get(key, 0) > 0 for key, n in zip(cached.req_ids, cached.num_output_tokens, strict=True))
+            if decoding:
+                evidence = dict(t_start=time.time())
+                if snapshot:
+                    evidence["replays_before"] = snapshot()
+            output = execute(scheduler_output, *args, **kwargs)
+            if decoding:
+                if snapshot:
+                    evidence["replays_after"] = snapshot(stop=True)
+                runner.execute_model = execute
+                self._mark("decode", t_end=time.time(), **evidence)
+            elif scheduled and not proved:
+                offsets = dict(zip(cached.req_ids, cached.num_computed_tokens, strict=True))
+                for fresh in scheduler_output.scheduled_new_reqs:
+                    check.require(fresh.req_id not in lengths, "repeated memory request")
+                    lengths[fresh.req_id], offsets[fresh.req_id] = fresh.prompt_len, fresh.num_computed_tokens
+                for key, count in scheduled.items():
+                    check.require(offsets[key] == completed[key] and count > 0, "noncontiguous memory proof")
+                    completed[key] += count
+                    check.require(completed[key] <= lengths[key], "unexpected decode during prefill")
+                # The memory batch generates one token. A prompt that finished earlier can already have lost its KV.
+                if any(completed[k] == lengths[k] for k in scheduled):
+                    check.require(len(scheduled) == len(lengths) == sequences and completed == lengths and len(set(lengths.values())) == 1,
+                                  "memory prompts did not complete concurrently")
+                    self._mark("prefill", memory_prompt_tokens=min(completed.values()), requests=len(scheduled))
+                    proved = True
             return output
 
         runner.execute_model = observe

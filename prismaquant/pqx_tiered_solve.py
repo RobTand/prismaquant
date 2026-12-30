@@ -35,10 +35,10 @@ from .pqx_topology import TOPOLOGIES, check_roster, v1_cache_bytes
 from .urtq_names import allows_v11, format_urtq_name
 
 SUMMARY_SCHEMA = "prismaquant.pqx_tiered_frontier.v2"
-_MEMORY = {"mem_available_bytes", "context_tokens", "sequences", "kv_cache_bytes"}
+_MEMORY = {"mem_available_bytes", "admission_limit_bytes", "context_tokens", "sequences", "kv_cache_bytes"}
 _FIELDS = {"lane", "plan_inputs", "topology", "b2_pool", "tier_rungs", "min_rung_q256", "target_rungs", "target_resident_bytes",
            "uniform_rungs", "uniform_repair_next_rung", "routing_prior_beta",
-           "admission_limit_bytes", "reserve_bytes", "max_model_len", "free_floor_bytes", "runtime", "workers", *_MEMORY}
+           "reserve_bytes", "max_model_len", "free_floor_bytes", "runtime", "workers", *_MEMORY}
 
 
 def _format(rung, schedule):
@@ -73,10 +73,10 @@ def rank_budget(spec, plan, memory):
     come off once. ``kv_cache_bytes`` is the cache that the engine is told to allocate on each rank, and holds at least the requests of the spec. A topology with a measured
     envelope takes the reserve from its row, the first one that holds the context: it is the measured one, which leaves the KV cache out and includes the
     MoE workspace, and the runtime buffers of vLLM are weights that no plan holds. Any other topology states its reserve."""
-    topology, given = plan["release_topology"], {k: spec[k] for k in (*_MEMORY, "admission_limit_bytes", "reserve_bytes", "max_model_len") if k in spec}
+    topology, given = plan["release_topology"], {k: spec[k] for k in (*_MEMORY, "reserve_bytes", "max_model_len") if k in spec}
     require(_MEMORY <= given.keys() and all(type(n) is int and n > 0 for n in given.values()),
-            f"a PQX budget needs positive integers for the available memory, the context, the sequences and the KV cache: {given}")
-    limit = min(given["mem_available_bytes"] - free_floor(spec, topology, memory), given.get("admission_limit_bytes", given["mem_available_bytes"]))
+            f"a PQX budget needs positive integers for {sorted(_MEMORY)}: {given}")
+    limit = min(given["mem_available_bytes"] - free_floor(spec, topology, memory), given["admission_limit_bytes"])
     envelope = memory["envelopes"].get(topology)
     context = given.get("max_model_len", given["context_tokens"])
     require(context >= given["context_tokens"], "max_model_len is shorter than the context claim")
@@ -108,9 +108,14 @@ def rank_budget(spec, plan, memory):
     return caps, outside, row
 
 
+def engine_settings(topology, memory):
+    engine = memory["engine"]
+    return engine | dict(gpu_memory_utilization=engine["gpu_memory_utilization"][topology])
+
+
 def deployment(spec, topology, memory):
     """``{env, args}`` of ``vllm serve`` for the memory settings that the budget charges, and for the ranks of the topology."""
-    (ranks, degree), engine = TOPOLOGIES[topology], memory["engine"]
+    (ranks, degree), engine = TOPOLOGIES[topology], engine_settings(topology, memory)
     args = {"--max-model-len": spec.get("max_model_len", spec["context_tokens"]), "--max-num-seqs": spec["sequences"], "--max-num-batched-tokens": engine["max_num_batched_tokens"],
             "--kv-cache-memory-bytes": spec["kv_cache_bytes"], "--gpu-memory-utilization": engine["gpu_memory_utilization"]}
     args |= ({"--tensor-parallel-size": degree} if degree > 1 else {}) | ({"--pipeline-parallel-size": ranks // degree} if ranks > degree else {})

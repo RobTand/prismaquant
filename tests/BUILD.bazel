@@ -2134,6 +2134,23 @@ pq_py_library(
     ],
 )
 
+pq_py_library(
+    name = "test_spark_mem_profile_lib",
+    srcs = [
+        "test_spark_mem_profile.py",
+    ],
+    data = [
+        "test_spark_mem_profile.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/spark_mem_probe",
+        "//:prismaquant/spark_mem_profile",
+        "@pq_pip//pytest",
+        "@pq_pip//torch",
+    ],
+)
+
 pq_py_test(
     name = "test_pretrained_buffer_initialization",
     path = "tests/test_pretrained_buffer_initialization.py",
@@ -3112,6 +3129,7 @@ pq_py_library(
         "//:prismaquant/digests",
         "//:prismaquant/exl3_lane",
         "//:prismaquant/model_profiles/__init__",
+        "//:prismaquant/model_profiles/registry",
         "//:prismaquant/model_profiles/structure/__init__",
         "//:prismaquant/pact_campaign_io",
         "//:prismaquant/pact_campaign_plan",
@@ -3121,7 +3139,9 @@ pq_py_library(
         "//:prismaquant/pact_v2_binder",
         "//:prismaquant/pact_v2_schedule_builder",
         "//:prismaquant/plan_view",
+        "//:prismaquant/pqx_runtime",
         "//:prismaquant/pqx_spec",
+        "//:prismaquant/pqx_topology",
         "//:prismaquant/source_read_plan",
         "//:prismaquant/urtq_names",
         "//:tools/__init__",
@@ -13399,6 +13419,18 @@ pq_py_library(
 )
 
 pq_py_test(
+    name = "test_spark_mem_profile",
+    path = "tests/test_spark_mem_profile.py",
+    library = ":test_spark_mem_profile_lib",
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/spark_mem_worker",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
     name = "test_artifact_registry",
     path = "tests/test_artifact_registry.py",
     library = ":test_artifact_registry_lib",
@@ -16354,6 +16386,7 @@ pq_py_test(
         "//:prismaquant/pqx_embed_ple_pricing.py",
         "//:prismaquant/pqx_export.py",
         "//:prismaquant/pqx_qad.py",
+        "//:prismaquant/pqx_stage4_qual.py",
         "//:prismaquant/pqx_svhqad_v2.py",
         "//:prismaquant/pqx_tiered_solve.py",
         "//:prismaquant/prefill_frontier.py",
@@ -16395,6 +16428,9 @@ pq_py_test(
         "//:prismaquant/ship_gates.py",
         "//:prismaquant/shipcard_cli.py",
         "//:prismaquant/source_generation.py",
+        "//:prismaquant/spark_mem_probe.py",
+        "//:prismaquant/spark_mem_profile.py",
+        "//:prismaquant/spark_mem_worker.py",
         "//:prismaquant/stage_a_diagnostic_context.py",
         "//:prismaquant/stock_anchored_cost.py",
         "//:prismaquant/streamed_boundary_artifacts.py",
@@ -28841,6 +28877,7 @@ pq_py_test(
         "//:prismaquant/pqx_export.py",
         "//:prismaquant/pqx_qad.py",
         "//:prismaquant/pqx_release_compiler.py",
+        "//:prismaquant/pqx_stage4_qual.py",
         "//:prismaquant/pqx_svhqad_v2.py",
         "//:prismaquant/pqx_tiered_solve.py",
         "//:prismaquant/prefill_frontier.py",
@@ -28875,6 +28912,9 @@ pq_py_test(
         "//:prismaquant/ship_gates.py",
         "//:prismaquant/shipcard_cli.py",
         "//:prismaquant/source_generation.py",
+        "//:prismaquant/spark_mem_probe.py",
+        "//:prismaquant/spark_mem_profile.py",
+        "//:prismaquant/spark_mem_worker.py",
         "//:prismaquant/stage_a_diagnostic_context.py",
         "//:prismaquant/stock_anchored_cost.py",
         "//:prismaquant/streamed_boundary_artifacts.py",
@@ -29694,6 +29734,21 @@ pq_py_test(
         ":conftest",
     ],
     timeout = "moderate",
+)
+
+pq_py_library(
+    name = "test_pqx_stage4_qual_lib",
+    srcs = [
+        "test_pqx_stage4_qual.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/digests",
+        "//:prismaquant/pqx_runtime",
+        "//:prismaquant/pqx_stage4_qual",
+        "//:prismaquant/spark_mem_profile",
+        "@pq_pip//pytest",
+    ],
 )
 
 pq_py_library(
@@ -31208,6 +31263,21 @@ pq_py_test(
     name = "test_nvfp4_served_act_emulation",
     path = "tests/test_nvfp4_served_act_emulation.py",
     library = ":test_nvfp4_served_act_emulation_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
+    name = "test_pqx_stage4_qual",
+    path = "tests/test_pqx_stage4_qual.py",
+    library = ":test_pqx_stage4_qual_lib",
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",

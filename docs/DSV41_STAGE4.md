@@ -4,16 +4,22 @@ This check covers the memory and execution of one exported PQX 1.1 arm. It does
 not authorize publication, change the production floor or establish QuantMark quality.
 It does not encode weights. Use the fleet DAG for the solve, export and validation.
 The commands below are payloads for an assigned worker. Do not start another
-controller or submit a Spark job until the reviewed `pq-flux-run` revision is available.
+controller. The runbook uses `deploy/pq-flux-run` and its library at
+`cac7c3bd02da62f2c46c07c35abb57320995323f`. A Spark run needs separate authorization.
 
 ## Size the request before the solve
 
 The Stage 0 `kv` fields count logical records. Both TP ranks hold the full KV groups.
 At a batch limit of 2048 and with prefix caching off, each request needs seven
-sliding-window groups of 133 blocks, one compressor state block and
+sliding-window groups of up to 133 blocks, one compressor state block and
 `ceil(max_model_len / 64)` full-context blocks. Each rank also needs one null
 block. A block takes 116928 B. The launch command uses the exact whole-block
 `kv_cache_bytes` from the solve, including any explicit spare blocks.
+At shorter lengths, each sliding group takes
+`1 + ceil(min(max_model_len, 127 + 2 * 2048) / 32)` blocks. The extra block
+allows an unaligned start. See vLLM fc6955592
+`models/deepseek_v41/attention.py:657`, `config/vllm.py:695–711` and
+`v1/core/single_type_kv_cache_manager.py:1117–1142`.
 
 | One sequence | Minimum per rank | Evidence |
 | --- | ---: | --- |
@@ -67,16 +73,29 @@ census once and do not charge them again to the reserve. With a 108 GiB
 allocation the TP2 1M cap is 94611921984 weight bytes per rank before any
 additional host allowance. Do not launch the old 100 GB per-rank arm.
 
+At 128K, TP1 now charges 10478232896 B plus the same runtime buffers.
+The solve needs the allocation limit in `admission_limit_bytes`. The monitor
+checks the rank requirement against this limit plus the floor. It checks
+`MemAvailable` against the requirement before starting the server. At
+qualification, the peak of the samples and phase readings must stay within
+the requirement less the floor. This includes any increase in swap use.
+
+Use `--gpu-memory-utilization 0.86` on TP2 and 0.90 on TP1. In the same
+campaign, `tp2_200g_1m_v11-20261230T091719Z-dkZcJJ/results/server_eager_r0.log:74`
+shows 106.5 GiB free and 108.45 GiB required at 0.90. The run at 13:51 UTC
+used 0.86 (`server_eager_r0.log:18`). Both settings come from the profile.
+
 The only reduced-floor request is the following TP1 solve fragment.
 
 ```json
 {"target_resident_bytes":[109000000000],"target_rungs":[],"uniform_rungs":[],
- "context_tokens":131072,"sequences":1,"kv_cache_bytes":348562368,
+ "context_tokens":131071,"max_model_len":131072,"sequences":1,"kv_cache_bytes":348562368,
  "free_floor_bytes":3221225472,"admission_limit_bytes":115964116992}
 ```
 
 This request is **blocked**. The measured envelope projects a required
-123022805696 B available at startup. The historical minimum of 11.354 GiB
+123585737280 B available at startup. The weight cap at 108 GiB is
+104599605184 B. The historical minimum of 11.354 GiB
 minus the increase from 99999997888 B to 109000000000 B misses the 3 GiB
 floor by 30458432 B. Even full recovery of the old 8 MiB launcher allowance
 does not close the gap. At the historical peak the new arm would exceed
@@ -91,6 +110,9 @@ The CPU verifier depends on both. Keep DAG telemetry on. Request one exclusive
 slot per Spark (`slot/[core=10;memory=108;gpu=4]`, one rank per host), a
 bounded walltime (for example 150 minutes), a clean environment and a unique
 shared results directory. Follow the current CAPS and SHAPE for admission.
+For TP2, include `--setattr=system.exec.exit-timeout=none` in the Flux
+submission. Keep the walltime. Otherwise the first rank to exit starts a
+30-second timeout that can kill the other rank during shutdown or publication.
 The backend supplies `PQ` (this source tree), `RUNNER` (the reviewed
 `deploy/pq-flux-run`), `EXPORT` (a fresh verified export on local NVMe),
 `RESULTS` (the shared parent of eager and graph), `SCRATCH` (private local
@@ -101,6 +123,8 @@ export. An RDMA export also needs its admitted read-only table root and
 
 ```bash
 set -euo pipefail
+test "$(git hash-object "$RUNNER")" = 22d10a0e4498f7044edc652ed4af52135376f39c
+test "$(git hash-object "$(dirname "$RUNNER")/lib/podman-nvidia.sh")" = b2fa80de5ba7a762cac52e579f28441e75adcdf9
 campaign=/mnt/shared/flux-jobs/dsv41-urtq1-campaign-20261225
 kit=$campaign/live-dsv41-v11-b2-full-2l-run/stage4_qual
 plugin=$kit/runs/tp2_200g_1m_v11-20261230T135135Z-7cKTxD/tree/src
@@ -166,22 +190,38 @@ Only publish its stdout after a zero exit. Each worker blocks at startup,
 NCCL initialization, weight load, KV initialization, warmup, graph capture
 (graph mode only), completed prefill and first decode. The monitor records
 the worker process tree and the worker records synchronized CUDA bytes.
-On TP2 the monitor also records the start and return of each TP and EP
-PyNCCL initialization. The pinned vLLM builds the EP group for MoE even
+On TP2 the monitor also records the start and return of each distinct TP and EP
+PyNCCL initialization. It checks the live group owners after initialization.
+Shared owners need one pair of records. A run with `VLLM_DISABLE_PYNCCL=1`
+must report disabled groups. An absent PyNCCL group gives no estimate of
+torch NCCL bytes. The pinned vLLM builds the EP group for MoE even
 when expert-parallel execution is off (`distributed/parallel_state.py:2450`).
 `device_communicators/cuda_communicator.py:117` creates the communicator.
 `pynccl.py:181–194` initializes it and synchronizes a one-element all-reduce.
-The monitor uses Python function events only for this call. Inspect the
+The monitor uses Python function events for this call. Inspect the
 reported drops in available RAM and free CUDA bytes for each group beside
 the allocated and reserved deltas. These scopes overlap on Spark. Do not
 add them or attribute the full system change to NCCL. The baseline retains
 both RoPE tables. This probe changes no vLLM code or NCCL setting.
 
+The memory batch must finish all declared prompts in the same scheduler step.
+Each prompt produces one token. If an earlier prompt finished and its KV
+could have been released, the run cannot prove the requested concurrency.
+The verifier checks the worker events against the HTTP intervals, completion
+counts and token usage. On every graph worker the count of completed
+breakable graph replays must increase during an actual decode step in the
+parity workload. Warmup calls cannot satisfy this gate.
+
 The temporary hooks detach after the first decode. Profile runs incur this
-cost and a 50 ms memory sampler. Normal serving installs neither. Inspect the
+cost and a 50 ms memory sampler. The sampler checks the free floor first.
+It writes to local scratch. After the child exits, the monitor publishes
+complete files on the results filesystem and links the trace receipt last.
+Only `probe.json` coordinates the ranks. Normal serving installs neither
+the hooks nor the sampler. Inspect the
 top shared mappings by device, inode and offset. Never sum RSS to infer
 physical use or join storage pointers across lifetimes. Unique model and KV
 storage exclude the separately reported workspace and driver allocations.
+The profiler counts each distinct layer or quantization-config workspace pool once.
 The weight-load record lists both WKV projections separately. Their bytes
 are already in the model count.
 
@@ -202,14 +242,18 @@ config to a column-parallel linear. In vllm-pqx 185e97b,
 `dsv41_model.py:313` supplies PqxConfig. The pinned producer and
 `native_dispatch.py:245` do not admit this grid. BF16 remains the served format.
 
-For a new pin, register the exact `engram.wkv` role in
-`native_roles.mxfp8_32x32` of the pinned V2 contract and admit the producer
-token only after the PqxConfig quantization method can bind both planes.
+The candidate reader in vllm-pqx#33 declares `dsv41_native_mx_v1` in
+`spec_ext.py:54`, the `engram.wkv` role in `spec.py:691` and the native
+route and planes in `runtime_contract.py:288` (`DSV41_NATIVE_CONTRACT`).
+The producer must admit this token and the pinned reader must implement
+both planes. Until then, each of the two WKV layers must occupy
+`314572800 / TP` bytes on each rank. With both admissions it must occupy
+`157440000 / TP` bytes.
 Split output rows and the corresponding scale rows at the same block
 boundary. Verify the load map, scale arithmetic, native dispatch, H16,
 eager and PIECEWISE parity and zero resident delta before any promotion.
-The current topology test exercises that future contract with a synthetic
-role list. CPU job fBSpPoiyHWX compared the reconstructed source with all
+The topology test checks the reader contract separately from the producer
+refusal. CPU job fBSpPoiyHWX compared the reconstructed source with all
 314572800 released BF16 words. Both layers had zero mismatches. See
 `/mnt/shared/flux-jobs/dsv41-zero-encode-20261230/vllm_mem_surgery/evidence-Crmhyqyy/{payload.sh,stdout,evidence.json}`.
 Raw source bytes would be 314880000 B for both layers versus 629145600 B

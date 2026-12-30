@@ -6,6 +6,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -108,10 +109,14 @@ def cuda_memory(model, caches):
         return dict(allocated=0, reserved=0, model_bytes=0, kv_bytes=0, unique_bytes=0, workspace_bytes=0)
     torch.cuda.synchronize()
     weights = ops.resident_tensors(model, device="cuda") if model is not None else ()
-    pool = getattr(model, "_pqx_urtq1_workspace", None)
+    pools = {}
+    for module in model.modules() if model is not None else ():
+        for pool in (getattr(module, "_pqx_urtq1_workspace", None), getattr(getattr(module, "quant_config", None), "_urtq_pool", None)):
+            if pool is not None:
+                pools[id(pool)] = pool
     return dict(allocated=torch.cuda.memory_allocated(), reserved=torch.cuda.memory_reserved(), free=torch.cuda.mem_get_info()[0],
                 model_bytes=unique_bytes(weights), kv_bytes=unique_bytes(caches), unique_bytes=unique_bytes((*weights, *caches)),
-                workspace_bytes=pool.workspace_bytes() if pool is not None else 0)
+                workspace_bytes=sum(pool.workspace_bytes() for pool in pools.values()))
 
 
 def mark(phase, model, caches, **evidence):
@@ -125,17 +130,20 @@ def mark(phase, model, caches, **evidence):
         check.require(client.recv(1) == b"+", "monitor did not record phase")
 
 
-def _record(channel, root, identity, parent):
+def _record(channel, root, identity, parent, floor):
     with channel:
         channel.settimeout(120)
         with channel.makefile("rb") as stream:
             row = profile_json(stream.read())
-        row.update(identity, available=read_meminfo()["MemAvailable"], processes=worker_processes(parent, row["pid"]), end=time.time())
+        mem = read_meminfo()
+        check.require(mem["MemAvailable"] >= floor, "phase crossed the free floor")
+        row.update(identity, available=mem["MemAvailable"], swap_free=mem["SwapFree"], processes=worker_processes(parent, row["pid"]), end=time.time())
         with (root / f"profile_rank{identity['rank']}.jsonl").open("a") as stream:
             stream.write(codec.text(row) + "\n")
         if row["phase"] == "prefill" and identity["rank"] == 0:
             with (root / "memory_proof.json").open("x") as stream:
-                codec.dump(identity | dict(pid=row["pid"], memory_prompt_tokens=row["memory_prompt_tokens"], end=row["end"]), stream)
+                codec.dump(identity | dict(pid=row["pid"], memory_prompt_tokens=row["memory_prompt_tokens"],
+                                           requests=row["requests"], end=row["end"]), stream)
         channel.sendall(b"+")
 
 
@@ -143,31 +151,54 @@ def trace(command, root, rank, export):
     """Sample the whole command. A floor breach stops only its process group."""
     raw = export.read_bytes()
     spec = profile_json(raw)
-    floor = check.integer(spec["conditions"]["free_floor_bytes"], where="free_floor_bytes", minimum=1)
+    cond = spec["conditions"]
+    floor = check.integer(cond["free_floor_bytes"], where="free_floor_bytes", minimum=1)
+    check.require(0 <= rank < len(cond["required_mem_available_bytes"]), "invalid rank")
+    required = check.integer(cond["required_mem_available_bytes"][rank], where="required memory", minimum=floor + 1)
+    limit = check.integer(cond["admission_limit_bytes"], where="admission_limit_bytes", minimum=1)
+    check.require(required - floor <= limit, "rank exceeds admission_limit_bytes")
     identity = dict(host_id=os.environ["PQX_HOST_ID"], job_id=os.environ["FLUX_JOB_ID"], rank=rank,
                     export_sha256=bytes_sha256hex(raw), release_sha256=spec["serve"]["env"]["PQX_RELEASE_SHA256"])
-    env = dict(os.environ, DSV41_PROFILE_RANK=str(rank), DSV41_PROFILE_DIR=str(root), DSV41_FLOOR_BYTES=str(floor))
+    env = dict(os.environ, DSV41_PROFILE_RANK=str(rank), DSV41_PROFILE_DIR=str(root), DSV41_FLOOR_BYTES=str(floor),
+               DSV41_ADMISSION_BYTES=str(limit))
     for name, value in spec["serve"]["env"].items():
         check.require(name in {"PQX_RELEASE_SHA256", "PQX_EMBED_MODE", "PQX_ENGRAM_MODE", "PYTORCH_CUDA_ALLOC_CONF"}
                       and env.setdefault(name, value) == value, f"environment differs at {name}")
     root.mkdir(parents=True, exist_ok=True)
-    memory = root / f"memory_rank{rank}.csv"
-    profile = root / f"profile_rank{rank}.jsonl"
-    profile.touch(exist_ok=False)
-    with TemporaryDirectory() as scratch, socket.socket(socket.AF_UNIX) as server, memory.open("x", buffering=1) as out:
-        env["DSV41_PROFILE_SOCKET"] = scratch + "/phase"
+    receipt = f"trace_rank{rank}.json"
+    check.require(not (root / receipt).exists(), "reuse of profile output")
+    with TemporaryDirectory(dir=os.getenv("TMPDIR") or os.getenv("FLUX_SCRATCH")) as scratch:
+        local = Path(scratch)
+        memory, profile = local / f"memory_rank{rank}.csv", local / f"profile_rank{rank}.jsonl"
+        env.update(DSV41_PROFILE_SOCKET=str(local / "phase"), DSV41_LOCAL_DIR=scratch)
+        rc = _monitor(command, env, identity, memory, profile, required, floor)
+        (local / receipt).write_bytes(codec.encoded(identity | dict(exit_code=rc, memory_sha256=file_sha256hex(memory),
+                                                                   profile_sha256=file_sha256hex(profile))))
+        # Copy completed files on the results filesystem. Link the receipt last and never overwrite evidence.
+        with TemporaryDirectory(dir=root) as stage:
+            for path in sorted(local.iterdir(), key=lambda p: p.name == receipt):
+                if path.is_file():
+                    os.link(shutil.copyfile(path, Path(stage) / path.name), root / path.name)
+        return rc
+
+
+def _monitor(command, env, identity, memory, profile, required, floor):
+    with socket.socket(socket.AF_UNIX) as server, memory.open("x") as out:
         server.bind(env["DSV41_PROFILE_SOCKET"])
         server.listen()
         server.settimeout(0.25)
         writer = csv.writer(out)
-        writer.writerow(HEADER)
 
-        def sample():
+        def sample(initial=False):
             mem = read_meminfo()
+            check.require(mem["MemAvailable"] >= floor, "crossed the free floor")
+            if initial:
+                check.require(mem["MemAvailable"] >= required, "insufficient startup memory")
+                writer.writerow(HEADER)
             writer.writerow([time.time(), *(mem[k] // 1024 for k in MEMORY)])
-            check.require(mem["MemAvailable"] >= floor, f"rank {rank} crossed the free floor")
 
-        sample()
+        sample(initial=True)
+        profile.touch(exist_ok=False)
         with subprocess.Popen(command, env=env, start_new_session=True) as child:
             failures = []
 
@@ -187,16 +218,13 @@ def trace(command, root, rank, export):
                             channel, _ = server.accept()
                         except TimeoutError:
                             continue
-                        _record(channel, root, identity, child.pid)
+                        _record(channel, profile.parent, identity, child.pid, floor)
                 if failures:
                     raise failures[0]
                 sample()
             finally:
                 if child.poll() is None:
                     os.killpg(child.pid, signal.SIGKILL)
-    with (root / f"trace_rank{rank}.json").open("x") as stream:
-        codec.dump(identity | dict(exit_code=child.returncode, memory_sha256=file_sha256hex(memory),
-                                   profile_sha256=file_sha256hex(profile)), stream)
     return child.returncode
 
 

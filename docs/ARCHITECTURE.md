@@ -19468,27 +19468,31 @@ expert its lowest admitted rung above the uniform one, and lists the experts and
 stays refused. A repaired arm is a control too. Its mean after the repair must not be above the highest
 control rate of the envelope (1.5 at 8K on one Spark). If it is, the arm is `refused_control_rate`, and the row keeps the
 proposal.
-The cap of a rank is the available memory of the host, less a free floor of 6 GiB, the KV cache and
-the reserve. Each spec states `kv_cache_bytes`, the cache that the engine allocates on each rank. It
+The solve requires `admission_limit_bytes` per rank. Take the smaller of this limit and
+the available memory of the host less `free_floor_bytes` (6 GiB for release). Subtract the KV cache and
+the reserve to get the weight cap. Each spec states `kv_cache_bytes`, the cache that the engine allocates on each rank. It
 must hold the requests of the spec (including vLLM V1's 1 mandatory null KV block; for DeepSeek-V4.1 TP1, `116,928 * (933 + ceil(tokens / 64))` = `124,060,608` at 8K, `348,562,368` at 128K, and `2,024,842,176` at 1M, verified by Flux job `fB1X84jpm1y` on vLLM `0.36.0rc1.dev564+gfc6955592` with `enable_prefix_caching=False` and recorded in `WAVE3B_1SPARK_MEMORY_RECEIPT_V2.json` `c076ca56...`, `#6612`), and the budget charges all of it. The `memory` block of the profile `release` holds the measured envelope of
 one Spark: the KV of one request, the reserve and the runtime buffers at 8K, 128K and 1M tokens, and the
 highest fixed routed mean of a `tier-*` release. The reserve includes the MoE workspace and leaves out the KV cache. At 1M it is a projection. A solve for one Spark takes
 its reserve and runtime buffers from this envelope and refuses another reserve or context; dense rates are always controlled by PACT from B2 sensitivity across the full admitted pool menus (`dense_mix: "pact"`). For `tp2`, `ep2` and `pp2`, supply the minimum available memory across hosts and a reserve per rank.
-TP1 and TP2 use the V1 page geometry on each rank. The minimum is
-`116928 * (1 + sequences * (932 + ceil(max_model_len / 64)))` bytes. The cache must contain
+TP1 and TP2 use the V1 page geometry on each rank. For `L = max_model_len` each sliding group needs
+`S = min(133, 1 + ceil(L / 32))` blocks at a batch limit of 2048. The minimum is
+`116928 * (1 + sequences * (7 * S + 1 + ceil(L / 64)))` bytes. The cache must contain
 whole blocks. Prefix caching is off. The engine limit defaults to `context_tokens`. To prove a
 prompt with the generation API, specify a larger `max_model_len` in the solve for the output slot.
 The solver charges all pages and the reserve for this larger limit. The launcher adds no bytes.
 For TP2, the runtime solve requires a separate projected non-KV reserve of at least 18 GiB per
 rank, including runtime buffers. Only EP2 and PP2 use the TP1 reserve plus runtime buffers
 as a proxy (8,491,486,976 B at 8K). The two-Spark basis remains `UNMEASURED`.
-Only the TP1 `pact-109000000000` experiment at 131072 tokens can specify a 3 GiB
-`free_floor_bytes`. Its basis is `PROJECTED`. This does not change the 6 GiB release floor.
+At 128K the TP1 reserve including runtime buffers is 11015949440 B from the Stage 4 trace.
+Only the TP1 `pact-109000000000` experiment at `context_tokens=131071` and `max_model_len=131072`
+can specify a 3 GiB `free_floor_bytes`. Its basis is `PROJECTED`. It exceeds a 108 GiB allocation.
 The solve and export record `reserve_bytes`, `reserve_floor_bytes`, `reserve_basis` and `mem_available_basis`.
 The exporter repeats the check from the pinned inputs.
 The use of an arm follows from its kind and this policy (`pqx_tiered_solve.arm_use`). A `pact-*` joint-budget arm (bounded directly by the exact per-rank `resident_caps` derived from the measured envelope's non-weight bytes and verified to `0 B` resident delta at export) or an envelope-admitted `tier-*` arm (`routed_mean_q256 <= max_routed_q256`) is a
-`release` when it is priced with `runtime: "vllm-pqx"`. Other arms are a `control`. A lookup-component plan is an
-`experiment`, and an arm without the bytes of the runtime is an `estimate`. Each arm also records its exact `bpp`, the
+`release` only when it is priced with `runtime: "vllm-pqx"`, has the release floor and has no lookup-component plan.
+Other priced arms are a `control` unless the floor is reduced or a lookup-component plan is present.
+Either case is an `experiment`. An arm without the bytes of the runtime is an `estimate`. Each arm also records its exact `bpp`, the
 available memory that it needs, `dense_mix: "pact"`, and whether the non-weight envelope context was measured at or above its routed mean
 (`memory_basis`). The summary records the identity of the runtime and the `deployment`: the engine arguments and the allocator setting that the
 budget assumes. The work units of the pool and the arms run on `workers` spawned
@@ -19893,15 +19897,18 @@ digest is refused. Each shard is hashed, and its plain tensors are pinned in the
 tokenizer and the prompt encoder files that the profile names must be there. The last step computes the stored
 bytes and the resident bytes of each rank from the tensor records on disk. Both must equal the solved
 arm with a difference of 0 B. One rename publishes the result, and `export.json` beside each release records the
-digests, the bytes, the runtime identity, the conditions (context, sequences, KV cache, available memory, dense mix) and the settings to
-serve: the environment and the arguments of `vllm serve`. The table settings are the names that `vllm-pqx` reads (`resident`, `host_ram`,
+digests, the bytes, the runtime identity and the dense mix. Its conditions include `context_tokens`, `max_model_len`,
+`sequences`, `kv_cache_bytes`, `required_mem_available_bytes`, `admission_limit_bytes`, `free_floor_bytes` and
+`embed_mode`. The export also records the environment and the arguments of `vllm serve`. The table settings are the names that `vllm-pqx` reads (`resident`, `host_ram`,
 `nvme`, `rdma`), and all Engram tables need one tier. The arguments include `--enforce-eager`, the KV cache, `--gpu-memory-utilization`
-below 1 and the parallelism of the topology. Two hosts also need the addresses of the site. A control arm needs `control: true`, and an experiment needs `experiment: true`.
+of 0.86 for TP2 or 0.90 for TP1 and the parallelism of the topology. Two hosts also need the addresses of the site. A control arm needs `control: true`, and an experiment needs `experiment: true`.
 
 For [DSV4.1 Stage 4](DSV41_STAGE4.md), `spark_mem_profile` records process and CUDA storage at worker
 phase boundaries. The host reads local Netdata power and RAM after each run. `pqx_stage4_qual`
-checks the eager and PIECEWISE runs against the same export. A missing trace, floor breach, short prompt,
-rank mismatch, or change to KV bytes, free floor or embedding tier prevents a serving PASS.
+checks the eager and PIECEWISE runs against the same export. Each rank must start with the required
+available memory. Its peak UMA use must fit the requirement less the free floor. Each worker must
+complete the declared number of concurrent prompts. PIECEWISE must replay a graph during real decode.
+A missing trace, floor breach, short prompt, rank mismatch, or change to KV bytes, free floor or embedding tier prevents a serving PASS.
 The verifier reports tokens per joule across the assigned boards. The model quality gate stays separate.
 
 **DIAGRAM-2 — Serving lanes**
