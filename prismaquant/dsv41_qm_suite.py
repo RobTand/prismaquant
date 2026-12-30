@@ -8,10 +8,12 @@ model inference on a separate draw of public rows. No private rows are present.
 from __future__ import annotations
 
 import argparse
+import copy
 import math
 import os
+import re
 import sys
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -32,15 +34,23 @@ TOKENIZER = "3f55a0acf07d08bb3e2e29a5c7346b00dc952a6ebfa4b8fe3465a953e059e30b"
 PUBLIC = "598d1246e5444fb1ffb9e17d3c1737b07b2e9675b1ebe7dde94bba9a019b3d1e"
 SOURCE = "f16a0e91e6edc522c5a856fcabceb74b5984984219d35a42dae75a34455cf508"
 K3_SOURCE = "3795656241a7974fae69f95ad50e0b1570fdb7fb9844482a1a1647b6183808bf"
-PINS = "f55e5e49ac3b0363a8e70c731cd031d75ccda5f993fa4ab43326359c049cff19"
+PINS = dag.QM_PINS
+INDEX = "defec104573adef334cdd62afa003f4b939dbfdd5b027c1b429b040a6972e05e"
+PRODUCTS = ("fp8_fp4", "bf16")
+KV_MODES = ("fp4", "fp8", "bf16")
 EXPORT_SOURCE = "16cb6389c23b3393e6d0460700695d9ddc00270adb0a6e1e84f7a5b4171716ba"
 SCOPES = {"fc70": (70, 71874), "full_standard": (210, 208815)}
+POPULATIONS = {
+    "fc70": "b1aca1bc6b836b395ba65095e9ab87c2b05f8ae2d0c476a9118a9b74785fc623",
+    "full_standard": "e2e5f4276e5d3e7b59675bae6fe97ecbfd4b39c7ffcae500d92c1e22d2a08cf5",
+}
 EXLR8 = {
     "bit285": "919cefb81ee7b363510556353cc97a6acc62665bbdf8f9b9115b3031d23a53d9",
     "bit293": "e984fb40f7484b1c4dde5790a9cae8a6e8eaa5b8cd5548e5341a85b21c5e2c03",
     "k3": "41a74cf8254840020a96fcdffe4ef968f8bd7ff20437e7f33dc4d1d4645cfcf5",
 }
 SEED = 6653
+HEAD_TILE = 16  # SM121 has 101376 bytes of shared memory per CTA.
 
 
 def quantmark():
@@ -146,8 +156,10 @@ def comparisons(root, rows, compare, stq=None):
         if name == "bit285":
             anchor = card
         result[arm] = dict(paired(base, rows[:70], compare), scope="fc70", source_pack=card["pack_sha256"],
+                           eval_backend=card["metadata"]["eval_backend"], kv_cache_dtype=card["metadata"]["kv_cache_dtype"],
                            teacher_dtype=card["metadata"]["teacher_dtype"], score_sha256=digest)
     result["STQ"] = dict(scope="supplied full scores", tp1=0.19021, tp2=0.03011,
+                         source="Astra 6.3 DSV4.1 audit, sections 8.4 and 9 (supplied STQ results)",
                          paired=None, reason="No public STQ row receipts supplied")
     if stq:
         doc, sha = dag.load_dsv41_json(stq)
@@ -156,6 +168,32 @@ def comparisons(root, rows, compare, stq=None):
         need("stq" in doc["slug"].lower(), "expected an STQ receipt")
         result["STQ"] = dict(paired(doc["row_receipts"], rows, compare), score_sha256=sha)
     return result
+
+
+def finite_kl(head, clean, perturbed, chunk=128):
+    """Forward KL per token for the same FP32 head at an intermediate or final depth."""
+    result = []
+    for a, b in zip(clean.split(chunk), perturbed.split(chunk), strict=True):
+        p, q = (torch.nn.functional.linear(x.float(), head).log_softmax(-1, dtype=torch.float64) for x in (a, b))
+        result.append((p.exp() * (p - q)).sum(-1).clamp_min(0))
+    return torch.cat(result)
+
+
+def scored_masks(mask, device, batch):
+    # QuantMark mask[t] scores the logits at input t. The final input has no target.
+    mask = torch.as_tensor(mask > 0, device=device)
+    return torch.nn.functional.pad(mask, (0, 1)).split(batch)
+
+
+def sparse_counts(a, b):
+    """Intersection and size of valid teacher sets. Exclude unreachable -1 slots."""
+    need(a.shape == b.shape and a.ndim == 2, "sparse index geometry")
+    if a.shape[1] == 0:
+        return a.new_zeros(2, dtype=torch.int64)
+    b = b.sort(-1).values
+    valid = a >= 0
+    match = a == b.gather(1, torch.searchsorted(b, a.contiguous()).clamp_max(b.shape[1] - 1))
+    return torch.stack(((valid & match).sum(), valid.sum()))
 
 
 def score_rows(pack, logits, tp):
@@ -204,14 +242,61 @@ def certify(verifier, payload, pack, replay, indices):
     return checked
 
 
+def qm_source_identity(product, kv):
+    need(product in PRODUCTS and kv in KV_MODES, "unknown source product or KV mode")
+    return dict(arm="A", name=f"ds41-a-{product}-{kv}", product_precision=product, kv=kv,
+                repo=TEACHER, commit=REVISION, format="fp8_fp4_official", file="model.safetensors.index.json",
+                sha256=INDEX, pins_sha256=PINS, bytes=510296712944, execution="official reference prefill")
+
+
+def check_arm(info, rows, scope, provenance):
+    need(info.get("arm") in ("A", "B", *NATIVE) and info.get("scope") == scope
+         and info.get("corpus_sha256") == PUBLIC and info.get("provenance") == provenance
+         and re.fullmatch("[0-9a-f]{40}", provenance.get("prismaquant_commit", ""))
+         and re.fullmatch("sha256:[0-9a-f]{64}", provenance.get("image_digest", "")), "arm provenance")
+    if info["arm"] == "A":
+        expected = qm_source_identity(info.get("product_precision"), info.get("kv"))
+        need(all(info.get(k) == v for k, v in expected.items()) and type(info.get("batch")) is int
+             and 1 <= info["batch"] <= 4, "foreign source arm")
+    else:
+        need(info["name"] == f'ds41-{info["arm"].lower()}-{info["kv"]}' and info["format"] == "pqx"
+             and dag.is_digest(info["export_sha256"]), "foreign student arm")
+    population = [[r[k] for k in ("row_id", "domain", "slice", "scored_tokens")] for r in rows]
+    need(all(r["tier"] == "public" for r in rows) and dag.digest(population) == POPULATIONS[scope], "arm population")
+
+
+def source_floors(runs, compare):
+    floors = {}
+    sources = {(m["product_precision"], m["kv"]): rows for m, rows in runs.values() if m["arm"] == "A"}
+    for product in PRODUCTS:
+        source = {k: sources[product, k] for k in KV_MODES if (product, k) in sources}
+        if len(source) == len(KV_MODES):
+            best = min(sorted(source), key=lambda k: macro(source[k]))
+            floors[product] = dict(lowest_measured_kv=best, kl=macro(source[best]),
+                                   versus_lowest={k: paired(source[best], r, compare)
+                                                  for k, r in source.items() if k != best})
+    drift = {k: paired(sources["bf16", k], sources["fp8_fp4", k], compare)
+             for k in KV_MODES if all((p, k) in sources for p in PRODUCTS)}
+    return dict(source_floor=floors, fp8_fp4_minus_bf16=drift)
+
+
 def isolation(rows, info, previous, verifier, compare):
     """Compare independent workers. Do not assign the combined B to E gap to one kernel."""
+    scope, provenance = info["scope"], info["provenance"]
+    check_arm(info, rows, scope, provenance)
     runs = {info["name"]: (info, rows)}
     pins = {}
     for path in previous:
         doc = dag.read(path)
         check_receipt(verifier, doc)
         other = doc["measurement"]
+        check_arm(other, doc["row_receipts"], scope, provenance)
+        need(doc["slice"] == ("fast_core" if scope == "fc70" else scope)
+             and doc["public_only"] is True and doc["runner"] == "dsv41_qm_suite"
+             and doc["kl_dtype"] == "fp64" and doc["kl_mode"] == "exact_full_vocab"
+             and doc["teacher_dtype"] == "bf16" and doc["model_family"] == "ds41"
+             and (doc["hf_repo"], doc["quant_file"], doc["format"]) ==
+             (other["repo"], other["file"], other["format"]), "foreign arm receipt")
         need(doc["sequence_length"] == 2048 and other["name"] == doc["slug"] and other["commit"] == doc["commit_sha"]
              and other["sha256"] == doc["file_sha256"] and other["name"] not in runs, "duplicate or unbound arm")
         runs[other["name"]] = other, doc["row_receipts"]
@@ -220,19 +305,13 @@ def isolation(rows, info, previous, verifier, compare):
     need(len({(m["sha256"], m.get("batch")) for m, _ in runs.values() if m["arm"] == "A"}) <= 1,
          "different source checkpoints or batch sizes")
     results = {name: paired(base, rows, compare) for name, (_, base) in runs.items() if name in pins}
-    result = dict(inputs=pins, candidate_minus_base=results)
-    source = {m["kv"]: r for m, r in runs.values() if m["arm"] == "A"}
-    if set(source) == {"fp4", "fp8", "bf16"}:
-        best = min(sorted(source), key=lambda k: macro(source[k]))
-        result["source_floor"] = dict(lowest_measured_kv=best, kl=macro(source[best]),
-                                      versus_lowest={k: paired(source[best], r, compare)
-                                                     for k, r in source.items() if k != best})
+    result = dict(inputs=pins, candidate_minus_base=results, **source_floors(runs, compare))
     if {"B", "E"} <= {m["arm"] for m, _ in runs.values()}:
         result["B_to_E"] = "Combined effect of kernels, accumulation, KV and indexer"
     return result
 
 
-def evaluate(pack, backend, verifier, compare, refs, stq=None, previous=()):
+def score_quantmark_arm(pack, backend, verifier, compare, refs, stq=None, previous=()):
     rows = list(score_rows(pack, backend.prepare(pack, range(len(pack.rows))), verifier.tp))
     info = backend.identity
     payload = verifier.er.build_v1_1_submission_payload(
@@ -272,19 +351,19 @@ def load_release(root, export_sha):
     return doc
 
 
-def identity(args, export):
+def arm_identity(args, export):
+    common = dict(scope=args.scope, corpus_sha256=PUBLIC, provenance=args.provenance)
     if export is None:
-        return dict(name=f"ds41-a-{args.kv}", format="fp8_fp4_official", repo=TEACHER, commit=REVISION,
-                    file="model.safetensors.index.json", sha256=args.pins["source"]["index_sha256"],
-                    bytes=sum(int(s.split()[0]) for s in args.pins["shared_source"]["shards"].values()),
-                    pins_sha256=PINS, kv=args.kv, arm="A")
-    return dict(name=f"ds41-{args.arm.lower()}-{args.kv}", format="pqx", arm=args.arm, kv=args.kv,
+        need(args.pins["source"]["index_sha256"] == INDEX, "source index pin")
+        return common | qm_source_identity(args.product_precision, args.kv)
+    return dict(common, name=f"ds41-{args.arm.lower()}-{args.kv}", format="pqx", arm=args.arm, kv=args.kv,
+                product_precision="bf16" if args.arm == "B" else "native_pqx",
                 repo=args.repo, commit=args.revision, file="SHA256SUMS", export_sha256=args.export_sha,
                 sha256=export["serve"]["env"]["PQX_RELEASE_SHA256"], bytes=export["stored_bytes"],
                 bpp=float(Fraction(export["bpp"])), routed_bpw=float(Fraction(export["routed_mean_bpw"])))
 
 
-def render(tensors, key, device, *, rate=None):
+def render_pqx_weight(tensors, key, device, *, rate=None):
     """Use the producer's bounded decoder, including the v1.1 quarter rates."""
     from .pqx_dsv41_workers import _render_urtq1_chunked
     from .urtq_spec import URTQ1_MARKER
@@ -299,13 +378,26 @@ def render(tensors, key, device, *, rate=None):
 
 
 @contextmanager
+def tiled_prefill(model):
+    """Heads are independent. Keep the reference KV tile, slot order, sink and scale."""
+    original = model.sparse_attn
+
+    def attend(q, kv, sink, indices, scale):
+        return torch.cat([original(query.contiguous(), kv, bias, indices, scale)
+                          for query, bias in zip(q.split(HEAD_TILE, 2), sink.split(HEAD_TILE), strict=True)], 2)
+
+    with model.set_dtype(torch.bfloat16), patch.object(model, "sparse_attn", attend):
+        yield
+
+
+@contextmanager
 def kv_mode(model, mode):
     """Change only cache and index Q/K round trips in the official prefill.
 
     The FP8 arm models the GB10 record precision in BF16 storage. It leaves
     the RoPE tail intact. The GEMM inputs and the wo_a round trip stay fixed.
     """
-    need(mode in ("fp4", "fp8", "bf16"), "unsupported KV mode")
+    need(mode in KV_MODES, "unsupported KV mode")
     if mode == "fp4":
         yield
         return
@@ -338,6 +430,10 @@ class State:
     shared: object
     hashes: torch.Tensor
 
+    def fork(self):
+        # Blocks replace the activations. The shared runtime is mutable per trajectory.
+        return State(self.h, self.mix, copy.copy(self.shared), self.hashes)
+
 
 class Reference:
     """Stream official Blocks. Keep each batch's shared attention state separate."""
@@ -347,7 +443,7 @@ class Reference:
         from tokenizers import Tokenizer
         from types import SimpleNamespace
 
-        self.identity = identity(args, export)
+        self.identity = arm_identity(args, export)
         self.root = args.model if export is None else args.release / "release"
         self.export, self.device, self.batch = export, args.device, args.batch
         self.identity.update(batch=args.batch, checkpoint_pins=PINS, execution="official reference prefill")
@@ -372,10 +468,10 @@ class Reference:
         self.model = model
         config = dag.read(code / "config.json")
         config.update(max_batch_size=args.batch, max_seq_len=2048, vision_n_layers=0)
-        if export:
+        self.bf16 = self.identity["product_precision"] == "bf16"
+        if self.bf16:
             config.update(dtype="bf16", expert_dtype=None)
-        else:
-            check_shared(args.pins["shared_source"], self.root)
+        check_shared(args.pins["shared_source"], args.model)
         self.cfg = model.ModelArgs(**config)
         self.layout = model.EngramLayout.from_args(self.cfg)
         tokenizer = args.model / "tokenizer.json"
@@ -388,22 +484,25 @@ class Reference:
 
         self.hash = model.NgramHashState(self.cfg, self.layout, Vocabulary(backend_tokenizer=backend)).to(self.device)
         index = "model.safetensors.index.json"
-        expected = export["files"][index]["sha256"] if export else source["index_sha256"]
-        self.index = dag.load_dsv41_json(self.root / index, expected)[0]["weight_map"]
+        self.source_root = args.model
+        self.source_index = dag.load_dsv41_json(args.model / index, INDEX)[0]["weight_map"]
+        self.index = self.source_index
         if export:
+            self.index = dag.load_dsv41_json(self.root / index, export["files"][index]["sha256"])[0]["weight_map"]
             for layer in self.cfg.engram_layer_ids:
                 for leaf in ("weight", "scale"):
                     self.index[f"layers.{layer}.engram.embed.{leaf}"] = f"engram/L{layer}.safetensors"
         self.checked = set()
         self.layers = [[] for _ in range(self.cfg.n_layers)]
         for key in self.index:
-            if key.startswith("layers."):
+            if key.startswith("layers.") and ".engram.embed." not in key:
                 self.layers[int(key.split(".")[1])].append(key)
 
     def read(self, keys):
-        """Read ahead one layer. Leave the large Engram planes file-backed."""
+        """Read the small weights. The row reader owns the Engram planes."""
         by_file = {}
         for key in keys:
+            need(".engram.embed." not in key, "Engram requires row reads")
             by_file.setdefault(self.index[key], []).append(key)
         tensors = {}
         for file, names in by_file.items():
@@ -413,17 +512,42 @@ class Reference:
                 self.checked.add(file)
             with safe_open(path, framework="pt", device="cpu") as shard:
                 for key in names:
-                    t = shard.get_tensor(key)
-                    tensors[key] = t if ".engram.embed." in key else t.clone()
+                    tensors[key] = shard.get_tensor(key).clone()
         return tensors
+
+    def layer_rows(self, layer, j, unique):
+        from .row_embedding import RowEmbedding
+
+        name = f"layers.{layer}.engram.embed."
+        shape = self.layout.num_embeddings[j], self.layout.head_dim
+
+        def planes(root, index):
+            def part(leaf):
+                return [(root / index[name + leaf], name + leaf)]
+
+            table = RowEmbedding(shape, part("weight"), device="cpu", dtype=torch.bfloat16, scale_parts=part("scale"))
+            with closing(table):
+                return table._raw_rows(unique, None)
+
+        source = planes(self.source_root, self.source_index)
+        if self.export:
+            # The export must preserve the source table. Verify all used bytes without scanning 98 GB.
+            used = planes(self.root, self.index)
+            need(all(torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+                     for a, b in zip(source, used, strict=True)), f"{name} changed rows")
+        return dict(zip((name + "weight", name + "scale"), source, strict=True))
 
     def weight(self, raw, name):
         if name + ".ext.trellis" in raw:
-            return render(raw, name, self.device)
+            return render_pqx_weight(raw, name, self.device)
         if name + ".g0.ext.trellis" in raw:
-            return torch.cat([render(raw, f"{name}.g{i}", self.device) for i in range(self.cfg.o_groups)])
+            return torch.cat([render_pqx_weight(raw, f"{name}.g{i}", self.device) for i in range(self.cfg.o_groups)])
         weight = raw[name + ".weight"].to(self.device)
-        if name.endswith(".wo_a"):
+        if self.bf16 and weight.dtype == torch.int8:
+            from .mxfp4_widen import dequantize_mxfp4_source
+
+            return dequantize_mxfp4_source(weight, raw[name + ".scale"].to(self.device), dtype=torch.bfloat16)
+        if weight.dtype == torch.float8_e4m3fn and (self.bf16 or name.endswith(".wo_a")):
             scale = raw[name + ".scale"].to(self.device)
             return (weight.float().unflatten(0, (-1, 32)).unflatten(-1, (-1, 32))
                     * scale.float()[:, None, :, None]).reshape_as(weight).bfloat16()
@@ -438,7 +562,7 @@ class Reference:
                                 self.model.SharedAttentionRuntime(), self.hash(ids, 0)))
         return states
 
-    def block(self, layer, raw, states):
+    def block(self, layer, raw):
         model = self.model
         prefix = f"layers.{layer}."
         # Allocate only the rows that this draw uses. Run the original embedding on remapped IDs.
@@ -447,22 +571,16 @@ class Reference:
             from dataclasses import replace
 
             j = layout.layer_ids.index(layer)
-            ids = torch.cat([s.hashes[:, :, j] for s in states])
-            unique, inverse = ids.unique(sorted=True, return_inverse=True)
             sizes = list(layout.num_embeddings)
-            sizes[j] = len(unique)
+            sizes[j] = len(raw[prefix + "engram.embed.weight"])
             layout = replace(layout, num_embeddings=tuple(sizes))
-            for s, indices in zip(states, inverse.split(self.batch), strict=True):
-                s.hashes[:, :, j].copy_(indices)
-            unique = unique.cpu()
-        dtype = torch.bfloat16 if self.export else torch.float8_e4m3fn
+        dtype = torch.bfloat16 if self.bf16 else torch.float8_e4m3fn
         with patch.object(model, "default_dtype", dtype), torch.device(self.device):
             block = model.Block(layer, self.cfg, layout)
         for name, param in block.named_parameters():
             key = prefix + name
             if ".engram.embed." in key:
-                table = raw[key]
-                value = table.view(torch.uint8).index_select(0, unique).view(table.dtype)
+                value = raw[key]
             elif name.endswith(".weight"):
                 value = self.weight(raw, key.removesuffix(".weight"))
             else:
@@ -472,8 +590,22 @@ class Reference:
         return block.eval()
 
     def blocks(self, states):
-        for layer, raw in enumerate(ordered_thread_map(self.read, self.layers, max_workers=2, max_in_flight=2)):
-            block = self.block(layer, raw, states)
+        draws = {}
+        for j, layer in enumerate(self.layout.layer_ids):
+            ids = torch.cat([s.hashes[:, :, j] for s in states])
+            unique, inverse = ids.unique(sorted=True, return_inverse=True)
+            draws[layer] = j, unique.cpu()
+            for s, indices in zip(states, inverse.split(self.batch), strict=True):
+                s.hashes[:, :, j].copy_(indices)
+
+        def read_layer(layer):
+            raw = self.read(self.layers[layer])
+            if layer in draws:
+                raw.update(self.layer_rows(layer, *draws[layer]))
+            return raw
+
+        for layer, raw in enumerate(ordered_thread_map(read_layer, range(len(self.layers)), max_workers=2, max_in_flight=2)):
+            block = self.block(layer, raw)
             del raw
             yield block
             del block
@@ -502,14 +634,41 @@ class Reference:
         # Preserve the first pass's batch shape and order during independent replay.
         starts = sorted({i // self.batch * self.batch for i in indices})
         groups = [range(i, min(i + self.batch, len(pack.rows))) for i in starts]
-        with self.model.set_dtype(torch.bfloat16), kv_mode(self.model, self.identity["kv"]):
-            states = self.start(pack.tokens[[i for group in groups for i in group]])
+        selection = [i for group in groups for i in group]
+        report = len(indices) == len(pack.rows)
+        kv = self.identity["kv"]
+        with tiled_prefill(self.model):
+            states = self.start(pack.tokens[selection])
+            original = [s.fork() for s in states] if report and kv != "fp4" else states
+            masks = scored_masks(pack.mask[selection], self.device, self.batch)
+            overlaps = {}
             for block in self.blocks(states):
-                for state in states:
-                    self.step(block, state)
+                if original is not states:
+                    for state in original:
+                        self.step(block, state)
+                with kv_mode(self.model, kv):
+                    for state in states:
+                        self.step(block, state)
+                if report and block.layer_id in self.cfg.index_source_layers:
+                    counts = sum(sparse_counts(a.shared.topk_idxs[m], b.shared.topk_idxs[m])
+                                 for a, b, m in zip(original, states, masks, strict=True))
+                    hit, total = counts.tolist()
+                    need(total > 0, "empty reference index sets")
+                    overlaps[str(block.layer_id)] = dict(slots=total, matches=hit, overlap=hit / total)
             norm, head = self.output()
             hidden = {i: h for group, s in zip(groups, states, strict=True)
                       for i, h in zip(group, norm(block.hc_pre(s.h, s.mix)), strict=True)}
+            if report:
+                need(set(overlaps) == set(map(str, self.cfg.index_source_layers)), "missing index source")
+                scores = []
+                for group, base, mask in zip(groups, original, masks, strict=True):
+                    clean = norm(block.hc_pre(base.h, base.mix))
+                    for i, h, valid in zip(group, clean, mask, strict=True):
+                        kl = finite_kl(head, h[valid], hidden[i][valid]).mean().item()
+                        scores.append(dict(pack.rows[i], row_kl=kl))
+                self.identity["kv_gate"] = dict(reference="inference/model.py", reference_kv="fp4",
+                    product_precision=self.identity["product_precision"], index_topk=self.cfg.index_topk,
+                    index_sources=overlaps, full_vocab_macro_kl=macro(scores), row_kl=[r["row_kl"] for r in scores])
         order = iter(indices)
 
         def logits(ids, pos):
@@ -548,7 +707,7 @@ class Native:
     def __init__(self, args, export):
         from . import pqx_runtime as runtime
 
-        self.identity = identity(args, export)
+        self.identity = arm_identity(args, export)
         kv, index = NATIVE[args.arm]
         self.tp = len(export["resident_by_rank"])
         need(self.tp == int(os.environ.get("WORLD_SIZE", "1")) in (1, 2), "launch one worker per export rank")
@@ -645,24 +804,41 @@ def parser():
     p.add_argument("--model", type=Path, default=Path("/mnt/shared/models/DeepSeek-V4.1-Flash-1214"))
     p.add_argument("--pins", type=Path, default=Path("/pins.json"))
     p.add_argument("--batch", type=int, default=4)
-    p.add_argument("--kv", choices=("fp4", "fp8", "bf16"))
+    p.add_argument("--kv", choices=KV_MODES)
+    p.add_argument("--prismaquant-commit", required=True)
+    p.add_argument("--image-digest", required=True)
     p.add_argument("--out", required=True, type=Path)
     return p
 
 
 def configure(args):
     need(1 <= args.batch <= 4 and not args.out.exists(), "batch must be 1..4 and output must be new")
+    need(re.fullmatch("[0-9a-f]{40}", args.prismaquant_commit)
+         and re.fullmatch("sha256:[0-9a-f]{64}", args.image_digest), "invalid worker provenance")
+    args.provenance = dict(prismaquant_commit=args.prismaquant_commit, image_digest=args.image_digest)
     args.pins, _ = dag.load_dsv41_json(args.pins, PINS)
+    if args.arm not in NATIVE:
+        os.environ.update(PQ_IO_RS="/pq_io_rs.so", PQ_IO_RS_SHA256=args.pins["hosts"]["spark"]["pq_io_rs_sha256"])
     args.device = torch.device("cuda", int(os.environ.get("LOCAL_RANK", "0")))
     torch.cuda.set_device(args.device)
     torch.manual_seed(SEED)
     torch.set_float32_matmul_precision("highest")
 
 
+def write_qm_measurement(args, result):
+    import resource
+
+    dag.write_dsv41_json(args.out.with_suffix(".memory.json"), dict(
+        rss_bytes=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024,
+        gpu_envelope_bytes=torch.cuda.max_memory_reserved(args.device)))
+    dag.write_dsv41_json(args.out, result)
+
+
 @torch.inference_mode()
 def main(argv=None):
     p = parser()
     p.add_argument("--arm", required=True, choices=list("ABCDE"))
+    p.add_argument("--product-precision", choices=PRODUCTS, help="Arm A only. Default is official FP8/FP4.")
     p.add_argument("--refs", type=Path, default=Path("/quantmark/public_receipts"))
     p.add_argument("--stq", type=Path, help="Optional exact public STQ v1.1 row receipt")
     p.add_argument("--against", type=Path, action="append", default=[], help="Verified arm on the same rows")
@@ -673,6 +849,8 @@ def main(argv=None):
     p.add_argument("--revision", help="Git revision that identifies the release")
     p.add_argument("--max-rank-bytes", type=int, default=108 << 30)
     args = p.parse_args(argv)
+    need(args.arm == "A" or args.product_precision is None, "only arm A selects product precision")
+    args.product_precision = args.product_precision or "fp8_fp4"
     if args.arm in NATIVE:
         need(args.kv is None, "native arm fixes the KV and index formats")
         args.kv = NATIVE[args.arm][0]
@@ -687,9 +865,9 @@ def main(argv=None):
         export = load_release(args.release, args.export_sha)
     backend = (Native if args.arm in NATIVE else Reference)(args, export)
     pack.head = pack.head.to(args.device, torch.float32)
-    payload = evaluate(pack, backend, verifier, compare, args.refs, args.stq, args.against)
+    payload = score_quantmark_arm(pack, backend, verifier, compare, args.refs, args.stq, args.against)
     if int(os.environ.get("RANK", "0")) == 0:
-        dag.write_dsv41_json(args.out, payload)
+        write_qm_measurement(args, payload)
         print(args.out, payload["macro_all_kl"], payload["verification"]["status"], flush=True)
 
 

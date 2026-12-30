@@ -1,29 +1,31 @@
 """Perturb the routed experts of one early layer at one sealed pool rate.
 
 Modes 1 to 3 trace the perturbation through the first index source after L05.
-Mode 4 continues all three paths through the final layer. Compare KL at the
+Mode 4 continues all paths through the final layer. The routes-only control
+replays the changed top-six IDs on clean experts. Compare KL at the
 same depth, against the clean path with the same head. These are causal
 diagnostics, not QuantMark submissions. One invocation is one DAG work item.
 """
 
 from __future__ import annotations
 
-import copy
 import math
+import os
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 
 import torch
-from safetensors.torch import load_file
+from safetensors.torch import load
 
 from . import dsv41_qm_suite as qm
 from . import pqx_dsv41_dag as dag
 from .io_engine import ordered_thread_map
 from .mxfp4_widen import dequantize_mxfp4_source
 from .pqx_dsv41_dag import need
+from .tensor_digests import tensor_payload_buffer
 
-MODES = ("fixed", "live_router", "live_both")
-POOL_INPUT = "a305188b82c6c692a8a5c3e1f881306c1b88d6a94dae78e400b38de5614a914a"
+MODES = ("fixed", "live_router", "live_both", "routes_only")
+POOL_INPUT = dag.QM_POOL
 
 
 @dataclass
@@ -34,8 +36,8 @@ class Choices:
 
 
 @contextmanager
-def decisions(block, shared, *, teacher=None, mode="live_both"):
-    """Freeze discrete choices only. Recompute the unbiased scores at the live input."""
+def decisions(block, shared, *, teacher=None, mode="live_both", flipped=None):
+    """Use live mass except in the clean control, which keeps the teacher mass at each top-k rank."""
     need(mode in MODES and (teacher is not None or mode == "live_both"), "missing teacher choices")
     trace = Choices()
 
@@ -43,7 +45,10 @@ def decisions(block, shared, *, teacher=None, mode="live_both"):
         weights, ids = output
         need(trace.routes is None and ids.ndim == 2 and ids.shape == weights.shape and ids.shape[1] == 6,
              "expected one top-six gate")
-        if mode == "fixed":
+        if mode == "routes_only":
+            need(flipped is not None and flipped.shape == ids.shape, "missing perturbed routes")
+            weights, ids = teacher.routes[0], flipped
+        elif mode == "fixed":
             ids = teacher.routes[1]
             logits = torch.nn.functional.linear(inputs[0].float(), module.weight.float()) / module.gate_temp
             scores = torch.nn.functional.softplus(logits).sqrt().gather(1, ids)
@@ -69,17 +74,6 @@ def decisions(block, shared, *, teacher=None, mode="live_both"):
              "missing route or sparse observation")
 
 
-def sparse_counts(a, b):
-    """Intersection and size of valid teacher sets. Exclude unreachable -1 slots."""
-    need(a.shape == b.shape and a.ndim == 2, "sparse index geometry")
-    if a.shape[1] == 0:
-        return a.new_zeros(2, dtype=torch.int64)
-    b = b.sort(-1).values
-    valid = a >= 0
-    match = a == b.gather(1, torch.searchsorted(b, a.contiguous()).clamp_max(b.shape[1] - 1))
-    return torch.stack(((valid & match).sum(), valid.sum()))
-
-
 def measure(clean, perturbed, teacher, actual, mask):
     """Accumulate counts before division. Align routing mass by expert ID."""
     def routes(trace):
@@ -94,35 +88,26 @@ def measure(clean, perturbed, teacher, actual, mask):
     l1 = (aligned - p).abs().sum() + (q * ~same.any(1)).sum()
     overlap = flips.new_zeros(2)
     if teacher.indices is not None:
-        overlap = sparse_counts(teacher.indices[mask], actual.indices[mask])
+        overlap = qm.sparse_counts(teacher.indices[mask], actual.indices[mask])
     diff = perturbed[mask].float() - clean[mask].float()
     energy = diff.square().sum((0, 2), dtype=torch.float64)
     return torch.cat((torch.stack((mask.sum(), flips, l1.double())), overlap, energy))
 
 
 def summarize(totals):
-    rows, initial = [], None
+    rows, initial, onset = [], None, None
     for layer, values in sorted(totals.items()):
         n, flips, delta, hit, count, *energy = values.tolist()
         need(n > 0 and all(math.isfinite(v) for v in values.tolist()), "invalid ablation observations")
         norm = math.sqrt(math.fsum(energy))
-        if initial is None:
-            initial = norm
+        if initial is None and norm:
+            initial, onset = norm, layer
         rows.append(dict(layer=layer, scored_tokens=int(n), route_set_flip_rate=flips / n,
                          normalized_weight_l1=delta / n, sparse_slots=int(count),
                          sparse_index_overlap=hit / count if count else None,
-                         mhc_stream_l2=[math.sqrt(e) for e in energy],
+                         mhc_stream_l2=[math.sqrt(e) for e in energy], mhc_reference_layer=onset,
                          mhc_amplification=norm / initial if initial else None))
     return rows
-
-
-def finite_kl(head, clean, perturbed, chunk=128):
-    """Forward KL per token for the same FP32 head at an intermediate or final depth."""
-    result = []
-    for a, b in zip(clean.split(chunk), perturbed.split(chunk), strict=True):
-        p, q = (torch.nn.functional.linear(x.float(), head).log_softmax(-1, dtype=torch.float64) for x in (a, b))
-        result.append((p.exp() * (p - q)).sum(-1).clamp_min(0))
-    return torch.cat(result)
 
 
 def at_depth(block, paths, masks, rows, output):
@@ -132,17 +117,16 @@ def at_depth(block, paths, masks, rows, output):
         h = [norm(block.hc_pre(s.h, s.mix))[mask] for s in states]
         counts = mask.sum(1).tolist()
         for mode, student in zip(MODES, h[1:], strict=True):
-            results[mode].extend([float(x.mean()) for x in finite_kl(head, h[0], student).split(counts)])
+            results[mode].extend([float(x.mean()) for x in qm.finite_kl(head, h[0], student).split(counts)])
     return {mode: dict(layer=block.layer_id, row_kl=kl,
                        macro_kl=qm.macro([dict(r, row_kl=k) for r, k in zip(rows, kl, strict=True)]))
             for mode, kl in results.items()}
 
 
-def run_modes(ref, pack, target, intervention):
+def run_modes(ref, pack, target, intervention, compare):
     """All paths share the prefix and the input to the changed FFN."""
     horizon = min(i for i in ref.cfg.index_source_layers if i > 5)
-    mask = torch.as_tensor(pack.mask > 0, device=ref.device)
-    masks = torch.nn.functional.pad(mask, (0, 1)).split(ref.batch)
+    masks = qm.scored_masks(pack.mask, ref.device, ref.batch)
     clean = ref.start(pack.tokens)
     output = ref.output()
     totals = {name: {} for name in MODES}
@@ -153,9 +137,7 @@ def run_modes(ref, pack, target, intervention):
                 ref.step(block, state)
             continue
         if layer == target:
-            paths = {"teacher": clean}
-            for mode in MODES:
-                paths[mode] = [qm.State(s.h, s.mix, copy.copy(s.shared), s.hashes) for s in clean]
+            paths = {"teacher": clean, **{mode: [s.fork() for s in clean] for mode in MODES[:-1]}}
             intervention.match_source(block)
         teachers = []
         for s in clean:
@@ -163,20 +145,46 @@ def run_modes(ref, pack, target, intervention):
                 ref.step(block, s)
             teachers.append(trace)
         if layer == target:
+            # Only expert weights change here, after the gate. Flips can start in the next layer.
+            paths["routes_only"] = [s.fork() for s in clean]
             intervention.install(block)
+        flipped = {}
         for mode in MODES:
-            for teacher, trace, s, valid in zip(clean, teachers, paths[mode], masks, strict=True):
-                with decisions(block, s.shared, teacher=trace, mode=mode) as actual:
-                    ref.step(block, s)
+            for i, (teacher, trace, s, valid) in enumerate(zip(clean, teachers, paths[mode], masks, strict=True)):
+                if mode == "routes_only" and layer == target:
+                    actual = trace
+                else:
+                    with decisions(block, s.shared, teacher=trace, mode=mode, flipped=flipped.get(i)) as actual:
+                        ref.step(block, s)
+                if mode == "live_router":
+                    flipped[i] = actual.routes[1]
                 sample = measure(teacher.h, s.h, trace, actual, valid)
                 totals[mode][layer] = totals[mode].get(layer, 0) + sample
         if layer == horizon:
             local = at_depth(block, paths, masks, pack.rows, output)
     need(block.layer_id == ref.cfg.n_layers - 1, "incomplete remaining-layer replay")
     final = at_depth(block, paths, masks, pack.rows, output)
+
+    def scores(mode):
+        return [dict(row, row_kl=k) for row, k in zip(pack.rows, final[mode]["row_kl"], strict=True)]
+
+    router = qm.paired(scores("fixed"), scores("live_router"), compare)
     return dict(modes_1_to_3=local, mode_4=final, layers={mode: summarize(t) for mode, t in totals.items()},
-                router_delta_kl=final["live_router"]["macro_kl"] - final["fixed"]["macro_kl"],
+                router_delta_kl=router["delta_kl"], router_delta_ci95=router["ci95"], router_paired=router,
+                routes_only="clean experts, live_router top-six IDs, teacher mass by rank and teacher sparse indices",
                 index_delta_kl=final["live_both"]["macro_kl"] - final["live_router"]["macro_kl"])
+
+
+def read_pool_tensors(path, expected):
+    """Check the marker against the same bytes used to render the intervention."""
+    with open(path, "rb", opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW)) as f:
+        tensors = load(f.read())
+    digest = dag.IncrementalSha256()
+    for name, t in sorted(tensors.items()):
+        digest.update(f"{name}|{t.dtype}|{tuple(t.shape)}|".encode())
+        digest.update(tensor_payload_buffer(t.reshape(-1)))
+    need(digest.hexdigest() == expected, f"{path}: pool tensor digest differs")
+    return tensors
 
 
 class PoolIntervention:
@@ -206,9 +214,7 @@ class PoolIntervention:
 
     def install(self, block):
         def read(name):
-            file = self.pool.root / name
-            dag.dsv41_header(file, self.sha[name])
-            return load_file(file)
+            return read_pool_tensors(self.pool.root / name, self.sha[name])
 
         expected = {f"layers.{self.layer}.ffn.experts.{i}.w{j}": getattr(e, f"w{j}").weight
                     for i, e in enumerate(block.ffn.experts) for j in (1, 2, 3)}
@@ -216,7 +222,7 @@ class PoolIntervention:
         for names, tensors in zip(self.files.values(), files, strict=True):
             for name in names:
                 weight = expected.pop(name)
-                value = qm.render(tensors, name + "|" + self.fmt, weight.device, rate=self.rate)
+                value = qm.render_pqx_weight(tensors, name + "|" + self.fmt, weight.device, rate=self.rate)
                 need(weight.shape == value.shape, f"pool shape for {name}")
                 weight.copy_(value)
         need(not expected, "incomplete routed intervention")
@@ -230,17 +236,18 @@ def main(argv=None):
     p.add_argument("--rate", type=int, choices=(1, 2, 3), required=True)
     p.add_argument("--pool-input", type=qm.Path, default=qm.Path("/pool.json"))
     args = p.parse_args(argv)
-    args.arm, args.kv = "A", args.kv or "fp4"
+    args.arm, args.kv, args.product_precision = "A", args.kv or "fp4", "fp8_fp4"
     qm.configure(args)
-    pack = qm.Pack.load(args.pack, args.scope, qm.quantmark()[0])
+    verifier, compare = qm.quantmark()
+    pack = qm.Pack.load(args.pack, args.scope, verifier)
     intervention = PoolIntervention(args)
     ref = qm.Reference(args)
-    with ref.model.set_dtype(torch.bfloat16), qm.kv_mode(ref.model, args.kv):
-        result = run_modes(ref, pack, args.layer, intervention)
+    with qm.tiled_prefill(ref.model), qm.kv_mode(ref.model, args.kv):
+        result = run_modes(ref, pack, args.layer, intervention, compare)
     result.update(schema="dsv41.route_ablation.v1", layer=args.layer, routed_bpw=args.rate,
                   pool_sha256=intervention.pool.sha256, reference=ref.identity, target_gemm="bf16",
                   scope=args.scope, corpus_sha256=qm.PUBLIC, rows=pack.rows)
-    dag.write_dsv41_json(args.out, result)
+    qm.write_qm_measurement(args, result)
     print(args.out, result["mode_4"]["live_both"]["macro_kl"], flush=True)
 
 

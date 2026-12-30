@@ -2,6 +2,7 @@
 
 import hashlib
 import math
+import os
 from contextlib import nullcontext
 from types import SimpleNamespace as NS
 
@@ -127,21 +128,24 @@ def test_verifier_requires_sealed_positive_replay(change):
 
 def test_reference_rebuilds_complete_batches_for_a_nonsequential_replay():
     worker = object.__new__(qm.Reference)
-    worker.batch, worker.identity = 2, {"kv": "fp4"}
-    worker.model = NS(set_dtype=lambda dtype: nullcontext())
-    pack = NS(rows=range(5), tokens=np.arange(15).reshape(5, 3), mask=np.array([[1, 0]] * 5))
+    worker.batch, worker.identity = 2, {"kv": "fp4", "product_precision": "bf16"}
+    worker.device, worker.cfg = "cpu", NS(index_source_layers=[], index_topk=512)
+    worker.model = NS(set_dtype=lambda dtype: nullcontext(), sparse_attn=None)
+    pack = NS(rows=[dict(domain=str(i), scored_tokens=1) for i in range(10)],
+              tokens=np.arange(30).reshape(10, 3), mask=np.array([[1, 0]] * 10))
     worker.start = lambda ids: [NS(h=t.float().unsqueeze(-1), mix=None) for t in torch.as_tensor(ids).split(2)]
-    worker.blocks = lambda states: [NS(hc_pre=lambda h, mix: h)]
+    worker.blocks = lambda states: [NS(hc_pre=lambda h, mix: h, layer_id=0)]
     worker.output = lambda: (torch.nn.Identity(), torch.tensor([[1.], [-1.]]))
 
     def step(block, state):
         state.h += state.h[:, 0].sum()
 
     worker.step = step
-    full = worker.prepare(pack, range(5))
+    full = worker.prepare(pack, range(10))
+    assert worker.identity["kv_gate"]["full_vocab_macro_kl"] == 0
     expected = [full(ids, [0]) for ids in pack.tokens]
     replay = worker.prepare(pack, [4, 1])
-    assert replay(pack.tokens[4], [0]).tolist() == expected[4].tolist() == [[24., -24.]]
+    assert replay(pack.tokens[4], [0]).tolist() == expected[4].tolist() == [[39., -39.]]
     assert replay(pack.tokens[1], [0]).tolist() == expected[1].tolist() == [[6., -6.]]
     with pytest.raises(ValueError, match="order or mask"):
         worker.prepare(pack, [0])(pack.tokens[0], [1])
@@ -205,3 +209,202 @@ def test_native_scoring_captures_only_the_requested_positions_and_restores_repla
     logits = worker.logits(np.array([3, 5, 7, 9]), np.array([1, 2]))
     assert logits[:, -1].tolist() == [5., 7.]
     assert replay.replay_batch is original and "forward" not in vars(worker.model)
+
+
+def test_source_product_and_kv_deltas_are_separate_and_signed():
+    def unique_draw(triples, n_boot, seed):
+        # One row per domain gives an exact degenerate bootstrap distribution.
+        d = np.mean([c - b for b, c, _ in triples.values()])
+        return {"ci95_abs": [d, d]}
+
+    runs = {}
+    for product, drift in [("bf16", 0), ("fp8_fp4", .25)]:
+        for kv, k in [("fp4", .5), ("fp8", .125), ("bf16", .375)]:
+            rows = [dict(domain=i, row_id=i, slice="toy", scored_tokens=1, row_kl=k + drift) for i in range(10)]
+            runs[product, kv] = (qm.qm_source_identity(product, kv), rows)
+    stats = qm.source_floors(runs, NS(_stratified_macro_bootstrap=unique_draw))
+    a = stats["source_floor"]["bf16"]
+    assert a["lowest_measured_kv"] == "fp8" and a["kl"] == .125
+    assert a["versus_lowest"]["fp4"]["delta_kl"] == .375
+    assert stats["fp8_fp4_minus_bf16"]["fp8"]["ci95"] == [.25, .25]
+
+
+@pytest.mark.parametrize("change", [dict(kv="nf4"), dict(product_precision="fp32"), dict(file="synthetic"),
+                                    dict(repo="synthetic/test"), dict(commit="0" * 40), dict(sha256="0" * 64),
+                                    dict(pins_sha256="1" * 64), dict(name="synthetic-fp4"), dict(corpus_sha256="0" * 64),
+                                    dict(provenance={}), dict(batch=0)])
+def test_source_floor_rejects_foreign_evidence_before_pairing(change):
+    stamp = dict(prismaquant_commit="a" * 40, image_digest="sha256:" + "b" * 64)
+    info = dict(qm.qm_source_identity("fp8_fp4", "fp4"), batch=1, scope="fc70", provenance=stamp, corpus_sha256=qm.PUBLIC)
+    with pytest.raises(ValueError, match="arm population"):
+        qm.check_arm(info, [], "fc70", stamp)
+    with pytest.raises(ValueError, match="source|provenance"):
+        qm.check_arm(info | change, [], "fc70", stamp)
+
+
+def test_batch_runtimes_own_both_reused_index_source_buffers():
+    worker = object.__new__(qm.Reference)
+    worker.batch, worker.device, worker.cfg = 1, "cpu", NS(hc_mult=2)
+    worker.model = NS(make_identity_pre_mix=lambda h, n: None, SharedAttentionRuntime=NS)
+    worker.hash = lambda ids, pos: None
+    worker.read = lambda keys: {"embed.weight": torch.arange(8.).reshape(8, 1)}
+    worker.bf16 = True
+
+    class Source:
+        attn, engram = NS(is_kv_source=True), None
+        kv, index = torch.zeros(1), torch.zeros(1)
+
+        def __call__(self, h, *args):
+            value = h[0, 0, 0, 0].item()
+            worker.model.shared_attn.compress_kv = self.kv.fill_(value)
+            worker.model.shared_attn.index_k = self.index.fill_(value + 10)
+            return h, None
+
+    block = Source()
+    a, b = worker.start([[1, 2], [3, 4]])
+    for state in (a, b):
+        worker.step(block, state)
+    assert (a.shared.compress_kv.item(), a.shared.index_k.item()) == (1, 11)
+    assert (b.shared.compress_kv.item(), b.shared.index_k.item()) == (3, 13)
+
+
+def test_sm121_head_tiles_are_bit_exact_with_masked_sparse_slots_and_sinks():
+    generator = torch.Generator().manual_seed(131)
+    q = torch.randn(1, 3, 64, 512, generator=generator).bfloat16()
+    kv = torch.randn(1, 7, 512, generator=generator).bfloat16()
+    sink = torch.linspace(-4, 4, 64)
+    indices = torch.tensor([[[6, 0, 3], [5, -1, 2], [-1, -1, -1]]])
+
+    def reference(query, keys, bias, positions, scale):
+        selected = keys[0, positions.clamp_min(0)].float()
+        scores = (query.float().unsqueeze(-2) * selected.unsqueeze(2)).sum(-1) * scale
+        scores.masked_fill_(positions.unsqueeze(2) < 0, -torch.inf)
+        sinks = bias[None, None, :, None].expand(*scores.shape[:-1], 1)
+        mass = torch.cat([scores, sinks], -1).softmax(-1)[..., :-1]
+        return (mass.unsqueeze(-1) * selected.unsqueeze(2)).sum(-2).bfloat16()
+
+    def bounded(*args):
+        assert args[0].shape[2] == 16 and args[0].is_contiguous()
+        return reference(*args)
+
+    model = NS(sparse_attn=bounded, set_dtype=lambda dtype: nullcontext())
+    with qm.tiled_prefill(model):
+        actual = model.sparse_attn(q, kv, sink, indices, 512 ** -0.5)
+    assert torch.equal(actual, reference(q, kv, sink, indices, 512 ** -0.5))
+    assert not actual[:, -1].count_nonzero() and model.sparse_attn is bounded
+
+
+def test_source_products_preserve_lossless_wo_a_and_apply_block_scales():
+    worker = object.__new__(qm.Reference)
+    worker.device, worker.bf16 = "cpu", True
+    w = torch.ones((64, 64), dtype=torch.bfloat16)
+    assert worker.weight({"a.wo_a.weight": w}, "a.wo_a") is w
+    scale = torch.tensor([[1., 2.], [4., 8.]]).to(torch.float8_e8m0fnu)
+    raw = {"q.weight": w.to(torch.float8_e4m3fn), "q.scale": scale}
+    result = worker.weight(raw, "q")
+    assert result.dtype == torch.bfloat16
+    assert result[::32, ::32].tolist() == [[1., 2.], [4., 8.]]
+    expert = {"x.weight": torch.full((1, 16), 0x42, dtype=torch.int8), "x.scale": scale[:1, :1]}
+    assert worker.weight(expert, "x").tolist() == [[1., 2.] * 16]
+    worker.bf16 = False
+    assert worker.weight(raw, "q").dtype == torch.float8_e4m3fn
+    assert worker.weight(expert, "x").dtype == torch.float4_e2m1fn_x2
+    assert torch.equal(worker.weight({"a.wo_a.weight": raw["q.weight"], "a.wo_a.scale": scale}, "a.wo_a"), result)
+
+
+def test_engram_prefetch_reads_only_unique_rows_and_preserves_repeated_hashes(tmp_path, monkeypatch):
+    from safetensors.torch import save_file
+    from prismaquant import io_rs
+
+    name = "layers.0.engram.embed."
+    shard = tmp_path / "table.safetensors"
+    data = {name + "weight": torch.arange(8.).reshape(-1, 1).repeat(1, 32).to(torch.float8_e4m3fn),
+            name + "scale": torch.ones(8, 1).to(torch.float8_e8m0fnu)}
+    save_file(data, shard)
+    reads = []
+
+    def read(buffers, spans):
+        for fd, offset, plane, start, size in spans:
+            reads.append(size)
+            memoryview(buffers[plane]).cast("B")[start:start + size] = os.pread(fd, size, offset)
+
+    monkeypatch.setattr(io_rs, "pread_batch", read)
+    worker = object.__new__(qm.Reference)
+    worker.source_root, worker.export, worker.batch = tmp_path, None, 1
+    worker.source_index = {k: shard.name for k in data}
+    worker.layout = NS(layer_ids=(0,), num_embeddings=(8,), head_dim=32)
+    worker.block, worker.layers = lambda i, raw: raw, [[]]
+    states = [NS(hashes=torch.tensor([[[[6, 2, 6]]]])), NS(hashes=torch.tensor([[[[2, 6, 2]]]]))]
+    raw, = worker.blocks(states)
+    assert sum(reads) == 2 * (32 + 1)
+    assert [raw[name + "weight"].float()[s.hashes.flatten(), 0].tolist() for s in states] == [[6, 2, 6], [2, 6, 2]]
+
+
+def test_kv_gate_compares_same_product_on_scored_tokens_only():
+    ref = object.__new__(qm.Reference)
+    ref.device, ref.batch = "cpu", 3
+    ref.cfg = NS(index_source_layers=[2], index_topk=512)
+    ref.identity = dict(kv="bf16", product_precision="bf16")
+    ref.model = NS(set_dtype=lambda dtype: nullcontext(), sparse_attn=None, act_quant=None, fp4_act_quant=None)
+    pack = NS(rows=[dict(domain=str(i), scored_tokens=1) for i in range(10)],
+              tokens=np.zeros((10, 2)), mask=np.ones((10, 1)))
+    ref.start = lambda ids: [qm.State(t.unsqueeze(-1).float(), None, NS(), None) for t in torch.as_tensor(ids).split(3)]
+    ref.blocks = lambda states: [NS(layer_id=2, hc_pre=lambda h, mix: h)]
+    ref.output = lambda: (torch.nn.Identity(), torch.tensor([[1.], [0.]]))
+
+    def step(block, state):
+        original = ref.model.act_quant is None
+        ids = [[2, 4, -1], [3, 2, 1]] if original else [[4, 8, -1], [1, 2, 3]]
+        state.shared.topk_idxs = torch.tensor(ids).repeat(len(state.h), 1, 1)
+        if not original:
+            state.h = state.h + torch.tensor([[2.], [123.]])
+
+    ref.step = step
+    ref.prepare(pack, range(10))
+    gate = ref.identity["kv_gate"]
+    assert gate["full_vocab_macro_kl"] == pytest.approx(math.log(math.cosh(1)), abs=1e-15)
+    assert gate["index_sources"] == {"2": dict(slots=20, matches=10, overlap=.5)}
+
+
+def test_campaign_builds_deterministic_arms_and_isolated_gpu_requests(tmp_path):
+    from prismaquant.fleet_defaults import BUILTIN_FLEET
+    from prismaquant.pqx_dsv41_workers import _qm_container
+
+    cfg = dict(groups=["E", "B", "A", "ablation"], hosts=["sparky"], scope="fc70", walltime_s=3600,
+               runner_root=str(tmp_path), pack="/pack", deps="/deps", io_rs="/io", image="registry/cached",
+               quantmark="/qm", image_digest="sha256:" + "a" * 64)
+    (tmp_path / "lib").mkdir()
+    for name in ("pq-flux-run", "lib/podman-nvidia.sh"):
+        (tmp_path / name).write_text("#!/bin/sh")
+    cfg["runner_sha256"] = qm.dag.tree_sha(tmp_path)
+    bounds = dict(sparky=dict(host_limit_bytes=24 << 30, vram_limit_bytes=64 << 30))
+    execution = dict(commit="b" * 40, resources=dict(output_bytes=4096),
+                     memory_bounds={"qm_" + group: bounds for group in cfg["groups"]})
+    docs = dict(qm=cfg, pins_file="/pins", execution=execution,
+                pins=dict(fleet=dict(sparky=dict(kind="spark")), shared_source=dict(path="/model")))
+
+    def graph():
+        return qm.dag.graph(docs, tmp_path, "dsv41_qm", BUILTIN_FLEET, {}, ("python",), object)
+
+    g = graph()
+    assert len(g.nodes) == 26 and len(g.parents["dsv41_qm[E]"]) == 7
+    assert len(g.parents["dsv41_qm[A-bf16-bf16]"]) == 5
+    layers = {f"dsv41_qm[L{layer:02d}-{rate}]" for layer in range(6) for rate in (1, 2, 3)}
+    assert all(not g.parents[name] for name in layers)
+    key = "dsv41_qm[A-bf16-fp8]"
+    job = g.bind(key, {}, {})
+    assert graph().bind(key, {}, {}).spec.node_key == job.spec.node_key
+    node = g.nodes[key]
+    req = node.resource_req
+    assert (req.gpus, req.exclusive, req.memory_gib, req.walltime_s) == (1, "gb10", 88, 3600)
+    spec = node.bind_host(job.request, ("sparky",))["spec"]
+    cmd = _qm_container(spec, tmp_path / "out", tmp_path, "qm")
+    assert cmd[1:3] == ["--profile", "gpu-eval"] and cmd.count("--rw-mount") == 2
+    assert "/model:/model" in cmd and "/pack:/pack/full_standard" in cmd
+    assert cmd[-6:] == ["--arm", "A", "--product-precision", "bf16", "--kv", "fp8"]
+    (tmp_path / "pq-flux-run").write_text("changed")
+    with pytest.raises(ValueError, match="runner changed"):
+        _qm_container(spec, tmp_path / "out", tmp_path, "qm")
+    cfg["groups"] = ["D"]
+    with pytest.raises(ValueError, match="unsupported Spark"):
+        graph()

@@ -37,7 +37,10 @@ from .urtq_names import format_urtq_name, parse_urtq_format_name
 from .urtq_spec import check_urtq_tensors
 
 SCHEMA = "prismaquant.dsv41_campaign.v1"
-TARGETS = ("dsv41_capture", "dsv41_depth_gate", "dsv41_encode", "dsv41_b2_pilot", "dsv41_b2")
+QM = "dsv41_qm"
+QM_PINS = "f55e5e49ac3b0363a8e70c731cd031d75ccda5f993fa4ab43326359c049cff19"
+QM_POOL = "a305188b82c6c692a8a5c3e1f881306c1b88d6a94dae78e400b38de5614a914a"
+TARGETS = (QM, "dsv41_capture", "dsv41_depth_gate", "dsv41_encode", "dsv41_b2_pilot", "dsv41_b2")
 STAGES = frozenset((*TARGETS, "dsv41_parity", "dsv41_b2_decision"))
 SECTIONS = dict(pins="dsv41_capture", runtime="dsv41_capture", encode="dsv41_capture", b2="dsv41_b2_pilot", execution="dsv41_capture", pool="dsv41_b2_pilot")
 V11_B2_FILES = ("pqx_rates.py", "pqx_spec.py", "urtq_names.py", "urtq_spec.py")
@@ -1823,6 +1826,28 @@ def accept_dsv41(stage, spec, output):
     """Check the output of a stage again in the controller. Return its named, pinned files."""
     ref = lambda name: dict(path=str(output / name), sha256=file_sha(output / name))
     op = spec["op"]
+    if op == QM:
+        path = output / "measurement.json"
+        doc, sha = load_dsv41_json(path)
+        case, settings = spec["case"], spec["qm"]
+        if case["arm"] == "ablation":
+            info = doc["reference"]
+            need(doc["schema"] == "dsv41.route_ablation.v1" and doc["layer"] == case["layer"]
+                 and doc["routed_bpw"] == case["rate"] and len(doc["router_delta_ci95"]) == 2
+                 and all(doc["mode_4"][mode]["layer"] == 39 for mode in ("fixed", "live_router", "live_both", "routes_only")),
+                 "incomplete route ablation")
+        else:
+            info, v = doc["measurement"], doc["verification"]
+            need(doc["run_digest_sha256"] == v["run_digest_sha256"] ==
+                 digest({k: val for k, val in doc.items() if k not in ("verification", "run_digest_sha256")})
+                 and v["verification_digest_sha256"] == digest({k: val for k, val in v.items() if k != "verification_digest_sha256"})
+                 and not v.get("rejection_reasons") and v["status"] == "verified"
+                 and v["exact_logit_hash_matches"] == v["sampled_public_rows"] == 6
+                 and len(v["sampled_row_checks"]) == 6 and all(r["logit_hash_match"] is True for r in v["sampled_row_checks"])
+                 and all(info[k] == val for k, val in case.items()), "unverified or different QuantMark arm")
+        need(info["scope"] == settings["scope"] and info["provenance"] ==
+             dict(prismaquant_commit=spec["commit"], image_digest=settings["image_digest"]), "different QM worker")
+        return dict(measurement=dict(path=str(path), sha256=sha))
     if op in ("encode", "parity"):
         doc = read(output / ("unit.json" if op == "encode" else "parity.json"))
         need(doc["budget"] == spec["budget"], "another attempt budget")
@@ -1889,6 +1914,9 @@ def accept_dsv41(stage, spec, output):
 
 
 def _check_target(docs, until):
+    if until == QM:
+        need("qm" in docs and not {"pool", "capture", "encode", "b2"} & docs.keys(), "QM needs a separate pinned recipe")
+        return
     if "pool" in docs:
         need(until in ("dsv41_b2_pilot", "dsv41_b2") and "b2" in docs, "pool requires a B2 target and b2 settings")
     else:
@@ -1930,6 +1958,19 @@ def recipe(path, until):
     """``(raw recipe, documents)``. Each section is a file pin, and only the sections of the target are read."""
     raw = Path(path).read_bytes()
     doc, docs = parse_dsv41_json(raw, str(path)), {}
+    if until == QM:
+        from .dag_flux_backend import GpuAdmission
+
+        need(doc.keys() == {"schema", "pins", "execution", "qm"} and doc["schema"] == SCHEMA
+             and doc["pins"]["sha256"] == QM_PINS, "expected the pinned QM recipe")
+        for key in ("pins", "execution", "qm"):
+            ref = _file_pin(doc[key], key, Path(path).resolve().parent)
+            docs[key], _ = load_dsv41_json(**ref)
+            if key == "pins":
+                docs["pins_file"] = ref["path"]
+        docs["gpu_admission"] = GpuAdmission.from_execution(docs["execution"], Path(path).parent, docs["qm"]["hosts"])
+        need(docs["gpu_admission"] is not None, "GPU stages require io_gate_path and admission_path")
+        return raw, docs
     need(isinstance(doc, dict) and doc["schema"] == SCHEMA and doc.keys() <= {"schema", "capture", *SECTIONS}, "unknown recipe section")
     base = Path(path).parent
     pool_base = base
@@ -2010,6 +2051,11 @@ def _bind_dsv41(docs, documents):
         v = docs["pins"]["fleet"][host]
         kind = KINDS[v["kind"]]
         spec = request["spec"]
+        if spec["op"] == QM:
+            spec["host"] = dict(kind, name=host, kind=v["kind"], image=spec["qm"]["image"])
+            if host in documents:
+                spec["host_eligibility"] = documents[host]
+            return request
         is_b2 = spec["op"] == "b2"
         images = docs["runtime"]["images"] if is_b2 else producer_images(docs["runtime"])
         wheels = docs["runtime"]["wheels"] if is_b2 else producer_wheels(docs["runtime"])
@@ -2029,21 +2075,13 @@ def graph(docs, out, until, fleet, documents, launcher, store):
         check_b2_inputs(docs)
     execution = docs["execution"]
     revisions = execution.get("revisions", {})
-    pins, runtime, capture = docs["pins"], docs["runtime"], docs["capture"]
-    g = generation(Path(capture["root"]) / "GENERATION.json", pins)
-    plan = _pool_input(docs, gen=g) if "pool" in docs else make_plan_for_spec(g["plan"], docs, gen=g)
-    if "pool" not in docs and not is_delta_plan(plan) and until != "dsv41_capture" and plan["layers"] > max(DEPTH_LAYERS):
-        need(docs["encode"].get("paired_l2"), "production depth needs paired_l2")
+    pins = docs["pins"]
     base = ResourceReq.from_dict(dict(dict(cores=4, memory_gib=8, walltime_s=1800, ttl_s=1800, placement="x86_64"), **execution["resources"]))
     need(base.output_bytes > 0 and not base.gpus and not base.io_preload, "execution.resources needs the output bytes of a CPU stage")
-    shared = dict(capture={k: capture[k] for k in ("root", "sha256")} | dict(kept=pins["continuation"]["parts"]),
-                  runtime={k: runtime[k] for k in sorted(set(runtime) - {"images", "wheels", "producer_images", "producer_wheels"})},
-                  guard=pins["guard"], digests=checkpoint(pins["source"]))
     from .fleet_defaults import SPARK_SHARED_GIB
 
     nodes, prepare = {}, {}
     inventory = {h.host: h for h in fleet.hosts}
-    worker_sha = tree_sha(Path(__file__).parent, worker_files(allow_v11=plan_allows_v11(plan)))
 
     def add(name, after, make, req=base, bind=None, colocate=None, cache_group=None, any_after=()):
         if not req.gpus:
@@ -2075,6 +2113,21 @@ def graph(docs, out, until, fleet, documents, launcher, store):
                           output_bytes=output_bytes, eligible_hosts=tuple(hosts), estimated_duration_s=estimate, per_host={h: a for h, a in amounts.items() if a != default})
         return req, _bind_dsv41(docs, documents)
 
+    if until == QM:
+        worker_sha = tree_sha(Path(__file__).parent, (*worker_files(), "pqx_dsv41_dag.py", "dsv41_qm_suite.py", "dsv41_route_ablation.py"))
+        _qm_nodes(docs, add, gpu)
+        need(not revisions.keys() - nodes.keys(), "unknown QM revision")
+        return CampaignGraph(nodes, root=Path(out) / "objects", prepare=lambda name, parents: prepare[name](parents), accept=accept_dsv41, store=store)
+
+    runtime, capture = docs["runtime"], docs["capture"]
+    g = generation(Path(capture["root"]) / "GENERATION.json", pins)
+    plan = _pool_input(docs, gen=g) if "pool" in docs else make_plan_for_spec(g["plan"], docs, gen=g)
+    if "pool" not in docs and not is_delta_plan(plan) and until != "dsv41_capture" and plan["layers"] > max(DEPTH_LAYERS):
+        need(docs["encode"].get("paired_l2"), "production depth needs paired_l2")
+    worker_sha = tree_sha(Path(__file__).parent, worker_files(allow_v11=plan_allows_v11(plan)))
+    shared = dict(capture={k: capture[k] for k in ("root", "sha256")} | dict(kept=pins["continuation"]["parts"]),
+                  runtime={k: runtime[k] for k in sorted(set(runtime) - {"images", "wheels", "producer_images", "producer_wheels"})},
+                  guard=pins["guard"], digests=checkpoint(pins["source"]))
     if "pool" not in docs:
         add("dsv41_capture", (), lambda p: dict(op="capture", capture=capture, pins=pins, plan=plan))
         if until == "dsv41_capture":
@@ -2089,6 +2142,43 @@ def graph(docs, out, until, fleet, documents, launcher, store):
     unknown = revisions.keys() - nodes.keys()
     need(not unknown, f"unknown execution.revisions nodes: {sorted(unknown)}")
     return CampaignGraph({n: v for n, v in nodes.items() if n in required}, root=Path(out) / "objects", prepare=lambda name, parents: prepare[name](parents), accept=accept_dsv41, store=store)
+
+
+def _qm_nodes(docs, add, gpu):
+    """One independent Spark request per source, student or intervention. Join only aligned scores."""
+    cfg, pins = docs["qm"], docs["pins"]
+    commit, hosts, groups = docs["execution"]["commit"], sorted(cfg["hosts"]), set(cfg["groups"])
+    need(hosts and all(pins["fleet"][h]["kind"] == "spark" for h in hosts)
+         and len(hosts) == len(set(hosts)) and re.fullmatch("[0-9a-f]{40}", commit)
+         and re.fullmatch("sha256:[0-9a-f]{64}", cfg["image_digest"]) and is_digest(cfg["runner_sha256"]),
+         "invalid QM Spark worker pins")
+    need(cfg["scope"] in ("fc70", "full_standard") and groups and groups <= {"A", "B", "E", "ablation"}
+         and len(cfg["groups"]) == len(groups), "invalid QM scope or unsupported Spark group")
+    wall = check.integer(cfg["walltime_s"], where="QM walltime_s", minimum=60)
+    common = dict(op=QM, qm=cfg, commit=commit, pins_file=docs["pins_file"], model=pins["shared_source"]["path"])
+    scores = []
+
+    def node(name, case, after=()):
+        req, bind = gpu(hosts, f"qm_{case['arm']}", wall - 45, 4 << 20)
+        need(req.exclusive == "gb10", "QM requires exclusive Spark memory bounds")
+        label = f"{QM}[{name}]"
+        add(label, after, lambda p: dict(common, case=case, against=[p[k]["measurement"] for k in after]),
+            replace(req, walltime_s=wall, ttl_s=wall), bind)
+        if case["arm"] != "ablation":
+            scores.append(label)
+
+    if "A" in groups:
+        for product in ("fp8_fp4", "bf16"):
+            for kv in ("fp4", "fp8", "bf16"):
+                node(f"A-{product}-{kv}", dict(arm="A", product_precision=product, kv=kv),
+                     tuple(scores) if product == kv == "bf16" else ())
+    for arm in ("B", "E"):
+        if arm in groups:
+            node(arm, dict(arm=arm, kv="bf16" if arm == "B" else "fp8_ds_mla"), tuple(scores))
+    if "ablation" in groups:
+        for layer in range(6):
+            for rate in (1, 2, 3):
+                node(f"L{layer:02d}-{rate}", dict(arm="ablation", layer=layer, rate=rate))
 
 
 def _encode_nodes(docs, plan, add, gpu, shared, fleet, worker_sha, base):
