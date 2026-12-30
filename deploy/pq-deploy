@@ -3,7 +3,8 @@ set -euo pipefail
 umask 077
 fail() { echo "$*" >&2; exit 2; }
 stamp() { printf '%s %ss\n' "$1" "$SECONDS"; }
-root=$(cd -- "$(dirname -- "$0")" && pwd)
+root=$(dirname -- "$(realpath -e -- "$0")")
+source "$root/lib/podman-nvidia.sh"
 role=${1:-}
 case $role in worker|relay|boinc) shift;; *) fail 'Use pq-deploy worker|relay|boinc [options]';; esac
 catalog=${PQ_CATALOG:-https://github.com/RobTand/prismaquant/releases/latest/download/deploy-catalog.json}
@@ -47,39 +48,6 @@ backend=$role
 config=${PQ_RELAY_CONFIG:-/etc/prismaquant/pq-relay.json}
 args=(--read-only --cap-drop=ALL --security-opt=no-new-privileges --tmpfs /tmp:rw,nosuid,nodev,mode=1777)
 command_args=()
-nvidia_devices() {
-    local LC_ALL=C dev reset_nullglob=
-    nvidia_devs=()
-    shopt -q nullglob || reset_nullglob=1
-    shopt -s nullglob
-    for dev in /dev/nvidia[0-9]*; do
-        [[ -c $dev && ${dev##*/} =~ ^nvidia[0-9]+$ ]] || continue
-        nvidia_devs+=("$dev")
-    done
-    if [[ $reset_nullglob ]]; then shopt -u nullglob; fi
-}
-podman_nvidia_libs() {
-    local LC_ALL=C multiarch dir lib base target reset_nullglob=
-    local -A mounted=()
-    case $arch in amd64) multiarch=x86_64-linux-gnu;; arm64) multiarch=aarch64-linux-gnu;; esac
-    shopt -q nullglob || reset_nullglob=1
-    shopt -s nullglob
-    for dir in "/usr/lib/$multiarch" "/lib/$multiarch" "/usr/lib64"; do
-        for lib in "$dir"/libcuda.so* "$dir"/libnvidia-ml.so* "$dir"/libnvidia-ptxjitcompiler.so* \
-                   "$dir"/libnvidia-nvvm.so* "$dir"/libnvidia-gpucomp.so* "$dir"/libnvidia-cfg.so* \
-                   "$dir"/libnvidia-allocator.so*; do
-            [[ -f $lib ]] || continue
-            base=$(basename -- "$lib")
-            [[ ${mounted[$base]+set} ]] && continue
-            target=$(realpath -e -- "$lib")
-            args+=(-v "$target:/usr/lib/$multiarch/$base:ro")
-            mounted[$base]=1
-        done
-    done
-    if [[ $reset_nullglob ]]; then shopt -u nullglob; fi
-    [[ ${mounted[libcuda.so.1]+set} && ${mounted[libnvidia-ml.so.1]+set} ]] ||
-        fail 'Missing host NVIDIA userspace driver libraries'
-}
 if [[ $role == worker ]]; then
     name+=-$device
     config=${PQ_WORKER_CONFIG:-/etc/prismaquant/pq-worker.json}
@@ -90,7 +58,7 @@ if [[ $role == worker ]]; then
     args+=(--pid=host --security-opt "seccomp=$root/worker/bwrap-seccomp.json" --security-opt systempaths=unconfined
            -v "$name-state:/var/lib/prismaquant/volunteer" -e "GPU_DEVICE_NUM=$device" -e PQ_WORKER_MODE=v2)
     if [[ -n ${PQ_APPARMOR_PROFILE:-} ]]; then args+=(--security-opt "apparmor=$PQ_APPARMOR_PROFILE"); fi
-    nvidia_devices
+    pq_nvidia_devices
     if [[ -r /proc/driver/nvidia/version ]] && (( ${#nvidia_devs[@]} )); then
         (( ${#nvidia_devs[@]} > device )) || fail "Missing NVIDIA GPU device $device"
         backend=cuda
@@ -99,17 +67,7 @@ if [[ $role == worker ]]; then
         if [[ $runtime == docker ]]; then
             args+=(--gpus all)
         else
-            # CDI hooks need a writable root and hide part of /proc from nested bwrap.
-            [[ -c /dev/nvidiactl && -c /dev/nvidia-uvm ]] || fail 'Missing NVIDIA control or UVM device'
-            args+=(--device /dev/nvidiactl --device /dev/nvidia-uvm)
-            if [[ -c /dev/nvidia-uvm-tools ]]; then args+=(--device /dev/nvidia-uvm-tools); fi
-            # The supervisor maps the GPU index to a device minor for the sandbox.
-            for dev in "${nvidia_devs[@]}"; do args+=(--device "$dev"); done
-            if [[ -x /usr/bin/nvidia-smi ]]; then
-                smi=$(realpath -e -- /usr/bin/nvidia-smi)
-                args+=(-v "$smi:/usr/bin/nvidia-smi:ro")
-            fi
-            podman_nvidia_libs
+            pq_podman_nvidia_args
         fi
     elif [[ -c /dev/kfd && -d /sys/module/amdgpu ]]; then
         backend=rocm

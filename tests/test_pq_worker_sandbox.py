@@ -1188,7 +1188,7 @@ def test_deploy_and_restore(tmp_path):
     paths = {p.name: p for p in (Path(__file__).absolute().parents[1] / "deploy").rglob("*") if p.is_file()}
     script, stub, config = paths["pq-deploy"], tmp_path / "docker", tmp_path / "config"
     assert paths["init-project.sh"] == script.parent / "boinc-server/init-project.sh"
-    for path in (script, paths["init-project.sh"]):
+    for path in (script, paths["init-project.sh"], paths["podman-nvidia.sh"], paths["pq-flux-run"]):
         subprocess.run(["bash", "-n", path], check=True)
     compose = (script.parent / "relay/compose.yml").read_text()
     assert all(x in compose for x in ('FORWARDED_ALLOW_IPS: "172.31.254.1"', "gateway: 172.31.254.1", "127.0.0.1:8443:8443"))
@@ -1351,16 +1351,35 @@ fi
                "2"*64, "sha256sum --check", "schema.sql", "constraints.sql", "read_only: true", "network_mode: none"))
 
 
-def _worker_deploy(tmp_path, machine):
+def _deploy_script(tmp_path, name, machine):
     root = Path(__file__).absolute().parents[1] / "deploy"
-    script = tmp_path / "pq-deploy"
-    source = (root / "pq-deploy").read_text().replace("/dev/nvidia", f"{tmp_path}/dev/nvidia")
-    source = source.replace("/proc/driver/nvidia/version", "/dev/null").replace("/proc/sys/", str(tmp_path) + "/")
+    (tmp_path / "lib").mkdir()
+    for path in (name, "lib/podman-nvidia.sh"):
+        source = (root / path).read_text().replace("/proc/sys/", f"{tmp_path}/")
+        for prefix in ("/dev/nvidia", "/dev/infiniband", "/dev/kfd", "/dev/dri", "/sys/module/amdgpu",
+                       "/proc/driver/nvidia/version", "/proc/self/status"):
+            source = source.replace(prefix, f"{tmp_path}{prefix}")
+        source = source.replace(" /usr/bin/nvidia-smi", f" {tmp_path}/nvidia-smi")
+        for prefix in ("/usr/lib/$multiarch", "/lib/$multiarch", "/usr/lib64"):
+            source = source.replace(f'"{prefix}"', f'"{tmp_path}{prefix}"')
+        (tmp_path / path).write_text(source)
+    uname = tmp_path / "uname"
+    uname.write_text(f"#!/bin/sh\necho {machine}\n")
+    uname.chmod(0o755)
+    (tmp_path / "proc/driver/nvidia").mkdir(parents=True)
+    (tmp_path / "proc/driver/nvidia/version").touch()
     (tmp_path / "dev").mkdir()
     (tmp_path / "dev/nvidia0").symlink_to("/dev/null")
+    link = tmp_path / "bin" / name
+    link.parent.mkdir()
+    link.symlink_to(tmp_path / name)
+    return link
+
+
+def _worker_deploy(tmp_path, machine):
+    script = _deploy_script(tmp_path, "pq-deploy", machine)
     (tmp_path / "user").mkdir()
     (tmp_path / "user/max_user_namespaces").write_text("1")
-    script.write_text(source)
     stub = tmp_path / "docker"
     stub.write_text("""#!/bin/bash
 echo "$@" >> "$PQ_DEPLOY_STATE/commands"
@@ -1393,9 +1412,6 @@ esac
 def test_podman_worker_mounts_selected_gpu_and_host_drivers(tmp_path, machine, triplet):
     script, catalog, env = _worker_deploy(tmp_path, machine)
     (tmp_path / "podman").symlink_to("docker")
-    uname = tmp_path / "uname"
-    uname.write_text(f"#!/bin/sh\necho {machine}\n")
-    uname.chmod(0o755)
     dev = tmp_path / "dev"
     for name in ("nvidiactl", "nvidia-uvm", "nvidia-uvm-tools", "nvidia1", "nvidia-modeset", "nvidia1extra"):
         (dev / name).symlink_to("/dev/null")
@@ -1403,10 +1419,6 @@ def test_podman_worker_mounts_selected_gpu_and_host_drivers(tmp_path, machine, t
     smi, binary = tmp_path / "nvidia-smi", tmp_path / "nvidia-smi.595"
     binary.touch(mode=0o755)
     smi.symlink_to(binary.name)
-    source = script.read_text().replace(" /usr/bin/nvidia-smi", f" {smi}")
-    for prefix in ("/usr/lib/$multiarch", "/lib/$multiarch", "/usr/lib64"):
-        source = source.replace(f'"{prefix}"', f'"{tmp_path}{prefix}"')
-    script.write_text(source)
     usr, lib, lib64 = tmp_path / "usr/lib" / triplet, tmp_path / "lib" / triplet, tmp_path / "usr/lib64"
     for directory in (usr, lib, lib64):
         directory.mkdir(parents=True)
@@ -1466,6 +1478,363 @@ def test_podman_worker_mounts_selected_gpu_and_host_drivers(tmp_path, machine, t
         saved.rename(path)
 
 
+_FLUX_IMAGE, _FLUX_DIGEST = "localhost/pq:cached", "sha256:" + PIN
+_FLUX_PODMAN_INFO = dict(Id="2" * 64, Digest=_FLUX_DIGEST, RepoDigests=[f"localhost/pq@{_FLUX_DIGEST}"])
+_FLUX_ID = "sha256:" + "2" * 64
+_FLUX_COMMAND = ["evaluate", "two words", "--flag", ""]
+_FLUX_COMMON = ["podman", "run", "--rm", "--pull=never", "--init", "--env-host=false", "--cgroups=disabled",
+                "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--tmpfs", "/tmp:rw,nosuid,nodev,mode=1777"]
+_FLUX_PODMAN = [*_FLUX_COMMON, "--userns=keep-id"]
+_FLUX_USER = ["--user", "1001:1002", "-e", "FLUX_JOB_ID=123"]
+_FLUX_PRIVATE = ["--network=none", "--ipc=private"]
+
+
+@pytest.fixture
+def flux_run(tmp_path):
+    script = _deploy_script(tmp_path, "pq-flux-run", "aarch64")
+    identity = tmp_path / "id"
+    identity.write_text('#!/bin/sh\ncase $1 in -u) echo "${CALLER%:*}";; -g) echo "${CALLER#*:}";; esac\n')
+    identity.chmod(0o755)
+    (tmp_path / "proc/self").mkdir()
+    (tmp_path / "proc/self/status").write_text("Name:\ttest\nCpus_allowed_list:\t2-5,8,10-12\n")
+    (tmp_path / "dev/infiniband").mkdir()
+    (tmp_path / "dev/infiniband/uverbs0").touch()
+    for name in ("nvidiactl", "nvidia-uvm", "nvidia-uvm-tools", "nvidia1", "infiniband/uverbs1"):
+        (tmp_path / "dev" / name).symlink_to("/dev/null")
+    libs = tmp_path / "usr/lib/aarch64-linux-gnu"
+    libs.mkdir(parents=True)
+    for name in ("libcuda", "libnvidia-ml"):
+        (tmp_path / name).touch()
+        (libs / f"{name}.so.1").symlink_to(tmp_path / name)
+    engine = tmp_path / "podman"
+    engine.write_text(r"""#!/bin/bash
+if [[ $1 == image ]]; then
+    printf '%s\n' "${0##*/}" "$@" > inspected
+    cat metadata
+    [[ -s metadata ]]
+else
+    grep '^Cpus_allowed_list:' /proc/self/status > affinity
+    printf '%s\n' "${0##*/}" "$@" > executed
+    exit 17
+fi
+""")
+    engine.chmod(0o755)
+    inspected, executed = tmp_path / "inspected", tmp_path / "executed"
+
+    def run(*options, profile="cpu", image=_FLUX_IMAGE, pin=_FLUX_DIGEST, metadata=_FLUX_PODMAN_INFO,
+            job="123", dry_run=True, command=("--", *_FLUX_COMMAND), caller="1001:1002", visibility=None, error=None):
+        inspected.unlink(missing_ok=True)
+        executed.unlink(missing_ok=True)
+        args = ["bash", script, "--profile", profile, "--image", image, *options]
+        if pin is not None:
+            args += ["--digest", pin]
+        if dry_run:
+            args.append("--dry-run")
+        payload = [metadata] if isinstance(metadata, dict) else metadata
+        (tmp_path / "metadata").write_text(payload if isinstance(payload, str) else json.dumps(payload))
+        env = dict(PATH=f"{tmp_path}:/usr/bin:/bin", RANK="1", NCCL_DEBUG="INFO", CALLER=caller)
+        env.update({"CUDA_VISIBLE_DEVICES": "0,1"} if visibility is None else visibility)
+        if job is not None:
+            env["FLUX_JOB_ID"] = job
+        result = subprocess.run([*args, *command], cwd=tmp_path, env=env, text=True, capture_output=True)
+        if error or dry_run:
+            assert not executed.exists()
+        if error:
+            assert result.returncode != 0 and error in result.stderr and not result.stdout, result
+            return
+        assert result.returncode == (0 if dry_run else 17), result.stderr
+        vector = (result.stdout if dry_run else executed.read_text()).splitlines()
+        assert inspected.read_text().splitlines() == ["podman", "image", "inspect", image]
+        return vector
+
+    return run
+
+
+@pytest.fixture
+def flux_cpus(flux_run, tmp_path):
+    status = tmp_path / "proc/self/status"
+    status.unlink()
+    status.symlink_to("/proc/self/status")
+    return sorted(os.sched_getaffinity(0))
+
+
+def test_flux_run_cpu_preserves_arguments_and_exit_status(flux_run, tmp_path, flux_cpus):
+    data = tmp_path / "input data"
+    data.touch()
+    cpus = ",".join(map(str, flux_cpus[:2]))
+    options = ["--name", "pq.job-1", "--workdir", "/work dir", "--entrypoint", "", "--cpuset-cpus", cpus,
+               "--ro-mount", f"{data}:/input", "--rw-mount", f"{tmp_path}:/out", "--env", "PQX_TEST=a b=c",
+               "--env", "HF_HUB_OFFLINE=1", "--pass-env", "RANK", "--pass-env", "NCCL_DEBUG"]
+    expected = [*_FLUX_PODMAN, f"--cpuset-cpus={cpus}", *_FLUX_USER, *_FLUX_PRIVATE,
+                "--name", "pq.job-1", "--workdir", "/work dir", "--entrypoint=", "-v", f"{data}:/input:ro",
+                "-v", f"{tmp_path}:/out:rw", "-e", "PQX_TEST=a b=c", "-e", "HF_HUB_OFFLINE=1",
+                "-e", "RANK=1", "-e", "NCCL_DEBUG=INFO", _FLUX_ID, *_FLUX_COMMAND]
+    assert flux_run(*options) == expected
+    assert flux_run(*options, dry_run=False) == expected
+
+
+def test_flux_run_sets_process_affinity_before_podman(flux_run, tmp_path, flux_cpus):
+    cpu = str(flux_cpus[-1])
+    args = flux_run("--cpuset-cpus", f"{cpu}-{cpu}", dry_run=False)
+    assert f"--cpuset-cpus={cpu}-{cpu}" in args
+    assert (tmp_path / "affinity").read_text().split() == ["Cpus_allowed_list:", cpu]
+
+
+@pytest.mark.parametrize("profile", ["gpu-eval", "tp2-serve-ib"])
+def test_flux_run_podman_nvidia_profiles(flux_run, tmp_path, profile):
+    dev = tmp_path / "dev"
+    network = ([*_FLUX_PRIVATE, "--shm-size=4g"] if profile == "gpu-eval" else
+               ["--network=host", "--ipc=host", "--ulimit", "memlock=-1:-1", "--device", str(dev / "infiniband")])
+    devices = [arg for name in ("nvidiactl", "nvidia-uvm", "nvidia-uvm-tools", "nvidia0", "nvidia1")
+               for arg in ("--device", str(dev / name))]
+    base = [*_FLUX_PODMAN, "--cpuset-cpus=2-5,8,10-12", *_FLUX_USER, *network]
+    devices += ["-v", f"{tmp_path.resolve()}/libcuda:/usr/lib/aarch64-linux-gnu/libcuda.so.1:ro",
+                "-v", f"{tmp_path.resolve()}/libnvidia-ml:/usr/lib/aarch64-linux-gnu/libnvidia-ml.so.1:ro"]
+    assert flux_run("--device", "1", profile=profile) == [
+        *base, "-e", "CUDA_DEVICE_ORDER=PCI_BUS_ID", "-e", "GPU_DEVICE_NUM=1", "-e", "CUDA_VISIBLE_DEVICES=1",
+        *devices, _FLUX_ID, *_FLUX_COMMAND]
+    assert flux_run("--env", "CUDA_VISIBLE_DEVICES=0,1", profile=profile) == [
+        *base, "-e", "CUDA_DEVICE_ORDER=PCI_BUS_ID", *devices, "-e", "CUDA_VISIBLE_DEVICES=0,1",
+        _FLUX_ID, *_FLUX_COMMAND]
+
+
+@pytest.mark.parametrize("profile", ["gpu-eval", "tp2-serve-ib"])
+def test_flux_run_requires_gpu_allocation(flux_run, profile):
+    for visibility in ({}, {"CUDA_VISIBLE_DEVICES": "-1"}):
+        flux_run(profile=profile, visibility=visibility, error="No Flux GPU allocation")
+
+
+def test_flux_run_nvidia_allocation(flux_run):
+    one = {"CUDA_VISIBLE_DEVICES": "1"}
+    args = flux_run(profile="gpu-eval", visibility=one)
+    assert "GPU_DEVICE_NUM=1" in args and "CUDA_VISIBLE_DEVICES=1" in args
+    flux_run("--device", "0", profile="gpu-eval", visibility=one, error="Requested GPU 0 is outside the Flux GPU allocation")
+    flux_run("--env", "CUDA_VISIBLE_DEVICES=0", profile="gpu-eval", visibility=one,
+             error="Requested CUDA_VISIBLE_DEVICES exceeds the Flux GPU allocation")
+    for options, mask in [((), "0,1"), (("--pass-env", "CUDA_VISIBLE_DEVICES"), "0,1"),
+                          (("--env", "CUDA_VISIBLE_DEVICES=1"), "1")]:
+        args = flux_run(*options, profile="gpu-eval")
+        assert [arg for arg in args if arg.startswith(("CUDA_VISIBLE_DEVICES=", "GPU_DEVICE_NUM="))] == [
+            f"CUDA_VISIBLE_DEVICES={mask}"]
+
+
+@pytest.mark.parametrize("mask", ["", "-1", "NoDevFiles", "0,0", "1,", ",0", "0,,1", "1\n0", "01", "2", "64"])
+def test_flux_run_rejects_invalid_nvidia_masks(flux_run, mask):
+    flux_run(profile="gpu-eval", visibility={"CUDA_VISIBLE_DEVICES": mask}, error="No Flux GPU allocation")
+    flux_run("--env", f"CUDA_VISIBLE_DEVICES={mask}", profile="gpu-eval",
+             error="Requested CUDA_VISIBLE_DEVICES exceeds the Flux GPU allocation")
+
+
+@pytest.mark.parametrize("key", ["HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES"])
+def test_flux_run_rejects_rocm_masks_on_nvidia(flux_run, key):
+    flux_run("--pass-env", key, profile="gpu-eval", visibility={key: "0", "CUDA_VISIBLE_DEVICES": "0"},
+             error="ROCm GPU visibility variables are not allowed on NVIDIA")
+
+
+def test_flux_run_requires_podman(flux_run, tmp_path):
+    (tmp_path / "docker").symlink_to("podman")
+    for engine in ("docker", "other"):
+        flux_run("--runtime", engine, error="Podman is required inside Flux jobs")
+        assert not (tmp_path / "inspected").exists()
+
+
+@pytest.mark.parametrize("machine,caller,user,expected,keep_id", [
+    ("aarch64", "1001:1002", None, "1001:1002", True),
+    ("arm64", "1001:1002", "1001:1002", "1001:1002", True),
+    ("aarch64", "1001:1002", "333:42", "333:42", False),
+    ("aarch64", "0:0", None, "0:0", False),
+    ("x86_64", "1001:1002", None, "0:0", False),
+    ("x86_64", "1001:1002", "1001:1002", "1001:1002", False),
+])
+def test_flux_run_user_mapping(flux_run, tmp_path, machine, caller, user, expected, keep_id):
+    (tmp_path / "uname").write_text(f"#!/bin/sh\necho {machine}\n")
+    options = ["--user", user] if user else []
+    prefix = _FLUX_PODMAN if keep_id else _FLUX_COMMON
+    assert flux_run("--runtime", "podman", *options, caller=caller) == [
+        *prefix, "--cpuset-cpus=2-5,8,10-12", "--user", expected, "-e", "FLUX_JOB_ID=123",
+        *_FLUX_PRIVATE, _FLUX_ID, *_FLUX_COMMAND]
+
+
+@pytest.fixture
+def rocm_run(flux_run, tmp_path):
+    (tmp_path / "proc/driver/nvidia/version").unlink()
+    (tmp_path / "sys/module/amdgpu").mkdir(parents=True)
+    (tmp_path / "dev/kfd").symlink_to("/dev/null")
+    dri = tmp_path / "dev/dri"
+    dri.mkdir()
+    for index in (128, 129, 130):
+        (dri / f"renderD{index}").symlink_to("/dev/null")
+
+    def run(*options, **kwargs):
+        return flux_run(*options, profile="gpu-eval", **kwargs)
+
+    return run
+
+
+def test_flux_run_rocm_requires_render_device(rocm_run, tmp_path):
+    dri = tmp_path / "dev/dri"
+    (dri / "renderD130").unlink()
+    (dri / "renderD129").unlink()
+    rocm_run("--device", "0", error="Missing AMD render device")
+    (dri / "renderD128").unlink()
+    rocm_run("--pass-env", "HIP_VISIBLE_DEVICES", visibility={"HIP_VISIBLE_DEVICES": "0"}, error="Missing AMD render device")
+
+
+def test_flux_run_rocm_visibility_and_rootless_groups(rocm_run, tmp_path):
+    base = [*_FLUX_PODMAN, "--cpuset-cpus=2-5,8,10-12", *_FLUX_USER, *_FLUX_PRIVATE, "--shm-size=4g"]
+    devices = ["--device", str(tmp_path / "dev/kfd"), "--device", str(tmp_path / "dev/dri"), "--group-add=keep-groups"]
+    one = [*base, "-e", "GPU_DEVICE_NUM=1", "-e", "ROCR_VISIBLE_DEVICES=1", *devices, _FLUX_ID, *_FLUX_COMMAND]
+    assert rocm_run("--device", "1") == one
+    assert rocm_run(visibility={"HIP_VISIBLE_DEVICES": "1"}) == one
+    masks = {key: "0,1" for key in ("ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES")}
+    assert rocm_run(visibility=masks) == [
+        *base, "-e", "ROCR_VISIBLE_DEVICES=0,1", *devices, _FLUX_ID, *_FLUX_COMMAND]
+    assert rocm_run("--pass-env", "HIP_VISIBLE_DEVICES", visibility=masks) == [
+        *base, *devices, "-e", "HIP_VISIBLE_DEVICES=0,1", _FLUX_ID, *_FLUX_COMMAND]
+    assert rocm_run("--env", "ROCR_VISIBLE_DEVICES=1") == [
+        *base, *devices, "-e", "ROCR_VISIBLE_DEVICES=1", _FLUX_ID, *_FLUX_COMMAND]
+
+
+def test_flux_run_rocm_root_groups_follow_selected_devices(rocm_run, tmp_path):
+    stat = tmp_path / "stat"
+    stat.write_text("""#!/bin/sh
+[ "$1" = "-c%g" ] || exit 1
+case ${2##*/} in kfd) echo 44;; renderD129) echo 106;; renderD*) echo 105;; esac
+""")
+    stat.chmod(0o755)
+
+    def groups(*options):
+        args = rocm_run(*options, caller="0:0", visibility={"ROCR_VISIBLE_DEVICES": "0,1,2"})
+        assert "--group-add=keep-groups" not in args
+        return [value for flag, value in zip(args, args[1:]) if flag == "--group-add"]
+
+    assert groups() == ["44", "105", "106"]
+    assert groups("--device", "1") == ["44", "106"]
+    assert groups("--env", "HIP_VISIBLE_DEVICES=0,2") == ["44", "105"]
+
+
+def test_flux_run_rejects_invalid_rocm_allocations(rocm_run):
+    for masks in ({}, {"HIP_VISIBLE_DEVICES": "-1"}, {"ROCR_VISIBLE_DEVICES": "0,0"},
+                  {"CUDA_VISIBLE_DEVICES": "0", "ROCR_VISIBLE_DEVICES": ""},
+                  {"HIP_VISIBLE_DEVICES": "0", "CUDA_VISIBLE_DEVICES": "1"}):
+        rocm_run(visibility=masks, error="No Flux GPU allocation")
+    rocm_run("--device", "2", error="Requested GPU 2 is outside the Flux GPU allocation")
+    for key in ("HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES"):
+        for mask in ("", "1,1", "0,2"):
+            rocm_run("--env", f"{key}={mask}", error=f"Requested {key} exceeds the Flux GPU allocation")
+
+
+def test_flux_run_rejects_conflicting_rocm_masks(rocm_run):
+    rocm_run("--pass-env", "CUDA_VISIBLE_DEVICES", error="CUDA_VISIBLE_DEVICES is not allowed on ROCm")
+    rocm_run("--env", "HIP_VISIBLE_DEVICES=1", "--pass-env", "ROCR_VISIBLE_DEVICES",
+             visibility={"ROCR_VISIBLE_DEVICES": "1"}, error="Do not combine HIP_VISIBLE_DEVICES and ROCR_VISIBLE_DEVICES")
+
+
+@pytest.mark.parametrize("metadata,image_id", [
+    (dict(_FLUX_PODMAN_INFO, RepoDigests=[]), _FLUX_ID), (dict(Id=PIN, RepoDigests=None), _FLUX_DIGEST),
+    (dict(Id=_FLUX_ID, Digest=None, RepoDigests=["a@sha256:0", f"b@{_FLUX_DIGEST}", "c@sha256:2"]), _FLUX_ID),
+    (dict(Id=_FLUX_DIGEST, RepoDigests=None), _FLUX_DIGEST),
+])
+def test_flux_run_accepts_exact_cached_digest(flux_run, metadata, image_id):
+    image = f"{_FLUX_IMAGE}@{_FLUX_DIGEST}"
+    for pin in (None, _FLUX_DIGEST):
+        assert flux_run(image=image, pin=pin, metadata=metadata) == [
+            *_FLUX_PODMAN, "--cpuset-cpus=2-5,8,10-12", *_FLUX_USER, *_FLUX_PRIVATE, image_id, *_FLUX_COMMAND]
+
+
+def test_flux_run_pins_mutable_tag_with_large_inspect_output(flux_run, flux_cpus):
+    metadata = dict(Id="2" * 64, RepoDigests=[f"repo{i}@{_FLUX_ID}" for i in range(2000)] + [f"repo@{_FLUX_DIGEST}"])
+    args = flux_run("--env", "PYTORCH_ALLOC_CONF=expandable_segments:True", "--entrypoint", "/bin/sh",
+                    "--shm-size", "512M", metadata=metadata, dry_run=False)
+    assert _FLUX_IMAGE not in args
+    assert args[args.index("--shm-size=512M"):] == [
+        "--shm-size=512M", "-e", "PYTORCH_ALLOC_CONF=expandable_segments:True", "--entrypoint", "/bin/sh",
+        _FLUX_ID, *_FLUX_COMMAND]
+
+
+def test_flux_run_rejects_unverified_images(flux_run):
+    flux_run(pin=None, error="digest is required")
+    flux_run(pin="sha256:1234", error="digest is required")
+    flux_run(image=f"{_FLUX_IMAGE}@sha256:{'2' * 64}", error="Image and digest disagree")
+    flux_run(image="--privileged", error="Invalid or missing image")
+    flux_run(metadata="", error="Cannot inspect cached image")
+    for metadata in (
+        "{", "{}", [], [{}, {}], {}, dict(Id="other", Digest="sha256:0", RepoDigests=[]),
+        dict(Id=123, Digest=_FLUX_DIGEST), dict(Id=PIN, Digest=True), dict(Digest=_FLUX_DIGEST),
+        dict(Id="invalid", Digest=_FLUX_DIGEST), dict(Id=_FLUX_ID.upper(), RepoDigests=[f"repo@{_FLUX_DIGEST}"]),
+        dict(Id=PIN, RepoDigests=f"repo@{_FLUX_DIGEST}"), dict(Id=PIN, RepoDigests=[f"repo@{_FLUX_DIGEST}", None]),
+        dict(Id=PIN + "0", Digest="x" + _FLUX_DIGEST, RepoDigests=[f"repo@{_FLUX_DIGEST}0"]),
+        dict(Id=_FLUX_ID, Digest=_FLUX_DIGEST + "0", RepoDigests=[_FLUX_DIGEST, f"repo@x{_FLUX_DIGEST}",
+                                                                  f"@{_FLUX_DIGEST}", f"a@b@{_FLUX_DIGEST}"]),
+    ):
+        flux_run(metadata=metadata, error="Cached image digest mismatch")
+
+
+def test_flux_run_requires_flux_cpu_affinity_and_command(flux_run, tmp_path):
+    flux_run(job=None, error="FLUX_JOB_ID")
+    assert not (tmp_path / "inspected").exists()
+    for command in ((), ("cmd",), ("--",), ("--", "")):
+        flux_run(command=command, error="Specify a command after --")
+    assert "--cpuset-cpus=3-4,8,11" in flux_run("--cpuset-cpus", "3-4,8,11")
+    for cpus in ("1", "3-8", "2,8,13", "4-3", "2-999999999999999999999"):
+        flux_run("--cpuset-cpus", cpus, error="CPU list exceeds the Flux allocation")
+    for cpus in ("2,,3", "2-3-4", "2 ", "2;echo"):
+        flux_run("--cpuset-cpus", cpus, error="Invalid CPU list")
+    (tmp_path / "proc/self/status").write_text("Name:\ttest\n")
+    flux_run("--cpuset-cpus", "2", error="Invalid CPU list")
+
+
+@pytest.mark.parametrize("key", [
+    "LD_PRELOAD", "LD_LIBRARY_PATH", "PATH", "BASH_ENV", "ENV", "PYTHONSTARTUP",
+    "CUDA_DEVICE_ORDER", "GPU_DEVICE_NUM", "FLUX_JOB_ID", "PQX_", "NCCL_bad",
+])
+def test_flux_run_rejects_environment_overrides(flux_run, key):
+    flux_run("--env", f"{key}=test", error="not allowed")
+    flux_run("--pass-env", key, error="not allowed")
+
+
+@pytest.mark.parametrize("key", ["CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES"])
+def test_flux_run_rejects_conflicting_visibility(flux_run, key):
+    for option, value in (("--env", f"{key}=0"), ("--pass-env", key)):
+        flux_run(option, value, visibility={key: "0"}, error="The cpu profile does not accept GPU visibility variables")
+        flux_run("--device", "0", option, value, profile="gpu-eval", visibility={key: "0"},
+                 error="Do not combine --device with GPU visibility variables")
+    flux_run("--env", f"{key}=", "--pass-env", key, profile="gpu-eval", visibility={key: "0"},
+             error=f"Duplicate GPU visibility variable {key}")
+
+
+def test_flux_run_rejects_invalid_options_and_mounts(flux_run, tmp_path):
+    flux_run(profile="other", error="Specify --profile")
+    flux_run("--privileged", error="Unknown option")
+    flux_run("--pass-env", "WORLD_SIZE", error="Missing environment variable")
+    flux_run("--env", "HOME", error="Expected KEY=VAL")
+    flux_run("--device", "0", error="does not accept --device")
+    flux_run("--device", "64", profile="gpu-eval", error="Invalid GPU index")
+    flux_run("--shm-size", "4g", profile="tp2-serve-ib", error="does not accept --shm-size")
+    for option, value in (("--name", "-bad"), ("--name", "x" * 129), ("--user", "root"),
+                          ("--workdir", "relative"), ("--workdir", "/a\nb"), ("--shm-size", "0g")):
+        flux_run(option, value, error="Invalid")
+    source = tmp_path / "in\nput"
+    source.touch()
+    for option in ("--ro-mount", "--rw-mount"):
+        for mount in (f"{tmp_path}:/b:rw", f"{tmp_path}:b", "a:/b", f"{tmp_path}/missing:/b", f"{tmp_path}:",
+                      f"{source}:/b", f"{tmp_path}:/b\nc"):
+            flux_run(option, mount, error="Invalid mount")
+
+
+def test_flux_run_requires_character_devices_and_driver_libs(flux_run, tmp_path):
+    (tmp_path / "dev/infiniband/uverbs1").unlink()
+    flux_run(profile="tp2-serve-ib", error="Missing InfiniBand uverbs device")
+    flux_run("--device", "2", profile="gpu-eval", error="Requested GPU 2 is outside the Flux GPU allocation")
+    (tmp_path / "libcuda").unlink()
+    flux_run(profile="gpu-eval", error="Missing host NVIDIA userspace driver libraries")
+    (tmp_path / "dev/nvidiactl").unlink()
+    flux_run(profile="gpu-eval", error="Missing NVIDIA control or UVM device")
+    for name in ("nvidia0", "nvidia1"):
+        (tmp_path / "dev" / name).unlink()
+    flux_run("--env", "CUDA_VISIBLE_DEVICES=0,1", profile="gpu-eval", error="No supported GPU device or driver")
+
+
 def test_worker_supervision_and_campaign_rollback(tmp_path):
     root = Path(__file__).absolute().parents[1] / "deploy"
     unit = (root / "worker/pq-worker.service").read_text()
@@ -1473,6 +1842,7 @@ def test_worker_supervision_and_campaign_rollback(tmp_path):
     assert "RemainAfterExit" not in unit and "ExecStop" not in unit
     compose_text = (root / "worker/compose.yml").read_text()
     assert "PQ_CLIENT_VERSION: ${PQ_CLIENT_VERSION:?" in compose_text
+    assert "CUDA_DEVICE_ORDER: PCI_BUS_ID" in compose_text
     assert "stop_grace_period: 60s" in compose_text
     script, catalog, env = _worker_deploy(tmp_path, os.uname().machine)
     for expected, args in (("a", ["--campaign", "a"]), ("b", ["--campaign", "b"]),
