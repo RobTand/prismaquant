@@ -135,7 +135,8 @@ def _check_b2_row(row, header, guard, where, *, allow_v11=False):
                   f"{where}: rate or wire bytes differ from the tensors")
     check.require(row["guard_version"] == guard["version"] and row["guard"].keys() == {"rel_frob", "max_row_rel_frob", "reasons"}, f"{where}: guard record")
     if ".ffn.experts." in row["leaf"]:
-        check.require(row.get("unit_price") is True, f"{where}: routed experts require unit prices")
+        from .pqx_dsv41_contract import valid_routed_price
+        check.require(valid_routed_price(row, allow_v11=allow_v11), f"{where}: routed experts require unit prices or verified SwiGLU prices")
     g = row["guard"]
     why = rejections(row["proxy_error"], g, guard["max_row_rel_frob"])
     rel, worst = g["rel_frob"], g["max_row_rel_frob"]

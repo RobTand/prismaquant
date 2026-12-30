@@ -32,7 +32,9 @@ from .contract_checks import Contract, strict_json_loads
 from .dag_graph import CampaignGraph, Node, stage_of
 from .dag_protocol import ResourceReq
 from .digests import DIRECT_ASCII_INDENT1_STRICT, DIRECT_ASCII_STRICT as codec, IncrementalSha256, bytes_sha256hex, file_sha256hex
-from .pqx_dsv41_contract import DECISION_SCHEMA_V2, check_decision_v2_agreement, check_method, rejections
+from .pqx_dsv41_contract import (
+    DECISION_SCHEMA_V2, ROUTED_ENCODER, ROUTED_RATES, check_decision_v2_agreement, check_method, rejections, valid_routed_price,
+)
 from .urtq_names import format_urtq_name, parse_urtq_format_name
 from .urtq_spec import check_urtq_tensors
 
@@ -406,10 +408,12 @@ def make_plan(capture_plan, encode, *, base_plan=None, base_plan_sha256=None, ba
             units += [dict(id=f"L{l:02d}-e{lo:03d}-{min(lo + size, experts):03d}", kind="experts", layer=l, experts=[lo, min(lo + size, experts)]) for lo in range(0, experts, size)]
         if not allow_v11:
             return dict(schema="dsv41.dag.v4", units=units, menus=encode["menus"], native_fallback=[], layers=layers, experts=experts, groups=groups, depth_layers=list(depths))
+        menus = {"routed": list(ROUTED_RATES), **encode["menus"]}
         for key in ("head", "attn", "shared", "routed"):
-            rates = encode["menus"].get(key)
+            rates = menus.get(key)
             need(isinstance(rates, list) and rates and len({_fmt_name(r, allow_v11=True) for r in rates}) == len(rates), f"invalid v1.1 menu for {key}")
-        return dict(schema="dsv41.dag.v5", allow_v11=True, units=units, menus=encode["menus"], native_fallback=[], layers=layers, experts=experts, groups=groups, depth_layers=list(depths))
+        return dict(schema="dsv41.dag.v5", allow_v11=True, numeric_contract=ROUTED_ENCODER, units=units, menus=menus,
+                    native_fallback=[], layers=layers, experts=experts, groups=groups, depth_layers=list(depths))
     need(is_digest(base_plan_sha256) and is_digest(base_pool_manifest_sha256), "delta plan requires base_plan_sha256 and base_pool_manifest_sha256")
     need(isinstance(base_plan, dict) and base_plan.get("schema") == "dsv41.dag.v4", "delta plan requires a dsv41.dag.v4 base plan")
     need((base_plan["layers"], base_plan["experts"], base_plan["groups"]) == (layers, experts, groups), "delta plan dimensions differ from base plan")
@@ -546,7 +550,7 @@ def fisher_label(leaf):
     return "exact completion diagonal" if leaf == "head" else "completion-masked Rademacher estimate"
 
 
-def check_rows(name, rows, head, guard, *, allow_v11=False):
+def check_rows(name, rows, head, guard, *, allow_v11=False, numeric_contract=None):
     """Each row has exactly its four tensors, of the shapes and types of its rate, and no tensor is left. Its verdict follows from its record."""
     own = []
     v11_kw = dict(allow_v11=True) if allow_v11 else {}
@@ -557,10 +561,11 @@ def check_rows(name, rows, head, guard, *, allow_v11=False):
         need(set(mine.values()) <= set(head) and r["format"] == _fmt_name(r["rate"], allow_v11=allow_v11), f"{where}: tensors")
         layout = check_urtq_tensors({k: head[v] for k, v in mine.items()}, r["rate"], r["scale_dtype"], r["shape"], **v11_kw)
         need((r["wire_bytes"], r["resident_bytes"]) == (layout.disk_bytes, layout.resident_bytes), f"{where}: bytes")
-        routed, price = ".ffn.experts." in r["leaf"], r.get("price")
-        valid = (price == "unit (routed policy)" or isinstance(price, str) and re.fullmatch(
-            r"unit \(verified: (?:0|[1-9][0-9]*) visits, 0 completion cotangents\)", price)) if routed else price == fisher_label(r["leaf"])
-        need(r.get("unit_price") is routed and valid, f"{where}: wrong price policy")
+        if ".ffn.experts." in r["leaf"]:
+            valid = "price" in r and r.get("numeric_contract") == numeric_contract and valid_routed_price(r, allow_v11=allow_v11)
+        else:
+            valid = "numeric_contract" not in r and r.get("unit_price") is False and r.get("price") == fisher_label(r["leaf"])
+        need(valid, f"{where}: wrong price policy")
         need(r["guard_version"] == guard["version"] and set(g) == {"rel_frob", "max_row_rel_frob", "reasons"} and type(r["admitted"]) is bool
              and r["rejected"] == rejections(r["proxy_error"], g, guard["max_row_rel_frob"]) and g["reasons"] == reasons(g, r["rate"], guard["base"]) and r["admitted"] == (not r["rejected"]), f"{where}: guard")
     need(len(own) == len(set(own)) and set(own) == set(head), f"{name}: a tensor without a row, or two rows for one tensor")
@@ -579,12 +584,20 @@ def check_unit_files(here, unit, plan, guard, digests, bind, *, rows=None, prelo
     have = {str(p.relative_to(here)) for p in here.rglob("*") if p.is_file()} - {"unit.json", "COMPLETE.json"}
     out, want = dict(files={}, markers={}, cells=[]), cells(unit, plan)
     v11 = bool(allow_v11 or plan_allows_v11(plan))
+    unit_prices, samples, price_pins = set(), {}, {}
     for name in sorted(n for n in have if n.endswith(".json")):
         (m, out["markers"][name]), file = load_dsv41_json(here / name), name.removesuffix(".json") + ".safetensors"
         need(m["bind"] == bind and m["guard"] == guard and m["digests"] == digests and set(m["files"]) == {file} <= have and is_digest(m["files"][file]["tensors_sha256"]), f"{unit['id']}/{name}: another job, guard, checkpoint or file")
         head = dsv41_header(here / file, m["files"][file]["tensors_sha256"] if preload else None)
         need(sum(b - a for a, b in (h["data_offsets"] for h in head.values())) == m["files"][file]["bytes"], f"{unit['id']}/{file}: payload bytes")
-        check_rows(name, m["rows"], head, guard, allow_v11=v11)
+        check_rows(name, m["rows"], head, guard, allow_v11=v11, numeric_contract=plan.get("numeric_contract"))
+        for r in m["rows"]:
+            leaf = r["leaf"]
+            if r["unit_price"]:
+                unit_prices.add(leaf)
+            if "numeric_contract" in r:
+                need(samples.setdefault(leaf.rsplit(".", 1)[0], r["samples"]) == r["samples"]
+                     and price_pins.setdefault(leaf, r.get("price_sha256")) == r.get("price_sha256"), f"{leaf}: inconsistent encoder inputs")
         out["files"][file] = m["files"][file]
         if rows is not None:
             rows[file] = m["rows"]
@@ -595,7 +608,7 @@ def check_unit_files(here, unit, plan, guard, digests, bind, *, rows=None, prelo
     need(len(seen) == len(want) and set(seen) == want, f"{unit['id']}: {len(seen)} cells, the plan has {len(want)}")
     lost = sorted({x for x, _ in seen} - {x for x, _, ok in out["cells"] if ok})
     need(not lost, f"{unit['id']}: leaves without an admitted rate: {lost[:4]}. The reader of the pool refuses a native fallback, because it has no B2")
-    out["unit_price_leaves"] = sorted({x for x, _ in seen if ".ffn.experts." in x})
+    out["unit_price_leaves"] = sorted(unit_prices)
     return out
 
 
@@ -1021,7 +1034,7 @@ class Pool:
         if self.federated and "verified" in d:
             need(d["verified"].keys() == {f"{leaf}|{_fmt_name(rate, allow_v11=self.allow_v11)}" for leaf, rate, _ in got["cells"]},
                  "invalid federated unit record")
-        need(all(got[k] == d[k] for k in ("files", "markers", "cells")), f"{u['id']}: the record is not that of its files")
+        need(all(got[k] == d[k] for k in ("files", "markers", "cells", "unit_price_leaves")), f"{u['id']}: the record is not that of its files")
 
     def unit(self, u):
         """``[(marker row, file, tensor digest)]`` of one unit."""
@@ -1236,10 +1249,12 @@ def _check_pool_plan(plan, capture_plan):
         need(plan.keys() <= {"schema", "units", "menus", "native_fallback", "layers", "experts", "groups", "depth_layers"}, "invalid B2 pool plan")
         allow_v11 = False
     else:
-        need(plan.keys() <= {"schema", "units", "menus", "native_fallback", "layers", "experts", "groups", "depth_layers", "allow_v11", "base_plan_sha256", "base_pool_manifest_sha256"}
+        need(plan.keys() <= {"schema", "units", "menus", "native_fallback", "layers", "experts", "groups", "depth_layers", "allow_v11", "numeric_contract", "base_plan_sha256", "base_pool_manifest_sha256"}
              and type(plan.get("allow_v11")) is bool, "invalid v5 B2 pool plan")
         allow_v11 = plan["allow_v11"]
         has_base = ("base_plan_sha256" in plan, "base_pool_manifest_sha256" in plan)
+        if "numeric_contract" in plan:
+            need(allow_v11 and not any(has_base) and plan["numeric_contract"] == ROUTED_ENCODER, "invalid routed encoder contract")
         need(has_base in ((False, False), (True, True)), "v5 pool plan must carry both base digests or neither")
         if has_base == (True, True):
             need(is_digest(plan["base_plan_sha256"]) and is_digest(plan["base_pool_manifest_sha256"]), "invalid v5 base pool digests")
@@ -2108,7 +2123,7 @@ def _encode_nodes(docs, plan, add, gpu, shared, fleet, worker_sha, base):
     routed_flag = dict(routed_only=True) if routed_only else {}
 
     def encode(unit, **pilot):
-        return lambda p: dict(shared, op="encode", unit=unit, plan_doc={k: plan[k] for k in ("menus", "groups")}, generation_id=capture["generation_id"], source=pins["source"], harness=pins["harness"], source_tensors_sha256=pins["source_tensors_sha256"],
+        return lambda p: dict(shared, op="encode", unit=unit, plan_doc={k: plan[k] for k in ("menus", "groups", "numeric_contract") if k in plan}, generation_id=capture["generation_id"], source=pins["source"], harness=pins["harness"], source_tensors_sha256=pins["source_tensors_sha256"],
                               shared_source=pins["shared_source"], numerics_sha256=pins["numerics_sha256"], policy=pins["fleet"], host_pins=host_pins,
                               code_sha256=code, **v11_flag, **pilot)
 

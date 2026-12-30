@@ -241,7 +241,29 @@ def factor_gram(hess, n_samples, *, is_moe_expert=False, prior=None, max_beta=1.
     if prior is not None:
         _check_encode(is_moe_expert, "a near-miss prior belongs to a routed expert")
         hess, sigma = shrink_cold_expert_gram(hess, prior, n_samples), SIGMA_REG
-    beta, hess = min(beta, float(max_beta)), hess.detach().float()
+    return _factor_metric(hess, min(beta, float(max_beta)), sigma)
+
+
+def factor_dsv41_gram(hess, n_samples, prior, role) -> GramFactor:
+    """Gate and up share the layer prior. Only an unvisited down projection needs a near-miss Gram."""
+    from .pqx_dsv41_contract import routed_schedule
+
+    _check_encode(type(n_samples) is int and n_samples >= 0 and role in ("w1", "w2", "w3"), "routed Gram inputs")
+    _check_encode((prior is not None) == (role != "w2" or not n_samples), "routed Gram prior")
+    if prior is not None:
+        blended = shrink_cold_expert_gram(hess, prior, n_samples)
+        _check_encode((prior.diagonal() > 0).any() and (n_samples or not hess.any()), "routed Gram signal")
+        hess = blended
+    else:
+        _check_gram(hess, "routed Gram")
+        _check_encode((hess.diagonal() > 0).any(), "routed Gram signal")
+    _check_encode(len(hess) % 16 == 0, "routed Gram width")
+    return _factor_metric(hess, *routed_schedule(n_samples, len(hess), role))
+
+
+def _factor_metric(hess, beta, sigma):
+    """Factor the selected input metric once, in stable block energy order."""
+    m, hess = len(hess), hess.detach().float()
     with ieee_matmul_ctx():
         d = hess.diagonal()
         if bool((d > 0).any()):
@@ -250,9 +272,9 @@ def factor_gram(hess, n_samples, *, is_moe_expert=False, prior=None, max_beta=1.
             h, sigma = torch.eye(m, device=hess.device), 0.0
         order = torch.argsort(d.reshape(-1, 16).sum(1), stable=True)
         rows = _block_rows(order)
-        chol, lower, _ = _factors(h[rows][:, rows])
+        chol, lower, piv = _factors(h[rows][:, rows])
         omega = torch.empty((m, 1), device=hess.device)
-        omega[rows] = exact_omega(chol, lower, beta)
+        omega[rows] = piv if beta == 1 else exact_omega(chol, lower, beta)
     return GramFactor(h, lower, omega, order, beta, sigma)
 
 

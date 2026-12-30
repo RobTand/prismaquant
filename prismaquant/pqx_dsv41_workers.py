@@ -9,8 +9,7 @@
 * ``runtime.src``: the ``prismaquant`` package of the capture, with the encoder and the wire format (``harness.src_tree_sha256``).
 * ``runtime.harness``: the sealed capture harness.
 
-This file adds the Grams and priors of the experts, the prices, the batches and the B2 sums. They equal the WS-C code bit for bit on its
-synthetic model. Repeat that comparison after an edit of ``ExpertBank``, ``Inputs``, ``encode``, ``_b2_sweep``, ``PoolDeltas`` or ``RenderB2``.
+The encoder plan identifies the routed numerical recipe. The capture, dense and head prices and B2 sums retain the pinned sweep rules.
 
 A job checks each digest before it computes. So the container imports ``prismaquant`` from ``runtime.src``, and only the modules in
 ``CHECKOUT_MODULES`` from this checkout. The sweep imports two modules by name, ``dsv41_gate`` and ``dsv41_b2``. ``_attach`` gives it
@@ -64,6 +63,7 @@ if __name__ == "__main__":  # In the container. The name of this module is then 
     sys.exit(_main(sys.argv[1:]))
 
 from . import pqx_dsv41_dag as D  # noqa: E402
+from .pqx_dsv41_contract import POOL_ROWS, PRICE_ROLES, ROUTED_ENCODER, SWIGLU_PRICE  # noqa: E402
 from .dag_protocol import HostYield  # noqa: E402
 from .dag_worker_telemetry import WorkerTelemetry, cgroup_dir  # noqa: E402
 from .digests import IncrementalSha256, bytes_sha256hex  # noqa: E402
@@ -357,12 +357,18 @@ def _open_source(spec, common, layer):
 # ---- encode --------------------------------------------------------------------------------------------------------------
 
 
+def pooled_rows(total):
+    """Take the midpoint of each equal interval of the layer bank in capture order."""
+    import torch
+    need(total > 0, "empty layer bank")
+    count = min(total, POOL_ROWS)
+    return (2 * torch.arange(count) + 1) * total // (2 * count)
+
+
 class ExpertBank:
-    """The FFN rows of one layer. ``stats(e, w1, w3)`` gives the Grams of expert ``e`` and, if it is cold, of its near-miss rows.
+    """The FFN rows of one layer. Keep the rows on the device with unified memory and on the host otherwise."""
 
-    The rows stay on the device with unified memory and in host memory otherwise. Products and sums are FP64."""
-
-    def __init__(self, common, sweep, banks, limit, experts, device, on_device=True):
+    def __init__(self, common, sweep, banks, limit, experts, device, on_device=True, *, contract=None):
         import torch
         self.common, self.sweep, self.dev, self.limit, place = common, sweep, device, limit, device if on_device else "cpu"
         starts = [0, *torch.tensor([len(b["x"]) for b in banks]).cumsum(0).tolist()]
@@ -370,9 +376,11 @@ class ExpertBank:
         for lo, b in zip(starts, banks):
             x = b.pop("x")  # Free each block after its copy.
             self.x[lo:lo + len(x)] = x
-        self._index(torch, banks, starts, experts)
+        self._index(torch, banks, starts, experts, contract)
 
-    def _index(self, torch, banks, starts, experts):
+    def _index(self, torch, banks, starts, experts, contract):
+        self.pool_rows = pooled_rows(starts[-1]) if contract == ROUTED_ENCODER else None
+        self.pool = None
         self.w = torch.cat([b["w"].to(self.dev) for b in banks])
         self.token, self.slot, self.off = self.sweep.route_index(torch.cat([b["ids"].to(self.dev) for b in banks]), experts)
         self.near = [(lo, b["prior_off"].tolist(), *(b[k].to(self.dev) for k in ("prior_rows", "prior_w", "prior_rank"))) for lo, b in zip(starts, banks)]
@@ -385,31 +393,47 @@ class ExpertBank:
         best = torch.argsort(-rank, stable=True)[:self.common.Q.NEARMISS_TOP_M]
         return rows[best], w[best]
 
-    def stats(self, e, w1, w3):
-        """``({"w1": (H, prior), "w2": (H, prior)}, facts)`` with the teacher BF16 weights ``w1`` and ``w3``."""
+    def stats(self, e, w1, w3, w2):
+        """Accumulate the two input Grams and both output prices in one pass over the routed rows."""
         import torch
         from torch.nn import functional as F
         H, I, gu, tile = w1.shape[1], w1.shape[0], torch.cat((w1, w3)).bfloat16(), self.sweep.TILE
 
-        def grams(tok, w, want):
+        def grams(tok, w, want, prices=None):
             h13, h2 = (torch.zeros((k, k), dtype=torch.float64, device=self.dev) if k else None for k in want)
             for lo in range(0, len(tok), tile):
-                x, a = self.x[tok[lo:lo + tile].to(self.x.device)].to(self.dev), w[lo:lo + tile, None]
-                self.sweep.gram64(h13, a.double() * x.double())
+                x = self.x[tok[lo:lo + tile].to(self.x.device)].to(self.dev)
+                a = w[lo:lo + tile, None] if w is not None else None
+                if h13 is not None:
+                    self.sweep.gram64(h13, x.double() if a is None else a.double() * x.double())
                 if h2 is not None:
-                    self.sweep.gram64(h2, (a * self.sweep.swiglu(*F.linear(x, gu.to(x.dtype)).chunk(2, -1), self.limit)[2]).to(x.dtype).double())
+                    g, u = F.linear(x, gu.to(x.dtype)).chunk(2, -1)
+                    c, d, hidden = self.sweep.swiglu(g, u, self.limit)
+                    self.sweep.gram64(h2, (a * hidden).to(x.dtype).double())
+                    if prices is not None:
+                        for total, grad in zip(prices.values(), self.sweep.swiglu_vjp(g, u, c, d, a, self.limit), strict=True):
+                            total.add_(grad.double().square().sum(0))
             return [None if h is None else self.common.mirror(h.float()) for h in (h13, h2)]
+
         at = slice(self.off[e], self.off[e + 1])
         tok, w = self.token[at], self.w[self.token[at], self.slot[at]]
-        n, seen, prior = len(tok), grams(tok, w, (H, I)), (None, None)
-        facts = dict(n=n, prior_rows=0, w_sum=float(w.sum()), w2_sum=float(w.double().square().sum()), energy=float(seen[1].diagonal().sum()))
-        if n < H:  # A Gram of fewer rows than its width is singular: add the near-miss prior.
+        n, prices = len(tok), {}
+        if self.pool_rows is not None:
+            if self.pool is None:
+                self.pool = grams(self.pool_rows, None, (H, 0))[0]
+            if n:
+                prices = {k: torch.zeros(I, dtype=torch.float64, device=self.dev) for k in PRICE_ROLES}
+        h13, h2 = grams(tok, w, (H, I), prices or None)
+        if prices:
+            norm2 = w2.double().square().sum(0)
+            prices = {k: (v / n * norm2).float() for k, v in prices.items()}
+        p13, p2 = self.pool, None
+        if n == 0 or (self.pool is None and n < H):
             rows, near_w = self.near_miss(e)
-            prior = grams(rows, near_w, (H, I if n < I else 0))
-            trace = [None if h is None else float(h.diagonal().sum(dtype=torch.float64)) for h in prior]
-            need(len(rows) and all(v is None or 0 < v < math.inf for v in trace), f"expert {e}: unusable near-miss prior {trace}")
-            facts |= dict(prior_rows=len(rows), prior_trace=trace)
-        return {"w1": (seen[0], prior[0]), "w2": (seen[1], prior[1])}, facts
+            near13, p2 = grams(rows, near_w, (H if self.pool is None else 0, I if n < I else 0))
+            if self.pool is None:
+                p13 = near13
+        return {"w1": (h13, n, p13), "w2": (h2, n, p2)}, prices
 
 
 PAGE, STEP = 4096, 64 << 20
@@ -469,7 +493,7 @@ class _Rows:
 class StreamBank(ExpertBank):
     """The bank of a host with little memory. One pass hashes every byte and keeps only the rows of this job."""
 
-    def __init__(self, common, sweep, files, limit, total, device, experts):
+    def __init__(self, common, sweep, files, limit, total, device, experts, *, contract=None):
         """``files`` = ``[(path, tensor digest)]`` in row order; ``experts`` are those of this job, ``total`` those of the layer."""
         import torch
         kinds = {v: k for k, v in common._NAMES.items()}
@@ -487,11 +511,13 @@ class StreamBank(ExpertBank):
             small = {k: torch.frombuffer(raw, dtype=torch.uint8, count=v["data_offsets"][1] - v["data_offsets"][0], offset=v["data_offsets"][0]).clone().view(kinds[v["dtype"]]).reshape(v["shape"]) for k, v in spec.items() if k != "x"}
             heads.append((small, spec["x"], 8 + n))
         starts = [0, *torch.tensor([h[1]["shape"][0] for h in heads]).cumsum(0).tolist()]
-        self._index(torch, [s for s, *_ in heads], starts, total)
+        self._index(torch, [s for s, *_ in heads], starts, total, contract)
         width, kind, keep = heads[0][1]["shape"][1], kinds[heads[0][1]["dtype"]], torch.zeros(starts[-1], dtype=torch.bool)
+        if self.pool_rows is not None:
+            keep[self.pool_rows] = True
         for e in experts:
             keep[self.token[self.off[e]:self.off[e + 1]].cpu()] = True
-            if self.off[e + 1] - self.off[e] < width:
+            if self.off[e + 1] - self.off[e] < (width if self.pool_rows is None else 1):
                 keep[self.near_miss(e)[0].cpu()] = True
         where = torch.where(keep, keep.cumsum(0) - 1, -1)
         kept = torch.empty((int(keep.sum()), width), dtype=kind)
@@ -520,6 +546,10 @@ class Inputs:
     def __init__(self, spec, common, sweep, t, reader, digests, production, device, telemetry):
         self.spec, self.common, self.sweep, self.t, self.reader, self.dev, self.telemetry, self.checked = spec, common, sweep, t, reader, device, telemetry, []
         unit = spec["unit"]
+        self.contract = spec["plan_doc"].get("numeric_contract") if unit["kind"] == "experts" else None
+        if unit["kind"] == "experts":
+            expected = ROUTED_ENCODER if D.spec_allows_v11(spec) and not unit.get("delta") else None
+            need(self.contract == expected, "wrong routed encoder contract")
         self.unit, self.layer, self.digests, self.production = unit, unit["layer"], digests, production
         stem, self.kind = ("head", "head") if unit["kind"] == "head" else (f"layer_{self.layer:02d}", "bank" if unit["kind"] == "experts" else "dense")
         root = Path(spec["capture"]["root"])
@@ -601,7 +631,7 @@ class Inputs:
         return self.common.unpack_gram(h.float()), sum(m["samples"] if self.kind == "head" else m["dense"][owner] for m in self.meta)
 
     def price(self, leaf):
-        """Keep the verified-zero reason first. Use unit prices for other routed experts and committed Fisher prices elsewhere."""
+        """Use the committed Fisher for dense leaves and the head. Record why a routed leaf has a unit price."""
         facts = [f[leaf] for _, f, _ in self.fishers]
         if not any(f["contributing"] for f in facts):
             return None, f"unit (verified: {sum(f['visits'] for f in facts)} visits, 0 completion cotangents)"
@@ -619,7 +649,7 @@ class Inputs:
         limit, total = self.t["swiglu_limit"], self.t["n_routed_experts"]
         if not host["bank_cache"]:
             banks = [self.verified(p, self.name, m, d) for (p, d), m in zip(self.blocks, self.meta)]
-            return ExpertBank(self.common, self.sweep, banks, limit, total, self.dev, host["unified"])
+            return ExpertBank(self.common, self.sweep, banks, limit, total, self.dev, host["unified"], contract=self.contract)
         cache = Path(os.environ.get("PQ_BANK_CACHE", "/bank"))
         want = {self.committed(p, self.name, m, d): p / self.name for (p, d), m in zip(self.blocks, self.meta)}
         # This job has the whole GPU, so no other job writes here. Files of other layers and the rest of a killed copy leave first.
@@ -629,7 +659,8 @@ class Inputs:
             facts["bytes"] = sum(n for _, n, _ in files)
         try:
             with self.telemetry.span("io_read", tier="nvme", file=self.name, bytes=sum(f.stat().st_size for f, *_ in files)):
-                return StreamBank(self.common, self.sweep, [(f, sha) for f, _, sha in files], limit, total, self.dev, range(*self.unit["experts"]))
+                return StreamBank(self.common, self.sweep, [(f, sha) for f, _, sha in files], limit, total, self.dev,
+                                  range(*self.unit["experts"]), contract=self.contract)
         except ValueError:  # A bad copy must leave too, or the next attempt would find it.
             [f.unlink() for f, *_ in files]
             raise
@@ -637,22 +668,35 @@ class Inputs:
     def batch(self, group):
         """``group`` = ``{leaf: spec}``. Returns the FP32 weights, the output prices and ``{owner: (H, samples, prior)}``."""
         import torch
-        t0, out = time.perf_counter(), dict(w={k: self.reader.fp32(v, self.dev) for k, v in group.items()}, price={k: self.price(k) for k in group}, gram={}, facts={})
+        out = dict(w={k: self.reader.fp32(v, self.dev) for k, v in group.items()}, price={}, gram={}, provenance={})
         for leaf, (_, _, _, owner) in group.items():
             if owner in out["gram"]:
                 continue
             if ".experts." in leaf:
                 stem, e = leaf.rsplit(".", 1)[0], int(leaf.split(".")[4])
-                grams, facts = self.experts.stats(e, out["w"][stem + ".w1"], out["w"][stem + ".w3"])
-                out["facts"][e] = facts
-                out["gram"] |= {f"{stem}.{k}": (h, facts["n"], prior) for k, (h, prior) in grams.items()}
+                grams, prices = self.experts.stats(e, *(out["w"][f"{stem}.{k}"] for k in ("w1", "w3", "w2")))
+                out["gram"].update({f"{stem}.{k}": v for k, v in grams.items()})
+                if self.contract:
+                    for role in ("w1", "w3", "w2"):
+                        name, p = f"{stem}.{role}", prices.get(role)
+                        out["price"][name] = (p, SWIGLU_PRICE if p is not None else "unit (routed policy)")
+                        out["provenance"][name] = dict(numeric_contract=self.contract)
+                        if p is not None:
+                            out["provenance"][name]["price_sha256"] = bytes_sha256hex(p.cpu().numpy().astype("<f4", copy=False).tobytes())
             else:
                 out["gram"][owner] = *self.gram(owner), None
-        for owner, (h, n, prior) in out["gram"].items():  # ``factor_gram`` takes the identity for a Gram without energy.
+        out["price"].update({k: self.price(k) for k in group if k not in out["price"]})
+        for owner, (h, n, prior) in out["gram"].items():
             energy = [float(x.diagonal().sum(dtype=torch.float64)) for x in (h, prior) if x is not None]
-            need(all(math.isfinite(x) and x >= 0 for x in energy) and max(energy) > 0 and (n > 0 or prior is not None), f"{owner}: no Gram signal, {n} rows, energy {energy}")
-        out["load_s"] = time.perf_counter() - t0
+            need(all(math.isfinite(x) and x >= 0 for x in energy) and energy[-1] > 0 and (n > 0 or prior is not None), f"{owner}: no Gram signal, {n} rows, energy {energy}")
         return out
+
+    def factor(self, owner, gram):
+        Q = self.common.Q
+        if self.contract == ROUTED_ENCODER:
+            return Q.factor_dsv41_gram(*gram, owner.rsplit(".", 1)[1])
+        h, n, prior = gram
+        return Q.factor_gram(h, n, is_moe_expert=self.kind == "bank", prior=prior, max_beta=Q.HEAD_MAX_BETA if self.kind == "head" else 1.0)
 
 
 def shapes(group):
@@ -724,8 +768,7 @@ def encode(spec, output, telemetry, device="cuda:0"):
                     torch.cuda.reset_peak_memory_stats()
                     names, shape, tensors = list(group), list(group.values())[0][2], {}
                     with ph("factor"):
-                        factor = {o: Q.factor_gram(b["gram"][o][0], b["gram"][o][1], is_moe_expert=unit["kind"] == "experts", prior=b["gram"][o][2],
-                                                   max_beta=Q.HEAD_MAX_BETA if unit["kind"] == "head" else 1.0) for o in {s[3]: 0 for s in group.values()}}
+                        factor = {o: inputs.factor(o, b["gram"][o]) for o in {s[3]: 0 for s in group.values()}}
                     v11_kw = dict(allow_v11=True) if allow_v11 else {}
                     rates = D.unit_rates(names[0], unit, plan["menus"])
                     for rate in rates:
@@ -741,7 +784,9 @@ def encode(spec, output, telemetry, device="cuda:0"):
                             why = D.rejections(r.proxy_error, g, guard["max_row_rel_frob"])
                             records.append(dict(leaf=leaf, format=name, rate=rate, shape=shape, scale_dtype=r.scale_dtype, guard=g, guard_version=guard["version"], admitted=not why, rejected=why,
                                                 proxy_error=r.proxy_error if math.isfinite(r.proxy_error) else None, beta=r.beta, sigma_reg=r.sigma_reg, floored_rows=r.floored_rows,
-                                                price=b["price"][leaf][1], unit_price=b["price"][leaf][0] is None, samples=n, near_miss_prior=prior is not None, wire_bytes=layout.disk_bytes, resident_bytes=layout.resident_bytes))
+                                                price=b["price"][leaf][1], unit_price=b["price"][leaf][0] is None, samples=n,
+                                                near_miss_prior=prior is not None and (not inputs.contract or leaf.endswith(".w2")),
+                                                wire_bytes=layout.disk_bytes, resident_bytes=layout.resident_bytes, **b["provenance"].get(leaf, {})))
                             tensors |= {f"{leaf}|{name}.{k}": v for k, v in r.tensors.items()}
                         del enc
                     file = "head.safetensors" if unit["kind"] == "head" else common.tagged(unit["layer"], names[0].split(".", 2)[2].replace(".", "_") + f"_x{len(names)}")
