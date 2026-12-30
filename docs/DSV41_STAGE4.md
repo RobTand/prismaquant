@@ -124,7 +124,7 @@ export. An RDMA export also needs its admitted read-only table root and
 ```bash
 set -euo pipefail
 test "$(git hash-object "$RUNNER")" = 22d10a0e4498f7044edc652ed4af52135376f39c
-test "$(git hash-object "$(dirname "$RUNNER")/lib/podman-nvidia.sh")" = b2fa80de5ba7a762cac52e579f28441e75adcdf9
+test "$(git hash-object "$(dirname "$RUNNER")/lib/podman-nvidia.sh")" = 2f3f487ab4f8cc6aecd3f436d7a806bafe4f62db
 campaign=/mnt/shared/flux-jobs/dsv41-urtq1-campaign-20261225
 kit=$campaign/live-dsv41-v11-b2-full-2l-run/stage4_qual
 plugin=$kit/runs/tp2_200g_1m_v11-20261230T135135Z-7cKTxD/tree/src
