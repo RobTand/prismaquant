@@ -9,11 +9,13 @@ from functools import lru_cache
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
+from ipaddress import collapse_addresses, ip_address, ip_network
 import os
 from pathlib import Path
 import re
 import socket
 import sqlite3
+import stat
 from threading import BoundedSemaphore, Lock
 import ssl
 import time
@@ -805,14 +807,195 @@ class KeylessRelayV2:
         await send(dict(type="http.response.body", body=raw))
 
 
+_RELAY_CONFIG_REQUIRED = frozenset(("db_path", "controller_public_key", "bindings"))
+_RELAY_CONFIG_OPTIONAL = frozenset(("account_links",))
+_RELAY_CONFIG_KEYS = _RELAY_CONFIG_REQUIRED | _RELAY_CONFIG_OPTIONAL
+_LEGACY_RELAY_ENV_VARS = ("PQ_CONTROLLER_PUBLIC_KEY_HEX", "PQ_RELAY_PORT")
+_RELAY_CONFIG_MAX_BYTES = 1 << 20
+_DEPLOYED_RELAY_STATE_DIR = Path("/var/lib/prismaquant/relay")
+_HEX_64 = re.compile(r"[0-9a-fA-F]{64}")
+_WORKER_KEY_ID = re.compile(r"wk-[0-9a-f]{32}")
+_RELAY_ACCOUNT_MODES = frozenset(("BOINC_WEAK_KEY", "SCIENCE_UNITED"))
+_IPV4_MAPPED_V6 = ip_network("::ffff:0:0/96")
+
+
+def _reject_legacy_relay_env(environ=None):
+    env = os.environ if environ is None else environ
+    present = sorted(name for name in _LEGACY_RELAY_ENV_VARS if name in env)
+    if present:
+        raise ValueError(
+            f"unsupported legacy relay environment variable(s): {', '.join(present)}; "
+            "configure controller_public_key in PQ_RELAY_CONFIG JSON and pass CLI --port"
+        )
+
+
+def _validated_forwarded_allow_ips(raw=None, *, environ=None):
+    """Validate FORWARDED_ALLOW_IPS fail-closed without auto-widening.
+
+    When unset, defaults to '127.0.0.1'. Accepts comma-separated exact IPv4/IPv6 host
+    addresses and explicit bounded CIDRs (parsed with strict=True to reject host bits
+    and normalized to canonical prefix notation, including bounded multi-host CIDRs).
+    Refuses '*', catch-all CIDRs (0.0.0.0/0, ::/0, ranges covering all of
+    ::ffff:0:0/96) both individually and in aggregate across multiple entries, unspecified
+    host addresses (0.0.0.0, ::), non-canonical CIDRs with host bits set, empty entries,
+    scoped IPv6 addresses, and hostnames.
+    Parsing bounds header-trust configuration only; network topology must be verified separately.
+    """
+    env = os.environ if environ is None else environ
+    if raw is None:
+        if "FORWARDED_ALLOW_IPS" not in env:
+            return "127.0.0.1"
+        raw = env["FORWARDED_ALLOW_IPS"]
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("FORWARDED_ALLOW_IPS must be unset (defaults to 127.0.0.1) or a non-empty list of IPs/CIDRs")
+    validated = []
+    v4_nets, v6_nets = [], []
+    for part in raw.split(","):
+        token = part.strip()
+        if not token:
+            raise ValueError("FORWARDED_ALLOW_IPS contains an empty entry")
+        if token == "*":
+            raise ValueError(
+                "FORWARDED_ALLOW_IPS='*' is refused (unbounded proxy trust); "
+                "pin exact proxy IP(s) (e.g. 172.31.254.1 or 127.0.0.1) or an explicit bounded canonical CIDR"
+            )
+        if "%" in token:
+            raise ValueError(f"FORWARDED_ALLOW_IPS refuses scoped address {token!r}")
+        if "/" in token:
+            try:
+                net = ip_network(token, strict=True)
+            except ValueError as exc:
+                raise ValueError(
+                    f"invalid or non-canonical CIDR in FORWARDED_ALLOW_IPS: {token!r}; "
+                    "use an exact host IP or a canonical CIDR with zero host bits"
+                ) from exc
+            if net.prefixlen == 0 or (net.version == 6 and _IPV4_MAPPED_V6.subnet_of(net)):
+                raise ValueError(
+                    f"FORWARDED_ALLOW_IPS refuses unbounded CIDR {token!r}; "
+                    "pin exact proxy IP(s) or an explicit bounded canonical CIDR"
+                )
+            if net.num_addresses == 1 and net.network_address.is_unspecified:
+                raise ValueError(f"FORWARDED_ALLOW_IPS refuses unspecified address {token!r}")
+            (v4_nets if net.version == 4 else v6_nets).append(net)
+            normalized = str(net.network_address) if net.num_addresses == 1 else str(net)
+        else:
+            try:
+                addr = ip_address(token)
+            except ValueError as exc:
+                raise ValueError(f"invalid IP in FORWARDED_ALLOW_IPS: {token!r}") from exc
+            if addr.is_unspecified:
+                raise ValueError(f"FORWARDED_ALLOW_IPS refuses unspecified address {token!r}")
+            net = ip_network((addr, addr.max_prefixlen), strict=True)
+            (v4_nets if addr.version == 4 else v6_nets).append(net)
+            normalized = str(addr)
+        if normalized not in validated:
+            validated.append(normalized)
+    if v4_nets and any(net.prefixlen == 0 for net in collapse_addresses(v4_nets)):
+        raise ValueError(
+            "FORWARDED_ALLOW_IPS combined IPv4 entries cover unbounded 0.0.0.0/0; "
+            "pin exact proxy IP(s) or explicit bounded canonical CIDRs"
+        )
+    if v6_nets and any(net.prefixlen == 0 or _IPV4_MAPPED_V6.subnet_of(net) for net in collapse_addresses(v6_nets)):
+        raise ValueError(
+            "FORWARDED_ALLOW_IPS combined IPv6 entries cover an unbounded address space; "
+            "pin exact proxy IP(s) or explicit bounded canonical CIDRs"
+        )
+    return ",".join(validated)
+
+
+def _read_bounded_regular_file(path_str, max_bytes):
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(path_str, flags)
+    try:
+        st = os.fstat(fd)
+        check.require(stat.S_ISREG(st.st_mode), "PQ_RELAY_CONFIG must reference a regular file")
+        check.require(st.st_size <= max_bytes, "PQ_RELAY_CONFIG exceeds maximum size")
+        chunks = []
+        total = 0
+        while True:
+            chunk = os.read(fd, max_bytes + 1 - total)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            check.require(total <= max_bytes, "PQ_RELAY_CONFIG exceeds maximum size")
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _load_relay_config(environ=None, *, state_dir=None):
+    """Load and strictly validate PQ_RELAY_CONFIG JSON for deployed process startup."""
+    env = os.environ if environ is None else environ
+    _reject_legacy_relay_env(env)
+    _validated_forwarded_allow_ips(environ=env)
+    raw_path = env.get("PQ_RELAY_CONFIG")
+    check.require(isinstance(raw_path, str) and bool(raw_path.strip()),
+                  "PQ_RELAY_CONFIG must be set to a readable JSON config file")
+    config = check.mapping(loads(_read_bounded_regular_file(raw_path, _RELAY_CONFIG_MAX_BYTES)),
+                           where="relay config")
+    keys = set(config)
+    missing = sorted(_RELAY_CONFIG_REQUIRED - keys)
+    extra = sorted(keys - _RELAY_CONFIG_KEYS)
+    check.require(not missing and not extra,
+                  f"relay config fields differ: missing={missing}, extra={extra}")
+    db_path = check.string(config["db_path"], where="relay config db_path")
+    check.require(db_path.strip() == db_path and db_path != ":memory:" and not db_path.startswith("file:"),
+                  "relay config db_path must be a durable local file path")
+    db_target = Path(db_path)
+    check.require(db_target.is_absolute(), "relay config db_path must be an absolute path")
+    check.require("storage_pool" not in db_target.parts and "storage_pool" not in db_target.resolve().parts,
+                  "relay state must be local")
+    state_root = Path(_DEPLOYED_RELAY_STATE_DIR if state_dir is None else state_dir)
+    check.require(state_root.is_dir(), f"relay persistent state directory does not exist: {state_root}")
+    resolved_root = state_root.resolve()
+    resolved_db = db_target.resolve()
+    check.require(resolved_db.is_relative_to(resolved_root) and resolved_db != resolved_root,
+                  f"relay config db_path must resolve inside persistent state directory {resolved_root}")
+    check.require(not resolved_db.is_dir(), "relay config db_path must not be a directory")
+    check.require(resolved_db.parent.is_dir(), f"relay config db_path parent directory does not exist: {resolved_db.parent}")
+    key_hex = check.string(config["controller_public_key"], where="controller_public_key", pattern=_HEX_64)
+    controller_key = bytes.fromhex(key_hex)
+    wire.check_ed25519_public_key(controller_key)
+    raw_bindings = config["bindings"]
+    check.require(type(raw_bindings) is list, "relay config bindings must be a list")
+    bindings = tuple(wire.PublicCampaignBinding.parse(item) for item in raw_bindings)
+    raw_links = config.get("account_links", ())
+    if "account_links" in config:
+        check.require(type(raw_links) is list, "relay config account_links must be a list")
+    account_links = []
+    for item in raw_links:
+        check.require(type(item) is list and len(item) == 3,
+                      "relay config account_links entries must be [mode, digest, worker_key_id]")
+        mode, digest, worker_id = item
+        check.require(isinstance(mode, str) and mode in _RELAY_ACCOUNT_MODES, "invalid account link mode")
+        check.sha256(digest, where="account link digest")
+        check.string(worker_id, where="account link worker_key_id", pattern=_WORKER_KEY_ID)
+        account_links.append((mode, digest, worker_id))
+    return str(resolved_db), controller_key, bindings, tuple(account_links)
+
+
 def create_relay_app(db_path=None, *, bindings=(), controller_keys=None, account_links=(), clock=time.time,
                      difficulty_bits=18, **limits):
-    """Use one durable SQLite database for enrollment and the inbox. Load public pins for Uvicorn."""
+    """Use one durable SQLite database for enrollment and the inbox. Load public pins for Uvicorn.
+
+    Precedence:
+    - Programmatic call (db_path is not None): uses explicit arguments; KeylessRelayV2 and
+      EnrollmentRegistry remain usable directly with ':memory:' for unit tests, while
+      create_relay_app requires a file path shared between both handles.
+    - Process startup (db_path is None): loads strictly validated JSON from PQ_RELAY_CONFIG
+      and requires db_path to resolve inside the persistent state directory
+      (/var/lib/prismaquant/relay). Rejects combining with explicit bindings/controller_keys/
+      account_links or legacy env vars. Note: when launched via an external ASGI server
+      factory rather than main(), FORWARDED_ALLOW_IPS is validated from the environment,
+      while external CLI proxy flags remain outside the factory's control.
+    """
     if db_path is None:
-        config = loads(Path(os.environ["PQ_RELAY_CONFIG"]).read_bytes())
-        return create_relay_app(config["db_path"], controller_keys=bytes.fromhex(config["controller_public_key"]),
-                                bindings=map(wire.PublicCampaignBinding.parse, config["bindings"]),
-                                account_links=map(tuple, config.get("account_links", ())))
+        check.require(bindings == () and controller_keys is None and account_links == (),
+                      "cannot combine PQ_RELAY_CONFIG with explicit bindings, controller_keys, or account_links")
+        cfg_db_path, cfg_key, cfg_bindings, cfg_links = _load_relay_config()
+        return create_relay_app(cfg_db_path, controller_keys=cfg_key, bindings=cfg_bindings,
+                                account_links=cfg_links, clock=clock, difficulty_bits=difficulty_bits, **limits)
     check.require(str(db_path) != ":memory:", "relay needs a shared database file")
     public = (controller_keys[wire.TrustClass.PUBLIC_VOLUNTEER]
               if isinstance(controller_keys, dict) else controller_keys)
@@ -829,18 +1012,32 @@ def create_relay_app(db_path=None, *, bindings=(), controller_keys=None, account
     return app
 
 
-def main():
-    """Run pq-relay behind the local HTTPS proxy."""
+def main(argv=None):
+    """Run pq-relay behind the local HTTPS proxy.
+
+    Configuration contract and precedence (fail-closed):
+    - Config JSON: PQ_RELAY_CONFIG (container default /run/secrets/pq-relay.json; required
+      keys: db_path, controller_public_key, bindings; optional: account_links). Legacy env
+      vars PQ_CONTROLLER_PUBLIC_KEY_HEX and PQ_RELAY_PORT are rejected.
+    - Listen address: CLI --host (default 127.0.0.1) and --port (default 8080; container
+      entrypoint passes --host 0.0.0.0 --port 8443).
+    - Proxy header trust: FORWARDED_ALLOW_IPS (defaults to 127.0.0.1 when unset; validated
+      for exact IPs and explicit canonical bounded CIDRs).
+    """
     import argparse
-    import uvicorn
 
     parser = argparse.ArgumentParser(prog="pq-relay")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8080)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    check.integer(args.port, where="port", minimum=1, maximum=65535)
+    _reject_legacy_relay_env()
+    forwarded_allow_ips = _validated_forwarded_allow_ips()
     app = create_relay_app()
     try:
-        uvicorn.run(app, host=args.host, port=args.port, lifespan="off")
+        import uvicorn
+        uvicorn.run(app, host=args.host, port=args.port, lifespan="off",
+                    proxy_headers=True, forwarded_allow_ips=forwarded_allow_ips)
     finally:
         app.close()
 

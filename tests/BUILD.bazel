@@ -24269,10 +24269,12 @@ pq_py_library(
     ],
     deps = [
         "//:prismaquant/__init__",
+        "//:prismaquant/dag_federated_enrollment",
         "//:prismaquant/dag_federated_local_staging",
         "//:prismaquant/dag_federated_r2_meter",
         "//:prismaquant/dag_federated_relay",
         "//:prismaquant/pq_worker_sandbox",
+        "@pq_pip//pytest",
         "@pq_pip//pyyaml",
     ],
 )
