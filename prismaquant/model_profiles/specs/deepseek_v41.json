@@ -58,7 +58,7 @@
     "tp_axes": {"wq_b": "column", "wo_b": "row", "w1": "column", "w3": "column", "w2": "row", "lm_head": "column"},
     "fixed_names": {".ffn.gate.bias": ".ffn.gate.e_score_correction_bias"},
     "table_files": {"layers[.](\\d+)[.]engram[.]embed[.](?:weight|scale)": "engram/L\\1.safetensors"},
-    "fixed_split": ["embed.weight", ".attn.attn_sink", ".engram.wkv.weight"],
+    "fixed_split": ["embed.weight", ".attn.attn_sink", ".engram.wkv.weight", ".engram.wkv.scale"],
     "kv_source_layers": "kv_source_layer_ids",
     "kv_record_bytes": [584, 132],
     "moe_boundaries": {
@@ -67,6 +67,9 @@
     },
     "memory": {
       "free_floor_bytes": 6442450944,
+      "v1_pages": {"block_tokens": 64, "block_bytes": 116928, "fixed_blocks_per_sequence": 932},
+      "tp2_projection": {"max_context_tokens": 1048576, "reserve_floor_bytes": 19327352832, "runtime_buffer_bytes": 537716544},
+      "tp1_experiment": {"context_tokens": 131072, "target_resident_bytes": [109000000000], "free_floor_bytes": 3221225472},
       "engine": {"allocator": "expandable_segments:True", "gpu_memory_utilization": 0.9, "max_num_batched_tokens": 2048},
       "envelopes": {
         "tp1": {

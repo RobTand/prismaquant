@@ -114,7 +114,11 @@ def test_an_export_holds_the_selected_pool_bytes_and_the_release_contract(tmp_pa
     assert (told["context_tokens"], told["sequences"], told["kv_cache_bytes"]) == (8192, 1, KV) and told["required_mem_available_bytes"] == solved["required_mem_available_bytes"]
     assert (record["dense_mix"], told["memory_basis"], bool(told["envelope"]) and "dense_bits" in told["envelope"]) == (
         ("pact", "MEASURED", False) if topology == "tp1" else ("pact", "UNMEASURED", False))
-    if topology != "tp1":
+    assert told["free_floor_bytes"] == 6 << 30 and told["embed_mode"] == record["serve"]["env"]["PQX_EMBED_MODE"]
+    if topology == "tp2":
+        assert told["reserve_bytes"] == told["reserve_floor_bytes"] == 18 << 30
+        assert told["reserve_basis"] == "tp2_projected_non_kv" and told["mem_available_basis"] == "minimum_across_hosts"
+    elif topology != "tp1":
         assert told["reserve_bytes"] == told["reserve_floor_bytes"] == RESERVE
         assert told["reserve_basis"] == "tp1_reserve_plus_runtime_buffers"
         assert told["mem_available_basis"] == "minimum_across_hosts"
@@ -1232,7 +1236,7 @@ def _build_multi_topology_campaign(tmp_path):
                          capture_manifest=pins("CAPTURE_MANIFEST.json"), source_tensors=pins("source_tensors.json"),
                          source_sha256=pins("source_sha256.json")),
             uniform_rungs=[384] if one else [384, 640], mem_available_bytes=fx.IDLE, context_tokens=8192,
-            sequences=1, kv_cache_bytes=KV, runtime="vllm-pqx", workers=1, **({} if one else dict(reserve_bytes=RESERVE)),
+            sequences=1, kv_cache_bytes=KV, runtime="vllm-pqx", workers=1, **({} if one else dict(reserve_bytes=18 << 30 if topo == "tp2" else RESERVE)),
         )
         (tmp_path / f"solve_{topo}.json").write_text(json.dumps(spec))
         pact_campaign.main(["solve", str(tmp_path / f"solve_{topo}.json"), str(tmp_path / f"solved_{topo}")])

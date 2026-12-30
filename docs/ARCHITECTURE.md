@@ -19474,8 +19474,16 @@ must hold the requests of the spec (including vLLM V1's 1 mandatory null KV bloc
 one Spark: the KV of one request, the reserve and the runtime buffers at 8K, 128K and 1M tokens, and the
 highest fixed routed mean of a `tier-*` release. The reserve includes the MoE workspace and leaves out the KV cache. At 1M it is a projection. A solve for one Spark takes
 its reserve and runtime buffers from this envelope and refuses another reserve or context; dense rates are always controlled by PACT from B2 sensitivity across the full admitted pool menus (`dense_mix: "pact"`). For `tp2`, `ep2` and `pp2`, supply the minimum available memory across hosts and a reserve per rank.
-A runtime solve requires at least the TP1 reserve for the first context that covers the request, plus the TP1
-runtime buffers (8,491,486,976 B at 8K). This floor is a proxy. The two-Spark basis remains `UNMEASURED`.
+TP1 and TP2 use the V1 page geometry on each rank. The minimum is
+`116928 * (1 + sequences * (932 + ceil(max_model_len / 64)))` bytes. The cache must contain
+whole blocks. Prefix caching is off. The engine limit defaults to `context_tokens`. To prove a
+prompt with the generation API, specify a larger `max_model_len` in the solve for the output slot.
+The solver charges all pages and the reserve for this larger limit. The launcher adds no bytes.
+For TP2, the runtime solve requires a separate projected non-KV reserve of at least 18 GiB per
+rank, including runtime buffers. Only EP2 and PP2 use the TP1 reserve plus runtime buffers
+as a proxy (8,491,486,976 B at 8K). The two-Spark basis remains `UNMEASURED`.
+Only the TP1 `pact-109000000000` experiment at 131072 tokens can specify a 3 GiB
+`free_floor_bytes`. Its basis is `PROJECTED`. This does not change the 6 GiB release floor.
 The solve and export record `reserve_bytes`, `reserve_floor_bytes`, `reserve_basis` and `mem_available_basis`.
 The exporter repeats the check from the pinned inputs.
 The use of an arm follows from its kind and this policy (`pqx_tiered_solve.arm_use`). A `pact-*` joint-budget arm (bounded directly by the exact per-rank `resident_caps` derived from the measured envelope's non-weight bytes and verified to `0 B` resident delta at export) or an envelope-admitted `tier-*` arm (`routed_mean_q256 <= max_routed_q256`) is a
@@ -19841,11 +19849,14 @@ gives each expert projection a shard axis. EP2 gives each rank an equal range of
 experts. Both split the attention, the shared experts, the head and whole `wo_a`
 groups. PP2 makes two equal stages, and the second stage must start at a KV source
 layer. The fixed bytes of a topology are those of the served release, not those of
-the source. A scaled 8-bit tensor is widened to BF16. `embed`, `engram.wkv` and
+the source. The current pin widens scaled 8-bit fixed tensors to BF16. For
+`engram.wkv`, `fixed_conversions` can retain both source planes only when the producer
+admits `mxfp8_32x32` and the pinned runtime lists that role. The weight and its
+32 by 32 scale grid then split on the same output rows. `embed`, `engram.wkv` and
 `attn_sink` split over the tensor ranks. A text-only plan excludes `gate.bias_vl`.
 Each file-backed table needs a `table_placements` entry. The optional menu
-`shared_experts` replaces the `dense` menu for the shared experts. The plan also records the KV
-bytes of each rank (`kv`), and `roster_sha256`. This digest names the checkpoint, the
+`shared_experts` replaces the `dense` menu for the shared experts. The plan also records the logical
+KV bytes of each rank (`kv`) and `roster_sha256`. This digest names the checkpoint, the
 units, their sources and their menus. It is the same for each topology, so one render pool
 serves all of them. The solve computes it again from the plan. The schedule keeps
 `release_topology`, and its check requires the experts 0 to E - 1 of each stack on the
@@ -19886,6 +19897,12 @@ digests, the bytes, the runtime identity, the conditions (context, sequences, KV
 serve: the environment and the arguments of `vllm serve`. The table settings are the names that `vllm-pqx` reads (`resident`, `host_ram`,
 `nvme`, `rdma`), and all Engram tables need one tier. The arguments include `--enforce-eager`, the KV cache, `--gpu-memory-utilization`
 below 1 and the parallelism of the topology. Two hosts also need the addresses of the site. A control arm needs `control: true`, and an experiment needs `experiment: true`.
+
+For [DSV4.1 Stage 4](DSV41_STAGE4.md), `spark_mem_profile` records process and CUDA storage at worker
+phase boundaries. The host reads local Netdata power and RAM after each run. `pqx_stage4_qual`
+checks the eager and PIECEWISE runs against the same export. A missing trace, floor breach, short prompt,
+rank mismatch, or change to KV bytes, free floor or embedding tier prevents a serving PASS.
+The verifier reports tokens per joule across the assigned boards. The model quality gate stays separate.
 
 **DIAGRAM-2 — Serving lanes**
 

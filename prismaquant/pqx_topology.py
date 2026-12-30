@@ -49,8 +49,33 @@ def unit_shard_shape(unit, topology):
     return unit["in_features"] // (n if axis == "row" else 1), unit["out_features"] // (n if axis == "column" else 1)
 
 
+def fixed_conversions(sizes, pairs, must_understand):
+    """The same widening decisions drive the budget and the fixed tensor copy plan.
+
+    Stage 0 validates producer tokens first. Only a pinned reader with the named role
+    can keep a source pair. A preserved pair has two ordinary fixed tensor owners.
+    """
+    from . import pqx_runtime
+
+    roles = ()
+    if "mxfp8_32x32" in must_understand:
+        roles = pqx_runtime.contract_v2().URTQ1_RUNTIME_CONTRACT_V2.get("native_roles", {}).get("mxfp8_32x32", ())
+        check.require(isinstance(roles, (list, tuple)) and "engram.wkv" in roles, "the pinned runtime lacks mxfp8_32x32 for engram.wkv")
+    widened = {}
+    for key in sizes.keys() & pairs.keys():
+        desc = pairs[key]
+        check.require(desc.scale_key in sizes, f"{key}: missing fixed scale")
+        if roles and key.endswith(".engram.wkv.weight"):
+            check.require(desc.scale_key == key.removesuffix("weight") + "scale"
+                          and (desc.weight_dtype, desc.scale_dtype, desc.block_shape, desc.scale_direction)
+                          == ("F8_E4M3", "F8_E8M0", (32, 32), "multiply"), f"{key}: expected mxfp8_32x32")
+        else:
+            widened[key] = desc
+    return widened, {d.scale_key for d in widened.values()}
+
+
 def served_fixed_bytes(sizes, header, pairs, scales, release, topology):
-    """``{tensor: (artifact bytes, bytes on each owner rank)}``. A scaled 8-bit source is widened to BF16 and its scale plane goes."""
+    """``{tensor: (artifact bytes, bytes on each owner rank)}``. Only widened pairs lose their scales."""
     out, degree = {}, TOPOLOGIES[topology][1]
     for key, size in sizes.items():
         shape = list(pairs[key].logical_shape) if key in pairs else header[key]["shape"]
@@ -62,7 +87,7 @@ def served_fixed_bytes(sizes, header, pairs, scales, release, topology):
 
 
 def kv_layout(text, count, release, topology):
-    """KV bytes of each rank for a context token and for the windows of a sequence, from the records the profile declares."""
+    """Logical records for each rank. The engine also needs page padding, state and a null block."""
     ranks, degree = TOPOLOGIES[topology]
     latent, key = release.kv_record_bytes
     ratios, sources, span = text["compress_ratios"], text[release.kv_source_layers], count if degree == ranks else count // ranks
@@ -70,6 +95,12 @@ def kv_layout(text, count, release, topology):
     token = [sum(Fraction(latent + key, ratios[s]) for s in sources if s in own) for own in layers]
     check.require(all(n.denominator == 1 for n in map(Fraction, token)), "fractional KV bytes for a token")
     return dict(bytes_per_context_token=[int(n) for n in token], window_bytes_per_sequence=[len(own) * text["sliding_window"] * latent for own in layers])
+
+
+def v1_cache_bytes(pages, tokens, sequences):
+    """Full-context blocks and fixed groups per request, plus one null block per rank."""
+    blocks = -(-tokens // pages["block_tokens"]) + pages["fixed_blocks_per_sequence"]
+    return (sequences * blocks + 1) * pages["block_bytes"]
 
 
 def pool_roster_sha256(config_sha256, index_sha256, units, sources, rows, routed, menus):

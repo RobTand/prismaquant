@@ -31,14 +31,14 @@ from .pact_v2_cli import replay_proposal_bytes
 from .pqx_b2_pool import POOL_GATE_ESTIMATOR, pool_prices
 from .pqx_schedule import PQX_RUNTIME, _mixed_native_layers, pqx_schedule_info, urtq1_moe_plan_tables
 from .pqx_spec import EMBEDDING_LOOKUP_OWNERS, HOST_BF16_FORMAT, LOOKUP_STRUCTURES, pqx_lookup_bytes, pqx_owner_ranks
-from .pqx_topology import TOPOLOGIES, check_roster
+from .pqx_topology import TOPOLOGIES, check_roster, v1_cache_bytes
 from .urtq_names import allows_v11, format_urtq_name
 
 SUMMARY_SCHEMA = "prismaquant.pqx_tiered_frontier.v2"
 _MEMORY = {"mem_available_bytes", "context_tokens", "sequences", "kv_cache_bytes"}
 _FIELDS = {"lane", "plan_inputs", "topology", "b2_pool", "tier_rungs", "min_rung_q256", "target_rungs", "target_resident_bytes",
            "uniform_rungs", "uniform_repair_next_rung", "routing_prior_beta",
-           "admission_limit_bytes", "reserve_bytes", "runtime", "workers", *_MEMORY}
+           "admission_limit_bytes", "reserve_bytes", "max_model_len", "free_floor_bytes", "runtime", "workers", *_MEMORY}
 
 
 def _format(rung, schedule):
@@ -56,6 +56,16 @@ def _arm_caps(name, resident_caps):
     return (cap,) * len(resident_caps)
 
 
+def free_floor(spec, topology, memory):
+    floor = spec.get("free_floor_bytes", memory["free_floor_bytes"])
+    if floor != memory["free_floor_bytes"]:
+        require(topology == "tp1" and all(spec.get(k) == v for k, v in memory["tp1_experiment"].items())
+                and not spec.get("target_rungs") and not spec.get("uniform_rungs"),
+                "only the TP1 109 GB experiment can change free_floor_bytes")
+    require(type(floor) is int and floor > 0, "free_floor_bytes must be a positive integer")
+    return floor
+
+
 def rank_budget(spec, plan, memory):
     """``(weight cap of each rank, bytes outside the weights of each rank, envelope row)``.
 
@@ -63,19 +73,35 @@ def rank_budget(spec, plan, memory):
     come off once. ``kv_cache_bytes`` is the cache that the engine is told to allocate on each rank, and holds at least the requests of the spec. A topology with a measured
     envelope takes the reserve from its row, the first one that holds the context: it is the measured one, which leaves the KV cache out and includes the
     MoE workspace, and the runtime buffers of vLLM are weights that no plan holds. Any other topology states its reserve."""
-    topology, given = plan["release_topology"], {k: spec[k] for k in (*_MEMORY, "admission_limit_bytes", "reserve_bytes") if k in spec}
+    topology, given = plan["release_topology"], {k: spec[k] for k in (*_MEMORY, "admission_limit_bytes", "reserve_bytes", "max_model_len") if k in spec}
     require(_MEMORY <= given.keys() and all(type(n) is int and n > 0 for n in given.values()),
             f"a PQX budget needs positive integers for the available memory, the context, the sequences and the KV cache: {given}")
-    limit, envelope = min(given["mem_available_bytes"] - memory["free_floor_bytes"], given.get("admission_limit_bytes", given["mem_available_bytes"])), memory["envelopes"].get(topology)
-    context, sequences, kv, row = given["context_tokens"], given["sequences"], given["kv_cache_bytes"], None
+    limit = min(given["mem_available_bytes"] - free_floor(spec, topology, memory), given.get("admission_limit_bytes", given["mem_available_bytes"]))
+    envelope = memory["envelopes"].get(topology)
+    context = given.get("max_model_len", given["context_tokens"])
+    require(context >= given["context_tokens"], "max_model_len is shorter than the context claim")
+    sequences, kv, row = given["sequences"], given["kv_cache_bytes"], None
     require(("reserve_bytes" in given) != bool(envelope), f"{topology}: a measured envelope sets the reserve, and any other topology must state it")
+    pages = memory["v1_pages"] if topology in ("tp1", "tp2") else None
+    if pages:
+        need = v1_cache_bytes(pages, context, sequences)
+    else:
+        need = max(context * token + sequences * window for token, window in zip(
+            plan["kv"]["bytes_per_context_token"], plan["kv"]["window_bytes_per_sequence"], strict=True))
     if envelope:
         row = next((r for r in envelope["contexts"] if r["tokens"] >= context), None)
         require(row is not None and sequences == envelope["sequences"], f"{topology}: {sequences} sequences of {context} tokens are outside the measured envelope")
-        need, reserve = row["kv_bytes"], row["reserve_bytes"] + envelope["runtime_buffer_bytes"]
+        reserve = row["reserve_bytes"] + envelope["runtime_buffer_bytes"]
     else:
-        need, reserve = max(context * token + sequences * window for token, window in zip(plan["kv"]["bytes_per_context_token"], plan["kv"]["window_bytes_per_sequence"], strict=True)), given["reserve_bytes"]
+        reserve = given["reserve_bytes"]
+        if topology == "tp2":
+            projection = memory["tp2_projection"]
+            require(context <= projection["max_context_tokens"], "tp2: no reserve floor for this context")
+            floor = projection["reserve_floor_bytes"]
+            require(not spec.get("runtime") or reserve >= floor, f"tp2: reserve_bytes must be at least {floor} per rank")
     require(kv >= need, f"{topology}: a KV cache of {kv} B does not hold {sequences} sequences of {context} tokens, which need {need} B")
+    if pages:
+        require(kv % pages["block_bytes"] == 0, f"{topology}: kv_cache_bytes must contain whole V1 blocks")
     outside = [kv + reserve] * TOPOLOGIES[topology][0]
     caps = tuple(limit - n for n in outside)
     require(min(caps) > 0, f"no weight bytes remain on a rank: {caps}")
@@ -85,11 +111,11 @@ def rank_budget(spec, plan, memory):
 def deployment(spec, topology, memory):
     """``{env, args}`` of ``vllm serve`` for the memory settings that the budget charges, and for the ranks of the topology."""
     (ranks, degree), engine = TOPOLOGIES[topology], memory["engine"]
-    args = {"--max-model-len": spec["context_tokens"], "--max-num-seqs": spec["sequences"], "--max-num-batched-tokens": engine["max_num_batched_tokens"],
+    args = {"--max-model-len": spec.get("max_model_len", spec["context_tokens"]), "--max-num-seqs": spec["sequences"], "--max-num-batched-tokens": engine["max_num_batched_tokens"],
             "--kv-cache-memory-bytes": spec["kv_cache_bytes"], "--gpu-memory-utilization": engine["gpu_memory_utilization"]}
     args |= ({"--tensor-parallel-size": degree} if degree > 1 else {}) | ({"--pipeline-parallel-size": ranks // degree} if ranks > degree else {})
     return dict(env=dict(PYTORCH_CUDA_ALLOC_CONF=engine["allocator"]),
-                args=["--enforce-eager", *(str(x) for pair in args.items() for x in pair), *(["--enable-expert-parallel"] if topology == "ep2" else [])])
+                args=["--enforce-eager", "--no-enable-prefix-caching", *(str(x) for pair in args.items() for x in pair), *(["--enable-expert-parallel"] if topology == "ep2" else [])])
 
 
 def check_rungs(rungs, row, topology):
@@ -476,12 +502,14 @@ def planned_arms(spec, plan, memory, schedule):
                 f"{stack}: invalid schedule routing_prior stack summary")
     runtime = (pqx_runtime.identity_v2() if allows_v11(plan) else pqx_runtime.identity()) if spec.get("runtime") else None
     if row is None:
-        # No two-Spark measurement exists. Charge at least the corresponding TP1 reserve and runtime buffers per rank.
-        tp1 = memory["envelopes"]["tp1"]
-        reference = next((r for r in tp1["contexts"] if r["tokens"] >= spec["context_tokens"]), None)
-        require(reference is not None, f"{topology}: no reserve floor for this context")
-        floor = reference["reserve_bytes"] + tp1["runtime_buffer_bytes"]
-        require(not runtime or spec["reserve_bytes"] >= floor, f"{topology}: reserve_bytes must be at least {floor} per rank")
+        if topology == "tp2":
+            floor, basis = memory["tp2_projection"]["reserve_floor_bytes"], "tp2_projected_non_kv"
+        else:
+            tp1 = memory["envelopes"]["tp1"]
+            reference = next((r for r in tp1["contexts"] if r["tokens"] >= spec.get("max_model_len", spec["context_tokens"])), None)
+            require(reference is not None, f"{topology}: no reserve floor for this context")
+            floor, basis = reference["reserve_bytes"] + tp1["runtime_buffer_bytes"], "tp1_reserve_plus_runtime_buffers"
+            require(not runtime or spec["reserve_bytes"] >= floor, f"{topology}: reserve_bytes must be at least {floor} per rank")
     experts, owners, menus, cells = routed_menus(schedule, info, config.tier_rungs)
     has_lookups = any(u["structure"] in LOOKUP_STRUCTURES for u in info.units.values())
     losses, available = tier_table(cells, len(experts), config.tier_rungs, ("gate", "up", "down") if info.gated else ("up", "down"))
@@ -489,9 +517,10 @@ def planned_arms(spec, plan, memory, schedule):
     if joint:
         joint_specs = [(_joint_arm_name(entry), _arm_caps(_joint_arm_name(entry), caps)) for entry in joint]
         arms |= _plan_joint_arms(joint_specs, schedule, info, experts, owners, menus, losses, available, config)
+    free = free_floor(spec, topology, memory)
     summary = dict(schema=SUMMARY_SCHEMA, inputs={k: v for k, v in spec.items() if k != "workers"}, runtime=runtime, resident_caps=list(caps), experts=len(experts),
-                   common_rung="gate, up and down of an expert", bytes_outside_weights=[n + memory["free_floor_bytes"] for n in outside],
-                   envelope=row and envelope | dict(contexts=[row]), deployment=deployment(spec, topology, memory),
+                   common_rung="gate, up and down of an expert", bytes_outside_weights=[n + free for n in outside],
+                   free_floor_bytes=free, envelope=row and envelope | dict(contexts=[row]), deployment=deployment(spec, topology, memory),
                    escaped_expert_rungs={str(q): int(n) for q, n in zip(config.tier_rungs, (~available).sum(0))}, arms={})
     facts, refused, escapes = {}, summary["arms"], schedule.get("row_collapse_escapes", {})
     for q in uniform:
@@ -512,13 +541,13 @@ def planned_arms(spec, plan, memory, schedule):
     rows, limit = {}, row and row.get("control_q256", row["max_routed_q256"])
     for name, picks in arms.items():
         mean = Fraction(sum(picks), len(picks))
-        rows[name] = dict(use=arm_use(name, mean, row, experimental=has_lookups, runtime=runtime), routed_mean_bpw=str(mean / 256),
+        rows[name] = dict(use=arm_use(name, mean, row, experimental=has_lookups or free != memory["free_floor_bytes"], runtime=runtime), routed_mean_bpw=str(mean / 256),
                           tier_counts={str(q): n for q, n in sorted(Counter(picks).items())}, **facts.get(name, {}))
         if row is None:
             rows[name].update(memory_basis="UNMEASURED", reserve_bytes=spec["reserve_bytes"], reserve_floor_bytes=floor,
-                              reserve_basis="tp1_reserve_plus_runtime_buffers", mem_available_basis="minimum_across_hosts")
+                              reserve_basis=basis, mem_available_basis="minimum_across_hosts")
         else:
-            rows[name]["memory_basis"] = "MEASURED" if row["basis"] == "MEASURED" and mean <= max(row["measured_q256"]) else "PROJECTED"
+            rows[name]["memory_basis"] = "MEASURED" if free == memory["free_floor_bytes"] and row["basis"] == "MEASURED" and mean <= max(row["measured_q256"]) else "PROJECTED"
             if not name.startswith("pact-") and mean > limit:  # A repair lifts the mean above the uniform rate that ``check_rungs`` admitted.
                 refused[name] = rows.pop(name) | dict(status="refused_control_rate", highest_control_bpw=str(Fraction(limit, 256)))
     return summary, rows, lambda name: pin_routed_rungs(schedule, experts, menus, arms[name])

@@ -537,7 +537,8 @@ def _finalize_arm_export(prepared, result, output):
         assignment_sha256=prepared.point["assignment"]["sha256"], bpp=prepared.arm["bpp"], routed_mean_bpw=prepared.arm["routed_mean_bpw"],
         dense_mix=prepared.arm["dense_mix"], must_understand=result["summary"]["must_understand"], stored_bytes=stored,
         resident_by_rank=resident, delta_bytes=delta,
-        conditions={k: prepared.inputs[k] for k in ("context_tokens", "sequences", "kv_cache_bytes")} | dict(
+        conditions={k: prepared.inputs[k] for k in ("context_tokens", "max_model_len", "sequences", "kv_cache_bytes") if k in prepared.inputs} | dict(
+            free_floor_bytes=prepared.summary["free_floor_bytes"], embed_mode=prepared.modes["PQX_EMBED_MODE"],
             required_mem_available_bytes=prepared.arm["required_mem_available_bytes"], envelope=prepared.summary["envelope"],
             memory_basis=prepared.arm["memory_basis"]) | {k: prepared.arm[k] for k in ("reserve_bytes", "reserve_floor_bytes", "reserve_basis", "mem_available_basis") if k in prepared.arm},
         files=result["files"], tables={t["tensor"]: t["tier"] for t in prepared.plan["tables"]}, **prepared.build,

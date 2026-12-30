@@ -541,11 +541,11 @@ def test_the_repaired_control_lifts_only_the_escaped_experts(tmp_path):
 
 
 def test_an_arm_above_the_cap_is_infeasible(tmp_path):
-    plan, docs = campaign(tmp_path, "tp2")
-    kv = 8192 * plan["kv"]["bytes_per_context_token"][0] + plan["kv"]["window_bytes_per_sequence"][0]
+    _, docs = campaign(tmp_path, "tp2")
+    kv = 124_060_608
     low = solve(tmp_path, docs)["arms"]["tier-384"]["resident_by_rank"][0]
     (tmp_path / "solved").rename(tmp_path / "first")
-    tight = solve(tmp_path, docs, kv_cache_bytes=kv, mem_available_bytes=FLOOR + low + kv + RESERVE, target_rungs=[384, 896])
+    tight = solve(tmp_path, docs, kv_cache_bytes=kv, mem_available_bytes=FLOOR + low + kv + (18 << 30), target_rungs=[384, 896])
     assert tight["resident_caps"] == [low] * 2 and tight["arms"]["tier-384"]["resident_by_rank"] == [low] * 2
     assert tight["arms"]["tier-896"]["status"] == "infeasible" and "points" not in tight["arms"]["tier-896"]
 
@@ -1041,13 +1041,13 @@ def test_the_configured_kv_cache_is_charged_once_and_reaches_the_engine(memory, 
         assert weights - 537_716_544 + outside == peak
     two = rank_budget(budget | dict(context_tokens=8192, kv_cache_bytes=KV, reserve_bytes=7), PLANS["tp2"], memory)
     assert two[1] == [KV + 7] * 2
-    need = 8192 * 1790 + 2990080
+    need = 124_060_608
     with pytest.raises(ValueError, match=f"need {need} B"):
         rank_budget(budget | dict(context_tokens=8192, kv_cache_bytes=need - 1, reserve_bytes=7), PLANS["tp2"], memory)
     flags = {t: deployment(budget | dict(context_tokens=8192, kv_cache_bytes=KV), t, memory) for t in ("tp1", "tp2", "ep2", "pp2")}
     assert flags["tp1"] == dict(env=dict(PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"), args=[
-        "--enforce-eager", "--max-model-len", "8192", "--max-num-seqs", "1", "--max-num-batched-tokens", "2048", "--kv-cache-memory-bytes", str(KV), "--gpu-memory-utilization", "0.9"])
-    assert {t: f["args"][11:] for t, f in flags.items()} == dict(tp1=[], tp2=["--tensor-parallel-size", "2"], ep2=["--tensor-parallel-size", "2", "--enable-expert-parallel"], pp2=["--pipeline-parallel-size", "2"])
+        "--enforce-eager", "--no-enable-prefix-caching", "--max-model-len", "8192", "--max-num-seqs", "1", "--max-num-batched-tokens", "2048", "--kv-cache-memory-bytes", str(KV), "--gpu-memory-utilization", "0.9"])
+    assert {t: f["args"][12:] for t, f in flags.items()} == dict(tp1=[], tp2=["--tensor-parallel-size", "2"], ep2=["--tensor-parallel-size", "2", "--enable-expert-parallel"], pp2=["--pipeline-parallel-size", "2"])
     _, docs = campaign(tmp_path)
     out = solve(tmp_path, docs)
     assert out["deployment"] == flags["tp1"] and out["bytes_outside_weights"] == [FLOOR + KV + 7_953_770_432 + 537_716_544]
@@ -1160,5 +1160,54 @@ def test_two_spark_release_refuses_insufficient_reserve(tmp_path, capsys, topolo
     _, docs = campaign(tmp_path, topology)
     with pytest.raises(SystemExit):
         solve(tmp_path, docs, reserve_bytes=reserve)
-    assert f"reserve_bytes must be at least {RESERVE} per rank" in capsys.readouterr().err
+    assert f"reserve_bytes must be at least {18 << 30 if topology == 'tp2' else RESERVE} per rank" in capsys.readouterr().err
     assert not (tmp_path / "solved").exists()
+
+
+@pytest.mark.parametrize("tokens,sequences,need", [
+    (8192, 1, 124_060_608), (8193, 1, 124_177_536), (131072, 1, 348_562_368),
+    (1048576, 1, 2_024_842_176), (8192, 2, 248_004_288),
+])
+def test_tp2_v1_pages_per_rank(memory, tokens, sequences, need):
+    spec = dict(mem_available_bytes=IDLE, sequences=sequences, context_tokens=tokens, reserve_bytes=18 << 30, runtime="vllm-pqx")
+    caps, outside, row = rank_budget(spec | dict(kv_cache_bytes=need), PLANS["tp2"], memory)
+    assert row is None and outside == [need + (18 << 30)] * 2
+    assert caps == (IDLE - FLOOR - outside[0],) * 2
+    for kv in (need - 1, need + 1):
+        with pytest.raises(ValueError, match="does not hold|whole V1 blocks"):
+            rank_budget(spec | dict(kv_cache_bytes=kv), PLANS["tp2"], memory)
+
+
+def test_tp2_refuses_old_logical_cache_and_tp1_reserve(memory):
+    spec = dict(mem_available_bytes=IDLE, sequences=1, context_tokens=1048576, runtime="vllm-pqx", reserve_bytes=18 << 30)
+    with pytest.raises(ValueError, match="need 2024842176 B"):
+        rank_budget(spec | dict(kv_cache_bytes=1_879_941_120), PLANS["tp2"], memory)
+    with pytest.raises(ValueError, match="19327352832 per rank"):
+        rank_budget(spec | dict(kv_cache_bytes=2_024_842_176, reserve_bytes=12_558_244_011), PLANS["tp2"], memory)
+
+
+def test_tp1_lower_floor_is_only_for_the_109gb_experiment(tmp_path, memory):
+    plan, docs = campaign(tmp_path)
+    spec = dict(mem_available_bytes=124_000_000_000, context_tokens=131072, sequences=1, kv_cache_bytes=348_562_368,
+                target_resident_bytes=[109_000_000_000], free_floor_bytes=3 << 30, uniform_rungs=[], target_rungs=[])
+    summary = solve(tmp_path, docs, **spec)
+    arm = summary["arms"]["pact-109000000000"]
+    assert (summary["free_floor_bytes"], arm["use"], arm["memory_basis"]) == (3 << 30, "experiment", "PROJECTED")
+    assert summary["bytes_outside_weights"] == [14_022_805_696]
+    for override in (dict(free_floor_bytes=1 << 30), dict(target_rungs=[336]), dict(context_tokens=8192), dict(target_resident_bytes=["cap"])):
+        with pytest.raises(ValueError, match="109 GB experiment"):
+            rank_budget(spec | override, plan, memory)
+    with pytest.raises(ValueError, match="109 GB experiment"):
+        rank_budget(spec, PLANS["tp2"], memory)
+
+
+def test_engine_generation_slot_is_budgeted_before_export(memory):
+    spec = dict(mem_available_bytes=IDLE, context_tokens=8192, max_model_len=8193, sequences=1, kv_cache_bytes=124_060_608)
+    with pytest.raises(ValueError, match="need 124177536 B"):
+        rank_budget(spec, PLANS["tp1"], memory)
+    with pytest.raises(ValueError, match="shorter"):
+        rank_budget(spec | dict(max_model_len=8191), PLANS["tp1"], memory)
+    spec["kv_cache_bytes"] = 124_177_536
+    assert rank_budget(spec, PLANS["tp1"], memory)[2]["tokens"] == 131072
+    args = deployment(spec, "tp1", memory)["args"]
+    assert args[args.index("--max-model-len") + 1] == "8193"
