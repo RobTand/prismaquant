@@ -23,14 +23,14 @@ from urllib.parse import parse_qsl
 
 from . import dag_federated_protocol as wire
 from .dag_federated_enrollment import (
-    CapabilityUpdateRequest, EdgeRateLimiter, EnrollmentRegistry, EnrollmentRequest, client_address,
+    CapabilityUpdateRequest, EdgeRateLimiter, EnrollmentConflict, EnrollmentRegistry, EnrollmentRequest, client_address,
 )
 from .dag_federated_r2_meter import R2MeterError, verify_r2_capability_token
 from .dag_federated_protocol import (
     CanaryResult, CompletionReceipt, LeaseFailure, LeaseYield, WorkerProfile, check, check_transport, codec, envelope, loads,
-    WorkerRefused, verify_signature,
+    START_REJECTION_TYPE, StartRejection, WorkerRefused, verify_signature,
 )
-from .digests import file_digest_sha256hex, text_sha256hex
+from .digests import bytes_sha256hex, file_digest_sha256hex, text_sha256hex
 from .file_identity import file_stat_signature
 from .staged_manifest import open_regular
 
@@ -310,21 +310,63 @@ class ControllerInput(wire._SignedV2):
     manifest: wire.ComputeInputManifestV2
     payload_type: str = "application/vnd.prismaquant.controller-input.v2+json"
 
+    def __post_init__(self):
+        super().__post_init__()
+        check.require(all(entry.gram_packing != wire.GramPacking.FP32_FULL for entry in self.manifest.entries),
+                      "expected packed Gram")
+
+
+CONTROLLER_CONTRACT_TYPE = "application/vnd.prismaquant.controller-contract.v2+json"
+MAX_RELAY_METADATA_BYTES = 65536
+_MAX_INPUT = 1 << 20
+_OFFER_PAGE_BYTES = MAX_RELAY_METADATA_BYTES - len(codec.encoded(dict(offers=[], next_cursor=2**63 - 1)))
+
+
+@dataclass(frozen=True)
+class ControllerContract(wire._SignedV2):
+    contract: dict
+    payload_type: str = CONTROLLER_CONTRACT_TYPE
+
+    def __post_init__(self):
+        super().__post_init__()
+        check.require(len(codec.encoded(self.contract)) <= _MAX_INPUT, "numeric contract too large")
+
+
+@dataclass(frozen=True)
+class OfferCancellation(wire._SignedV2):
+    kind: str
+    offer_id: str
+    workunit_name: str
+    payload_type: str = "application/vnd.prismaquant.offer-cancel.v2+json"
+
+    def __post_init__(self):
+        super().__post_init__()
+        check.require(self.kind == "offer_cancel" and self.workunit_name == "pq_" + self.offer_id,
+                      "wrong cancellation target")
+
+
+def _start_ref(record):
+    return codec.sha256([record.worker_key_id, record.offer_id, record.manifest_sha256])
+
+
+def _metadata_limit(kind):
+    return _MAX_INPUT + 1024 if kind in ("input", "contract") else MAX_RELAY_METADATA_BYTES
+
 
 RELAY_POLL_TYPE = "application/vnd.prismaquant.relay-poll.v2+json"
 RELAY_LEASE_TYPE = "application/vnd.prismaquant.relay-lease-read.v2+json"
-_PUBLISHED = dict(time=ControllerTime, input=ControllerInput, manifest=wire.WorkManifestV2, offer=wire.BoincWorkOfferRef,
+_PUBLISHED = dict(time=ControllerTime, input=ControllerInput, contract=ControllerContract,
+                  offer_cancel=OfferCancellation, start_reject=StartRejection,
+                  manifest=wire.WorkManifestV2, offer=wire.BoincWorkOfferRef,
                   lease=wire.LeaseTransitionRecord, status=wire.PublicCampaignStatusSnapshot)
 _INBOX = {"start": wire.SupervisorStartRequest, "claim": wire.WorkerClaimEnvelope,
           "fail": wire.LeaseFailureReportV2, "yield": wire.LeaseYieldReport}
 _ACTIVE = (wire.LeaseTransition.GRANT, wire.LeaseTransition.RENEW)
 _SIDECARS = {wire.InputRole.GRAM_H13, wire.InputRole.GRAM_H2, wire.InputRole.PRIOR_H13, wire.InputRole.PRIOR_H2}
-_MAX_METADATA = 16 * 1024
-_MAX_INPUT = 1 << 20
 _ENROLLMENTS = ("register", "consent", "capability_update")
 
 
-def _relay_metadata(doc, limit=_MAX_METADATA):
+def _relay_metadata(doc, limit=MAX_RELAY_METADATA_BYTES):
     raw = codec.text(doc)
     check.require(len(raw) <= limit and "/storage_pool" not in raw and "PRIVATE KEY" not in raw
                   and not re.search(r"(?i)base64|(?:^|[^a-z0-9])hf_[a-z0-9]{20,}", raw), "invalid relay metadata")
@@ -338,7 +380,7 @@ class _InboxFull(Exception):
 class KeylessRelayV2:
     """Mount this ASGI app at /v2 behind an HTTPS proxy. It never calls the controller.
 
-    The controller posts signed records to /v2/controller/{manifest,offer,lease,status,input,time}.
+    The controller posts signed records to /v2/controller/<kind>.
     It signs {protocol,issued_utc_s,nonce,ack} with RELAY_POLL_TYPE and adds signature
     for POST /v2/controller/poll. Each ack is a message digest from an earlier poll.
     Workers post signed start, claim, yield or fail records. For POST /v2/lease they
@@ -420,7 +462,7 @@ class KeylessRelayV2:
         return self.worker_public_keys.get(worker)
 
     def _verify(self, kind, doc):
-        _relay_metadata(doc, _MAX_INPUT + 1024 if kind == "input" else _MAX_METADATA)
+        _relay_metadata(doc, _metadata_limit(kind))
         cls = (_PUBLISHED if kind in _PUBLISHED else _INBOX)[kind]
         record = cls.parse(doc)
         public = (self.controller_public_key if kind in _PUBLISHED
@@ -470,6 +512,8 @@ class KeylessRelayV2:
 
     def push(self, kind, doc):
         """Cache controller records. A delayed push cannot undo a cancellation."""
+        if kind in ("offer", "grant", "lease"):
+            _relay_metadata(doc, _OFFER_PAGE_BYTES if kind == "offer" else MAX_RELAY_METADATA_BYTES)
         if kind == "offer" and "manifest" in doc:
             check.exact_mapping(doc, keys=frozenset(("offer", "manifest")), where="offer")
             offer = self._verify("offer", doc["offer"])
@@ -499,6 +543,11 @@ class KeylessRelayV2:
             check.require(abs(self.clock() - version) <= 60, "stale or future time")
         elif kind == "input":
             ref, version = record.manifest.sha256, 0
+        elif kind == "contract":
+            raw = codec.text(record.contract)
+            ref, version = text_sha256hex(raw), 0
+        elif kind == "start_reject":
+            ref, version = _start_ref(record), record.rejected_utc_s
         elif kind == "status":
             ref, version = record.campaign_id, record.as_of_utc_s
             self._fresh(record)
@@ -535,6 +584,10 @@ class KeylessRelayV2:
             row = self.db.execute("SELECT doc FROM published WHERE kind=? AND ref=?", (kind, ref)).fetchone()
         if not row:
             return None
+        if kind == "contract":
+            raw = row[0].encode()
+            check.require(len(raw) <= _MAX_INPUT and bytes_sha256hex(raw) == ref, "wrong contract digest")
+            return raw
         if kind == "input":
             return self._verify(kind, loads(row[0]))
         record = deepcopy(self._verified(kind, row[0]))
@@ -558,17 +611,23 @@ class KeylessRelayV2:
                 WHERE p.kind='offer' AND json_extract(p.doc,'$.campaign_id')=? AND p.rowid>?
                   AND json_extract(p.doc,'$.offer_issued_utc_s')<=? AND json_extract(p.doc,'$.offer_expires_utc_s')>?
                   AND NOT EXISTS (SELECT 1 FROM published WHERE kind='lease' AND offer=p.ref)
+                  AND NOT EXISTS (SELECT 1 FROM published WHERE kind='offer_cancel' AND ref=p.ref)
                   AND NOT EXISTS (SELECT 1 FROM published WHERE kind='offer'
                                   AND json_extract(doc,'$.supersedes_offer_id_or_none')=p.ref)
                 ORDER BY p.rowid LIMIT ?
             """, (campaign_id, cursor, now, now, limit + 1)).fetchall()
-        bundles = []
+        bundles, remaining = [], _OFFER_PAGE_BYTES
         for _, raw, data in rows[:limit]:
             offer, manifest = self._verified("offer", raw), self._verified("manifest", data)
             check.require(offer.manifest_sha256 == manifest.sha256 and offer.cell_id == manifest.cell_id
                           and offer.campaign_id == manifest.binding.campaign_id, "wrong offer manifest")
-            bundles.append(dict(offer=asdict(offer), manifest=asdict(manifest)))
-        return dict(offers=bundles, next_cursor=rows[limit - 1][0] if len(rows) > limit else None)
+            bundle = dict(offer=asdict(offer), manifest=asdict(manifest))
+            remaining -= len(codec.encoded(bundle)) + bool(bundles)
+            if remaining < 0:
+                check.require(bundles, "offer exceeds metadata page")
+                break
+            bundles.append(bundle)
+        return dict(offers=bundles, next_cursor=rows[len(bundles) - 1][0] if len(rows) > len(bundles) else None)
 
     def _prune(self, db):
         db.execute("DELETE FROM inbox WHERE acked_at<=?", (int(self.clock()) - self.tombstone_ttl_s,))
@@ -612,23 +671,37 @@ class KeylessRelayV2:
                 raise WorkerRefused("unknown campaign or offer")
             wire._require_offer(offer, record.offer_id, manifest, self.controller_public_key)
             self.enrollment.require_start(record, manifest.binding)
-        result = dict(id=self._queue(kind, doc, record.worker_key_id))
-        if kind == "start":
-            with self._lock:
-                row = self.db.execute("SELECT doc,tokens FROM published WHERE worker=? AND offer=? ORDER BY rowid DESC LIMIT 1",
-                                      (record.worker_key_id, record.offer_id)).fetchone()
-            lease = self._verified("lease", row[0]) if row else None
-            if lease and lease.manifest_sha256 == record.manifest_sha256:
-                check.require(lease.worker_key_id == record.worker_key_id and lease.boinc_offer_id_or_none == record.offer_id,
-                              "wrong lease recipient")
-                if self.enrollment:
-                    check.require(lease.trust_class == wire.TrustClass.PUBLIC_VOLUNTEER
-                                  and lease.campaign_id == manifest.binding.campaign_id and lease.cell_id == manifest.cell_id
-                                  and lease.expected_rate_bytes_map == manifest.expected_rate_bytes_map,
-                                  "lease differs from public campaign")
-                result["lease"] = asdict(lease)
-                if row[1] is not None and lease.transition in _ACTIVE and self._verified_tokens(*row) > self.clock():
-                    result["upload_tokens"] = loads(row[1])
+        if kind != "start":
+            return dict(id=self._queue(kind, doc, record.worker_key_id))
+        result = dict(id=record.sha256)
+        with self._lock, self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if self.db.execute("SELECT 1 FROM published WHERE kind='offer_cancel' AND ref=?", (record.offer_id,)).fetchone():
+                raise WorkerRefused("cancelled offer")
+            row = self.db.execute("SELECT doc,tokens FROM published WHERE kind='lease' AND worker=? AND offer=? "
+                                  "ORDER BY rowid DESC LIMIT 1", (record.worker_key_id, record.offer_id)).fetchone()
+            ref = _start_ref(record)
+            rejection = self.db.execute("SELECT doc FROM published WHERE kind='start_reject' AND ref=?", (ref,)).fetchone()
+            if not rejection:
+                self._enqueue(self.db, kind, doc, record.worker_key_id, record.sha256)
+        # Lease verification can take the enrollment lock. Release the inbox transaction first.
+        lease = self._verified("lease", row[0]) if row else None
+        if rejection and not (lease and lease.transition in _ACTIVE and lease.manifest_sha256 == record.manifest_sha256
+                              and lease.issued_utc_s <= self.clock() < lease.expires_utc_s):
+            rejected = self._verified("start_reject", rejection[0])
+            check.require(_start_ref(rejected) == ref, "wrong start rejection")
+            return dict(result, rejected=asdict(rejected))
+        if lease and lease.manifest_sha256 == record.manifest_sha256:
+            check.require(lease.worker_key_id == record.worker_key_id and lease.boinc_offer_id_or_none == record.offer_id,
+                          "wrong lease recipient")
+            if self.enrollment:
+                check.require(lease.trust_class == wire.TrustClass.PUBLIC_VOLUNTEER
+                              and lease.campaign_id == manifest.binding.campaign_id and lease.cell_id == manifest.cell_id
+                              and lease.expected_rate_bytes_map == manifest.expected_rate_bytes_map,
+                              "lease differs from public campaign")
+            result["lease"] = asdict(lease)
+            if row[1] is not None and lease.transition in _ACTIVE and self._verified_tokens(*row) > self.clock():
+                result["upload_tokens"] = loads(row[1])
         return result
 
     def propose(self, doc):
@@ -687,6 +760,8 @@ class KeylessRelayV2:
             match = re.fullmatch(r"/v2/offers/([A-Za-z0-9_.-]{1,128})", path)
             if match:
                 return self.offers(match[1], query)
+            if path.startswith("/v2/contracts/"):
+                return self.read("contract", check.sha256(path.removeprefix("/v2/contracts/"), where="contract digest"))
             if path.startswith("/v2/inputs/"):
                 digest = check.sha256(path.removeprefix("/v2/inputs/"), where="input digest")
                 record = self.read("input", digest)
@@ -760,7 +835,7 @@ class KeylessRelayV2:
                 client = (str(ip),)
             doc = None
             if scope["method"] == "POST":
-                limit = _MAX_INPUT + 1024 if scope["path"] == "/v2/controller/input" else _MAX_METADATA
+                limit = _metadata_limit(scope["path"].removeprefix("/v2/controller/"))
                 headers = scope["headers"]
                 sizes = [v for k, v in headers if k == b"content-length"]
                 types = [v.split(b";")[0].lower() for k, v in headers if k == b"content-type"]
@@ -794,6 +869,8 @@ class KeylessRelayV2:
             status = 429
         except R2MeterError as exc:
             status = exc.status_code
+        except EnrollmentConflict:
+            status = 409
         except WorkerRefused:
             status = 403
         except KeyError:

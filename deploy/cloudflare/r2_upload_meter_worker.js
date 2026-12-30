@@ -257,10 +257,15 @@ export class R2SpendMeterDO extends DurableObject {
         return new Response(null, { status: 204 });
       }
       if (op === "LIST") {
-        const url = new URL(request.url);
+        const params = new URL(request.url).searchParams;
+        const limit = params.get("limit") ?? "1000";
+        const cursor = params.get("cursor") || undefined;
+        requireThat([...params.keys()].every(k => ["cursor", "limit"].includes(k) && params.getAll(k).length === 1)
+                    && /^[0-9]{1,4}$/.test(limit) && +limit >= 1 && +limit <= 1000
+                    && (!cursor || /^[\x00-\x7f]{1,512}$/.test(cursor)));
         this.reserve("LIST");
-        const page = await this.env.R2_STAGING.list({ cursor: url.searchParams.get("cursor") || undefined });
-        return json({ keys: page.objects.map(o => o.key), cursor: page.cursor });
+        const page = await this.env.R2_STAGING.list({ cursor, limit: Number(limit) });
+        return json({ keys: page.objects.map(o => o.key), cursor: page.truncated ? page.cursor : null });
       }
       return await this.read(op, doc.object_key, options);
     } catch (error) {

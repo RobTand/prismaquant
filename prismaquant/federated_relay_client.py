@@ -1,7 +1,12 @@
 """Deliver committed controller records to one HTTPS relay."""
 
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict
+from email.utils import parsedate_to_datetime
+import fcntl
+from http.client import HTTPException
 from itertools import islice
+import logging
 import secrets
 import ssl
 import time
@@ -10,8 +15,11 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
 from . import dag_federated_protocol as wire
-from .dag_federated_r2_meter import R2MeterError, R2MeteredTokenMint
-from .dag_federated_relay import ControllerInput, ControllerTime, RELAY_POLL_TYPE
+from .dag_federated_protocol import RelayPermanentError
+from .dag_federated_r2_meter import R2MeterError, R2MeteredTokenMint, R2SpendCeilingConfig
+from .dag_federated_relay import (
+    ControllerContract, ControllerInput, ControllerTime, MAX_RELAY_METADATA_BYTES, OfferCancellation, RELAY_POLL_TYPE,
+)
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -19,16 +27,27 @@ class _NoRedirect(HTTPRedirectHandler):
         return None
 
 
-class RelayClient:
+def _retry_after(value, now):
+    if value:
+        try:
+            return int(value) if value.isdecimal() else max(0, parsedate_to_datetime(value).timestamp() - now)
+        except (ValueError, TypeError, OverflowError):
+            pass
+    return None
+
+
+class _HTTPS:
     """Use transport(method, url, headers, body) to supply a file-like HTTP response."""
 
-    def __init__(self, origin, controller_seed, *, transport=None, clock=time.time,
-                 queue=wire.TrustClass.PUBLIC_VOLUNTEER, timeout_s=15):
+    def __init__(self, origin, *, transport=None, clock=time.time, timeout_s=15):
+        wire.check.string(origin, where="HTTPS origin")
         url = urlsplit(origin)
-        wire.check.require(url.scheme == "https" and url.hostname and url.username is None
+        wire.check.require(origin.isascii() and url.scheme == "https" and url.hostname and url.username is None
+                           and not set(" %\\") & set(origin) and url.port != 0 and not url.netloc.endswith(":")
                            and url.path in ("", "/") and not url.query and not url.fragment, "expected HTTPS origin")
-        self.origin, self.clock, self.queue = origin.rstrip("/"), clock, wire.TrustClass(queue)
-        self._seed, self.mint = controller_seed, R2MeteredTokenMint(controller_seed)
+        host = f"[{url.hostname}]" if ":" in url.hostname else url.hostname.rstrip(".")
+        self.origin = "https://" + host + (f":{url.port}" if url.port not in (None, 443) else "")
+        self.clock = clock
         if transport is None:
             opener = build_opener(_NoRedirect(), HTTPSHandler(context=ssl.create_default_context()))
 
@@ -37,33 +56,104 @@ class RelayClient:
 
         self.transport = transport
 
+    @contextmanager
+    def _request(self, method, path, headers, body=None, expected=200):
+        try:
+            response = self.transport(method, self.origin + path, headers, body)
+        except HTTPError as exc:
+            response = exc
+        except (OSError, HTTPException) as exc:
+            raise ConnectionError("HTTPS request failed") from exc
+        with response:
+            status = response.status
+            if status != expected:
+                message = f"{path} returned HTTP {status}"
+                if status == 410:
+                    raise R2MeterError(status, message)
+                if 400 <= status < 500 and status not in (408, 429):
+                    raise RelayPermanentError(message)
+                error = ConnectionError(message)
+                error.retry_after_s = _retry_after(getattr(response, "headers", {}).get("Retry-After"), self.clock())
+                raise error
+            try:
+                yield response
+            except HTTPException as exc:
+                raise ConnectionError("incomplete HTTPS response") from exc
+
+
+class StagingClient(_HTTPS):
+    """Keep all bulk I/O on the separate, authenticated staging origin."""
+
+    def __init__(self, origin, public_key, *, config=R2SpendCeilingConfig(), **options):
+        super().__init__(origin, **options)
+        self.public_key, self.config = public_key, config
+
+    def put(self, token, body, *, content_length, wire_sha256):
+        headers = {"Authorization": "Bearer " + token, "Content-Length": str(content_length),
+                   "X-PQ-Wire-SHA256": wire_sha256, "Content-Type": "application/octet-stream"}
+        with self._request("PUT", "/v2/upload", headers, body) as response:
+            raw = response.read(MAX_RELAY_METADATA_BYTES + 1)
+            wire.check.require(len(raw) <= MAX_RELAY_METADATA_BYTES, "oversized staging receipt")
+            return wire.loads(raw)
+
+    def access(self, op, token):
+        headers = {"Authorization": "Bearer " + token}
+        if op == "ACK":
+            with self._request("POST", "/v2/ack", headers, b"", expected=204):
+                return
+        wire.check.require(op == "GET", "invalid collection operation")
+
+        def chunks():
+            with self._request("GET", "/v2/object", headers) as response:
+                length = response.headers.get("Content-Length")
+                if length is not None and not (length.isascii() and length.isdecimal() and len(length) <= 20):
+                    raise ConnectionError("invalid staging Content-Length")
+                remaining = int(length) if length is not None else None
+                while chunk := response.read(256 << 10):
+                    if remaining is not None:
+                        remaining -= len(chunk)
+                        if remaining < 0:
+                            raise ConnectionError("staging download exceeds Content-Length")
+                    yield chunk
+                if remaining:
+                    raise ConnectionError("incomplete staging download")
+
+        return chunks()
+
+
+class RelayClient(_HTTPS):
+    def __init__(self, origin, controller_seed, *, queue=wire.TrustClass.PUBLIC_VOLUNTEER, **options):
+        super().__init__(origin, **options)
+        self.queue = wire.TrustClass(queue)
+        self._seed, self.mint = controller_seed, R2MeteredTokenMint(controller_seed)
+
     def _post(self, kind, message):
         body = wire.codec.encoded(message)
         headers = {"Content-Type": "application/json", "Content-Length": str(len(body))}
-        try:
-            response = self.transport("POST", self.origin + "/v2/controller/" + kind, headers, body)
-        except HTTPError as exc:
-            response = exc
-        with response:
-            if response.status == 410 and kind == "grant":
-                raise R2MeterError(410, "expired grant")
-            if response.status != 200:
-                raise ConnectionError(f"relay {kind} returned HTTP {response.status}")
-            raw = response.read((2 << 20) + 1)
-        wire.check.require(len(raw) <= 2 << 20, "oversized relay response")
+        limit = 64 * (MAX_RELAY_METADATA_BYTES + 256) if kind == "poll" else MAX_RELAY_METADATA_BYTES
+        with self._request("POST", "/v2/controller/" + kind, headers, body) as response:
+            raw = response.read(limit + 1)
+        wire.check.require(len(raw) <= limit, "oversized relay response")
         return wire.loads(raw)
 
     def send(self, queue, seq, kind, message):
-        """The outbox holds signed publications. Only polls need a new signature on replay."""
+        """Sign polls and BOINC cancellation records at the controller transport boundary."""
         if queue != self.queue:
             return False
         if kind == "ack":
             self.poll(message["ack"])
         else:
-            wire.check.require(kind in ("offer", "grant", "cancel", "status", "input", "time"),
+            if kind == "offer_cancel":
+                wire.check.exact_mapping(message, keys=frozenset(("kind", "offer_id", "workunit_name")), where=kind)
+                message = asdict(OfferCancellation(**message).signed(self._seed))
+            wire.check.require(kind in ("offer", "offer_cancel", "start_reject", "grant", "cancel",
+                                        "status", "input", "contract", "time"),
                                "unknown relay publication")
             reply = self._post(kind, message)
             wire.check.require(isinstance(reply, dict) and reply.get("ref"), "missing publication reference")
+            if kind in ("input", "contract"):
+                digest = wire.codec.sha256(message["manifest" if kind == "input" else "contract"])
+                wire.check.require(reply["ref"] == digest, "wrong publication reference")
         return True
 
     def poll(self, ack=()):
@@ -86,28 +176,148 @@ class RelayClient:
         wire.check.require(manifest.canonical_bytes() == manifest_bytes, "noncanonical input manifest")
         return self.send(self.queue, None, "input", asdict(ControllerInput(manifest).signed(self._seed)))
 
+    def publish_contract(self, contract_bytes):
+        wire.check.require(type(contract_bytes) is bytes and len(contract_bytes) <= 1 << 20, "invalid contract size")
+        record = ControllerContract(wire.loads(contract_bytes))
+        wire.check.require(wire.codec.encoded(record.contract) == contract_bytes, "noncanonical numeric contract")
+        return self.send(self.queue, None, "contract", asdict(record.signed(self._seed)))
+
     def publish_time(self, utc_s):
         return self.send(self.queue, None, "time", asdict(ControllerTime(utc_s).signed(self._seed)))
+
+    def _check_controller(self, controller):
+        wire.check.require(self.mint.public_key == controller.public[self.queue], "wrong controller key")
+        wire.check.require(controller.relay_origin in (None, self.origin), "wrong relay destination")
+
+    def flush_staging_ack(self, controller):
+        """Run one due ACK outside the inbox sampler and outside the database lock."""
+        self._check_controller(controller)
+        pending = controller.pending_staging_acks(self.queue, due_only=True)
+        if not pending:
+            return
+        key, = pending
+        try:
+            controller.staging_store.access("ACK", self.mint.authorize("ACK", int(self.clock()) + 60, key))
+        except OSError:
+            return controller.retry_staging_ack(self.queue, key)
+        except (R2MeterError, RelayPermanentError) as exc:
+            if isinstance(exc, R2MeterError) and (exc.status_code in (408, 410, 429) or exc.status_code >= 500):
+                return controller.retry_staging_ack(self.queue, key)
+            logging.warning("Staging refused collection ACK: %s", exc)
+        controller.staging_acked(self.queue, key)
 
     def collect_claim(self, controller, claim, *, fetch_chunk):
         """fetch_chunk(object_key, get_token) returns bytes or an iterable of chunks."""
         lease = controller.claim_lease(claim, self.queue)
         key = "/".join(("candidate", lease.campaign_id, lease.cell_id, lease.upload_token_id, claim.upload.rate_label))
         token = self.mint.authorize("GET", int(self.clock()) + 60, key)
-        return controller.collect(lease, claim, fetch_chunk(key, token))
+        return controller.collect(lease, claim, fetch_chunk(key, token),
+                                  staging_key=key if controller.staging_store is not None else None)
 
-    def tick(self, controller, *, fetch_chunk=None, capability_lookup=None):
-        wire.check.require(self.mint.public_key == controller.public[self.queue], "wrong controller key")
-        controller.reconcile_outbound(self.send, batch_acks=True)
+    def tick(self, controller, *, fetch_chunk=None, capability_lookup=None, send=None, refresh_time=True):
+        self._check_controller(controller)
+        if refresh_time:
+            self.publish_time(int(self.clock()))
+        controller.reconcile_outbound(send or self.send, batch_acks=True)
         result = controller.consume_relay_messages(self.poll(), queue=self.queue, capability_lookup=capability_lookup)
         result["collected"] = []
         if fetch_chunk:
             for claim in result["claims"]:
                 try:
                     result["collected"].extend(self.collect_claim(controller, claim, fetch_chunk=fetch_chunk))
-                except ConnectionError:
+                except OSError:
                     continue
                 except ValueError as exc:
                     result["refused"].append(dict(id=claim.sha256, kind="claim", error=str(exc)))
-        result["flushed"] = controller.reconcile_outbound(self.send, batch_acks=True)
+        result["flushed"] = controller.reconcile_outbound(send or self.send, batch_acks=True)
         return result
+
+
+class RelayPump:
+    """Deliver one approved public campaign from the existing DAG controller."""
+
+    def __init__(self, controller, client, manifests, *, boinc_submitter=None):
+        self.controller, self.client, self.store = controller, client, controller.staging_store
+        self.manifests = {m.sha256: m for m in manifests}
+        self.campaign_id, = {m.binding.campaign_id for m in self.manifests.values()}
+        wire.check.require(client.queue == wire.TrustClass.PUBLIC_VOLUNTEER and self.store is not None
+                           and client.mint.public_key == controller.public[client.queue] == self.store.public_key
+                           and client.origin != getattr(self.store, "origin", None), "invalid public relay binding")
+        controller.bind_relay(self.campaign_id, client.origin)
+        self.last_status = None
+        self.failure = None
+        self.boinc = None
+        if boinc_submitter is not None:
+            from .dag_boinc_adapter import outbound_sender
+
+            self.boinc = outbound_sender(boinc_submitter, boinc_project_url=controller.project_url,
+                controller_public_key=client.mint.public_key, clock=client.clock, relay_send=client.send)
+
+    def _publish_inputs(self, manifest, generation):
+        from .dag_federated_prep import public_metadata, sidecars_for_offer, stage_sidecars
+
+        pins, expected = self.controller.publication(manifest)
+        inputs, keys, contract = public_metadata(manifest, pins, self.store.config.max_single_upload_bytes)
+        wire.check.require(keys == expected, "wrong staged sidecars")
+        stage_sidecars(self.store, self.client.mint, inputs, sidecars_for_offer(keys, generation),
+                       pins, int(self.client.clock()) + 300)
+        self.client.publish_input(inputs.canonical_bytes())
+        self.client.publish_contract(contract)
+
+    def send(self, queue, seq, kind, message):
+        if queue != self.client.queue:
+            return False
+        if kind == "offer":
+            manifest = wire.WorkManifestV2.parse(message["manifest"])
+            wire.check.require(manifest.sha256 in self.manifests, "offer outside approved pilot")
+            if self.controller.clock() >= message["offer"]["offer_expires_utc_s"]:
+                self.controller.sweep(manifest.sha256)
+                return True
+            try:
+                self._publish_inputs(manifest, message["offer"]["offer_generation"])
+            except R2MeterError as exc:
+                if exc.status_code in (408, 410, 429) or exc.status_code >= 500:
+                    raise ConnectionError("staging unavailable") from exc
+                raise RelayPermanentError("staging refused sidecar") from exc
+            except (ValueError, PermissionError, FileNotFoundError, NotADirectoryError, KeyError) as exc:
+                raise RelayPermanentError("invalid offer inputs") from exc
+        if not self.client.send(queue, seq, kind, message):
+            return False
+        if self.boinc and kind in ("offer", "offer_cancel"):
+            return self.boinc(queue, seq, kind, message)
+        return True
+
+    def publish_status(self):
+        snapshot = self.controller.public_status(self.campaign_id, len(self.manifests))
+        if snapshot.as_of_utc_s != self.last_status:
+            self.client.publish_status(snapshot)
+            self.last_status = snapshot.as_of_utc_s
+
+    def tick(self, *, refresh_time=True):
+        result = self.client.tick(self.controller, send=self.send, refresh_time=refresh_time,
+                                  fetch_chunk=lambda key, token: self.store.access("GET", token))
+        self.publish_status()
+        return result
+
+    def start(self, stack):
+        from .io_spans import PeriodicSampler
+
+        def schedule(action, interval, name):
+            def run():
+                try:
+                    action()
+                except OSError:
+                    logging.warning("Retrying %s after a transport error", name)
+                except Exception as exc:
+                    self.failure = exc
+                    return False
+
+            services.enter_context(PeriodicSampler(run, interval_s=interval, name=name))
+
+        with ExitStack() as services:
+            owner = services.enter_context((self.controller.state_dir / "relay-pump.lock").open("a"))
+            fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            schedule(lambda: self.client.publish_time(int(self.client.clock())), 15, "relay-time")
+            schedule(lambda: self.client.flush_staging_ack(self.controller), 1, "staging-ack")
+            schedule(lambda: self.tick(refresh_time=False), 2, "relay-pump")
+            stack.enter_context(services.pop_all())

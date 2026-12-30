@@ -131,6 +131,10 @@ class CapabilityUpdateRequest(wire._WorkerSignedV2):
         return wire.worker_key_id_from_public_key(bytes.fromhex(self.worker_public_key_hex))
 
 
+class EnrollmentConflict(WorkerRefused):
+    """The authenticated worker already has a registration."""
+
+
 class EnrollmentRegistry:
     """Pin campaign bindings and (mode, digest, worker key ID) links from the account bridge."""
 
@@ -155,9 +159,10 @@ class EnrollmentRegistry:
             PRAGMA journal_mode=WAL;
             CREATE TABLE IF NOT EXISTS challenges(id TEXT PRIMARY KEY, bits, issued, expires, bucket);
             CREATE INDEX IF NOT EXISTS expiry ON challenges(expires);
-            CREATE TABLE IF NOT EXISTS workers(id TEXT PRIMARY KEY, public BLOB, mode, digest, enrolled);
+            CREATE TABLE IF NOT EXISTS workers(id TEXT PRIMARY KEY, public TEXT, mode, digest, enrolled);
+            CREATE TABLE IF NOT EXISTS registrations(worker TEXT PRIMARY KEY, request_hash TEXT);
             CREATE INDEX IF NOT EXISTS recent_workers ON workers(enrolled);
-            CREATE TABLE IF NOT EXISTS consents(worker, campaign, accepted, doc, PRIMARY KEY(worker,campaign));
+            CREATE TABLE IF NOT EXISTS consents(worker, campaign, accepted, doc TEXT, PRIMARY KEY(worker,campaign));
             CREATE TABLE IF NOT EXISTS revoked(id TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS capabilities(
                 worker TEXT, sha256 TEXT, updated INTEGER, doc TEXT, PRIMARY KEY(worker,sha256));
@@ -206,7 +211,7 @@ class EnrollmentRegistry:
         row = self.db.execute("SELECT public,digest FROM workers WHERE id=?", (worker,)).fetchone()
         if active and self.db.execute("SELECT 1 FROM revoked WHERE id IN (?,?)", (worker, row and row[1])).fetchone():
             raise WorkerRefused("revoked worker or account")
-        return row and row[0]
+        return row and (bytes.fromhex(row[0]) if isinstance(row[0], str) else row[0])
 
     def public_key(self, worker, *, active=True):
         with self._lock:
@@ -226,8 +231,12 @@ class EnrollmentRegistry:
             worker, digest = request.worker_key_id, request.account_key_digest_sha256
             if request.pow_solution:
                 check.require(client_bucket is not None, "missing client bucket")
+                fingerprint = codec.sha256([request.sha256, client_bucket])
                 with self._lock:
-                    self._check_proof(request.pow_solution, client_bucket, int(self.clock()))
+                    # A lost response can cause an exact retry after the challenge was consumed.
+                    if not self.db.execute("SELECT 1 FROM registrations WHERE worker=? AND request_hash=?",
+                                           (worker, fingerprint)).fetchone():
+                        self._check_proof(request.pow_solution, client_bucket, int(self.clock()))
             if not request.authentic(public):
                 raise WorkerRefused("invalid enrollment signature")
             if digest and (request.enrollment_mode, digest, worker) not in self.account_links:
@@ -241,20 +250,23 @@ class EnrollmentRegistry:
             self.db.execute("BEGIN IMMEDIATE")
             current = self._public(worker)
             if request:
-                if current or self.db.execute("SELECT 1 FROM revoked WHERE id=?", (digest,)).fetchone():
-                    raise WorkerRefused("duplicate enrollment or revoked account")
+                if self.db.execute("SELECT 1 FROM revoked WHERE id=?", (digest,)).fetchone():
+                    raise WorkerRefused("revoked account")
+                if current:
+                    raise EnrollmentConflict("duplicate enrollment")
                 now = int(self.clock())
                 if request.pow_solution:
                     self._check_proof(request.pow_solution, client_bucket, now, consume=True)
+                    self.db.execute("INSERT INTO registrations VALUES(?,?)", (worker, fingerprint))
                 self.db.execute("INSERT INTO workers VALUES(?,?,?,?,?)",
-                                (worker, public, request.enrollment_mode, digest, now))
+                                (worker, public.hex(), request.enrollment_mode, digest, now))
                 if request.capability is not None:
                     self._store_capability(worker, request.capability, now)
             result = self.db.execute("""
                 INSERT INTO consents VALUES(?,?,?,?) ON CONFLICT(worker,campaign) DO UPDATE
                 SET accepted=excluded.accepted,doc=excluded.doc
-                WHERE excluded.accepted>accepted OR excluded.doc=doc
-            """, (worker, consent.campaign_id, consent.accepted_utc_s, consent.canonical_bytes()))
+                WHERE excluded.accepted>accepted OR excluded.doc=CAST(doc AS TEXT)
+            """, (worker, consent.campaign_id, consent.accepted_utc_s, consent.canonical_bytes().decode()))
             if not result.rowcount:
                 raise WorkerRefused("stale or conflicting consent")
             if enqueue:

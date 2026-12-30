@@ -1050,6 +1050,25 @@ class SandboxChildResult(_V2):
         return f"{request.output_dir}/{self.upload.rate_label}.bin"
 
 
+START_REJECTION_TYPE = "application/vnd.prismaquant.start-rejection.v2+json"
+MAX_SAFE_INTEGER = (1 << 53) - 1
+
+
+@dataclass(frozen=True)
+class StartRejection(_SignedV2):
+    offer_id: str
+    manifest_sha256: str
+    worker_key_id: str
+    reason: str
+    rejected_utc_s: int
+    payload_type: str = START_REJECTION_TYPE
+
+    def __post_init__(self):
+        super().__post_init__()
+        check.string(self.reason, where="reason", pattern=re.compile(r"[A-Za-z0-9_ .-]{1,96}"))
+        check.require(self.rejected_utc_s > 0, "invalid rejection timestamp")
+
+
 @dataclass(frozen=True)
 class PublicCampaignStatusSnapshot(_SignedV2):
     campaign_id: str
@@ -1067,9 +1086,12 @@ class PublicCampaignStatusSnapshot(_SignedV2):
 
     def __post_init__(self):
         super().__post_init__()
+        for field in fields(self):
+            if field.type is int:
+                check.integer(getattr(self, field.name), where=field.name, minimum=0, maximum=MAX_SAFE_INTEGER)
         check.require("." not in self.campaign_id and self.as_of_utc_s and self.freshness_sla_s, "invalid public status")
         check.require(self.reencoded_cells <= self.verified_cells <= self.completed_cells <= self.total_cells
                       and self.eta_low_s <= self.eta_high_s, "inconsistent campaign progress")
         for isa, count in self.active_hardware_class_counts.items():
             check.string(isa, where="hardware class", pattern=re.compile(r"(?:sm_[0-9]{2,3}|gfx[0-9]{3,4})[a-z]?"))
-            check.integer(count, where="hardware count", minimum=0)
+            check.integer(count, where="hardware count", minimum=0, maximum=MAX_SAFE_INTEGER)

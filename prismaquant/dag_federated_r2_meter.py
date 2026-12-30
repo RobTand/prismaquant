@@ -353,12 +353,12 @@ class R2StagingReaper:
             if not updated.rowcount:
                 raise R2MeterError(409, "object is not ready")
 
-    def reap(self, limit=100):
+    def reap(self, limit=100, *, object_key=None):
         meter = self.meter
         wire.check.integer(limit, where="reap limit", minimum=1, maximum=100)
         with meter._lock:
-            keys = meter.db.execute("SELECT key,size FROM uploads WHERE due<=? ORDER BY due,key LIMIT ?",
-                                    (int(meter.clock()), limit)).fetchall()
+            keys = meter.db.execute("SELECT key,size FROM uploads WHERE due<=? AND (? IS NULL OR key=?) "
+                                    "ORDER BY due,key LIMIT ?", (int(meter.clock()), object_key, object_key, limit)).fetchall()
         removed = []
         for key, size in keys:
             with meter._lock:

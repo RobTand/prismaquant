@@ -5,7 +5,6 @@ import asyncio
 from contextlib import closing, contextmanager
 import fcntl
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import json
 import logging
 import os
 from pathlib import Path
@@ -16,16 +15,17 @@ import ssl
 import tempfile
 from threading import BoundedSemaphore, Event, Thread
 import time
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 from . import dag_federated_protocol as wire
 from .dag_federated_r2_meter import (
     R2MeterError, R2SpendCeilingConfig, R2StagingReaper, SQLiteReservationMeter, verify_r2_capability_token,
 )
 from .digests import IncrementalSha256, bytes_sha256hex
+from .staged_manifest import open_regular, read_document
 
 _CHUNK = 256 << 10
-_MAX_SAFE_INT = (1 << 53) - 1
+LOCAL_MAX_OBJECT_BYTES = 256 << 20
 _ROUTES = {("PUT", "/v2/upload"): "PUT", ("GET", "/v2/object"): "GET", ("HEAD", "/v2/object"): "HEAD",
            ("GET", "/v2/list"): "LIST", ("POST", "/v2/ack"): "ACK", ("POST", "/v2/reap"): "REAP"}
 
@@ -41,6 +41,7 @@ def _sync_directory(path):
 class LocalStagingStore(SQLiteReservationMeter):
     def __init__(self, staging_dir, controller_public_key, config=None, *, clock=time.time):
         root = Path(staging_dir)
+        self.origin = root.resolve().as_uri()
         self.objects, self.tmp = root / "objects", root / ".tmp"
         for directory in (root, self.objects, self.tmp):
             if directory.is_symlink() or directory.exists() and not directory.is_dir():
@@ -53,7 +54,7 @@ class LocalStagingStore(SQLiteReservationMeter):
                 if not re.fullmatch("[0-9a-fA-F]{64}", controller_public_key):
                     raise ValueError("invalid controller public key")
                 controller_public_key = bytes.fromhex(controller_public_key)
-            super().__init__(config or R2SpendCeilingConfig(), controller_public_key,
+            super().__init__(config or R2SpendCeilingConfig(max_single_upload_bytes=LOCAL_MAX_OBJECT_BYTES), controller_public_key,
                              db_path=root / "meter.sqlite3", clock=clock)
             self.db.execute("PRAGMA journal_mode=WAL")
             for path in self.tmp.iterdir():
@@ -91,6 +92,24 @@ class LocalStagingStore(SQLiteReservationMeter):
     def put(self, token, body, *, content_length, wire_sha256):
         doc = verify_r2_capability_token(token, self.public_key, "PUT", now=self.clock())
         return self._put(doc, body, content_length, wire_sha256)
+
+    def access(self, op, token):
+        """Use the same signed controller capabilities as the HTTP service."""
+        key = verify_r2_capability_token(token, self.public_key, op, now=self.clock())["object_key"]
+        if op == "ACK":
+            return self.acknowledge(key)
+        if op != "GET":
+            raise R2MeterError(403, "invalid collection operation")
+
+        def chunks():
+            with self.open_read(key) as (stream, *_):
+                yield from iter(lambda: stream.read(_CHUNK), b"")
+
+        return chunks()
+
+    def acknowledge(self, key):
+        self.ack(key)
+        return self.reap(object_key=key)
 
     def _put(self, doc, body, content_length, wire_sha256):
         if type(content_length) is not int or not isinstance(wire_sha256, str) or not re.fullmatch("[0-9a-f]{64}", wire_sha256):
@@ -151,11 +170,13 @@ class LocalStagingStore(SQLiteReservationMeter):
     @contextmanager
     def _open(self, key, range_bounds):
         try:
-            stream = self._path(key).open("rb")
+            stream = os.fdopen(open_regular(self._path(key).absolute()), "rb")
         except FileNotFoundError as exc:
             raise R2MeterError(404, "missing object") from exc
         with stream:
             total = os.fstat(stream.fileno()).st_size
+            if total > self.config.max_single_upload_bytes:
+                raise R2MeterError(413, "object exceeds staging ceiling")
             start, end = (0, total - 1) if range_bounds is None else range_bounds
             if not 0 <= start <= end < total:
                 raise R2MeterError(416, "invalid range")
@@ -163,7 +184,7 @@ class LocalStagingStore(SQLiteReservationMeter):
             yield stream, start, end, total
 
     def list_keys(self, cursor=None, limit=1000):
-        """Cursors are opaque and backend-specific. Local pages end with null. R2 can omit the cursor."""
+        """Both stores return a null cursor on the last page."""
         if cursor is not None and (not isinstance(cursor, str) or not cursor.isascii() or len(cursor) > 512):
             raise R2MeterError(400, "invalid cursor")
         if type(limit) is not int or not 1 <= limit <= 1000:
@@ -212,7 +233,7 @@ def _serve_staging(endpoint, method, path, query, fields, secure, body, start, w
             if len(a) > 16 or len(b) > 16:
                 raise R2MeterError(416, "invalid range")
             first, last = int(a), int(b)
-            if first > last or last > _MAX_SAFE_INT or last - first + 1 > _MAX_SAFE_INT:
+            if first > last or last > wire.MAX_SAFE_INTEGER or last - first + 1 > wire.MAX_SAFE_INTEGER:
                 raise R2MeterError(416, "invalid range")
             bounds = first, last
         if op == "PUT":
@@ -222,16 +243,20 @@ def _serve_staging(endpoint, method, path, query, fields, secure, body, start, w
             return reply(200, store._put(doc, body(int(length)), int(length), headers.get("x-pq-wire-sha256")))
         key = doc["object_key"]
         if op == "ACK":
-            store.ack(key)
+            store.acknowledge(key)
             return start(204, {})
         if op == "REAP":
             return reply(200, store.reap())
         if op == "LIST":
-            args = parse_qs(query)
-            limit = args.get("limit", ["1000"])[0]
-            if not re.fullmatch("[0-9]{1,4}", limit):
-                raise R2MeterError(400, "invalid limit")
-            return reply(200, store.list_keys(args.get("cursor", [None])[0], int(limit)))
+            try:
+                pairs = parse_qsl(query, keep_blank_values=True, max_num_fields=2)
+            except ValueError as exc:
+                raise R2MeterError(400, "invalid pagination") from exc
+            args = dict(pairs)
+            limit = args.get("limit", "1000")
+            if len(args) != len(pairs) or args.keys() - {"limit", "cursor"} or not re.fullmatch("[0-9]{1,4}", limit):
+                raise R2MeterError(400, "invalid pagination")
+            return reply(200, store.list_keys(args.get("cursor"), int(limit)))
         with store.open_read(key, bounds, op=op) as (stream, first, last, total):
             left = last - first + 1
             meta = {"Content-Length": str(left), "Content-Type": "application/octet-stream", "Accept-Ranges": "bytes"}
@@ -415,7 +440,7 @@ def configured_server(options):
     if not all(isinstance(v, str) and v for v in (root, public, host)) or type(port) is not int or not 0 <= port <= 65535:
         raise ValueError("invalid staging path, key or address")
     try:
-        limits = R2SpendCeilingConfig(**options.pop("limits", {}))
+        limits = R2SpendCeilingConfig(**({"max_single_upload_bytes": LOCAL_MAX_OBJECT_BYTES} | options.pop("limits", {})))
     except TypeError as exc:
         raise ValueError("invalid limits") from exc
     if "tls_certfile" in options or "tls_keyfile" in options:
@@ -438,7 +463,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if not args.config:
         parser.error("set --config or PQ_STAGING_CONFIG")
-    with configured_server(json.loads(args.config.read_text())) as server:
+    with configured_server(wire.loads(read_document(args.config.absolute(), 1 << 20)[0])) as server:
         server.serve_forever()
 
 

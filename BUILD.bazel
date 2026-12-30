@@ -2052,9 +2052,12 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/dag_boinc_adapter",
+        ":prismaquant/dag_federated_prep",
         ":prismaquant/dag_federated_protocol",
         ":prismaquant/dag_federated_r2_meter",
         ":prismaquant/dag_federated_relay",
+        ":prismaquant/io_spans",
     ],
 )
 
@@ -9512,6 +9515,7 @@ pq_py_library(
         ":prismaquant/campaign_container_spec",
         ":prismaquant/dag_federated_contracts",
         ":prismaquant/dag_federated_enrollment",
+        ":prismaquant/dag_federated_prep",
         ":prismaquant/dag_federated_protocol",
         ":prismaquant/dag_federated_r2_meter",
         ":prismaquant/dag_federated_verify",
@@ -11770,7 +11774,10 @@ pq_py_library(
         ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/dag_federated_backend",
         ":prismaquant/dag_federated_contracts",
+        ":prismaquant/dag_federated_local_staging",
+        ":prismaquant/dag_federated_prep",
         ":prismaquant/dag_federated_protocol",
+        ":prismaquant/dag_federated_r2_meter",
         ":prismaquant/dag_federated_relay",
         ":prismaquant/dag_federated_verify",
         ":prismaquant/dag_federated_verify_v2",
@@ -11780,6 +11787,7 @@ pq_py_library(
         ":prismaquant/dag_reconciler",
         ":prismaquant/dag_worker_telemetry",
         ":prismaquant/digests",
+        ":prismaquant/federated_relay_client",
         ":prismaquant/fleet_defaults",
         ":prismaquant/g3_dag",
         ":prismaquant/io_buffers",
@@ -12174,6 +12182,7 @@ pq_py_library(
         ":prismaquant/dag_federated_protocol",
         ":prismaquant/digests",
         ":prismaquant/safetensors_header",
+        ":prismaquant/staged_manifest",
         ":prismaquant/urtq_names",
         ":prismaquant/urtq_spec",
         "@pq_pip//numpy",
@@ -13469,6 +13478,7 @@ pq_py_library(
         ":prismaquant/dag_federated_protocol",
         ":prismaquant/dag_federated_r2_meter",
         ":prismaquant/digests",
+        ":prismaquant/staged_manifest",
     ],
 )
 

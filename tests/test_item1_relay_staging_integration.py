@@ -27,8 +27,9 @@ from prismaquant.dag_federated_enrollment import EnrollmentRegistry
 from prismaquant.dag_federated_local_staging import configured_server
 from prismaquant.dag_federated_r2_meter import R2MeteredTokenMint
 from prismaquant.dag_federated_relay import (
-    ControllerTime, KeylessRelayV2, _validated_forwarded_allow_ips, create_relay_app, main,
+    ControllerContract, ControllerTime, KeylessRelayV2, _validated_forwarded_allow_ips, create_relay_app, main,
 )
+from prismaquant.federated_relay_client import StagingClient
 from prismaquant.pq_worker_sandbox import OriginRedirectPolicy
 
 
@@ -340,6 +341,12 @@ def test_relay_coordination_and_local_staging_tls_plane_split(tmp_path):
         sample = ControllerTime(now).signed(seed)
         relay("POST", "/v2/controller/time", body=sample.canonical_bytes())
         assert json.loads(relay("GET", "/v2/time")) == asdict(sample)
+        contract = b'{"experts":{}}'
+        path = "/v2/contracts/" + sha256(contract).hexdigest()
+        assert not relay("GET", path, 404)
+        signed = ControllerContract(json.loads(contract)).signed(seed)
+        relay("POST", "/v2/controller/contract", body=signed.canonical_bytes())
+        assert relay("GET", path) == contract
         relay("PUT", "/v2/upload", 404)
         relay("GET", "/v2/object", 404)
 
@@ -353,11 +360,12 @@ def test_relay_coordination_and_local_staging_tls_plane_split(tmp_path):
                   tls_certfile=str(cert), tls_keyfile=str(key), port=0, reap_interval_s=0)
     with configured_server(config) as server, ExitStack() as connections:
         def transport(method, url, headers, body):
-            assert (method, url) == ("PUT", "https://meter.test/v2/upload")
+            path = url.removeprefix("https://meter.test")
+            assert (method, path) in {("PUT", "/v2/upload"), ("GET", "/v2/object"), ("POST", "/v2/ack")}
             conn = connections.enter_context(closing(HTTPSConnection(*server.server_address, context=context, timeout=5)))
-            conn.request(method, "/v2/upload", body, headers)
+            conn.request(method, path, body, headers)
             response = conn.getresponse()
-            assert response.status == 200
+            assert response.status == (204 if path == "/v2/ack" else 200)
             return response
 
         def request(method, path, op, obj="", status=200):
@@ -379,10 +387,12 @@ def test_relay_coordination_and_local_staging_tls_plane_split(tmp_path):
             obj = policy.upload(token, lease, upload, data)["object_key"]
             pulled = request("GET", "/v2/object", "GET", obj)
             assert pulled == data and sha256(pulled).hexdigest() == upload.wire_sha256
-            assert json.loads(request("GET", "/v2/list", "LIST"))["keys"] == [obj]
-            request("POST", "/v2/ack", "ACK", obj, 204)
-            assert json.loads(request("POST", "/v2/reap", "REAP")) == [obj]
+            assert json.loads(request("GET", "/v2/list?limit=1", "LIST")) == dict(keys=[obj], cursor=None)
+            staging = StagingClient("https://meter.test", mint.public_key, transport=transport)
+            assert b"".join(staging.access("GET", mint.authorize("GET", now + 60, obj))) == data
+            staging.access("ACK", mint.authorize("ACK", now + 60, obj))
             assert server.store.db.execute("SELECT staged FROM meter").fetchone() == (0,)
+            assert json.loads(request("POST", "/v2/reap", "REAP")) == []
         finally:
             server.shutdown()
             thread.join()

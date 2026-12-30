@@ -22,9 +22,20 @@ or bulk staging bytes.
 | **Off-LAN base model weights** | Direct HTTP Range from Hugging Face | `$0` (0 bytes Cloudflare) | Verified by signed SHA-256 digests. |
 | **Off-LAN bulk staging** | Self-hosted `prismaquant/dag_federated_local_staging.py` (default `127.0.0.1:8444`) backed by local ZFS (`storage_pool/pq-campaigns`). **Option 2 (current plan):** trusted remote nodes over WireGuard/Tailscale. **Future public option:** DNS-only (grey-cloud, non-proxied) direct TLS or a fixed-cap ingress VPS reverse proxy. | `$0` cloud storage/egress (local hardware, power, disk wear, and ISP bandwidth/caps are separate) | **Do NOT proxy bulk staging through Cloudflare Tunnel:** Cloudflare Tunnel published applications route through Cloudflare's CDN (`developers.cloudflare.com/tunnel/concepts/routing/`), and Cloudflare's Application Services CDN Terms (`cloudflare.com/service-specific-terms-application-services/`) restrict disproportionate large-file transfers on non-Enterprise CDN plans (plus Free enforces a 100 MB upload limit). |
 | **Isolated BOINC server** *(deferred)* | `boinc.prismaquant.org` → `prismaquant-infra/cloudflare/boinc.yml.in` | Deferred | Separate host/VM; not deployed. |
-| **Cloudflare R2 Upload Meter Worker** *(deferred reference)* | `meter.prismaquant.org` → `deploy/cloudflare/wrangler.toml` | Deferred (not deployed) | Retained as offline-validated reference (`wrangler deploy --dry-run` default & `--env free_tier`). |
+| **Cloudflare R2 Upload Meter Worker** *(deferred reference)* | `deploy/cloudflare/wrangler.toml` | Deferred | The file declares one default configuration. It has no route or named environment. |
 
 ## Self-Hosted Local Staging (`prismaquant/dag_federated_local_staging.py`)
+
+Local staging is the default for the zero-R2 plan. The default object limit is
+256 MiB. Set `limits.max_single_upload_bytes` to change it. A packed FP32 Gram
+of width 8192 needs 134,234,112 bytes. The optional R2 Worker limits each object
+to 100 MiB by default. The controller defaults to local staging. For R2,
+set `execution.federated.relay_v2.staging_kind` to `r2`. Set
+`execution.federated.relay_v2.max_single_upload_bytes` if the store uses
+a different limit.
+Both stores accept `GET /v2/list?limit=1` through `limit=1000` and default to
+1000 keys. Use the opaque cursor with the same store. The last page returns
+`"cursor": null`.
 
 ### Implemented Controls vs. Documented Differences & Prerequisites
 
@@ -36,7 +47,6 @@ or bulk staging bytes.
 - **Documented differences from `deploy/cloudflare/r2_upload_meter_worker.js`:**
   - **Duplicate `Range` headers:** Local staging rejects duplicate `Range` headers fail-closed with `400` (anti-smuggling header check) before accounting; the Worker uses Fetch `Headers.get()` where comma-combined duplicates fail its regex with `416`.
   - **Raw `Range` header length bounds:** Neither adapter enforces an in-app raw header length cap. Local `ThreadingHTTPServer` relies on Python stdlib `http.client._MAXLINE` (65,536 bytes); `LocalStagingASGI` relies on the external ASGI server/reverse proxy; the Worker relies on Cloudflare ingress limits.
-  - **`LIST` pagination cursors:** Cursors are backend-specific opaque tokens; local staging emits `cursor: null` on the terminal page, whereas the Worker may omit an undefined cursor.
   - **Untested synthetic edge cases noted in review:** ASGI-adapter padded-range path, 5,000 leading zeros followed by a valid range value, oversized first operand alone, and acceptance at the exact `MAX_SAFE_INTEGER` numeric boundary.
 - **Mandatory deployment prerequisites (not yet provisioned live):**
   - Isolated VLAN 10 DMZ VM (`br-dmz`) + firewall/VPN configuration (WAN-IP exposure depends on actual VPN/DNS/network config and is not established as zero).
@@ -56,7 +66,8 @@ from pathlib import Path
 cfg = tomllib.loads(Path("deploy/cloudflare/wrangler.toml").read_text())
 assert cfg["workers_dev"] is False and cfg["preview_urls"] is False
 assert cfg["r2_buckets"] == [{"binding": "R2_STAGING", "bucket_name": "prismaquant-staging"}]
-assert cfg["routes"] == [{"pattern": "meter.prismaquant.org", "custom_domain": True}]
+assert "routes" not in cfg and "route" not in cfg and "env" not in cfg
+assert cfg["vars"]["MAX_SINGLE_UPLOAD_BYTES"] == "104857600"
 print("WRANGLER_TOML_OK")
 '
 ```

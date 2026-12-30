@@ -41,7 +41,8 @@ def live(tmp_path):
 
             def transport(method, url, headers, body):
                 conn = HTTPConnection(*server.server_address, timeout=5)
-                conn.request(method, urlsplit(url).path, body, headers)
+                target = urlsplit(url)
+                conn.request(method, target.path + ("?" + target.query if target.query else ""), body, headers)
                 return conn.getresponse()
 
             def request(method, path, status, auth="", body=None, **headers):
@@ -72,10 +73,46 @@ def test_loopback(live):
     request("GET", "/v2/object", 416, auth, Range="bytes=0-3")
     request("GET", "/v2/object", 429, auth)
     assert json.loads(request("GET", "/v2/list", 200, MINT.authorize("LIST", 200))[0]) == dict(keys=[key], cursor=None)
-    request("POST", "/v2/ack", 204, MINT.authorize("ACK", 200, key))
     assert policy.upload(token(), LEASE, UPLOAD, DATA) == receipt
-    assert json.loads(request("POST", "/v2/reap", 200, MINT.authorize("REAP", 200))[0]) == [key]
+    request("POST", "/v2/ack", 204, MINT.authorize("ACK", 200, key))
+    assert request.store.db.execute("SELECT staged FROM meter").fetchone() == (0,)
+    assert json.loads(request("POST", "/v2/reap", 200, MINT.authorize("REAP", 200))[0]) == []
     request("GET", "/v2/object", 404, auth)
+
+
+def test_list_limits_and_authenticated_collection(tmp_path, live):
+    request, _ = live
+    auth = MINT.authorize("LIST", 200)
+    for query in ("limit=0", "limit=1001", "limit=", "limit=-1", "limit=1&limit=2", "cursor=a&cursor=b"):
+        request("GET", "/v2/list?" + query, 400, auth)
+    assert request.store.r2_calls["LIST"] == 0
+    with closing(staging.LocalStagingStore(tmp_path / "other", MINT.public_key, clock=lambda: 100)) as store:
+        first, second = put(store), put(store, 2)
+        assert store.list_keys(limit=1) == dict(keys=[first], cursor=first)
+        assert store.list_keys(first, 1) == dict(keys=[second], cursor=None)
+        get = MINT.authorize("GET", 200, first)
+        assert b"".join(store.access("GET", get)) == DATA
+        with pytest.raises(R2MeterError) as error:
+            store.access("ACK", get)
+        assert error.value.status_code == 403
+        store.ack(second)
+        assert store.access("ACK", MINT.authorize("ACK", 200, first)) == [first]
+        assert store.list_keys() == dict(keys=[second], cursor=None)
+        assert store.db.execute("SELECT staged FROM meter").fetchone() == (3,)
+        assert store.reap() == [second]
+
+
+def test_default_local_limit_and_explicit_override(tmp_path):
+    config = dict(staging_dir=str(tmp_path), controller_public_key=MINT.public_key.hex(), port=0,
+                  require_https=False, reap_interval_s=0)
+    with staging.configured_server(config) as server:
+        assert server.store.config.max_single_upload_bytes == 268435456
+    assert R2SpendCeilingConfig().max_single_upload_bytes == 104857600
+    with staging.configured_server(config | dict(limits={"max_single_upload_bytes": 2})) as server:
+        server.store.clock = lambda: 100
+        with pytest.raises(R2MeterError) as error:
+            put(server.store)
+        assert error.value.status_code == 413 and not server.store.list_keys()["keys"]
 
 
 def test_fail_closed(live):

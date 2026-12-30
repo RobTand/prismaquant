@@ -2,7 +2,9 @@
 
 import asyncio
 from contextlib import ExitStack, closing
-from dataclasses import asdict
+from dataclasses import asdict, replace
+from hashlib import sha256
+from io import BytesIO
 from pathlib import Path
 from threading import get_ident
 import tomllib
@@ -13,7 +15,11 @@ from prismaquant import dag_federated_protocol as wire
 from prismaquant.dag_federated_r2_meter import (
     DurableObjectMeterSimulator, R2MeterError, R2MeteredTokenMint, R2SpendCeilingConfig, R2StagingReaper,
 )
-from prismaquant.dag_federated_relay import KeylessRelayV2, RELAY_LEASE_TYPE, RELAY_POLL_TYPE
+from prismaquant.dag_federated_relay import (
+    CONTROLLER_CONTRACT_TYPE, ControllerContract, KeylessRelayV2, MAX_RELAY_METADATA_BYTES,
+    OfferCancellation, RELAY_LEASE_TYPE, RELAY_POLL_TYPE,
+)
+from prismaquant.federated_relay_client import RelayClient, RelayPermanentError
 
 
 ROOT = Path(__file__).parents[1]
@@ -497,6 +503,126 @@ def test_asgi_metadata_only_and_https(relay, golden):
     assert relay.poll(signed(20, ack=[])) == []
     assert asyncio.run(post(relay, raw)) == 200
     assert relay.poll(signed(21, ack=[]))[0]["record"] == golden["supervisor_start"]
+    assert MAX_RELAY_METADATA_BYTES == 65536
+    assert asyncio.run(post(relay, raw.ljust(65536))) == 200
+    assert asyncio.run(post(relay, raw.ljust(65537))) == 400
+
+
+def test_offer_pages_obey_worker_byte_limit(relay, golden, clock):
+    clock[0] = 1800000000
+    original = wire.BoincWorkOfferRef.parse(golden["boinc_offer"])
+    for number in (1, 2):
+        name = f"{number:032x}"
+        offer = replace(original, offer_id=name, boinc_wu_name="pq_" + name, boinc_result_name="pq_" + name + "_0",
+                        boinc_project_url="https://example.org/" + "a" * 32768).signed(CONTROLLER)
+        relay.push("offer", dict(offer=asdict(offer), manifest=golden["manifest"]))
+    first = relay.offers(original.campaign_id, b"")
+    last = relay.offers(original.campaign_id, f"cursor={first['next_cursor']}".encode())
+    assert len(first["offers"]) == len(last["offers"]) == 1 and last["next_cursor"] is None
+    assert all(len(wire.codec.encoded(page)) <= MAX_RELAY_METADATA_BYTES for page in (first, last))
+
+
+def test_numeric_contract_signature_digest_and_canonical_size(relay):
+    sent = []
+
+    def transport(method, url, headers, body):
+        sent.append(url)
+        assert url == "https://relay.example.org/v2/controller/contract"
+        doc = wire.loads(body)
+        assert doc["payload_type"] == CONTROLLER_CONTRACT_TYPE
+        assert ControllerContract.parse(doc).authentic(relay.controller_public_key)
+        response = BytesIO(wire.codec.encoded(relay.dispatch(method, "/v2/controller/contract", doc)))
+        response.status = 200
+        return response
+
+    client = RelayClient("https://relay.example.org", CONTROLLER, transport=transport)
+    raw = wire.codec.encoded({"n": "0" * ((1 << 20) - 8)})
+    digest = sha256(raw).hexdigest()
+    path = "/v2/contracts/" + digest
+    assert len(raw) == 1 << 20 and relay.dispatch("GET", path) is None
+    for bad in (b'{"x": 1}', b'{"x":1,"x":1}', b"[]", raw + b" "):
+        with pytest.raises(ValueError):
+            client.publish_contract(bad)
+    assert not sent
+    forged = ControllerContract({"n": 0}).signed(WORKER)
+    assert asyncio.run(post(relay, forged.canonical_bytes(), path="/v2/controller/contract")) == 403
+    assert client.publish_contract(raw) and client.publish_contract(raw)
+    assert relay.dispatch("GET", path) == raw
+    assert relay.db.execute("SELECT ref,typeof(doc) FROM published WHERE kind='contract'").fetchall() == [(digest, "text")]
+    with relay.db:
+        relay.db.execute("UPDATE published SET doc='{}' WHERE kind='contract'")
+    with pytest.raises(ValueError, match="digest"):
+        relay.dispatch("GET", path)
+
+
+@pytest.mark.parametrize("status", [400, 403, 404, 409, 410, 408, 429, 500, 503])
+def test_relay_http_failure_classification(status):
+    def transport(*args):
+        response = BytesIO()
+        response.status, response.headers = status, {"Retry-After": "19"}
+        return response
+
+    client = RelayClient("https://relay.example.org", CONTROLLER, transport=transport)
+    if status in (400, 403, 404, 409):
+        with pytest.raises(RelayPermanentError, match=str(status)):
+            client.poll()
+    elif status == 410:
+        denied(410, client.send, client.queue, 1, "grant", {})
+    else:
+        with pytest.raises(ConnectionError) as refused:
+            client.poll()
+        assert refused.value.retry_after_s == 19
+
+
+def test_signed_cancellation_survives_republish_and_blocks_start(relay, golden, clock):
+    clock[0] = 1800000000
+    offer = golden["boinc_offer"]
+    args = dict(offer=offer, manifest=golden["manifest"])
+    relay.push("offer", args)
+    path = "/v2/offers/" + offer["campaign_id"]
+    assert relay.dispatch("GET", path)["offers"]
+    record = OfferCancellation("offer_cancel", offer["offer_id"], offer["boinc_wu_name"])
+    with pytest.raises(wire.WorkerRefused):
+        relay.push("offer_cancel", asdict(record.signed(WORKER)))
+    with pytest.raises(ValueError):
+        relay.push("offer_cancel", record.payload())
+    assert relay.push("offer_cancel", asdict(record.signed(CONTROLLER))) == offer["offer_id"]
+    relay.push("offer", args)
+    assert relay.dispatch("GET", path)["offers"] == []
+    with pytest.raises(wire.WorkerRefused, match="cancelled"):
+        relay.submit("start", golden["supervisor_start"])
+    assert not relay.db.execute("SELECT * FROM inbox").fetchall()
+
+
+def test_rejection_is_bound_to_start_and_active_lease_wins(relay, golden):
+    request = wire.SupervisorStartRequest.parse(golden["supervisor_start"])
+    response = dict(id=request.sha256)
+    rejection = wire.StartRejection(request.offer_id, request.manifest_sha256, request.worker_key_id,
+                                    "START_REFUSED", NOW)
+    with pytest.raises(wire.WorkerRefused):
+        relay.push("start_reject", asdict(rejection.signed(WORKER)))
+    relay.push("start_reject", asdict(replace(rejection, manifest_sha256="0" * 64).signed(CONTROLLER)))
+    assert relay.submit("start", asdict(request)) == response
+    rejection = rejection.signed(CONTROLLER)
+    relay.push("start_reject", asdict(rejection))
+    assert relay.submit("start", asdict(request)) == response | dict(rejected=asdict(rejection))
+    relay.push("grant", golden["lease_grant"])
+    assert relay.submit("start", asdict(request)) == response | dict(lease=golden["lease_grant"])
+
+
+def test_public_status_rejects_unsafe_javascript_integers(golden):
+    limit = 9007199254740991
+    status = wire.PublicCampaignStatusSnapshot.parse(golden["status"])
+    safe = replace(status, **{k: limit for k, v in asdict(status).items() if type(v) is int},
+                   active_hardware_class_counts={"sm_120": limit})
+    assert wire.PublicCampaignStatusSnapshot.parse(asdict(safe.signed(CONTROLLER))).authentic(
+        wire.ed25519_public_key(CONTROLLER))
+    for key, value in asdict(safe).items():
+        if type(value) is int:
+            with pytest.raises(ValueError, match=key):
+                replace(safe, **{key: limit + 1})
+    with pytest.raises(ValueError, match="hardware count"):
+        replace(safe, active_hardware_class_counts={"sm_120": limit + 1})
 
 
 def test_worker_single_authority_and_preflight_for_each_binding_call():

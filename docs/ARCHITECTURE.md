@@ -20513,13 +20513,36 @@ lower poll priority than active worker traffic, and public `claim`/`yield`/
 use an earlier grant digest while the same attempt remains active.
 `VolunteerSupervisorV2` uses `OriginRedirectPolicy` to request a challenge,
 register a worker and submit consent through `/v2/enroll/*`.
+For a signed public `FederatedPilot`, set `execution.federated.relay_v2`
+with separate HTTPS origins in `origin` and `staging_origin`. The default
+`staging_kind` is `local`. Use `r2` for the optional metered Worker. Set
+`max_single_upload_bytes` if the service overrides its default. A pilot can
+also supply its relay client and staging store directly. The controller
+checks registry approval and the signing key before it enables enrollment
+and token issuance. Both are off by default. BOINC submission requires an
+explicit submitter. The campaign loop holds an exclusive file lock for
+the life of the pump. Use one controller state directory per public campaign,
+relay, staging destination, signing key and BOINC project. The pump refuses
+to take over pending public deliveries that have no recorded destination.
+It posts signed time every 15 seconds. It publishes only aggregate public
+progress. The private campaign status stays on the controller.
+
 With `allow_public_enrollment` enabled, `FederatedControllerV2` verifies signed
 registrations and consent against approved campaigns before it processes starts.
 It stores worker keys, consent and revocations in local SQLite.
 With `mint_upload_tokens` enabled, each grant and renewal includes signed
-R2 `PUT` capabilities for each rate and `GET` capabilities for the listed
-sidecars. `/v2/start` omits expired capabilities. Workers upload wire bytes
-directly through `deploy/cloudflare/r2_upload_meter_worker.js`
+staging `PUT` capabilities for each rate and `GET` capabilities for the
+packed Grams and optional priors. The controller stages these objects and
+publishes the pinned input manifest and numeric contract before each offer.
+Each signed offer generation has its own sidecar upload IDs. A retry uses
+the same IDs until the controller issues a new offer.
+`/v2/start` omits expired capabilities and returns signed terminal refusals.
+The controller records each staging ACK with the durable collection and
+retries it on a separate schedule with per-object backoff. An incomplete
+HTTPS download leaves the claim pending for retry. Local staging reaps acknowledged
+objects immediately unless a reader still holds them. It uses a 256 MiB limit.
+The optional R2 service uses a 100 MiB limit by default. It runs
+`deploy/cloudflare/r2_upload_meter_worker.js`
 (`deploy/cloudflare/wrangler.toml`), which preflights stateless Ed25519
 capabilities before invoking the global SQLite Durable Object meter.
 `dag_federated_r2_meter.py` issues one capability per lease and rate and
