@@ -3217,6 +3217,48 @@ def _synth_release_plan_inputs(merged_plan, merged_pool, pins_source):
     return plan_inputs, roster
 
 
+def test_federated_unit_uses_the_plan_menu(world, sealed_tensors):
+    from prismaquant import dag_federated_protocol as wire, pqx_dsv41_federated_unit as fed
+
+    rates = [0.5, 0.75, 1, 1.25, 1.5, 1.75]
+    encode = dict(world.encode, experts=1, experts_per_unit=1, menus=dict(MENUS, routed=rates))
+    plan = D.make_plan(world.pins["capture"], dict(encode, allow_v11=True))
+    unit = next(u for u in plan["units"] if u["kind"] == "experts")
+    out, bind = world.tmp / "federated", dict(unit=unit["id"])
+    fixtures.unit_files(out, unit, plan, {}, bind)
+    spec = dict(unit=unit, plan_doc=plan, guard=GUARD, digests={}, bind=bind, capture={}, code_sha256=A,
+                manifests=dict.fromkeys(D.leaves_of(unit, plan), A))
+    seed = bytes(range(64, 96))
+    public = wire.ed25519_public_key(seed)
+    runtime = wire.SoftwareProvenanceRef(A, "https://issuer.example.org", "worker", A, 1, "2.1.0")
+    checked = D.check_unit_files(out, unit, plan, GUARD, {}, bind, preload=True)
+    receipts = []
+    for key, digest in fed.unit_wire_digests(out, checked).items():
+        leaf, label = key.split("|")
+        receipts.append(wire.ServerVerifiedReceipt("2" * 64, A, unit["id"], leaf, leaf.rsplit(".", 1)[1],
+            1, label, digest, 0.5, True, "CANDIDATE", runtime).signed(seed))
+    legacy = D.make_plan(world.pins["capture"], dict(encode, menus=MENUS))
+    for doc, flag in ((plan, False), (legacy, True), (plan, 1)):
+        with pytest.raises(ValueError, match="allow_v11 differs"):
+            fed.write_federated_unit(out, dict(spec, plan_doc=doc, allow_v11=flag), receipts, verifier_key=public)
+    with pytest.raises(ValueError, match="invalid URTQ1 rate"):
+        fed.write_federated_unit(out, dict(spec, plan_doc=legacy, allow_v11=False), receipts, verifier_key=public)
+    legacy_out = world.tmp / "legacy"
+    fixtures.unit_files(legacy_out, unit, legacy, {}, bind)
+    with pytest.raises(ValueError, match="unexpected federated cells"):
+        fed.write_federated_unit(legacy_out, dict(spec, plan_doc=legacy), receipts, verifier_key=public)
+    with pytest.raises(ValueError, match="unexpected federated cells"):
+        fed.write_federated_unit(out, spec, receipts[1:], verifier_key=public)
+    with pytest.raises(ValueError, match="do not support delta units"):
+        fed.write_federated_unit(out, dict(spec, unit=dict(unit, delta=True)), receipts, verifier_key=public)
+    assert not (out / "unit.json").exists()
+    fed.write_federated_unit(out, spec, receipts, verifier_key=public)
+    result = D.read(out / "unit.json")
+    assert result["schema"] == "dsv41.federated_unit.v2"
+    assert result["cells"] == sorted([leaf, rate, True] for leaf in spec["manifests"] for rate in rates)
+    assert result["verified"] == {f"{r.leaf_id}|{r.rate_label}": r.sha256 for r in receipts}
+
+
 def test_v11_delta_encode_depth_v5_and_merged_seal_preserves_base_pool(world, broker, sealed_tensors):
     """End-to-end single-DAG v1.1 delta encode: routed-only encode/depth_v5, immutable base pool, payload-hashed merged seal."""
     from prismaquant import pqx_b2_pool, pqx_dsv41_federated_unit as dsv_fed
@@ -3330,10 +3372,11 @@ def test_v11_delta_encode_depth_v5_and_merged_seal_preserves_base_pool(world, br
     with pytest.raises(ValueError, match="federated delta units"):
         D.seal_pool(dict(seal_spec, plan=merged_plan_ref, base_pool=dict(plan=env.base_cap["plan"], pool=env.base_pool_ref),
                          fallback_receipts={"x": "y"}), world.tmp / "fed_seal_out")
-    with pytest.raises(ValueError, match="do not support v1.1 or delta units"):
-        dsv_fed.write_federated_unit(world.tmp / "fed_unit_out", dict(
-            unit=dict(id="L00-e000-016-v11", kind="experts", layer=0, experts=[0, 16], rates=[0.5], delta=True),
-            plan_doc=merged_plan, allow_v11=True), [], verifier_key=None)
+    for delta in (True, False):
+        unit = next(u for u in merged_plan["units"] if u["kind"] == "experts" and bool(u.get("delta")) is delta)
+        with pytest.raises(ValueError, match="do not support delta units"):
+            dsv_fed.write_federated_unit(world.tmp / "fed_unit_out", dict(
+                unit=unit, plan_doc=merged_plan, allow_v11=True), [], verifier_key=None)
 
     # Refusal: depth gate rejects parity receipts that fail to exercise a planned delta rate (e.g. wiped out by guard refusals).
     depth_req = D.read(Path(depth_ref["path"]).parents[2] / "request.json")["spec"]

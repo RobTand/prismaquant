@@ -1161,6 +1161,7 @@ pq_py_library(
         ":prismaquant/io_engine",
         ":prismaquant/staged_manifest",
         ":prismaquant/urtq_encode_fast",
+        ":prismaquant/urtq_names",
         ":prismaquant/urtq_spec",
         "@pq_pip//numpy",
         "@pq_pip//torch",
@@ -7633,6 +7634,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/artifact_store",
         ":prismaquant/dag_boinc_adapter",
+        ":prismaquant/dag_federated_contracts",
         ":prismaquant/dag_federated_enrollment",
         ":prismaquant/dag_federated_protocol",
         ":prismaquant/dag_federated_protocol_v2",
@@ -10608,6 +10610,7 @@ pq_py_library(
         ":prismaquant/digests",
         ":prismaquant/safetensors_header",
         ":prismaquant/staged_manifest",
+        ":prismaquant/urtq_names",
         ":prismaquant/urtq_spec",
     ],
 )

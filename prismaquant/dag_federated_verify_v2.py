@@ -55,9 +55,10 @@ def _unpack_gram(data, width):
 
 
 def _urtq_planes(raw, k, n, rate, checks):
+    from .urtq_names import is_v11_quarter_rate
     from .urtq_spec import URTQ1_MARKER, urtq_linear_bytes
 
-    layout = urtq_linear_bytes(k, n, rate)
+    layout = urtq_linear_bytes(k, n, rate, allow_v11=is_v11_quarter_rate(rate))
     checks.require(len(raw) == layout.disk_bytes, "wrong URTQ1 wire size")
     sizes = layout.trellis_bytes, layout.marker_bytes, layout.suh_bytes, layout.svh_bytes
     planes, offset = {}, 0
@@ -182,7 +183,7 @@ class ExpertVerifier:
         from .pqx_dsv41_contract import rejections
         from .urtq_names import parse_urtq_format_name
 
-        rate = parse_urtq_format_name(rate_label)
+        rate = parse_urtq_format_name(rate_label, allow_v11=True)
         check.require(rate_label in self.manifest.expected_rate_bytes_map, "rate outside signed menu")
         batch, pins, guards = [], [], []
         for role, raw, raw_pin in wires:
@@ -243,7 +244,7 @@ def _verify_upload(verifier, claim, raw, lease, worker_public_key):
     upload = claim.upload
     _worker.require(type(raw) is bytes and len(raw) == upload.byte_size and bytes_sha256hex(raw) == upload.wire_sha256,
                     "expert payload digest or length differs")
-    rate = parse_urtq_format_name(upload.rate_label)
+    rate = parse_urtq_format_name(upload.rate_label, allow_v11=True)
     wires, cells = [], []
     offset = 0
     for entry in upload.roles:

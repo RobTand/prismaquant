@@ -9,7 +9,8 @@ from .dag_federated_protocol_v2 import check, loads
 from .digests import bytes_sha256hex, chunks_sha256hex
 from .safetensors_header import MAX_HEADER_BYTES, safetensors_prefix_length, validate_header_spans
 from .staged_manifest import read_document
-from .urtq_spec import check_urtq_tensors, parse_urtq_format_name
+from .urtq_names import is_v11_quarter_rate, parse_urtq_format_name
+from .urtq_spec import check_urtq_tensors
 
 
 @dataclass(frozen=True)
@@ -29,5 +30,7 @@ class B2CachePin:
         spans = validate_header_spans(header, data_bytes=len(payload), where="B2 cache")
         planes = {name: payload[a:b] for a, b, name in spans}
         check.require(planes.keys() == set(protocol.WIRE_PLANE_ORDER), "wrong B2 cache planes")
-        check_urtq_tensors({name: header[name] for name in planes}, parse_urtq_format_name(label), "bf16", shape)
+        rate = parse_urtq_format_name(label, allow_v11=True)
+        check_urtq_tensors({name: header[name] for name in planes}, rate, "bf16", shape,
+                           allow_v11=is_v11_quarter_rate(rate))
         return chunks_sha256hex(planes[name] for name in protocol.WIRE_PLANE_ORDER)

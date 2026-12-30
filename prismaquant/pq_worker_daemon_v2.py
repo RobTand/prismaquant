@@ -19,6 +19,7 @@ import xml.etree.ElementTree as ET
 from . import dag_federated_protocol as wire
 from . import pq_worker_sandbox as sandbox
 from .artifact_store import publish_atomic
+from .dag_federated_contracts import fed_is_v11_quarter_rate
 from .dag_federated_enrollment import CapabilityUpdateRequest, EnrollmentConflict, EnrollmentRequest, PowSolution
 from .dag_federated_protocol_v2 import MAX_RELAY_METADATA_BYTES
 from .dag_federated_r2_meter import R2MeterError, verify_r2_capability_token
@@ -501,7 +502,7 @@ class VolunteerSupervisorV2:
             mark(path, ".done")
 
         def record(claim):
-            completed[parse_urtq_format_name(claim.upload.rate_label)] = claim
+            completed[parse_urtq_format_name(claim.upload.rate_label, allow_v11=True)] = claim
             network.accounting.progress(len(completed) / len(rates))
 
         def fetch(entry):
@@ -539,7 +540,7 @@ class VolunteerSupervisorV2:
         active(force=True)
         try:
             for rate in rates:
-                label = format_urtq_name(rate)
+                label = format_urtq_name(rate, allow_v11=True)
                 path = journal / (label + ".pending")
                 if not path.exists():
                     path = path.with_suffix(".done")
@@ -553,10 +554,10 @@ class VolunteerSupervisorV2:
             remaining = tuple(rate for rate in rates if rate not in completed)
             if not remaining:
                 return tuple(completed.values())
-            needed = {format_urtq_name(rate) for rate in remaining}
-            needed.update(e.role for e in inputs.entries if e.gram_packing != wire.GramPacking.NONE)
-            if any((journal / f"{format_urtq_name(rate)}.put3").exists() for rate in remaining):
+            needed = {format_urtq_name(rate, allow_v11=True) for rate in remaining}
+            if any((journal / f"{label}.put3").exists() for label in needed):
                 raise CancelledError
+            needed.update(e.role for e in inputs.entries if e.gram_packing != wire.GramPacking.NONE)
             token_expiry = attempt.ensure_tokens(self, needed, now())
             result = launcher.run(manifest, inputs, consent, active(), numeric_contract=numeric_contract,
                                   offer=attempt.offer, controller_utc_s=now, active_lease=active,
@@ -708,6 +709,8 @@ def load_v2_config(path=None):
         config["allow_private_fleet_origins"] = loads(private)
     if policy := os.getenv("PQ_WORKER_CONSENT"):
         config["consent"] = loads(policy)
+    if (menu := os.getenv("PQ_WORKER_RATE_MENU")) is not None:
+        config["rate_menu"] = loads(menu)
     config["device"] = sandbox.parse_gpu_device_num(os.getenv("GPU_DEVICE_NUM", str(config.get("device", 0))))
     _check_worker_policy(config)
     return config
@@ -753,19 +756,24 @@ def open_worker_state(root, device=0):
 # Probe in a short-lived interpreter. The supervisor must not retain a CUDA context after a yield.
 _PROBE = """import json, sys, torch
 from prismaquant.pq_worker_daemon import _encoder
-from prismaquant.urtq_encode_fast import DeviceEncoderContext
+from prismaquant.urtq_encode_fast import ENCODER_ABI_V2, DeviceEncoderContext
 device = int(sys.argv[1])
 torch.cuda.set_device(device)
 domain = _encoder("prismaquant.wire_producer_contract:encoder_qualified_gpu_arch")(device)
-DeviceEncoderContext(torch.device("cuda", device))
-print(json.dumps(dict(domain, runtime=torch.version.hip or torch.version.cuda)))
+ctx = DeviceEncoderContext(torch.device("cuda", device))
+supports_v11_quarter_rates = all(callable(getattr(ctx.backend, name, None)) for name in ENCODER_ABI_V2)
+print(json.dumps(dict(domain, runtime=torch.version.hip or torch.version.cuda,
+                      supports_v11_quarter_rates=supports_v11_quarter_rates)))
 """
 
 
 def detect_capability(config):
     device = config["device"]
+    rates = wire.validate_rate_menu(config.get("rate_menu", (1, 1.5, 2, 2.5, 3, 3.5)))
     domain = loads(subprocess.check_output([sys.executable, "-I", "-B", "-c", _PROBE, str(device)], timeout=90))
     check.require(domain["device"] == device, "wrong GPU device")
+    check.require(not any(map(fed_is_v11_quarter_rate, rates)) or domain.get("supports_v11_quarter_rates") is True,
+                  "encoder does not support v1.1 quarter rates")
     isa = domain["gpu_isa"]
     amd = isa.startswith("gfx")
     kind = config.get("probe", "rocm-smi" if amd else "nvml")
@@ -781,7 +789,7 @@ def detect_capability(config):
     image = os.getenv("PQ_WORKER_IMAGE_DIGEST") or Path("/etc/pq-worker-image-digest").read_text().strip()
     cap = wire.HardwareCapabilityRecord("linux", os.uname().machine, isa, domain["runtime"], sample.driver_version,
         image.removeprefix("sha256:"), config.get("numerical_class", isa), tuple(config.get("shape_bounds", (8192, 4096))),
-        tuple(config.get("rate_menu", (1, 1.5, 2, 2.5, 3, 3.5))), domain["vram_total_bytes"] / 2**30,
+        rates, domain["vram_total_bytes"] / 2**30,
         domain["is_uma"], True, False, False, domain["host_spill_bytes"] / 2**30)
     return cap, probe
 

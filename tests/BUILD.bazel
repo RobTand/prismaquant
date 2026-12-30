@@ -7094,6 +7094,8 @@ pq_py_library(
         ":dag_fixtures/__init__",
         ":dag_fixtures/federated_expert",
         "@pq_pip//pytest",
+        "@pq_pip//safetensors",
+        "@pq_pip//torch",
     ],
 )
 
@@ -26274,6 +26276,7 @@ pq_py_library(
     ],
     deps = [
         "//:prismaquant/__init__",
+        "//:prismaquant/dag_federated_contracts",
         "//:prismaquant/dag_federated_protocol",
         "//:prismaquant/urtq_names",
         "@pq_pip//pytest",
@@ -31046,6 +31049,7 @@ pq_py_library(
     ],
     deps = [
         "//:prismaquant/__init__",
+        "//:prismaquant/dag_federated_protocol",
         "//:prismaquant/dag_flux_backend",
         "//:prismaquant/dag_protocol",
         "//:prismaquant/dag_reconciler",

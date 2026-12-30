@@ -18,7 +18,7 @@ from .dag_federated_protocol import (
 from .digests import bytes_sha256hex, chunks_sha256hex
 from .safetensors_header import read_descriptor_header, validate_header_spans
 from .staged_manifest import read_document
-from .urtq_names import format_urtq_name, parse_urtq_format_name
+from .urtq_names import format_urtq_name, is_v11_quarter_rate, parse_urtq_format_name
 from .urtq_spec import MARKER_BYTES, URTQ1_MARKER, require_aligned, urtq_linear_bytes
 
 WEIGHT_ROLES = tuple(InputRole(f"WEIGHT_{role.upper()}") for role in EXPERT_ROLE_ORDER)
@@ -273,7 +273,7 @@ def _expert_plane_layout(role, k, n, rate):
     check.require(role in EXPERT_ROLE_ORDER, "unknown expert role")
     if role == "w2":
         k, n = n, k
-    sizes = urtq_linear_bytes(k, n, rate)
+    sizes = urtq_linear_bytes(k, n, rate, allow_v11=is_v11_quarter_rate(rate))
     scale = {"bfloat16": "BF16"}[WIRE_SCALE_DTYPE]
     return (("I16", sizes.trellis_shape, sizes.trellis_bytes), ("I32", (), sizes.marker_bytes),
             (scale, (k,), sizes.suh_bytes), (scale, (n,), sizes.svh_bytes))
@@ -291,7 +291,7 @@ class ExpertRoleWire:
     def dsv41_planes(self, k: int, n: int, rate: int | float) -> tuple[Dsv41CellPlane, ...]:
         check.require(tuple(self.planes) == WIRE_PLANE_ORDER, "invalid wire plane order")
         check.require(self.planes["urtq1"] == WIRE_MARKER, "wrong URTQ1 marker")
-        prefix = f"{self.leaf_id}|{format_urtq_name(rate)}."
+        prefix = f"{self.leaf_id}|{format_urtq_name(rate, allow_v11=is_v11_quarter_rate(rate))}."
         result = []
         layout = _expert_plane_layout(self.role, k, n, rate)
         for (name, raw), (dtype, shape, size) in zip(self.planes.items(), layout, strict=True):
@@ -316,14 +316,15 @@ def serialize_expert_rate_wire(roles: Sequence[ExpertRoleWire], k: int, n: int,
         claims.append(RoleUploadEntry(role.role, role.leaf_id, sum(map(len, data)), chunks_sha256hex(data),
                                       role.guard_rejected))
     raw = b"".join(parts)
-    upload = UploadReceiptMeta(format_urtq_name(rate), len(raw), bytes_sha256hex(raw), tuple(claims))
+    label = format_urtq_name(rate, allow_v11=is_v11_quarter_rate(rate))
+    upload = UploadReceiptMeta(label, len(raw), bytes_sha256hex(raw), tuple(claims))
     upload.require_budget(expert_rate_bytes(k, n, (rate,)))
     return raw, upload
 
 
 def parse_expert_rate_wire(raw: bytes, k: int, n: int, upload: UploadReceiptMeta) -> tuple[ExpertRoleWire, ...]:
     """Require the receipt because a raw trellis has no embedded checksum or role tags."""
-    rate = parse_urtq_format_name(upload.rate_label)
+    rate = parse_urtq_format_name(upload.rate_label, allow_v11=True)
     upload.require_budget(expert_rate_bytes(k, n, (rate,)))
     check.require(len(raw) == upload.byte_size and bytes_sha256hex(raw) == upload.wire_sha256,
                   "expert wire differs from receipt")

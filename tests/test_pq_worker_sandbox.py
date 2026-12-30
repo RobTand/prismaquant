@@ -1125,6 +1125,7 @@ def test_boinc_exit_files_refuse_symlinks(tmp_path):
 
 
 def test_device_preflight_without_enrollment(job, monkeypatch, capsys):
+    monkeypatch.delenv("PQ_WORKER_RATE_MENU", raising=False)
     domain = dict(device=3, runtime="13", gpu_isa="sm_121", vram_total_bytes=128 << 30,
                   vram_free_bytes=100 << 30, is_uma=True, host_spill_bytes=0)
     probe = Mock(return_value=wire.codec.encoded(domain))
@@ -1136,9 +1137,33 @@ def test_device_preflight_without_enrollment(job, monkeypatch, capsys):
     assert daemon.main() == 0
     cap = wire.HardwareCapabilityRecord.parse(wire.loads(capsys.readouterr().out))
     assert cap.uma_flag and cap.host_spill_gib == 0 and cap.image_or_wheel_sha256 == PIN
+    assert cap.rate_menu == (1, 1.5, 2, 2.5, 3, 3.5)
     assert cap.driver_ver == "595" and cap.vram_gib == 128 and probe.call_args.args[0][-1] == "3"
     with pytest.raises(ValueError, match="local consent"):
         daemon.bootstrap_worker(dict(campaign="campaign", consent={"campaigns": []}))
+
+    menu = (0.5, 0.75, 1, 1.25, 1.75)
+    monkeypatch.setenv("PQ_WORKER_RATE_MENU", "")
+    with pytest.raises(ValueError):
+        daemon.load_v2_config()
+    monkeypatch.setenv("PQ_WORKER_RATE_MENU", json.dumps(menu))
+    config = daemon.load_v2_config()
+    assert config["rate_menu"] == list(menu)
+    for flags in ({}, dict(supports_v11_quarter_rates=False), dict(supports_v11_quarter_rates=1)):
+        probe.return_value = wire.codec.encoded(domain | flags)
+        with pytest.raises(ValueError, match="quarter rates"):
+            daemon.detect_capability(config)
+    probe.return_value = wire.codec.encoded(dict(domain, supports_v11_quarter_rates=True))
+    cap, _ = daemon.detect_capability(config)
+    assert cap.rate_menu == menu
+    with pytest.raises(ValueError, match="duplicate rate"):
+        daemon.detect_capability(dict(config, rate_menu=[0.75, "URTQ1_KA0_M7777"]))
+    original = job.args["manifest"]
+    manifest = replace(original, computation=replace(original.computation, candidate_rate_menu=menu)).signed(CONTROLLER)
+    with pytest.raises(ValueError, match="unqualified runtime"):
+        job.launcher.require_runtime(manifest)
+    job.launcher.capability = cap
+    job.launcher.require_runtime(manifest)
 
 
 def test_signed_discovery_cache_and_start(job, monkeypatch):

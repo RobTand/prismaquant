@@ -437,7 +437,7 @@ def _completed_rate(request, label):
     except FileNotFoundError:
         return None
     results = [wire.SandboxChildResult.parse(doc) for doc in wire.loads(raw)]
-    labels = tuple(map(format_urtq_name, request.rate_menu))
+    labels = tuple(format_urtq_name(r, allow_v11=True) for r in request.rate_menu)
     check.require(tuple(r.upload.rate_label for r in results) == labels[:len(results)], "invalid rate sequence")
     if labels.index(label) >= len(results):
         return None
@@ -562,7 +562,7 @@ class SandboxLauncher:
         from .io_engine import ENGINE
 
         pids = {child_pid}
-        pending = list(map(format_urtq_name, request.rate_menu))
+        pending = [format_urtq_name(r, allow_v11=True) for r in request.rate_menu]
         upload = None
         try:
             while True:

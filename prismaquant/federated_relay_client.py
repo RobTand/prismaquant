@@ -246,13 +246,12 @@ class RelayPump:
         self.manifests = {m.sha256: m for m in manifests}
         self.campaign_id, = {m.binding.campaign_id for m in self.manifests.values()}
         wire.check.require(client.queue in (wire.TrustClass.PUBLIC_VOLUNTEER, wire.TrustClass.TRUSTED_REMOTE_FLEET)
-                           and self.store is not None
+                           and getattr(self.store, "origin", None)
                            and client.mint.public_key == controller.public[client.queue] == self.store.public_key
-                           and client.origin != getattr(self.store, "origin", None), "invalid relay binding")
-        if client.queue == wire.TrustClass.PUBLIC_VOLUNTEER:
-            controller.bind_relay(self.campaign_id, client.origin)
-        else:
+                           and client.origin != self.store.origin, "invalid relay binding")
+        if client.queue != wire.TrustClass.PUBLIC_VOLUNTEER:
             wire.check.require(boinc_submitter is None, "BOINC requires the public volunteer queue")
+        controller.bind_relay(self.campaign_id, client.origin, client.queue)
         self.last_status = self.last_time = None
         self.failure = None
         self.boinc = None

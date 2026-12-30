@@ -1011,7 +1011,7 @@ class FederatedPilot:
 
     experts maps the native wire or expert node to its signed manifest. The trusted workers supply
     the preparation, assembly or fallback, and release jobs through the same Node and pin interfaces.
-    Prep publishes input_manifest and reference (w1, w3, w2, h13 and h2 tensors). Public relay jobs
+    Prep publishes input_manifest and reference (w1, w3, w2, h13 and h2 tensors). Relay jobs
     also pin numeric_contract and either each Gram/prior by role or the RollingGramWindow tree. Supply leaf_ids and
     runtime to verify_queue. Mode A publishes seal and pool (DSV) or seal, catalog and selected (Qwen).
     DSV units carry candidate_receipts. The trusted manifest maps leaf|format to each receipt in mode_a.trusted_receipts.
@@ -2129,31 +2129,41 @@ def _start_relay(stack, backend, address, **options):
 
 
 def _public_relay(pilot, settings):
-    """Check the approved binding before enabling either public controller capability."""
+    """Validate the queue, campaign and destinations before issuing staging tokens."""
     from .dag_federated_local_staging import LOCAL_MAX_OBJECT_BYTES
     from .dag_federated_protocol import ed25519_public_key
     from .dag_federated_r2_meter import R2SpendCeilingConfig
     from .federated_relay_client import RelayClient, StagingClient
 
-    require(pilot is not None and pilot.queue == TrustClass.PUBLIC_VOLUNTEER and pilot.experts,
-            "v2 relay requires a public pilot")
+    require(pilot is not None and pilot.experts
+            and pilot.queue in (TrustClass.PUBLIC_VOLUNTEER, TrustClass.TRUSTED_REMOTE_FLEET),
+            "v2 relay requires a public or trusted remote pilot")
     settings = dict(check.mapping(settings, where="relay_v2"))
     require(settings.keys() <= {"origin", "staging_origin", "staging_kind", "max_single_upload_bytes"},
             "unknown v2 relay setting")
     config = pilot.controller
+    public = pilot.queue == TrustClass.PUBLIC_VOLUNTEER
     registry = config.get("campaign_registry")
-    seed = config.get("keys", {}).get(pilot.queue)
-    key = ed25519_public_key(seed)
-    require(registry is not None and not config.get("send") and len({m.binding.campaign_id for m in pilot.experts.values()}) == 1,
+    keys = config.get("keys", {})
+    if public:
+        require(registry is not None, "public queue needs a registry")
+    else:
+        require(pilot.boinc_submitter is None, "BOINC requires the public volunteer queue")
+        require(config.get("workers") and not config.get("allow_public_enrollment")
+                and TrustClass.PUBLIC_VOLUNTEER not in keys, "trusted remote fleet requires only static worker keys")
+    require(not config.get("send") and len({m.binding.campaign_id for m in pilot.experts.values()}) == 1,
             "expected one approved campaign and one relay sender")
+    seed = keys.get(pilot.queue)
+    key = ed25519_public_key(seed)
     for manifest in pilot.experts.values():
-        require(manifest.authentic(key), "wrong public campaign signing key")
-        registry.authorize_work(manifest)
+        require(manifest.authentic(key), "wrong campaign signing key")
+        if public:
+            registry.authorize_work(manifest)
     client, store = pilot.relay_client, pilot.staging_store
     require((client is None) == ("origin" in settings) and (store is None) == ("staging_origin" in settings),
             "supply one relay and one staging store")
     if client is None:
-        client = RelayClient(settings["origin"], seed)
+        client = RelayClient(settings["origin"], seed, queue=pilot.queue)
     if store is None:
         kind = settings.get("staging_kind", "local")
         require(kind in ("local", "r2"), "unknown staging kind")
@@ -2164,7 +2174,7 @@ def _public_relay(pilot, settings):
         require(not {"max_single_upload_bytes", "staging_kind"} & settings.keys(), "use the configured store limit")
     require(client.queue == pilot.queue and key == client.mint.public_key == store.public_key
             and client.origin != getattr(store, "origin", None), "wrong relay or staging binding")
-    return client, dict(config, staging_store=store, allow_public_enrollment=True, mint_upload_tokens=True)
+    return client, dict(config, staging_store=store, allow_public_enrollment=public, mint_upload_tokens=True)
 
 
 def _fleet_backend(stack, local, profile, state_dir, *, dry_run=False, pilot=None):

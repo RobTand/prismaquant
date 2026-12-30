@@ -20516,19 +20516,27 @@ lower poll priority than active worker traffic, and public `claim`/`yield`/
 use an earlier grant digest while the same attempt remains active.
 `VolunteerSupervisorV2` uses `OriginRedirectPolicy` to request a challenge,
 register a worker and submit consent through `/v2/enroll/*`.
-For a signed public `FederatedPilot`, set `execution.federated.relay_v2`
+For a signed `FederatedPilot`, set `execution.federated.relay_v2`
 with separate HTTPS origins in `origin` and `staging_origin`. The default
 `staging_kind` is `local`. Use `r2` for the optional metered Worker. Set
 `max_single_upload_bytes` if the service overrides its default. A pilot can
-also supply its relay client and staging store directly. The controller
-checks registry approval and the signing key before it enables enrollment
-and token issuance. Both are off by default. BOINC submission requires an
-explicit submitter. The campaign loop holds an exclusive file lock for
-the life of the pump. Use one controller state directory per public campaign,
-relay, staging destination, signing key and BOINC project. The pump refuses
-to take over pending public deliveries that have no recorded destination.
+also supply its relay client and staging store directly. Both queues require
+one campaign and a valid signature on each manifest. The public queue also
+requires registry approval before it enables enrollment and token issuance.
+BOINC submission requires an explicit submitter. `TRUSTED_REMOTE_FLEET`
+uses static worker keys and direct leases with staging tokens. It refuses
+public enrollment, a public signing key and BOINC. The campaign loop holds
+an exclusive file lock for the life of the pump. Use one controller state
+directory per queue, campaign, relay, staging destination, signing key and
+BOINC project. The pump refuses pending deliveries without a recorded destination.
 It posts signed time every 15 seconds. It publishes only aggregate public
 progress. The private campaign status stays on the controller.
+
+Set `PQ_WORKER_RATE_MENU` to a JSON array to override the worker menu.
+The default remains `[1, 1.5, 2, 2.5, 3, 3.5]`. The signed menu can include
+all 18 URTQ1 rates. Workers require every encoder ABI v2 function to advertise
+0.5, 0.75, 1.25 or 1.75 bpw. DSV4.1 accepts these rates in federated units
+only when the plan enables `allow_v11`. Federated assembly rejects delta plans and units.
 
 With `allow_public_enrollment` enabled, `FederatedControllerV2` verifies signed
 registrations and consent against approved campaigns before it processes starts.

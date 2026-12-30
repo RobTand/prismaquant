@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 
 from .contract_checks import Contract, strict_json_loads
 from .dag_federated_contracts import (
-    FEDERATED_URTQ_RATES, fed_format_urtq_name, fed_parse_urtq_name, fed_urtq_linear_disk_bytes, fed_urtq_rate,
+    FEDERATED_URTQ_RATES_V11, fed_format_urtq_name, fed_parse_urtq_name, fed_urtq_linear_disk_bytes, fed_urtq_rate,
 )
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, bytes_sha512digest
 
@@ -226,7 +226,7 @@ def _rate(value):
 
 def validate_rate_menu(menu):
     """Keep roster order. Map canonical URTQ1 names to exact numeric rates."""
-    check.require(type(menu) in (tuple, list) and 0 < len(menu) <= len(FEDERATED_URTQ_RATES), "invalid rate menu")
+    check.require(type(menu) in (tuple, list) and 0 < len(menu) <= len(FEDERATED_URTQ_RATES_V11), "invalid rate menu")
     rates = tuple(map(_rate, menu))
     check.require(len(set(rates)) == len(rates), "duplicate rate")
     return rates

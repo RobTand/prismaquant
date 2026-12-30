@@ -15,7 +15,7 @@ from prismaquant import dag_federated_prep as prep
 from prismaquant import dag_federated_protocol as wire
 from prismaquant.dag_federated_contracts import Dsv41CellPlane, compute_dsv41_cell_wire_sha256
 from prismaquant.dag_federated_protocol import GramPacking, InputRole
-from prismaquant.urtq_names import RATES, format_urtq_name
+from prismaquant.urtq_names import RATES_V11, format_urtq_name
 
 K, N = 32, 16
 ONE, NEGATIVE_ONE = b"\x80\x3f", b"\x80\xbf"
@@ -203,19 +203,20 @@ def _roles(rate):
     }) for index, role, k, n in ((1, "w1", 32, 16), (3, "w3", 32, 16), (2, "w2", 16, 32)))
 
 
-@pytest.mark.parametrize("rate", RATES)
+@pytest.mark.parametrize("rate", RATES_V11)
 def test_wire_roles_and_four_plane_digest(rate):
     roles = _roles(rate)
     raw, upload = prep.serialize_expert_rate_wire(roles, K, N, rate)
     size = 100 + int(rate * 64)
-    assert len(raw) == 3 * size == wire.expert_rate_bytes(K, N, (rate,))[format_urtq_name(rate)]
+    label = format_urtq_name(rate, allow_v11=True)
+    assert len(raw) == 3 * size == wire.expert_rate_bytes(K, N, (rate,))[label]
     assert upload.wire_sha256 == digest(raw)
     assert tuple(e.role for e in upload.roles) == ("w1", "w3", "w2")
     for i, entry in enumerate(upload.roles):
         assert entry.wire_sha256 == digest(raw[i * size:(i + 1) * size])
     assert raw[-size:] == b"\x02" * (size - 100) + b"UTQ1" + ONE * 16 + NEGATIVE_ONE * 32
     assert prep.parse_expert_rate_wire(raw, K, N, upload) == roles
-    prefix = f"layers.1.ffn.experts.3.w2|{format_urtq_name(rate)}."
+    prefix = f"layers.1.ffn.experts.3.w2|{label}."
     expected = [
         Dsv41CellPlane(prefix + "ext.trellis", "I16", (1, 2, int(16 * rate)), b"\x02" * (size - 100)),
         Dsv41CellPlane(prefix + "urtq1", "I32", (), b"UTQ1"),

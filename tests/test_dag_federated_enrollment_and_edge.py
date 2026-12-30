@@ -1,4 +1,4 @@
-"""One CPU and less than 256 MiB per test worker. No network or GPU."""
+"""One CPU and 256 MiB per worker, or 1 GiB for DSV4.1 verification. No network or GPU."""
 
 import asyncio
 from contextlib import ExitStack, closing, contextmanager
@@ -273,7 +273,7 @@ def post(app, route, body=b"{}", *, expect_read=True, method="POST", query=b""):
     return events
 
 
-def relay_client(app):
+def relay_client(app, queue=wire.TrustClass.PUBLIC_VOLUNTEER):
     def transport(method, url, headers, body):
         assert headers["Content-Type"] == "application/json"
         status, data = post(app, url.removeprefix("https://relay.example.org"), body, method=method)
@@ -281,7 +281,7 @@ def relay_client(app):
         response.status = status["status"]
         return response
 
-    return RelayClient("https://relay.example.org", CONTROLLER, transport=transport, clock=app.clock)
+    return RelayClient("https://relay.example.org", CONTROLLER, queue=queue, transport=transport, clock=app.clock)
 
 
 def test_duplicate_registration_requires_authentication(registry, golden):
@@ -1774,12 +1774,16 @@ def test_pump_lock_covers_startup_and_shutdown(pump_case, schedules, monkeypatch
         assert "relay-pump" in schedules
 
 
-@pytest.mark.parametrize("status", [400, 413])
-def test_permanent_offer_refusal_does_not_block_other_outbox_rows(approved_campaign, public_config, tmp_path, status):
+def controller_backend(tmp_path, config):
     from prismaquant.dag_federated_backend import FederatedPullBackend
 
+    return closing(FederatedPullBackend(tmp_path / "state", clock=lambda: NOW, v2=config))
+
+
+@pytest.mark.parametrize("status", [400, 413])
+def test_permanent_offer_refusal_does_not_block_other_outbox_rows(approved_campaign, public_config, tmp_path, status):
     _, manifest = approved_campaign
-    with (closing(FederatedPullBackend(tmp_path / "state", clock=lambda: NOW, v2=public_config)) as backend,
+    with (controller_backend(tmp_path, public_config) as backend,
           closing(KeylessRelayV2(MINT.public_key, {}, clock=lambda: NOW)) as app):
         controller, client = backend.v2, relay_client(app)
         assert not controller.allow_public_enrollment and not controller.mint_upload_tokens
@@ -1825,6 +1829,187 @@ def public_pilot(approved_campaign, tmp_path, public_config, prepare):
         return graph.bind(name, {prep: parent}, {prep: accepted})
 
     return base, pilot, bind
+
+
+@pytest.fixture
+def remote_pilot(public_pilot):
+    from prismaquant import pact_campaign_reconcile as campaign
+
+    _, pilot, bind = public_pilot
+    manifest, = pilot.experts.values()
+    queue = wire.TrustClass.TRUSTED_REMOTE_FLEET
+    worker = wire.WorkerIdentity(WORKER_ID, queue, (manifest.operation,))
+    config = dict(keys={queue: CONTROLLER}, workers=[(worker, PUBLIC)], object_root=pilot.controller["object_root"],
+                  project_url=pilot.controller["project_url"])
+    jobs = ("dsv41_solve", "dsv41_export", "dsv41_served", "shipcard")
+    nodes = pilot.nodes | {name: campaign.Node(("trusted", name)) for name in jobs}
+    return replace(pilot, queue=queue, family=campaign.DagModelFamily.DSV41_UNIT_JSON, controller=config,
+                   nodes=nodes, experts={"dsv41_encode[expert]": manifest}), bind
+
+
+def test_relay_queue_policies(remote_pilot, public_pilot):
+    from prismaquant import pact_campaign_reconcile as campaign
+
+    pilot, _ = remote_pilot
+    settings = dict(origin="https://relay.example.org", staging_origin="https://stage.example.org")
+    client, config = campaign._public_relay(pilot, settings)
+    assert client.queue == pilot.queue and not config["allow_public_enrollment"] and config["mint_upload_tokens"]
+    assert "campaign_registry" not in config
+    with pytest.raises(ValueError, match="BOINC"):
+        campaign._public_relay(replace(pilot, boinc_submitter=object()), settings)
+    mixed = pilot.controller["keys"] | {wire.TrustClass.PUBLIC_VOLUNTEER: WORKER}
+    for change in (dict(workers=[]), dict(allow_public_enrollment=True), dict(keys=mixed)):
+        with pytest.raises(ValueError, match="static worker keys"):
+            campaign._public_relay(replace(pilot, controller=pilot.controller | change), settings)
+    manifest, = pilot.experts.values()
+    other = replace(manifest, binding=replace(manifest.binding, campaign_id="other")).signed(CONTROLLER)
+    with pytest.raises(ValueError, match="one approved campaign"):
+        campaign._public_relay(replace(pilot, experts=pilot.experts | {"other": other}), settings)
+    with pytest.raises(ValueError, match="relay sender"):
+        campaign._public_relay(replace(pilot, controller=dict(pilot.controller, send=pytest.fail)), settings)
+    with pytest.raises(ValueError, match="signing key"):
+        campaign._public_relay(replace(pilot, experts={"bad": manifest.signed(WORKER)}), settings)
+    _, public, _ = public_pilot
+    with pytest.raises(ValueError, match="registry"):
+        campaign._public_relay(replace(public, controller=dict(public.controller, campaign_registry=None)), settings)
+    changed = replace(manifest, computation=replace(manifest.computation, candidate_rate_menu=(1,))).signed(CONTROLLER)
+    with pytest.raises(PermissionError, match="active campaign"):
+        campaign._public_relay(replace(public, experts={"changed": changed}), settings)
+    campaign._public_relay(replace(pilot, experts={"changed": changed},
+                                   controller=dict(pilot.controller, campaign_registry=public.controller["campaign_registry"])),
+                           settings)
+
+
+@pytest.fixture
+def mixed_controller(public_config, staging, tmp_path):
+    keys = public_config["keys"] | {wire.TrustClass.TRUSTED_REMOTE_FLEET: WORKER}
+    config = dict(public_config, keys=keys, staging_store=staging, mint_upload_tokens=True)
+    with controller_backend(tmp_path, config) as backend:
+        yield backend.v2
+
+
+@pytest.mark.parametrize("bound", [wire.TrustClass.TRUSTED_REMOTE_FLEET, wire.TrustClass.PUBLIC_VOLUNTEER])
+def test_relay_rejects_other_queue(mixed_controller, approved_campaign, bound):
+    controller = mixed_controller
+    _, manifest = approved_campaign
+    foreign, = controller.keys.keys() - {bound}
+    destination = manifest.binding.campaign_id, "https://relay.example.org"
+    with pytest.raises(ValueError, match="missing staging store"):
+        controller.bind_relay(*destination, bound)
+    controller.staging_store.origin = "https://meter.example.org"
+    with pytest.raises(ValueError, match="unknown relay queue"):
+        controller.bind_relay(*destination, wire.TrustClass.TRUSTED_FLEET)
+    controller.bind_relay(*destination, bound)
+    with pytest.raises(ValueError, match="wrong relay queue"):
+        controller.offer(manifest.signed(controller.keys[foreign]), foreign)
+    with pytest.raises(ValueError, match="wrong relay queue"):
+        controller.pending_staging_acks(foreign)
+    with pytest.raises(ValueError, match="wrong relay queue"):
+        controller.consume_relay_messages([], queue=foreign)
+    with pytest.raises(ValueError, match="another relay or campaign"):
+        controller.bind_relay(*destination, foreign)
+    assert controller.pending_staging_acks(bound) == []
+
+
+@pytest.mark.parametrize("insert", [
+    "INSERT INTO v2_cells(queue,campaign,id) VALUES(?,'pilot','cell')",
+    """INSERT INTO v2_outbound(queue,kind,message) VALUES(?,'ack','{"ack":[]}')""",
+    "INSERT INTO v2_staging_acks(queue,object_key) VALUES(?,'candidate/pilot/cell')",
+])
+def test_relay_rejects_unbound_public_rows(mixed_controller, insert):
+    controller = mixed_controller
+    controller.staging_store.origin = "https://meter.example.org"
+    with controller.db:
+        controller.sql(insert, (wire.TrustClass.PUBLIC_VOLUNTEER,))
+    with pytest.raises(ValueError, match="cannot assign unbound deliveries to a relay"):
+        controller.bind_relay("pilot", "https://relay.example.org", wire.TrustClass.TRUSTED_REMOTE_FLEET)
+
+
+def test_remote_dsv41_dag_stages_collects_and_verifies(remote_pilot, expert, staging, golden, tmp_path, monkeypatch):
+    import torch
+    from safetensors.torch import save_file
+    from prismaquant import pact_campaign_reconcile as campaign, pq_worker_daemon_v2 as daemon
+    from prismaquant.pq_worker_sandbox import SandboxLauncher
+
+    pilot, bind = remote_pilot
+    manifest, = pilot.experts.values()
+    _, inputs, numeric, _, run_child = expert
+    edges = {"dsv41_capture": (), "dsv41_depth_gate": ("dsv41_capture",),
+             "dsv41_encode[expert]": ("dsv41_depth_gate",), "dsv41_encode": ("dsv41_encode[expert]",),
+             "dsv41_b2": ("dsv41_encode",)}
+    base = campaign.CampaignGraph({n: campaign.Node(("worker", n), p) for n, p in edges.items()}, root=tmp_path,
+        prepare=lambda n, p: p, accept=campaign.accept, store=campaign.CampaignStore)
+    seed = tmp_path / "verifier"
+    seed.write_bytes(bytes(range(64, 96)))
+    monkeypatch.setattr(campaign.dag_flux_backend.flux, "verifier_seed_file", lambda: seed)
+    reference = tmp_path / "reference.safetensors"
+    save_file({k: torch.zeros((16, 16)) for k in (*wire.EXPERT_ROLE_ORDER, "h13", "h2")}, str(reference))
+    pins = pilot.accept("expert_prep", {}, tmp_path) | dict(reference=campaign._file(reference))
+    leaves = {role: "leaf." + role for role in wire.EXPERT_ROLE_ORDER}
+    staging.origin = "https://meter.example.org"
+    with ExitStack() as stack:
+        stack.callback(torch.set_num_threads, torch.get_num_threads())
+        torch.set_num_threads(1)
+        app = stack.enter_context(closing(KeylessRelayV2(MINT.public_key, {WORKER_ID: PUBLIC}, clock=staging.clock)))
+        pilot = replace(pilot, relay_client=relay_client(app, pilot.queue), staging_store=staging,
+                        verifier_public_key=wire.ed25519_public_key(seed.read_bytes()), accept=lambda *_: pins,
+                        prepare=lambda *_: dict(runtime=asdict(manifest.software), leaf_ids=leaves))
+        state = tmp_path / "state"
+        fleet, store = campaign._fleet_backend(stack, None, {}, state, pilot=pilot)
+        backend = fleet.federated
+        controller, pump = backend.v2, backend.relay_pump
+        controller.clock = app.clock
+        assert store is staging and controller.registry is None and pump.boinc is None
+        assert controller.mint_upload_tokens and not controller.allow_public_enrollment
+        graph = campaign.federated_pilot_graph(base, pilot, controller=controller, max_failures=1, max_row_rel_frob=2.)
+        bound = bind(graph)
+        spec = bound.request["spec"]
+        keys, publication = spec["sidecar_keys"], spec["publication"]
+        assert spec["queue"] == pilot.queue and set(keys) == {"GRAM_H13", "GRAM_H2"}
+        assert publication.keys() == {"input_manifest", "numeric_contract", *keys}
+        for wrong, error in ((dict(publication=None), "missing prepared"), (dict(sidecar_keys=None), "wrong prepared"),
+                             (dict(sidecar_keys={}), "wrong prepared"),
+                             (dict(publication=dict(publication, numeric_contract=pins["input_manifest"])), "metadata pin")):
+            with pytest.raises(ValueError, match=error):
+                controller.offer(manifest, pilot.queue, **(dict(publication=publication, sidecar_keys=keys) | wrong))
+        job = backend.submit(bound.attempt(1, write=True), after=("a" * 64 + "/1/prep",))
+        other = RelayClient("https://other.example.org", CONTROLLER, queue=pilot.queue, transport=pytest.fail)
+        changed = replace(manifest, binding=replace(manifest.binding, campaign_id="other")).signed(CONTROLLER)
+        with pytest.raises(ValueError, match="wrong relay campaign"):
+            controller.offer(changed, pilot.queue)
+        for foreign in (replace(pilot, relay_client=other), replace(pilot, experts={"dsv41_encode[expert]": changed})):
+            with pytest.raises(ValueError, match="another relay or campaign"):
+                campaign._fleet_backend(stack, None, {}, state, pilot=foreign)
+        assert pump.tick()["flushed"] and set(staging.list()) == set(keys.values())
+        bundle, = app.offers(manifest.binding.campaign_id, b"")["offers"]
+        offer = wire.BoincWorkOfferRef.parse(bundle["offer"])
+        grants = []
+
+        def grant(_):
+            result = pump.tick()
+            assert not result["refused"] and len(result["grants"]) == 1
+            grants.extend(result["grants"])
+
+        cap = wire.HardwareCapabilityRecord.parse(golden["capability"])
+        probe = SimpleNamespace(sample=lambda: daemon.GpuSample(20, 40, 80, ()))
+        launcher = SandboxLauncher(MINT.public_key, PUBLIC, cap, probe, client_version="2.1.0", trust_class=pilot.queue,
+                                   gpu_device_num=0, clock=app.clock, sleep=grant, test_runner=run_child)
+        worker = daemon.VolunteerSupervisorV2(launcher, worker_network(app, staging), WORKER, progress_dir=tmp_path / "progress")
+        claims = worker.execute(manifest, inputs, daemon._enroll(worker, manifest.binding, NOW),
+                                controller_utc_s=NOW, numeric_contract=numeric, offer=offer)
+        lease, = grants
+        assert lease.binding_mode == "DIRECT" and lease.boinc_offer_id_or_none is None
+        assert len(claims) == 2 and len(pump.tick()["collected"]) == 6
+        assert backend.poll([job.submission_id])[job.submission_id].state == "SUCCEEDED"
+        collected = bound.verify(graph.nodes[bound.request["name"]], job, graph.accept, install=False)
+        parents = {bound.request["name"]: collected, f"expert_prep[{manifest.sha256}]": pins}
+        verify = graph.prepare(f"verify_queue[{manifest.sha256}.0]", parents)
+        assert verify["dsv41"] and verify["controller_key"] == MINT.public_key.hex()
+        verdict = campaign._verify_job(verify)
+        assert verdict["state"] == "VERIFIED" and len(verdict["receipts"]) == 6
+        (tmp_path / "verdict.json").write_bytes(wire.codec.encoded(verdict))
+        graph.accept("verify_queue", verify, tmp_path)
+        assert controller._cell(manifest.sha256)["winner"] == lease.attempt_id
 
 
 def test_dry_run_uses_live_collection_key_and_staging_ceiling(public_pilot, tmp_path, monkeypatch):

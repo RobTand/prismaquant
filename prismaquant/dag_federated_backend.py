@@ -237,7 +237,7 @@ class FederatedControllerV2:
                           "invalid queue worker key")
             self.workers[worker.worker_key_id] = worker, public
         self.project_url, self.send, self.delivery = project_url, send, Lock()
-        self.relay_campaign = self.relay_origin = None
+        self.relay_campaign = self.relay_origin = self.relay_queue = None
         self.verify_queue = verify_queue
         self.registry = campaign_registry
         self.start_age = check.integer(start_age_s, where="start age", minimum=1)
@@ -298,24 +298,32 @@ class FederatedControllerV2:
             self.reconcile_outbound()
 
     @transaction
-    def bind_relay(self, campaign, origin):
-        """One public delivery destination owns all public outbox and staging rows in this database."""
-        queue = wire.TrustClass.PUBLIC_VOLUNTEER
-        destination = (campaign, origin, self.staging_store.origin, self.public[queue].hex(), self.project_url)
+    def bind_relay(self, campaign, origin, queue=wire.TrustClass.PUBLIC_VOLUNTEER):
+        """Bind this database to one queue and destination. Keep the original public signer ID."""
+        check.require(queue in self.public, "unknown relay queue")
+        check.require(self.staging_store is not None and getattr(self.staging_store, "origin", None),
+                      "missing staging store")
+        signer = self.public[queue].hex()
+        if queue == wire.TrustClass.TRUSTED_REMOTE_FLEET:
+            signer = f"{queue}:{signer}"
+        destination = (campaign, origin, self.staging_store.origin, signer, self.project_url)
         owner = self.one("SELECT campaign,relay,staging,signer,project FROM v2_relay_owner")
         if owner:
             check.require(tuple(owner) == destination, "controller state belongs to another relay or campaign")
         else:
-            check.require(not self.one("SELECT 1 FROM v2_cells WHERE queue=? AND campaign<>?", queue, campaign)
-                          and not self.one("SELECT 1 FROM v2_outbound WHERE queue=?", queue)
-                          and not self.one("SELECT 1 FROM v2_staging_acks WHERE queue=?", queue),
-                          "cannot assign unbound public deliveries to a relay")
+            check.require(not self.one("SELECT 1 FROM v2_cells WHERE queue<>? OR campaign<>?", queue, campaign)
+                          and not self.one("SELECT 1 FROM v2_outbound")
+                          and not self.one("SELECT 1 FROM v2_staging_acks"),
+                          "cannot assign unbound deliveries to a relay")
             self.sql("INSERT INTO v2_relay_owner VALUES(1,?,?,?,?,?)", destination)
-        self.relay_campaign, self.relay_origin = campaign, origin
+        self.relay_campaign, self.relay_origin, self.relay_queue = campaign, origin, queue
 
     def _check_delivery(self, queue):
-        if queue == wire.TrustClass.PUBLIC_VOLUNTEER and self.relay_campaign is None:
-            check.require(not self.one("SELECT 1 FROM v2_relay_owner"), "controller requires its bound relay")
+        if queue in QUEUES:
+            if self.relay_campaign is None:
+                check.require(not self.one("SELECT 1 FROM v2_relay_owner"), "controller requires its bound relay")
+            else:
+                check.require(queue == self.relay_queue, "wrong relay queue")
 
     def _emit(self, queue, kind, message):
         self._check_delivery(queue)
@@ -401,8 +409,9 @@ class FederatedControllerV2:
 
     def _authorize(self, queue, manifest):
         check.require(queue in self.keys and manifest.authentic(self.public[queue]), "wrong manifest signing key")
+        check.require(self.relay_campaign in (None, manifest.binding.campaign_id), "wrong relay campaign")
+        check.require(self.relay_queue in (None, queue), "wrong relay queue")
         if queue == wire.TrustClass.PUBLIC_VOLUNTEER:
-            check.require(self.relay_campaign in (None, manifest.binding.campaign_id), "wrong relay campaign")
             self.registry.authorize_work(manifest)
 
     def _cell(self, digest):
@@ -425,7 +434,7 @@ class FederatedControllerV2:
         if previous is None:
             self._ready(queue)
         self._authorize(queue, manifest)
-        if self.staging_store is not None and queue == wire.TrustClass.PUBLIC_VOLUNTEER and previous is None:
+        if self.staging_store is not None and queue in QUEUES and previous is None:
             from .dag_federated_prep import public_metadata
 
             check.require(publication is not None, "missing prepared inputs")
@@ -645,6 +654,8 @@ class FederatedControllerV2:
     def consume_relay_messages(self, messages, *, capability_lookup=None, queue=wire.TrustClass.PUBLIC_VOLUNTEER):
         """Apply enrollment before starts in the same poll. Only collect acknowledges a valid claim."""
         check.require(queue in self.keys, "unknown queue")
+        with self.lock:
+            self._check_delivery(queue)
         result = dict(enrolled=[], grants=[], reports=[], claims=[], refused=[])
         enrollments = {"register": EnrollmentRequest, "consent": wire.VolunteerCampaignConsent,
                        "capability_update": CapabilityUpdateRequest}
@@ -891,6 +902,7 @@ class FederatedControllerV2:
 
     @transaction
     def _check_upload(self, lease, claim):
+        self._check_delivery(lease.trust_class)
         row = self._active(lease, upload=True)
         check.require(type(claim) is wire.WorkerClaimEnvelope, "expected worker claim")
         claim.require_for(lease, wire.WorkManifestV2.parse(loads(row["manifest"])), self.workers[lease.worker_key_id][1])

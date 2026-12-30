@@ -134,7 +134,7 @@ class Weights(Handler):
 
 
 @pytest.fixture
-def expert(golden):
+def expert(golden, request):
     base = wire.ComputeInputManifestV2.parse(golden["input_manifest"])
     data, entries = {}, []
     for i, role in enumerate(prep.WEIGHT_ROLES):
@@ -151,7 +151,7 @@ def expert(golden):
     numeric = prep.expert_numeric_contract([(inputs, 8, LEAVES)])
     original = wire.WorkManifestV2.parse(golden["manifest"])
     computation = replace(original.computation, numeric_contract_sha256=bytes_sha256hex(numeric),
-                          candidate_rate_menu=(1, 1.5))
+                          candidate_rate_menu=getattr(request, "param", (1, 1.5)))
     manifest = replace(original, k=16, n=16, computation=computation,
                        input_manifest_sha256=inputs.sha256).signed(CONTROLLER)
     return manifest, inputs, numeric, data, run_child
@@ -255,6 +255,8 @@ def fleet(request, tmp_path, tls, monkeypatch, public_config, expert, approved_c
     x.advance, x.publish, x.serve, x.run = advance, publish, serve, run_child
     probe = SimpleNamespace(sample=lambda: daemon.GpuSample(20, 40, 80, ()))
     x.cap = wire.HardwareCapabilityRecord.parse(golden["capability"])
+    if queue == REMOTE:
+        x.cap = replace(x.cap, rate_menu=manifest.computation.candidate_rate_menu)
     monkeypatch.setattr(daemon, "time", SimpleNamespace(time=now))
     monkeypatch.setattr(daemon, "_READY", tmp_path / "ready")
     monkeypatch.setattr(daemon, "bootstrap_worker", bootstrap)
@@ -318,16 +320,19 @@ def status(x):
     return record
 
 
-def collect(x, *, expected_refused=0):
+def collect(x, *, expected_refused=0, dsv41=False):
     x.now += 1
     result = x.pump.tick()
-    assert len(result["refused"]) == expected_refused and len(result["collected"]) == 6
-    assert len(result["claims"]) == 2 and not x.client.poll()
+    menu = x.manifest.expected_rate_bytes_map
+    assert len(result["refused"]) == expected_refused and len(result["collected"]) == 3 * len(menu)
+    assert len(result["claims"]) == len(menu) and not x.client.poll()
+    assert {c.upload.rate_label for c in result["claims"]} == menu.keys()
     keys = x.controller.pending_staging_acks(x.client.queue)
-    assert len(keys) == 2 and set(keys) <= set(x.store.list_keys()["keys"])
+    assert len(keys) == len(menu) and set(keys) <= set(x.store.list_keys()["keys"])
     weights = {role: np.full((16, 16), 2**i, dtype=np.float32) for i, role in enumerate(wire.EXPERT_ROLE_ORDER)}
     verifier = ExpertVerifier(manifest=x.manifest, controller_public_key=MINT.public_key, leaf_ids=LEAVES,
                               weights=weights, h13=x.data["GRAM_H13"], h2=x.data["GRAM_H2"],
+                              dsv41=dsv41, max_row_rel_frob=2.0 if dsv41 else None,
                               verifier_seed=VERIFIER, trusted_producer_runtime=x.manifest.software, clock=lambda: x.now)
     for claim in result["claims"]:
         assert claim.lease_sha256 == x.grant.sha256
@@ -340,8 +345,15 @@ def collect(x, *, expected_refused=0):
         data = (Path(row["path"]).parent / claim.upload.wire_sha256).read_bytes()
         receipts = verify_expert_wire_v2(verifier, claim, data, lease=x.grant,
                                          worker_public_key=wire.ed25519_public_key(WORKER))
-        assert len(receipts) == 3 and all(r.fp64_row_collapse_guard_passed and r.worker_claim_sha256 == claim.sha256
+        assert len(receipts) == 3 and all(r.worker_claim_sha256 == claim.sha256
                                           and r.authentic(wire.ed25519_public_key(VERIFIER)) for r in receipts)
+        if dsv41:
+            roles = prep.parse_expert_rate_wire(data, 16, 16, claim.upload)
+            for receipt, role in zip(receipts, roles, strict=True):
+                assert receipt.wire_sha256 == role.dsv41_wire_sha256(16, 16, wire._rate(receipt.rate_label))
+                assert receipt.fp64_row_collapse_guard_passed is not role.guard_rejected
+        else:
+            assert all(r.fp64_row_collapse_guard_passed for r in receipts)
     assert x.controller.commit(x.manifest.sha256, x.grant.attempt_id, trusted_verification_passed=True)
     for key in keys:
         assert x.store._path(key).exists()
@@ -364,7 +376,7 @@ def test_trusted_remote_fleet_zero_r2_lifecycle(fleet, monkeypatch):
     with pytest.raises(ValueError, match="BOINC"):
         RelayPump(x.controller, x.client, [x.manifest], boinc_submitter=object())
     offer, = x.publish()
-    assert x.controller.relay_origin is None and x.app.enrollment is None
+    assert x.controller.relay_origin == x.client.origin and x.app.enrollment is None
     assert x.serve() == [5] and not x.worker.active_path.exists()
     assert x.grant.trust_class == REMOTE and x.grant.binding_mode == "DIRECT" and x.grant.boinc_offer_id_or_none is None
     assert x.grant.worker_key_id == x.worker.launcher.worker_id
@@ -382,6 +394,16 @@ def test_trusted_remote_fleet_zero_r2_lifecycle(fleet, monkeypatch):
         assert (x.controller.state_dir / "relay-pump-trusted_remote_fleet.lock").is_file()
         with pytest.raises(BlockingIOError):
             x.pump.start(stack)
+
+
+@pytest.mark.parametrize("fleet", [REMOTE], indirect=True)
+@pytest.mark.parametrize("expert", [(0.5, 0.75, 1, 1.25, 1.5, 1.75)], indirect=True)
+def test_dsv41_quarter_rate_worker_uploads_and_verification(fleet):
+    x = fleet
+    x.publish()
+    assert x.serve() == [5] and x.menus == [(0.5, 0.75, 1, 1.25, 1.5, 1.75)]
+    assert x.grant.binding_mode == "DIRECT" and not x.worker.active_path.exists()
+    collect(x, dsv41=True)
 
 
 def test_signed_zero_r2_lifecycle(fleet):

@@ -19,10 +19,17 @@ _FED_TILE = 16
 _FED_HALF_MASK = 0xAAAA
 _FED_MARKER_BYTES = 4
 FEDERATED_URTQ_RATES = (1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5, 5.5, 6, 6.5, 7, 8)
-_FED_RATE_WORDS = {r: _FED_TILE * int(r) + (8 if type(r) is float else 0) for r in FEDERATED_URTQ_RATES}
-_FED_RATE_NAMES = {r: f"URTQ1_KA{int(r)}_M{(_FED_HALF_MASK if type(r) is float else 0):04X}"
-                   for r in FEDERATED_URTQ_RATES}
+_FED_QUARTER_SPECS = {0.5: 0x5555, 0.75: 0x7777, 1.25: 0x1111, 1.75: 0x7777}
+FEDERATED_URTQ_QUARTER_RATES = tuple(_FED_QUARTER_SPECS)
+FEDERATED_URTQ_RATES_V11 = tuple(sorted(FEDERATED_URTQ_RATES + FEDERATED_URTQ_QUARTER_RATES))
+_FED_RATE_WORDS = {r: int(_FED_TILE * r) for r in FEDERATED_URTQ_RATES_V11}
+_FED_RATE_NAMES = {r: f"URTQ1_KA{int(r)}_M{_FED_QUARTER_SPECS.get(r, _FED_HALF_MASK if type(r) is float else 0):04X}"
+                   for r in FEDERATED_URTQ_RATES_V11}
 _FED_NAME_RATES = {name: r for r, name in _FED_RATE_NAMES.items()}
+
+
+def fed_is_v11_quarter_rate(rate) -> bool:
+    return type(rate) is float and rate in _FED_QUARTER_SPECS
 
 
 def fed_urtq_rate(rate):
@@ -45,7 +52,10 @@ def fed_urtq_linear_disk_bytes(k: int, n: int, rate) -> int:
     if not all(type(d) is int and d > 0 and d % _FED_TILE == 0 for d in (k, n)):
         raise ValueError(f"urtq1_unaligned_shard: K={k} N={n}")
     words = _FED_RATE_WORDS[fed_urtq_rate(rate)]
-    return 2 * (k // _FED_TILE) * (n // _FED_TILE) * words + 2 * (k + n) + _FED_MARKER_BYTES
+    trellis = 2 * (k // _FED_TILE) * (n // _FED_TILE) * words
+    if fed_is_v11_quarter_rate(rate) and max(k, n, trellis // 4) >= 2**31:
+        raise ValueError("invalid URTQ1 plan dimensions or word count exceed int32")
+    return trellis + 2 * (k + n) + _FED_MARKER_BYTES
 
 
 class CampaignStatus(StrEnum):
