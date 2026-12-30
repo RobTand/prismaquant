@@ -99,14 +99,22 @@ class VolunteerSupervisorV2:
         tokens = {}
         if grant is None:
             check.require(type(offer) is wire.BoincWorkOfferRef, "missing start challenge")
-            request = wire.SupervisorStartRequest(offer.offer_id, manifest.sha256, worker, consent.sha256,
-                                                  launcher.capability.sha256, now(), secrets.token_hex(16))
-            request = request.signed(self.signing_key)
-            request.require_valid_start(offer, manifest, consent, launcher.capability,
-                                        launcher.worker_key, launcher.controller_key)
+            request = None
+
+            def post_start():
+                nonlocal request
+                stamp = now()
+                # Leave half of the relay window for transit and clock skew.
+                if request is None or stamp - request.requested_utc_s >= wire.START_MAX_AGE_S // 2:
+                    request = wire.SupervisorStartRequest(offer.offer_id, manifest.sha256, worker, consent.sha256,
+                        launcher.capability.sha256, stamp, secrets.token_hex(16)).signed(self.signing_key)
+                    request.require_valid_start(offer, manifest, consent, launcher.capability,
+                                                launcher.worker_key, launcher.controller_key)
+                return network.post("start", request)
+
             while True:
                 check.require(offer.offer_issued_utc_s <= now() < offer.offer_expires_utc_s, "inactive offer")
-                reply = retry(offer.offer_expires_utc_s, network.post, "start", request)
+                reply = retry(offer.offer_expires_utc_s, post_start)
                 if "lease" in reply:
                     grant = reply
                     break

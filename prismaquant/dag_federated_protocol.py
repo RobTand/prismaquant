@@ -45,7 +45,23 @@ class WorkerRefused(PermissionError):
 
 
 class RelayPermanentError(ValueError):
-    """The relay refused this publication. Repeating it cannot fix the request."""
+    """An HTTP refusal that needs a decision by the caller."""
+
+    def __init__(self, message, status_code: int | None = None):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+class StaleStart(ValueError):
+    """The worker can sign a fresh request for this offer."""
+
+
+START_MAX_AGE_S = 60
+
+
+def require_fresh_start(request, now, max_age_s=START_MAX_AGE_S):
+    if not 0 <= now - request.requested_utc_s <= max_age_s:
+        raise StaleStart("stale or future start")
 
 
 def worker_name(host):

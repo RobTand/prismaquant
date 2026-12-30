@@ -200,7 +200,7 @@ class FederatedControllerV2:
     live = (wire.LeaseTransition.GRANT, wire.LeaseTransition.RENEW)
 
     def __init__(self, backend, *, keys, workers, project_url, object_root=CAMPAIGNS, send=None, verify_queue=None,
-                 start_age_s=60, offer_s=900, max_generations=3, verify_depth=64, verify_age_s=600,
+                 start_age_s=wire.START_MAX_AGE_S, offer_s=900, max_generations=3, verify_depth=64, verify_age_s=600,
                  campaign_registry=None, allow_public_enrollment: bool = False, mint_upload_tokens: bool = False,
                  staging_store=None):
         self.db, self.lock, self.sql, self.one = backend.db, backend.lock, backend.sql, backend._one
@@ -261,6 +261,8 @@ class FederatedControllerV2:
                 PRIMARY KEY(worker,campaign));
             CREATE TABLE IF NOT EXISTS v2_revoked_accounts(digest TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS v2_nonces(worker TEXT, nonce TEXT, PRIMARY KEY(worker,nonce));
+            CREATE TABLE IF NOT EXISTS v2_start_rejections(
+                worker TEXT, offer TEXT, manifest TEXT, PRIMARY KEY(worker,offer,manifest));
             CREATE TABLE IF NOT EXISTS v2_leases(
                 attempt TEXT, seq INTEGER, digest TEXT UNIQUE, record TEXT, PRIMARY KEY(attempt,seq));
             CREATE TABLE IF NOT EXISTS v2_uploads(
@@ -271,6 +273,7 @@ class FederatedControllerV2:
             CREATE TABLE IF NOT EXISTS v2_outbound(
                 seq INTEGER PRIMARY KEY AUTOINCREMENT, queue TEXT, kind TEXT, message TEXT);
             CREATE INDEX IF NOT EXISTS v2_delivery ON v2_outbound(queue,seq);
+            CREATE INDEX IF NOT EXISTS v2_control ON v2_outbound(queue,seq) WHERE kind<>'offer';
             CREATE TABLE IF NOT EXISTS v2_jobs(sid TEXT PRIMARY KEY, id TEXT);
         """)
         with self.db:
@@ -317,8 +320,8 @@ class FederatedControllerV2:
         self.sql("INSERT INTO v2_outbound(queue,kind,message) VALUES(?,?,?)",
                  (queue, kind, codec.encoded(message).decode()))
 
-    def reconcile_outbound(self, send=None, *, batch_acks=False):
-        """Keep transient failures in order. Retire permanent refusals without blocking later rows."""
+    def reconcile_outbound(self, send=None, *, batch_acks=True, max_offers=None):
+        """Keep control messages in order. A relay pass can defer bulk uploads."""
         send = send or self.send
         with self.delivery:
             with self.lock:
@@ -328,23 +331,27 @@ class FederatedControllerV2:
                 queue = queues.pop(0)
                 with self.lock:
                     self._check_delivery(queue)
-                    row = self.one("SELECT * FROM v2_outbound WHERE queue=? ORDER BY seq LIMIT 1", queue)
+                    row = None
+                    if max_offers is not None:
+                        row = self.one("""SELECT * FROM v2_outbound WHERE queue=? AND kind<>'offer'
+                                          ORDER BY seq LIMIT 1""", queue)
+                    if not row and max_offers != 0:
+                        row = self.one("SELECT * FROM v2_outbound WHERE queue=? ORDER BY seq LIMIT 1", queue)
                     if not row:
                         continue
-                    last, message = row["seq"], loads(row["message"])
+                    seqs, message = [row["seq"]], loads(row["message"])
                     if batch_acks and row["kind"] == "ack":
-                        for seq, kind, data in self.sql(
-                                "SELECT seq,kind,message FROM v2_outbound WHERE queue=? AND seq>? ORDER BY seq LIMIT 63",
-                                (queue, last)):
-                            if kind != "ack":
-                                break
+                        for seq, data in self.sql("""SELECT seq,message FROM v2_outbound
+                                WHERE queue=? AND kind='ack' AND seq>? ORDER BY seq LIMIT 63""", (queue, row["seq"])):
                             message["ack"].extend(loads(data)["ack"])
-                            last = seq
+                            seqs.append(seq)
                 refused = False
                 try:
                     if not send or send(queue, row["seq"], row["kind"], message) is not True:
                         continue
                 except wire.RelayPermanentError as exc:
+                    if exc.status_code not in (400, 413):
+                        raise
                     refused = True
                     logging.warning("Relay refused %s row %s: %s", row["kind"], row["seq"], exc)
                 except R2MeterError as exc:
@@ -352,21 +359,27 @@ class FederatedControllerV2:
                         raise
                 except OSError:
                     continue
+                if row["kind"] == "offer" and max_offers is not None:
+                    max_offers -= 1
                 with self.lock, self.db:
                     if refused and row["kind"] == "offer":
                         self.sql("""UPDATE v2_cells SET revoked_reason='Relay refused offer'
                                     WHERE id=? AND offer=? AND attempt IS NULL AND winner IS NULL
                                     AND revoked_reason IS NULL AND route=?""", (message["offer"]["manifest_sha256"],
                                     codec.text(message["offer"]), VolunteerRoute.REQUEUE))
-                    self.sql("DELETE FROM v2_outbound WHERE queue=? AND seq<=?", (queue, last))
-                    if queue in self.pending_restart and last >= self.pending_restart[queue]:
+                    self.db.executemany("DELETE FROM v2_outbound WHERE seq=?", ((seq,) for seq in seqs))
+                    if queue in self.pending_restart and not self.one(
+                            "SELECT 1 FROM v2_outbound WHERE queue=? AND seq<=?", queue, self.pending_restart[queue]):
                         del self.pending_restart[queue]
                 queues.append(queue)
             with self.lock:
                 return not self.one("SELECT 1 FROM v2_outbound LIMIT 1")
 
-    def _ready(self, queue):
-        if queue in self.pending_restart:
+    def _ready(self, queue, *, start=None):
+        if queue in self.pending_restart and (start is None or self.one("""
+                SELECT 1 FROM v2_outbound WHERE queue=? AND seq<=?
+                AND (kind<>'offer' OR json_extract(message,'$.offer.offer_id')=?)""",
+                queue, self.pending_restart[queue], start.offer_id)):
             raise BlockingIOError("reconcile pending outbound records first")
 
     def _ack(self, queue, message):
@@ -376,7 +389,9 @@ class FederatedControllerV2:
     def _ack_id(self, queue, digest, start=None):
         if start is not None:
             known = self.workers.get(start.worker_key_id)
-            if known and known[0].trust_class == queue and start.authentic(known[1]):
+            if (known and known[0].trust_class == queue and start.authentic(known[1])
+                    and self.sql("INSERT OR IGNORE INTO v2_start_rejections VALUES(?,?,?)",
+                                 (start.worker_key_id, start.offer_id, start.manifest_sha256)).rowcount):
                 rejection = wire.StartRejection(start.offer_id, start.manifest_sha256, start.worker_key_id,
                                                 "START_REFUSED", int(self.clock())).signed(self.keys[queue])
                 self._emit(queue, "start_reject", asdict(rejection))
@@ -596,7 +611,7 @@ class FederatedControllerV2:
             check.require(row["queue"] == queue, "wrong worker queue")
             self._authorize(queue, wire.WorkManifestV2.parse(loads(row["manifest"])))
             now = int(self.clock())
-            check.require(0 <= now - request.requested_utc_s <= self.start_age, "stale or future start")
+            wire.require_fresh_start(request, now, self.start_age)
             offer = wire.BoincWorkOfferRef.parse(loads(row["offer"]))
             check.require(request.offer_id == offer.offer_id, "wrong offer id")
             check.require(offer.offer_issued_utc_s <= now < offer.offer_expires_utc_s, "outside offer interval")
@@ -681,7 +696,7 @@ class FederatedControllerV2:
             except BlockingIOError:
                 continue
             except (ValueError, TypeError, KeyError, PermissionError, WorkerRefused) as exc:
-                self._ack_id(queue, msg_id, start)
+                self._ack_id(queue, msg_id, None if isinstance(exc, wire.StaleStart) else start)
                 result["refused"].append(dict(id=msg_id, kind=kind, error=str(exc)))
         return result
 
@@ -693,7 +708,7 @@ class FederatedControllerV2:
         self._require_worker(request.worker_key_id)
         row = self._cell(request.manifest_sha256)
         queue = row["queue"]
-        self._ready(queue)
+        self._ready(queue, start=request if from_relay else None)
         worker, public = self.workers[request.worker_key_id]
         manifest, offer = wire.WorkManifestV2.parse(loads(row["manifest"])), wire.BoincWorkOfferRef.parse(loads(row["offer"]))
         request.require_valid_start(offer, manifest, consent, capability, public, self.public[queue])
@@ -705,8 +720,8 @@ class FederatedControllerV2:
                       and set(manifest.computation.candidate_rate_menu) <= set(capability.rate_menu), "unsupported capability")
         self._authorize(queue, manifest)
         now = int(self.clock())
-        check.require(0 <= now - request.requested_utc_s <= self.start_age and consent.accepted_utc_s <= now,
-                      "stale or future start")
+        wire.require_fresh_start(request, now, self.start_age)
+        check.require(consent.accepted_utc_s <= now, "future consent")
         check.require(offer.offer_issued_utc_s <= now < offer.offer_expires_utc_s, "outside offer interval")
         check.require(self.sql("INSERT OR IGNORE INTO v2_nonces VALUES(?,?)",
                                (request.worker_key_id, request.nonce)).rowcount, "start nonce replay")
@@ -883,7 +898,10 @@ class FederatedControllerV2:
         try:
             publish_atomic(root, chunks, sha256=upload.wire_sha256, byte_count=upload.byte_size)
         except ValueError as exc:
-            if str(exc) in ("artifact exceeds declared size", "artifact differs from declared size or SHA-256"):
+            if isinstance(exc, R2MeterError) and exc.retryable:
+                raise ConnectionError("staging unavailable") from exc
+            if isinstance(exc, (R2MeterError, wire.RelayPermanentError)) or str(exc) in (
+                    "artifact exceeds declared size", "artifact differs from declared size or SHA-256"):
                 self._reject_upload(lease, claim)
             raise
         records = [CandidateCellRecord(r.leaf_id, fed_parse_urtq_name(upload.rate_label), lease.worker_key_id,
@@ -934,7 +952,7 @@ class FederatedControllerV2:
         self.sql("DELETE FROM v2_staging_acks WHERE queue=? AND object_key=?", (queue, key))
 
     @transaction
-    def sweep(self, digest):
+    def sweep(self, digest, *, failed_offer_id=None):
         """Use controller time for both unstarted offers and abandoned attempts."""
         row, now = self._cell(digest), int(self.clock())
         if row["revoked_reason"] is not None or row["winner"] or row["route"] == FALLBACK or row["collected"] is not None:
@@ -945,7 +963,7 @@ class FederatedControllerV2:
                 self.transition(lease, wire.LeaseTransition.EXPIRE)
         else:
             offer = wire.BoincWorkOfferRef.parse(loads(row["offer"]))
-            if now >= offer.offer_expires_utc_s:
+            if now >= offer.offer_expires_utc_s or offer.offer_id == failed_offer_id:
                 self._reoffer(row)
 
     @classmethod

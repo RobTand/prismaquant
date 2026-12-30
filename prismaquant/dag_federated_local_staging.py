@@ -39,6 +39,8 @@ def _sync_directory(path):
 
 
 class LocalStagingStore(SQLiteReservationMeter):
+    _busy_status = 503
+
     def __init__(self, staging_dir, controller_public_key, config=None, *, clock=time.time):
         root = Path(staging_dir)
         self.origin = root.resolve().as_uri()
@@ -114,8 +116,28 @@ class LocalStagingStore(SQLiteReservationMeter):
     def _put(self, doc, body, content_length, wire_sha256):
         if type(content_length) is not int or not isinstance(wire_sha256, str) or not re.fullmatch("[0-9a-f]{64}", wire_sha256):
             raise R2MeterError(400, "invalid upload headers")
-        key, receipt = self._reserve("PUT", doc, digest=wire_sha256, length=content_length)
+
+        def receive(out=None):
+            size, digest = 0, IncrementalSha256()
+            for chunk in (body,) if isinstance(body, bytes) else body:
+                size += len(chunk)
+                if size > content_length:
+                    break
+                digest.update(chunk)
+                if out is not None:
+                    out.write(chunk)
+            return size == content_length and digest.hexdigest() == wire_sha256
+
+        try:
+            key, receipt = self._reserve("PUT", doc, digest=wire_sha256, length=content_length)
+        except R2MeterError as exc:
+            # Read bounded PUTs before closing HTTP/1.0 so the sender can read the refusal.
+            if exc.status_code in (409, 503) and content_length <= self.config.max_single_upload_bytes:
+                receive()
+            raise
         if key is None:
+            if not receive():
+                raise R2MeterError(409, "conflicting upload")
             return receipt
         try:
             target = self._path(key)
@@ -123,14 +145,7 @@ class LocalStagingStore(SQLiteReservationMeter):
             cleanup = Path(name)
             try:
                 with os.fdopen(fd, "wb") as out:
-                    size, digest = 0, IncrementalSha256()
-                    for chunk in (body,) if isinstance(body, bytes) else body:
-                        size += len(chunk)
-                        if size > content_length:
-                            raise R2MeterError(400, "long upload")
-                        digest.update(chunk)
-                        out.write(chunk)
-                    if size != content_length or digest.hexdigest() != wire_sha256:
+                    if not receive(out):
                         raise R2MeterError(400, "upload integrity failure")
                     out.flush()
                     os.fsync(out.fileno())
@@ -138,7 +153,7 @@ class LocalStagingStore(SQLiteReservationMeter):
                 cleanup = target
                 _sync_directory(self.objects)
                 _sync_directory(self.tmp)
-                result = dict(object_key=key, byte_size=size, wire_sha256=wire_sha256, meter_receipt=receipt)
+                result = dict(object_key=key, byte_size=content_length, wire_sha256=wire_sha256, meter_receipt=receipt)
                 with self._lock, self.db:
                     self.db.execute("BEGIN IMMEDIATE")
                     self.db.execute("UPDATE uploads SET state='ready',receipt=? WHERE key=?", (wire.codec.text(result), key))
@@ -156,7 +171,7 @@ class LocalStagingStore(SQLiteReservationMeter):
         # An unlinked open file still uses disk space. Keep its reservation.
         with self._lock:
             if key in self._busy:
-                raise R2MeterError(404, "object being removed")
+                raise R2MeterError(503, "object being removed")
             self._readers[key] += 1
         try:
             with self._open(key, range_bounds) as result:

@@ -29,6 +29,10 @@ class R2MeterError(ValueError):
         super().__init__(message)
         self.status_code = status_code
 
+    @property
+    def retryable(self):
+        return self.status_code in (408, 410, 429) or self.status_code >= 500
+
 
 @dataclass(frozen=True)
 class R2SpendCeilingConfig:
@@ -157,6 +161,7 @@ class SQLiteReservationMeter:
     # Connections to the same simulated authority share in-flight operations.
     _lock = Lock()
     _inflight = WeakValueDictionary()
+    _busy_status = 409
 
     def __init__(self, config, controller_public_key, *, db_path=":memory:", clock=time.time, bucket=None):
         wire.check_ed25519_public_key(controller_public_key)
@@ -225,11 +230,15 @@ class SQLiteReservationMeter:
                 if now >= doc["expires_utc_s"]:
                     raise R2MeterError(410, "expired capability")
                 size = doc["expected_byte_size"]
+                if size > self.config.max_single_upload_bytes:
+                    raise R2MeterError(413, "upload too large")
                 key = "/".join((doc["kind"], doc["campaign_id"], doc["cell_id"], token, rate))
                 row = self.db.execute("SELECT key,size,digest,state,attempts,receipt FROM uploads "
                                       "WHERE token=? AND rate=?", (token, rate)).fetchone()
                 if row:
-                    if key in self._busy or row[:3] != (key, size, digest) or length != size:
+                    if key in self._busy:
+                        raise R2MeterError(self._busy_status, "upload in progress")
+                    if row[:3] != (key, size, digest) or length != size:
                         raise R2MeterError(409, "conflicting upload")
                     if row[3] in ("ready", "acked"):
                         return None, wire.loads(row[5])
@@ -239,9 +248,9 @@ class SQLiteReservationMeter:
                     staged_delta = size
                 if length != size:
                     raise R2MeterError(400, "Content-Length mismatch")
-                if size > self.config.max_single_upload_bytes:
-                    raise R2MeterError(413, "upload too large")
             elif op in ("GET", "HEAD"):
+                if key in self._busy:
+                    raise R2MeterError(self._busy_status, "object busy")
                 row = self.db.execute("SELECT reads FROM uploads WHERE key=? AND state IN ('ready','acked')",
                                       (key,)).fetchone()
                 if not row:
