@@ -250,7 +250,7 @@ _ROUTING_STACK_EVIDENCE_KEYS = frozenset({
 _FORBIDDEN_RAW_ROW_PRIOR_KEYS = ("zero_visit_prior", "routing_prior")
 
 
-def _validate_doc_routing_evidence(doc, doc_routed_names, units):
+def _validate_doc_routing_evidence(doc, doc_routed_names, units=None):
     """Validate one sensitivity document's ``routing_evidence`` against its per-unit visits and draw metadata."""
     from .pact_routed_tiered_dp import ROUTING_EVIDENCE_KIND, ROUTING_EVIDENCE_SCHEMA
     from .pqx_spec import resolve_moe_expert_role
@@ -268,7 +268,7 @@ def _validate_doc_routing_evidence(doc, doc_routed_names, units):
             "routing_evidence.unit_exposure does not match the document's routed_moe units")
     doc_stacks = set()
     for unit in doc_routed_names:
-        role = resolve_moe_expert_role(unit, units[unit])
+        role = resolve_moe_expert_role(unit, units[unit] if units is not None else None)
         require(role is not None, f"{unit}: routed_moe unit cannot resolve MoE expert role")
         doc_stacks.add(role[0])
     require(set(ev["stacks"].keys()) <= doc_stacks,
@@ -620,6 +620,12 @@ def _apply_pqx_routing_prior(units, costs, routing_evidence, beta, *, allow_v11=
     )
 
 
+def _full_grid_sensitivity(root, ref):
+    doc = read_pin(root, ref)
+    require("sparse_evidence" not in doc, "sparse pool evidence requires executable sparse pricing")
+    return doc
+
+
 def verify_pqx_routing_prior(schedule, prices_inputs, root):
     """Recompute and verify ``schedule['routing_prior']``, routed admitted menus, escapes and losses against pinned sensitivity."""
     from .pact_campaign_io import campaign_json
@@ -640,7 +646,7 @@ def verify_pqx_routing_prior(schedule, prices_inputs, root):
 
     raw_costs, expected_escapes, evidence_docs, unrouted = {}, {}, [], set()
     for ref in prices_inputs["sensitivity"]:
-        doc = read_pin(root, ref)
+        doc = _full_grid_sensitivity(root, ref)
         doc_unrouted = doc.get("unrouted_units")
         if doc_unrouted is not None:
             require(isinstance(doc_unrouted, list) and all(isinstance(n, str) for n in doc_unrouted),
@@ -748,7 +754,7 @@ def assemble_pqx_prices(spec, base, output, *, gate_estimator=GATE_ESTIMATOR):
             "q_half_bits is false, but a unit allows half rates")
     unrouted, escapes, evidence_docs, recorded_visits, routed_docs_without_evidence = set(), {}, [], {}, False
     for ref in spec["sensitivity"]:
-        doc = read_pin(base, ref)
+        doc = _full_grid_sensitivity(base, ref)
         scope = doc.get("token_scope", "all")
         require(scope in ("all", "completion") and scope == spec.get("token_scope", scope), "different B2 token_scope")
         if "decode_always_a16" in doc:

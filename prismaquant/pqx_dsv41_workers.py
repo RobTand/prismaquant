@@ -32,7 +32,8 @@ import time
 from types import SimpleNamespace
 import zipfile
 
-CHECKOUT_MODULES = ("dag_graph", "dag_identity", "dag_protocol", "dag_telemetry", "dag_worker_telemetry", "io_engine", "pqx_dsv41_contract", "pqx_dsv41_dag", "pqx_dsv41_workers")
+CHECKOUT_MODULES = ("dag_graph", "dag_identity", "dag_protocol", "dag_telemetry", "dag_worker_telemetry", "io_engine", "pqx_dsv41_contract", "pqx_dsv41_dag", "pqx_dsv41_workers",
+                    "pqx_dsv41_sparse", "pact_sparse_select", "pact_routed_tiered_dp")
 V11_B2_MODULES = ("pqx_rates", "pqx_spec", "urtq_names", "urtq_spec")
 V11_CODEC_MODULES = (*V11_B2_MODULES, "urtq_encode_fast")
 
@@ -149,6 +150,8 @@ def _container(spec, output, scratch, name, image, state):
     gpu = dict(spark=["--device", "nvidia.com/gpu=all", "--userns=keep-id", "--user=1000:1000"], trixie=["--device", "nvidia.com/gpu=all"],
                celestia=["--device=/dev/kfd", "--device=/dev/dri", "--group-add=keep-groups", "--security-opt=seccomp=unconfined"])[host["kind"]]
     other_ro = {checkout, *(Path(runtime[k]) for k in D.RUNTIME_MOUNTS), model, Path(spec["capture"]["root"])}
+    if spec["op"] == "encode" and "plan" in spec:
+        other_ro.add(Path(spec["plan"]["path"]))
     if spec["op"] == "parity":
         other_ro |= {Path(ref["path"]).parent for ref in spec["units"].values()}
     if spec["op"] == "b2":
@@ -180,7 +183,7 @@ def launch_dsv41(spec, output, telemetry, run=subprocess.run, start=subprocess.P
         D.check_b2_inputs(spec)
     host, scratch = spec["host"], Path(os.environ["TMPDIR"])
     if spec["op"] == "encode":
-        D.admits(spec["policy"], host["name"], "encode", spec["unit"]["kind"], spec["unit"]["experts"])
+        D.admits(spec["policy"], host["name"], "encode", spec["unit"]["kind"], D.admission_span(spec["unit"]))
     if host.get("lab") and (why := lab_work(spec["budget"]["booked_gib"], run)):
         raise HostYield(f"{host['name']} has other work: {why}")
     need(D.file_sha(host["wheel"]) == host["pins"]["wheel_sha256"], f"{host['wheel']}: not the pinned wheel")
@@ -629,7 +632,7 @@ class Inputs:
             facts["bytes"] = sum(n for _, n, _ in files)
         try:
             with self.telemetry.span("io_read", tier="nvme", file=self.name, bytes=sum(f.stat().st_size for f, *_ in files)):
-                return StreamBank(self.common, self.sweep, [(f, sha) for f, _, sha in files], limit, total, self.dev, range(*self.unit["experts"]))
+                return StreamBank(self.common, self.sweep, [(f, sha) for f, _, sha in files], limit, total, self.dev, D.expert_ids(self.unit))
         except ValueError:  # A bad copy must leave too, or the next attempt would find it.
             [f.unlink() for f, *_ in files]
             raise
@@ -669,8 +672,9 @@ def _steps(common, unit, t, batch):
         return [{"head": ("head", 0, (t["vocab_size"], t["hidden_size"]), "head")}]
     if unit["kind"] == "dense":
         return shapes(common.leaves(t, unit["layer"], []))
-    first, last = unit["experts"]
-    return [{k: v for k, v in common.leaves(t, unit["layer"], range(lo, min(lo + batch, last))).items() if ".experts." in k} for lo in range(first, last, batch)]
+    ids = D.expert_ids(unit)
+    return [{k: v for k, v in common.leaves(t, unit["layer"], ids[i:i + batch]).items() if ".experts." in k}
+            for i in range(0, len(ids), batch)]
 
 
 def encode(spec, output, telemetry, device="cuda:0"):
@@ -683,12 +687,13 @@ def encode(spec, output, telemetry, device="cuda:0"):
     from .urtq_names import format_urtq_name
     from .urtq_spec import urtq_linear_bytes
 
+    plan = D.encode_plan(spec)
     t_start = time.perf_counter()
     common, sweep = _attach(spec)
-    C, Q, unit, host, guard, plan = common.C, common.Q, spec["unit"], spec["host"], spec["guard"], spec["plan_doc"]
-    allow_v11 = bool(spec.get("allow_v11"))
+    C, Q, unit, host, guard = common.C, common.Q, spec["unit"], spec["host"], spec["guard"]
+    allow_v11 = D.spec_allows_v11(spec)
     need([guard["base"][k] for k in ("rel_frob", "row_rel_frob", "row_min_rel_frob")] == [Q.COLLAPSE_REL_FROB, Q.COLLAPSE_ROW_REL_FROB, Q.COLLAPSE_ROW_MIN_REL_FROB], "the encoder has another base guard")
-    D.admits(spec["policy"], os.environ["WSC_HOST"], "encode", unit["kind"], unit["experts"])
+    D.admits(spec["policy"], os.environ["WSC_HOST"], "encode", unit["kind"], D.admission_span(unit))
     budget, peak = spec["budget"], 0
 
     def memory(label):
@@ -704,7 +709,16 @@ def encode(spec, output, telemetry, device="cuda:0"):
         ctx_kwargs = dict(allow_v11=True) if allow_v11 else {}
         ctx, inputs = Q.DeviceEncoderContext(device, max_tiles=host["max_tiles"], **ctx_kwargs), Inputs(spec, common, sweep, t, reader, digests, production, device, telemetry)
         work, bind = _steps(common, unit, t, host["batch"]), dict(unit=unit["id"], claim=f"{output.parent.parent.name}.{output.parent.name}")
-        records, files, cells, waited, col_chunk, turn = [], [], 0, 0.0, 8192 if unit["kind"] == "experts" else 32768, threading.Lock()
+        records, cells, waited, col_chunk, turn = [], 0, 0.0, 8192 if unit["kind"] == "experts" else 32768, threading.Lock()
+        sparse = "expert_ids" in unit
+        if sparse:
+            from .pqx_dsv41_sparse import expert_file
+
+        def publish(file, rows, tensors):
+            store.put(file, tensors)
+            store.mark(file.replace(".safetensors", ".json"), dict(rows=rows, digests=digests, inputs=inputs.checked, guard=guard, bind=bind), [file])
+            memory(file)
+
         if unit["kind"] == "experts":
             inputs.experts = inputs.bank(host)
         setup_s = time.perf_counter() - t_start
@@ -719,6 +733,7 @@ def encode(spec, output, telemetry, device="cuda:0"):
                 t0 = time.perf_counter()
                 b = next(batches)
                 waited += time.perf_counter() - t0
+                pending = {}
                 for group in shapes(step):
                     memory("before a batch")  # The next line clears the CUDA peak, which includes the load of the bank.
                     torch.cuda.reset_peak_memory_stats()
@@ -734,7 +749,7 @@ def encode(spec, output, telemetry, device="cuda:0"):
                             enc = Q.encode_urtq_batch(ctx, [b["w"][k] for k in names], [factor[group[k][3]] for k in names], rate, p_outs=[b["price"][k][0] for k in names],
                                                       col_chunk=col_chunk, out_device="cpu" if unit["kind"] == "head" else None, **v11_kw)
                         cells += len(enc)
-                        for leaf, r in zip(names, enc):
+                        for leaf, r in zip(names, enc, strict=True):
                             layout, (_, n, prior), g = urtq_linear_bytes(shape[1], shape[0], rate, **v11_kw), b["gram"][group[leaf][3]], r.guard.record()
                             held = sum(v.numel() * v.element_size() for v in r.tensors.values())
                             need(held == layout.disk_bytes, f"wire bytes {leaf} {name}: {held} != {layout.disk_bytes}")
@@ -742,14 +757,19 @@ def encode(spec, output, telemetry, device="cuda:0"):
                             records.append(dict(leaf=leaf, format=name, rate=rate, shape=shape, scale_dtype=r.scale_dtype, guard=g, guard_version=guard["version"], admitted=not why, rejected=why,
                                                 proxy_error=r.proxy_error if math.isfinite(r.proxy_error) else None, beta=r.beta, sigma_reg=r.sigma_reg, floored_rows=r.floored_rows,
                                                 price=b["price"][leaf][1], unit_price=b["price"][leaf][0] is None, samples=n, near_miss_prior=prior is not None, wire_bytes=layout.disk_bytes, resident_bytes=layout.resident_bytes))
+                            if sparse:
+                                file = expert_file(leaf, rate)
+                                rows, tensors = pending.setdefault(file, ([], {}))
+                                rows.append(records[-1])
                             tensors |= {f"{leaf}|{name}.{k}": v for k, v in r.tensors.items()}
+                            if sparse and len(rows) == 3:
+                                publish(file, *pending.pop(file))
                         del enc
-                    file = "head.safetensors" if unit["kind"] == "head" else common.tagged(unit["layer"], names[0].split(".", 2)[2].replace(".", "_") + f"_x{len(names)}")
-                    store.put(file, tensors)
-                    store.mark(file.replace(".safetensors", ".json"), dict(rows=records[-len(names) * len(rates):], digests=digests, inputs=inputs.checked, guard=guard, bind=bind), [file])
-                    files.append(file)
-                    memory(file)
+                    if not sparse:
+                        file = "head.safetensors" if unit["kind"] == "head" else common.tagged(unit["layer"], names[0].split(".", 2)[2].replace(".", "_") + f"_x{len(names)}")
+                        publish(file, records[-len(names) * len(rates):], tensors)
                     del factor, tensors
+                need(not pending, "incomplete sparse expert")
                 del b
             loop = time.perf_counter() - loop
         with telemetry.span("io_write", tier="shared_fs") as facts:
@@ -770,7 +790,7 @@ def encode(spec, output, telemetry, device="cuda:0"):
     timings = dict(setup_s=setup_s, io_read_s=reader_seconds(telemetry), io_wait_s=waited, compute_s=loop - waited, write_s=tail_s + stats["wait_s"], cells=cells, units=1,
                    peak_vram_bytes=sample["gpu_envelope_bytes"])
     D.write_dsv41_json(output / "unit.json", dict(got, schema="dsv41.encode_unit.v1", unit=unit, bind=bind, host=os.environ["WSC_HOST"], job=dict(exit=0, job=os.environ["WSC_JOB"]), read_back=read_back, capture=spec["capture"], env=_dsv41_environment(),
-                                            code_sha256=D.encode_code_sha256(spec["numerics_sha256"], spec["harness"], allow_v11=allow_v11), peak_bytes=process, wall_s=time.perf_counter() - t_start,
+                                            code_sha256=D.encode_code_sha256(spec["numerics_sha256"], spec["harness"], allow_v11=allow_v11, plan=plan), peak_bytes=process, wall_s=time.perf_counter() - t_start,
                                             phases_s=ph.s, store=stats, timings=timings, **sample))
 
 
@@ -1570,8 +1590,8 @@ def b2(spec, output, telemetry, device="cuda:0", request=Path("/scratch/request.
     part, runtime, method, model = spec["part"], spec["runtime"], spec["pins"]["method"], _model(spec)
     # The facts of the release decision, from the bytes that this job opens, before any forward work.
     decision = D.read_dsv41_decision(spec["decision"]["path"], spec["decision"]["sha256"])
-    _, pool = D.open_pool(spec)
-    facts = D.b2_facts(spec, None, pool, D.generation(Path(spec["capture"]["root"]) / "GENERATION.json")["identity_sha256"], spec["b2"]["roster_sha256"])
+    plan, pool = D.open_pool(spec)
+    facts = D.b2_facts(spec, plan, pool, D.generation(Path(spec["capture"]["root"]) / "GENERATION.json")["identity_sha256"], spec["b2"]["roster_sha256"])
     D.decided(decision["evidence"], facts)
     need([D.file_sha(model / n) for n in ("config.json", "model.safetensors.index.json")] == [facts[k] for k in ("config_sha256", "index_sha256")], "the model is not that of the decision")
     ram, ahead, pending = _b2_store_budgets(spec)

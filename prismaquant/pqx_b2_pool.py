@@ -7,6 +7,7 @@ that its job found, and names the tensor digest of each file that it scored. Thi
 no payload. The exporter hashes the payload that it copies. The spec also pins the map ``source_sha256`` of every source file that a release copies.
 It must agree with the shard digests of the tensor record that the decision approves, and the approval of the solve covers the other files."""
 from collections import defaultdict
+from dataclasses import dataclass
 from fractions import Fraction
 from functools import partial
 from math import inf
@@ -14,6 +15,9 @@ import os
 from pathlib import Path
 import stat
 
+import numpy as np
+
+from . import pact_sparse_select as select, pqx_dsv41_sparse as layout
 from .contract_checks import Contract
 from .dag_federated_contracts import (
     Dsv41CellPlane, compute_dsv41_cell_wire_sha256, verify_dsv41_stage8_render_rebind,
@@ -21,12 +25,12 @@ from .dag_federated_contracts import (
 from .digests import DIRECT_ASCII_STRICT, IncrementalSha256, bytes_sha256hex, is_sha256hex
 from .io_engine import ordered_process_map
 from .pact_campaign_io import pinned_bytes, read_pin
-from .pact_routed_tiered_dp import ROUTING_EVIDENCE_KIND, ROUTING_EVIDENCE_SCHEMA
+from .pact_routed_tiered_dp import DEFAULT_ROUTING_PRIOR_BETA, ROUTING_EVIDENCE_KIND, ROUTING_EVIDENCE_SCHEMA
 from .pqx_dsv41_contract import DECISION_SCHEMA_V2, check_decision_v2_agreement, check_method, measured, rejections
 from .pqx_release_compiler import STREAM_BLOCK_BYTES, _OPEN, _disk_gate_for, _hash_pipeline
 from .pqx_spec import TORCH_TO_WIRE_DTYPE, resolve_moe_expert_role
 from .safetensors_header import read_descriptor_header, safetensors_header_spans
-from .urtq_names import allows_v11
+from .urtq_names import allows_v11, format_urtq_name
 from .urtq_spec import (COLLAPSE_REL_FROB, COLLAPSE_ROW_MIN_REL_FROB, COLLAPSE_ROW_REL_FROB, check_urtq_tensors, collapse_reasons,
                         parse_urtq_format_name)
 
@@ -273,9 +277,26 @@ def _read_item(root, evidence, federated, allow_v11, base_pool, item):
 def read_pool(root, plan, evidence, workers=None):
     """``{(unit, format): (marker row, file, tensor digest)}`` of every cell of the published pool. The work units are read in parallel, and the
     cells and the first refusal do not depend on ``workers``."""
+    return _read_pool(root, plan, evidence, workers)[0]
+
+
+def _read_pool(root, plan, evidence, workers):
     root, units, leaves, cells = Path(root), plan["units"], pool_leaves(plan), {}
     manifest = read_pin(root, dict(path=MANIFEST, sha256=evidence["pool_manifest_sha256"]))
-    check.require(manifest["schema"] == "dsv41.pool_manifest.v1" and manifest["bound"] == evidence["bound"] and manifest["native_fallback"] == [],
+    sparse = None
+    if manifest["schema"] == layout.MANIFEST:
+        from . import pqx_dsv41_dag as dag
+        encoded = manifest["plan"]
+        dag.check_sparse_manifest(manifest, encoded)
+        check.require(encoded["source_tensors_sha256"] == evidence["source_tensors_sha256"]
+                      and encoded["waves"][0]["b2_probes"] == evidence["b2"]["probes"]
+                      and dag.plan_allows_v11(encoded) == allows_v11(plan), "sparse source, probes or rate capability changed")
+        parts = {u["id"]: u for u in encoded["units"]}
+        sparse = manifest
+    else:
+        check.require(manifest["schema"] == "dsv41.pool_manifest.v1" and not {"plan", "C_0"} & manifest.keys(),
+                      "invalid pool manifest")
+    check.require(manifest["bound"] == evidence["bound"] and manifest["native_fallback"] == [],
                   "the pool manifest is of another decision, or has a native fallback without a B2")
     base_pool = manifest.get("base_pool")
     if base_pool is not None:
@@ -289,14 +310,28 @@ def read_pool(root, plan, evidence, workers=None):
                       "invalid merged pool base_pool provenance")
     check.require({p.name for p in root.iterdir()} == manifest["units"].keys() | {MANIFEST}, "missing or extra pool units")
     federated = manifest.get("federated_candidate") is True
-    for part in ordered_process_map(partial(_read_item, str(root), evidence, federated, allows_v11(plan), base_pool), sorted(manifest["units"].items()), max_workers=workers):
+    items = sorted(manifest["units"].items())
+    records = ordered_process_map(partial(_read_item, str(root), evidence, federated, allows_v11(plan), base_pool), items, max_workers=workers)
+    for (name, _), part in zip(items, records, strict=True):
+        if sparse:
+            expected = dag.cells(parts[name], encoded)
+            for row, data, _ in part:
+                leaf, rate = row["leaf"], parse_urtq_format_name(row["format"], allow_v11=allows_v11(plan))
+                check.require((leaf, rate) in expected and (parts[name]["kind"] != "experts" or
+                              data == f"{name}/{layout.expert_file(leaf, rate)}"), f"{data}: unplanned sparse cell")
+                expected.remove((leaf, rate))
+            check.require(not expected, f"{name}: missing sparse pool cells")
         for row, data, digest in part:
             unit, fmt = leaves.get(row["leaf"]), row["format"]
             check.require(unit is not None and (unit, fmt) not in cells, f"{data}: unknown or duplicate cell {row['leaf']}|{fmt}")
             check.require(row["shape"] == [units[unit]["out_features"], units[unit]["in_features"]], f"{unit}|{fmt}: the shape differs from the plan")
             cells[unit, fmt] = row, data, digest
     check.require(cells, f"no pool cells below {root}")
-    return cells
+    if sparse:
+        observed = ((r["leaf"], parse_urtq_format_name(r["format"], allow_v11=allows_v11(plan)), r["admitted"])
+                    for r, _, _ in cells.values())
+        check.require(sparse["C_0"] == layout.common_anchors(encoded, observed), "invalid frozen C_0")
+    return cells, sparse
 
 
 def pool_cost_document(plan, plan_sha256, root, receipts, evidence, targets, workers=None):
@@ -304,7 +339,8 @@ def pool_cost_document(plan, plan_sha256, root, receipts, evidence, targets, wor
     the draw. A leaf in a receipt has a value for each admitted cell and for no other. ``b2`` of a receipt is normalized by its own ``active_targets``,
     so rows combine as the exact mean over all targets."""
     check_method(evidence["b2"])
-    method, leaves, pool = evidence["b2"], pool_leaves(plan), read_pool(root, plan, evidence, workers)
+    method, leaves = evidence["b2"], pool_leaves(plan)
+    pool, sparse = _read_pool(root, plan, evidence, workers)
     scores, seen, weights, admitted = defaultdict(dict), defaultdict(dict), {}, defaultdict(set)
     for (unit, fmt), (row, _, _) in pool.items():
         admitted[unit] |= {fmt} if row["admitted"] else set()
@@ -327,7 +363,8 @@ def pool_cost_document(plan, plan_sha256, root, receipts, evidence, targets, wor
                 check.require(measured(b2) and (count > 0 or b2 == 0), f"{unit}|{fmt}: invalid B2, or a loss without a contribution")
                 renders[name] = digest
                 scores[unit, fmt][span] = b2
-            check.require(menu and menu.keys() == admitted[unit], f"{unit}: the receipt does not score each admitted cell of the leaf")
+            check.require((menu or (sparse and ".experts." in leaf)) and menu.keys() == admitted[unit],
+                          f"{unit}: the receipt does not score each admitted cell of the leaf")
         check.require(doc["renders"] == renders, "scored other bytes than those of the markers, or names another file set")
 
     def whole(spans):
@@ -335,7 +372,7 @@ def pool_cost_document(plan, plan_sha256, root, receipts, evidence, targets, wor
         return [0, *(b for _, b in spans)] == [*(a for a, _ in spans), len(targets)]
 
     for unit, menu in admitted.items():  # Of each leaf, before any count or loss is used.
-        check.require(not menu or whole(seen[unit]), f"{unit}: the receipts do not cover each row of the draw once")
+        check.require((not sparse and not menu) or whole(seen[unit]), f"{unit}: the receipts do not cover each row of the draw once")
     total, per_unit = sum(targets), defaultdict(dict)
     for (unit, fmt), (row, name, digest) in sorted(pool.items()):
         cell = dict(guard=row["guard"] | dict(reasons=row["rejected"]), shape=row["shape"], render=dict(file=name, tensors_sha256=digest))
@@ -343,7 +380,7 @@ def pool_cost_document(plan, plan_sha256, root, receipts, evidence, targets, wor
             cell["b2"] = float(sum(Fraction(b2) * weights[s] for s, b2 in scores[unit, fmt].items()) / total)
         per_unit[unit][fmt] = cell
     check.require(per_unit.keys() == plan["units"].keys(), f"the pool lacks {len(plan['units'].keys() - per_unit.keys())} planned units")
-    # A unit without an admitted cell has no receipt. The price assembly refuses it.
+    # Sparse receipts retain the exposure even if every encoded rate failed the guard.
     visits = {unit: sum(rows.values()) for unit, rows in seen.items()}
     check.require(all(n > 0 or plan["units"][u]["structure"] == "routed_moe" for u, n in visits.items()), "a dense unit without a contribution")
     doc = dict(token_scope="completion", completion_tokens=total, plan_inputs_sha256=plan_sha256, fit_ids_sha256=method["draw_sha256"],
@@ -352,6 +389,9 @@ def pool_cost_document(plan, plan_sha256, root, receipts, evidence, targets, wor
                temperature=method["temperature"], components=["W", "A", "WA"], weight_delta_contract=CONTRACT, evidence=evidence,
                gate_estimator=POOL_GATE_ESTIMATOR, sequences_with_gradient=visits, per_unit=per_unit)
     routed_units = {u: spec for u, spec in plan["units"].items() if spec.get("structure") == "routed_moe"}
+    if sparse:
+        check.require(routed_units, "sparse pool requires routed units")
+        doc["sparse_evidence"] = sparse
     if routed_units:
         stacks_map = defaultdict(lambda: defaultdict(dict))
         for unit, spec in sorted(routed_units.items()):
@@ -377,9 +417,19 @@ def pool_cost_document(plan, plan_sha256, root, receipts, evidence, targets, wor
                 for p in projections
             ]
             cells = []
+            if sparse:
+                layer = stack.split(".")[1]
+                check.require(stack == f"layers.{layer}.ffn.experts" and projections == ["down", "gate", "up"]
+                              and experts == sparse["plan"]["waves"][0]["panel"][layer]["expert_ids"],
+                              f"{stack}: sparse roster differs from the frozen panel")
+                cells = [[p, format_urtq_name(layout.rate(q), allow_v11=allows_v11(plan))] for p, q in sparse["C_0"][layer]]
             for p in projections:
                 active_e = [e for e in experts if visits[by_expert[e][p]] > 0]
                 check.require(bool(active_e), f"{stack}.{p}: routing evidence has no active routed expert")
+                if sparse:
+                    check.require(all(any(per_unit[by_expert[e][p]][fmt]["b2"] > 0 for e in active_e)
+                                      for proj, fmt in cells if proj == p), f"{stack}.{p}: non-positive frozen anchor")
+                    continue
                 common_p = sorted(set.intersection(*({f for f in admitted[by_expert[e][p]] if f != "BF16"} for e in active_e)))
                 for fmt in common_p:
                     if any(per_unit[by_expert[e][p]][fmt]["b2"] > 0 for e in active_e):
@@ -406,6 +456,94 @@ def pool_cost_document(plan, plan_sha256, root, receipts, evidence, targets, wor
         )
     # The served leaves take A16 inputs, so the input and cross terms of the loss are zero.
     return doc
+
+
+@dataclass(frozen=True)
+class SparsePoolPrices:
+    surface: select.Wave0Surface
+    observed_b2: dict[int, np.ndarray]
+    available_mask: dict[int, np.ndarray]
+    planned_b2: dict[int, np.ndarray]
+    theta: dict[int, np.ndarray]
+
+
+def sparse_pool_prices(doc, *, routing_prior_beta=DEFAULT_ROUTING_PRIOR_BETA):
+    """Fit only the frozen anchors and panel. Update theta with the acquired non-fill observations."""
+    from . import pqx_dsv41_dag as dag
+    from .pact_campaign_prices import _validate_doc_routing_evidence
+
+    sparse = doc["sparse_evidence"]
+    plan, evidence = sparse["plan"], doc["evidence"]
+    check.require(bytes_sha256hex(dag.encode_dsv41_json(sparse)) == evidence["pool_manifest_sha256"]
+                  and sparse["bound"] == evidence["bound"]
+                  and plan["source_tensors_sha256"] == evidence["source_tensors_sha256"]
+                  and plan["waves"][0]["b2_probes"] == doc["k_probes"] == evidence["b2"]["probes"],
+                  "unbound sparse evidence")
+    dag.check_sparse_manifest(sparse, plan)
+    routed = {x for x in doc["per_unit"] if ".experts." in x}
+    routing = _validate_doc_routing_evidence(doc, routed)
+    check.require(len(routed) == plan["layers"] * plan["experts"] * 3 and len(routing["stacks"]) == plan["layers"],
+                  "sparse expert roster differs from the plan")
+    waves = plan["waves"]
+    wave = waves[0]
+    rungs, anchors = tuple(wave["tier_rungs"]), tuple(wave["anchor_rungs"])
+    native = select.native_anchor_rungs(wave["codec_family"], rungs, anchors)
+    config = select.SparsePanelConfig(anchors, seed=wave["panel_seed"], price_mode=wave["price_mode"],
+                                      routing_prior_beta=routing_prior_beta, b2_probes=wave["b2_probes"])
+    fmt = {q: format_urtq_name(layout.rate(q), allow_v11=dag.plan_allows_v11(plan)) for q in rungs if q not in native}
+    frozen, observed, acquired, admitted, exposure, fill = [], {}, {}, {}, {}, {}
+    for layer in range(plan["layers"]):
+        key, stack = str(layer), f"layers.{layer}.ffn.experts"
+        record, panel = routing["stacks"][stack], wave["panel"][key]
+        experts, projections = tuple(panel["expert_ids"]), tuple(record["projections"])
+        common = tuple(map(tuple, sparse["C_0"][key]))
+        check.require(list(experts) == record["experts"] and projections == ("down", "gate", "up")
+                      and record["cells"] == [[p, fmt[q]] for p, q in common],
+                      f"{stack}: routing evidence differs from the panel or C_0")
+        states = np.asarray(plan["cell_states"][key])
+        acquired[layer] = states != layout.MISSING
+        fill[layer] = np.zeros_like(acquired[layer])
+        obs = observed[layer] = np.full((3, *states.shape), np.nan)
+        obs[:, states == layout.NATIVE] = 0.0
+        for ei, e in enumerate(experts):
+            expected = {fmt[q] for i, q in enumerate(rungs) if states[ei, i] == layout.ENCODED}
+            for pi, role in enumerate(("w2", "w1", "w3")):
+                leaf = f"{stack}.{e}.{role}"
+                menu = doc["per_unit"][leaf]
+                check.require(menu.keys() == expected, f"{leaf}: sparse cells differ from the plan")
+                for i, q in enumerate(rungs):
+                    if states[ei, i] != layout.ENCODED:
+                        continue
+                    row = menu[fmt[q]]
+                    if row["guard"]["reasons"]:
+                        check.require("b2" not in row, f"{leaf}: rejected sparse cell has a score")
+                    else:
+                        check.require(measured(row.get("b2")), f"{leaf}: missing or invalid sparse score")
+                        obs[pi, ei, i] = row["b2"]
+        adm = admitted[layer] = np.isfinite(obs)
+        span = np.asarray(record["span_exposure"])
+        exposure[layer] = span.sum(axis=1)
+        expected_common = [(p, q) for pi, p in enumerate(projections) for ri, q in enumerate(rungs)
+                           if q in anchors and q not in native and adm[pi, :, ri].all()]
+        check.require(common == tuple(expected_common), f"{stack}: inconsistent frozen C_0")
+        check.require(all(exposure[layer][pi, ei] == routing["unit_exposure"][f"{stack}.{e}.{role}"]
+                          for pi, role in enumerate(("w2", "w1", "w3")) for ei, e in enumerate(experts)),
+                      f"{stack}: span exposure differs from the visits")
+        panel_ids = set(panel["certainty"] + panel["random"])
+        mask = np.array([[e in panel_ids or q in anchors for q in rungs] for e in experts])
+        frozen.append(select.Wave0LayerEvidence(
+            layer, projections, experts, tuple(record["span_weights"]), span, common, np.asarray(record["span_cell_b2"]),
+            np.where(mask, obs, np.nan), mask, adm & mask, tuple(panel["certainty"]), tuple(panel["random"]), native))
+    for manifest in waves:
+        for unit in manifest["units"]:
+            for e, q in unit["fill_cells"]:
+                fill[unit["layer"]][e, rungs.index(q)] = True
+    surface = select.fit_wave0_surface(frozen, rungs, config)
+    prices, available, theta = select.build_executable_sparse_prices(
+        surface, observed, acquired, admitted, exposure, price_mode=config.price_mode, fill_mask_by_layer=fill)
+    for layer in prices:
+        prices[layer][~available[layer]] = np.nan
+    return SparsePoolPrices(surface, observed, available, prices, theta)
 
 
 def pool_prices(base, spec, plan, plan_sha256, workers=None):

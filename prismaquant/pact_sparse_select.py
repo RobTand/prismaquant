@@ -38,6 +38,8 @@ from .pact_routed_tiered_dp import (
 )
 
 MANIFEST_SCHEMA = "prismaquant.selective_encode_manifest.v1"
+NATIVE_MXFP4 = "MXFP4_NATIVE"
+MXFP4_Q256 = 1088  # Two 4-bit codes per byte and one scale byte per 32 weights.
 PRICE_MODE_POST_THETA = "post_theta"
 PRICE_MODE_FROZEN_RANK1 = "frozen_rank1"
 PRICE_MODES = (PRICE_MODE_POST_THETA, PRICE_MODE_FROZEN_RANK1)
@@ -234,6 +236,7 @@ class Wave0LayerEvidence:
     admitted_mask: np.ndarray  # (P, E, K) bool; guard admission on observed cells
     panel_certainty: tuple[int, ...]
     panel_random: tuple[int, ...]
+    native_rungs: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -460,7 +463,10 @@ def fit_wave0_surface(
     proj_idx = {p: i for i, p in enumerate(projections)}
     rung_idx = {q: i for i, q in enumerate(rungs)}
     anchor_set = set(config.anchor_rungs)
-    anchor_indices = tuple(rung_idx[q] for q in config.anchor_rungs)
+    native = first.native_rungs
+    check.require(native in ((), (MXFP4_Q256,)) and set(native) <= anchor_set, "invalid native MXFP4 anchor")
+    anchor_indices = tuple(rung_idx[q] for q in config.anchor_rungs if q not in native)
+    check.require(anchor_indices, "rate-shape fitting needs a positive-loss anchor")
 
     experts_by_layer: dict[int, tuple[int, ...]] = {}
     k_by_layer: dict[int, float | None] = {}
@@ -492,8 +498,9 @@ def fit_wave0_surface(
             f"layer {layer}: invalid or overlapping Wave-0 panel_certainty / panel_random",
         )
         expected_obs = np.zeros((n_experts, n_rungs), dtype=bool)
-        for ai in anchor_indices:
-            expected_obs[:, ai] = True
+        check.require(ev.native_rungs == native, "native anchors differ across layers")
+        for q in config.anchor_rungs:
+            expected_obs[:, rung_idx[q]] = True
         for e in cert_set | rand_set:
             expected_obs[e_pos[e], :] = True
         obs_mask = _bool_array(ev.observed_mask, (n_experts, n_rungs), f"layer {layer} observed_mask")
@@ -657,6 +664,11 @@ def fit_wave0_surface(
         for pi in range(n_proj):
             v_p = v_pe[pi]
             for ri, q in enumerate(rungs):
+                if q in native:
+                    check.require(adm_mask[pi, :, ri].all() and (obs_b2[pi, :, ri] == 0).all(),
+                                  f"layer {layer}: native anchor must be lossless and complete")
+                    s_ok[pi, ri] = True
+                    continue
                 if q in anchor_set:
                     adm = adm_mask[pi, :, ri] & (v_p > 0.0)
                     check.require(bool(adm.any()), f"layer {layer}.{projections[pi]}/R{q}: no active admitted expert at anchor")
@@ -1083,6 +1095,21 @@ def _split_experts_soft_multiple(experts: list[int], max_chunk: int, multiple: i
     return [experts[i:i + chunk_size] for i in range(0, n, chunk_size)]
 
 
+def native_anchor_rungs(codec_family, tier_rungs, anchor_rungs):
+    """Only the unchanged DSV4.1 routed MXFP4 source has a known zero loss."""
+    check.require(isinstance(codec_family, Mapping) and codec_family.keys() == {str(q) for q in tier_rungs}
+                  and all(type(f) is str and f.strip() == f and f for f in codec_family.values()),
+                  "codec_family must identify each rung")
+    native = tuple(q for q in tier_rungs if codec_family[str(q)] == NATIVE_MXFP4)
+    check.require(not native or (native == (MXFP4_Q256,) and MXFP4_Q256 in anchor_rungs),
+                  "native MXFP4 must be a 4.25 bpw anchor")
+    return native
+
+
+def _selective_unit_id(layer: int, wave: int, rates: Sequence[int], batch: int) -> str:
+    return f"L{layer:02d}-w{wave}-r{'_'.join(map(str, rates))}-b{batch:03d}"
+
+
 def build_selective_encode_manifest(
     *,
     wave: int,
@@ -1092,6 +1119,7 @@ def build_selective_encode_manifest(
     projections_per_expert: int = 3,
     price_mode: str = PRICE_MODE_POST_THETA,
     b2_probes: int = DEFAULT_B2_PROBES,
+    codec_family: Mapping[int, str] | None = None,
 ) -> dict:
     """Pack requested ``(expert_id, rung_q256) -> kind`` cells into a validated ``selective_encode_manifest.v1``.
 
@@ -1107,10 +1135,16 @@ def build_selective_encode_manifest(
 
     valid_non_fill = set(CELL_KINDS) - {"fill"}
     rung_set = set(panel.tier_rungs)
+    check.require(codec_family is None or (isinstance(codec_family, Mapping) and codec_family.keys() == rung_set
+                  and all(type(q) is int for q in codec_family)), "codec_family needs integer tier rungs")
+    families = ({str(q): "URTQ1" for q in panel.tier_rungs} if codec_family is None
+                else {str(q): name for q, name in codec_family.items()})
+    native = native_anchor_rungs(families, panel.tier_rungs, panel.anchor_rungs)
+    check.require(set(requested_cells_by_layer) <= set(panel.layers), "unknown layer in requested cells")
 
     units: list[dict] = []
     counts_by_kind_er = {k: 0 for k in CELL_KINDS}
-    total_grid_er = sum(len(panel.experts_by_layer[layer]) * len(panel.tier_rungs) for layer in panel.layers)
+    total_grid_er = sum(len(panel.experts_by_layer[layer]) * (len(panel.tier_rungs) - len(native)) for layer in panel.layers)
 
     for layer in panel.layers:
         valid_experts = set(panel.experts_by_layer[layer])
@@ -1120,6 +1154,9 @@ def build_selective_encode_manifest(
             check.require(ex_id in valid_experts, f"layer {layer}: unknown expert {ex_id}")
             check.require(q in rung_set, f"layer {layer}: unknown rung R{q}")
             check.require(kind in valid_non_fill, f"layer {layer}: invalid requested cell kind {kind!r}")
+            if q in native:
+                check.require(wave == 0 and kind == "anchor", "native anchor cannot require encoding")
+                continue
             by_expert[ex_id][q] = kind
 
         if not by_expert:
@@ -1201,8 +1238,7 @@ def build_selective_encode_manifest(
                 for ex_chunk in _split_experts_soft_multiple(sorted(ex_list), max_e, packer.preferred_expert_multiple):
                     b_idx = batch_counter_by_rates[r_chunk]
                     batch_counter_by_rates[r_chunk] += 1
-                    rate_tag = "_".join(str(q) for q in r_chunk)
-                    unit_id = f"L{layer:02d}-w{wave}-r{rate_tag}-b{b_idx:03d}"
+                    unit_id = _selective_unit_id(layer, wave, r_chunk, b_idx)
 
                     fill_cells: list[list[int]] = []
                     unit_cells_by_kind: dict[str, list[list[int]]] = defaultdict(list)
@@ -1252,7 +1288,7 @@ def build_selective_encode_manifest(
     total_pred_sec = round(sum(u["predicted_seconds"] for u in units), 6)
     max_pred_sec = max((u["predicted_seconds"] for u in units), default=0.0)
     serialized_rate_sec: float | dict[str, float] = (
-        {str(q): float(packer.rung_seconds(q)) for q in panel.tier_rungs}
+        {str(q): float(packer.rung_seconds(q)) for q in panel.tier_rungs if q not in native}
         if isinstance(packer.seconds_per_expert_rung, Mapping)
         else float(packer.seconds_per_expert_rung)
     )
@@ -1262,6 +1298,7 @@ def build_selective_encode_manifest(
         wave=wave,
         projections_per_expert=projections_per_expert,
         tier_rungs=list(panel.tier_rungs),
+        codec_family=families,
         anchor_rungs=list(panel.anchor_rungs),
         b2_probes=b2_probes,
         panel_seed=panel.seed,
@@ -1346,7 +1383,7 @@ def _parse_manifest_rung_seconds(raw, tier_rungs: tuple[int, ...]) -> Callable[[
 def validate_selective_encode_manifest(manifest: Mapping) -> None:
     """Fail-closed validation of a ``prismaquant.selective_encode_manifest.v1`` document."""
     check.require(
-        isinstance(manifest, Mapping) and set(manifest.keys()) == _MANIFEST_TOP_KEYS,
+        isinstance(manifest, Mapping) and set(manifest) in (_MANIFEST_TOP_KEYS, _MANIFEST_TOP_KEYS | {"codec_family"}),
         "invalid selective encode manifest top-level keys",
     )
     check.require(manifest["schema"] == MANIFEST_SCHEMA, f"unsupported manifest schema {manifest['schema']!r}")
@@ -1355,6 +1392,8 @@ def validate_selective_encode_manifest(manifest: Mapping) -> None:
     tier_rungs = _check_positive_strictly_increasing_ints(manifest["tier_rungs"], "manifest.tier_rungs", min_len=2)
     anchor_rungs = _check_positive_strictly_increasing_ints(manifest["anchor_rungs"], "manifest.anchor_rungs", min_len=1)
     check.require(set(anchor_rungs) <= set(tier_rungs), "manifest.anchor_rungs must be a subset of tier_rungs")
+    native = native_anchor_rungs(manifest["codec_family"], tier_rungs, anchor_rungs) if "codec_family" in manifest else ()
+    encode_rungs = tuple(q for q in tier_rungs if q not in native)
     _check_pos_int(manifest["b2_probes"], "manifest.b2_probes")
     check.require(type(manifest["panel_seed"]) is int, "manifest.panel_seed must be an integer")
     check.require(manifest["price_mode"] in PRICE_MODES, f"invalid manifest.price_mode {manifest['price_mode']!r}")
@@ -1368,7 +1407,7 @@ def validate_selective_encode_manifest(manifest: Mapping) -> None:
     )
     base_sec = _check_finite_number(packer["base_overhead_seconds"], "packer.base_overhead_seconds")
     check.require(base_sec < max_sec, "packer.base_overhead_seconds must be < max_unit_seconds")
-    rung_sec = _parse_manifest_rung_seconds(packer["seconds_per_expert_rung"], tier_rungs)
+    rung_sec = _parse_manifest_rung_seconds(packer["seconds_per_expert_rung"], encode_rungs)
     max_exp = _check_pos_int(packer["max_experts_per_unit"], "packer.max_experts_per_unit")
     check.require(
         max_exp <= MAX_EXPERTS_PER_UNIT_CEILING,
@@ -1385,7 +1424,7 @@ def validate_selective_encode_manifest(manifest: Mapping) -> None:
     total_grid_er = 0
     anchor_set = set(anchor_rungs)
     for l_str, prec in panel_doc.items():
-        check.require(isinstance(l_str, str) and l_str.isdigit(), f"invalid manifest.panel layer key {l_str!r}")
+        check.require(isinstance(l_str, str) and l_str.isdecimal() and str(int(l_str)) == l_str, f"invalid manifest.panel layer key {l_str!r}")
         layer = int(l_str)
         check.require(
             isinstance(prec, Mapping) and set(prec.keys()) == {"experts", "expert_ids", "certainty", "random"},
@@ -1411,9 +1450,9 @@ def validate_selective_encode_manifest(manifest: Mapping) -> None:
         )
         cert_set, rand_set = set(cert), set(rand)
         panel_layers[layer] = (expert_id_set, cert_set, rand_set)
-        total_grid_er += n_e * len(tier_rungs)
+        total_grid_er += n_e * len(encode_rungs)
         for ex_id in expert_ids:
-            for q in tier_rungs:
+            for q in encode_rungs:
                 if q in anchor_set:
                     expected_w0_kinds[(layer, ex_id, q)] = "anchor"
                 elif ex_id in cert_set:
@@ -1429,14 +1468,15 @@ def validate_selective_encode_manifest(manifest: Mapping) -> None:
     agg_kinds = {k: 0 for k in CELL_KINDS}
     sum_pred_sec = 0.0
     max_pred_sec = 0.0
-    rung_set = set(tier_rungs)
+    rung_set = set(encode_rungs)
+    batches = defaultdict(int)
 
     for u in units:
         check.require(isinstance(u, Mapping) and set(u.keys()) == _UNIT_KEYS, "invalid manifest unit keys")
         uid = u["unit_id"]
         check.require(isinstance(uid, str) and bool(uid) and uid not in seen_ids, f"invalid or duplicate unit_id {uid!r}")
         seen_ids.add(uid)
-        check.require(u["wave"] == wave, f"{uid}: unit wave disagrees with manifest wave")
+        check.require(type(u["wave"]) is int and u["wave"] == wave, f"{uid}: unit wave disagrees with manifest wave")
         layer = u["layer"]
         check.require(type(layer) is int and layer in panel_layers, f"{uid}: unknown layer {layer!r}")
         expert_id_set, cert_set, rand_set = panel_layers[layer]
@@ -1524,6 +1564,9 @@ def validate_selective_encode_manifest(manifest: Mapping) -> None:
             check.require(pairs == sorted(pairs), f"{uid}: cells_by_kind[{kind!r}] must be canonically sorted")
         check.require(partition_cells == box_cells, f"{uid}: cells_by_kind does not partition unit box")
         check.require(cbk.get("fill", []) == fill_cells, f"{uid}: cells_by_kind['fill'] disagrees with fill_cells")
+        if "codec_family" in manifest:
+            check.require(uid == _selective_unit_id(layer, wave, rates, batches[layer, rates]), f"{uid}: invalid packed unit ID")
+            batches[layer, rates] += 1
 
         ukinds = u["cell_counts_by_kind"]
         expected_ukinds = {k: len(v) for k, v in cbk.items()}
@@ -1541,7 +1584,7 @@ def validate_selective_encode_manifest(manifest: Mapping) -> None:
             f"{uid}: predicted_seconds {pred_sec} disagrees with recomputed {expected_sec:.6f}",
         )
         check.require(
-            expected_sec <= max_sec + 1e-9,
+            pred_sec <= MAX_UNIT_SECONDS_CEILING and expected_sec <= max_sec,
             f"{uid}: predicted_seconds {expected_sec} exceeds max_unit_seconds {max_sec}",
         )
         sum_pred_sec += pred_sec
