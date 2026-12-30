@@ -1,0 +1,14 @@
+[Unit]
+Description=PrismaQuant worker
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+EnvironmentFile=/etc/prismaquant/deploy.env
+ExecStart=/opt/prismaquant/deploy/pq-deploy worker --runtime ${PQ_RUNTIME} --device ${GPU_DEVICE_NUM}
+ExecStop=/usr/bin/env ${PQ_RUNTIME} stop pq-worker-${GPU_DEVICE_NUM}
+
+[Install]
+WantedBy=multi-user.target

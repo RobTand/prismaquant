@@ -14,9 +14,9 @@ ENV PQ_REQUIRE_HOST_PID=1 PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/tmp
     HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 PATH=/opt/prismaquant/bin:$PATH
 RUN apt-get update && apt-get install -y --no-install-recommends \
     bubblewrap ca-certificates python3-venv libgomp1 rocm-smi psmisc libnuma1 libdrm-amdgpu1 && \
-    rm -rf /var/lib/apt/lists/* && python3 -m venv /opt/prismaquant && install -d -o 65532 -g 65532 /cache
-RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/rocm7.14 torch==2.14.1+rocm7.14 && \
-    pip install --no-cache-dir numpy==2.3.5 urllib3==2.6.3 packaging==25.0 cryptography==46.0.5 \
+    rm -rf /var/lib/apt/lists/* && python3 -m venv /opt/prismaquant && install -d -o 65532 -g 65532 /cache /var/lib/prismaquant/volunteer
+RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked pip install --only-binary=:all: --index-url https://download.pytorch.org/whl/rocm7.14 torch==2.14.1+rocm7.14 && \
+    pip install --only-binary=:all: numpy==2.3.5 urllib3==2.6.3 packaging==25.0 cryptography==46.0.5 \
     https://github.com/RobTand/pqx-ext/releases/download/v0.4.1/pqx_ext-0.4.1%2Brocm714-cp312-cp312-manylinux_2_39_x86_64.whl#sha256=126f00ae5c014c4ec919e30ab08dd59a934f0686ffd16ee2eedcc71c1c83e6ee
 WORKDIR /opt/prismaquant
 COPY prismaquant/__init__.py prismaquant/contract_checks.py prismaquant/digests.py \
@@ -39,7 +39,8 @@ COPY prismaquant/__init__.py prismaquant/contract_checks.py prismaquant/digests.
      prismaquant/pqx_backend.py prismaquant/pqx_header.py prismaquant/pqx_pool.py \
      prismaquant/pqx_spec.py prismaquant/pqx_rates.py prismaquant/pqx_dsv41_contract.py \
      ./lib/python3.12/site-packages/prismaquant/
+RUN chmod -R a-w ./lib/python3.12/site-packages/prismaquant
 USER 65532:65532
-VOLUME ["/cache", "/tmp"]
+VOLUME ["/cache", "/tmp", "/var/lib/prismaquant/volunteer"]
 ENTRYPOINT ["python", "-I", "-B", "-u", "-m", "prismaquant.pq_worker_daemon_v2"]
 CMD ["--config", "/run/secrets/pq-worker.json"]

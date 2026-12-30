@@ -1,0 +1,23 @@
+name: pq-relay
+services:
+  relay:
+    image: ghcr.io/robtand/pq-relay@sha256:${PQ_RELAY_DIGEST:?Set the verified relay digest}
+    user: "65532:65532"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges]
+    ports: ["127.0.0.1:8443:8443"]
+    environment:
+      FORWARDED_ALLOW_IPS: "172.31.254.1"
+    volumes:
+      - ${PQ_RELAY_CONFIG:-/etc/prismaquant/pq-relay.json}:/run/secrets/pq-relay.json:ro
+      - state:/var/lib/prismaquant/relay
+volumes:
+  state:
+    name: pq-relay-state
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.31.254.0/29
+          gateway: 172.31.254.1

@@ -91,6 +91,8 @@ class Https:
             doc = wire.loads(body)
             self.posts.append((url, doc))
             reply = {"id": digest(body)}
+            if url.startswith(API + "/v2/enroll/"):
+                reply["worker_key_id"] = WORKER_ID
             if url == API + "/v2/start":
                 if len(self.posts) > 1:
                     reply["lease"] = asdict(self.grant)
@@ -335,8 +337,22 @@ def test_signed_grant_advances_slow_clock_and_supplies_tokens(job):
     assert all(not url.endswith("/fail") for url, _ in job.http.posts)
 
 
+def trusted_direct(job):
+    job.launcher.trust_class = wire.TrustClass.TRUSTED_REMOTE_FLEET
+    return replace(job.grant, binding_mode="DIRECT", boinc_offer_id_or_none=None,
+                   trust_class=job.launcher.trust_class).signed(CONTROLLER)
+
+
+def test_public_worker_requires_offer_even_for_signed_direct_grants(job):
+    direct = replace(job.grant, binding_mode="DIRECT", boinc_offer_id_or_none=None).signed(CONTROLLER)
+    for grant in (direct, replace(direct, trust_class="TRUSTED_REMOTE_FLEET").signed(CONTROLLER)):
+        with pytest.raises(ValueError, match="signed BOINC offer"):
+            job.run(grant=grant, offer=None)
+    assert not job.http.requests
+
+
 def test_direct_lease_response_includes_meter_capabilities(job):
-    grant = replace(job.grant, binding_mode="DIRECT", boinc_offer_id_or_none=None).signed(CONTROLLER)
+    grant = trusted_direct(job)
     reply = asdict(grant) | {"upload_tokens": job.worker.tokens(grant)}
     job.worker.tokens = None
     claims = job.run(grant=reply, offer=None)
@@ -459,7 +475,7 @@ def test_bad_output_is_never_signed_or_uploaded(job):
 
 
 def test_expired_grant_and_direct_grant(job):
-    direct = replace(job.grant, binding_mode="DIRECT", boinc_offer_id_or_none=None).signed(CONTROLLER)
+    direct = trusted_direct(job)
     with pytest.raises(ValueError, match="inactive lease"):
         job.run(grant=direct, offer=None, controller_utc_s=direct.expires_utc_s)
     assert not job.http.requests
@@ -791,3 +807,170 @@ def test_boinc_exit_files_refuse_symlinks(tmp_path):
             daemon._write_boinc_slot_file(slot, name, b"0\n")
         link.unlink()
     assert target.read_text() == "untouched"
+
+
+def test_device_preflight_without_enrollment(job, monkeypatch, capsys):
+    domain = dict(device=3, runtime="13", gpu_isa="sm_121", vram_total_bytes=128 << 30,
+                  vram_free_bytes=100 << 30, is_uma=True, host_spill_bytes=0)
+    probe = Mock(return_value=wire.codec.encoded(domain))
+    monkeypatch.setattr(daemon, "subprocess", Mock(check_output=probe))
+    job.probe.sample.return_value = replace(NORMAL, driver_version="595")
+    monkeypatch.setattr(daemon, "NvmlProbe", lambda index: {3: job.probe}[index])
+    monkeypatch.setattr(sys, "argv", ["worker", "--preflight-only"])
+    monkeypatch.setenv("PQ_WORKER_IMAGE_DIGEST", "sha256:" + PIN)
+    assert daemon.main() == 0
+    cap = wire.HardwareCapabilityRecord.parse(wire.loads(capsys.readouterr().out))
+    assert cap.uma_flag and cap.host_spill_gib == 0 and cap.image_or_wheel_sha256 == PIN
+    assert cap.driver_ver == "595" and cap.vram_gib == 128 and probe.call_args.args[0][-1] == "3"
+    with pytest.raises(ValueError, match="local consent"):
+        daemon.bootstrap_worker(dict(campaign="campaign", consent={"campaigns": []}))
+
+
+def test_signed_discovery_cache_and_start(job, monkeypatch):
+    args = job.args
+    job.worker.cache = job.worker.progress / "cache"
+    domain = "application/vnd.prismaquant.controller-time.v2+json"
+    clock = dict(protocol=wire.PROTOCOL_V2, utc_s=1000)
+    sample = dict(clock, payload_type=domain, signature=wire.sign_dsse_ed25519(domain, wire.codec.encoded(clock), CONTROLLER))
+    manifest, page = args["manifest"], dict(offers=[], next_cursor=None)
+    wrong = replace(manifest.software, image_or_wheel_sha256="2" * 64)
+    for item in (replace(manifest, k=32).signed(CONTROLLER), replace(manifest, software=wrong).signed(CONTROLLER), manifest):
+        offer = replace(args["offer"], manifest_sha256=item.sha256).signed(CONTROLLER)
+        page["offers"].append(dict(offer=asdict(offer), manifest=asdict(item)))
+    bodies = {"/v2/time": wire.codec.encoded(sample), "/v2/offers/campaign?cursor=0&limit=32": wire.codec.encoded(page),
+              "/v2/inputs/" + args["inputs"].sha256: args["inputs"].canonical_bytes(),
+              "/v2/contracts/" + digest(args["numeric_contract"]): args["numeric_contract"]}
+    def fetch(method, url, headers, body):
+        assert method == "GET" and url.startswith(API)
+        path = url.removeprefix(API)
+        return response(200, bodies.pop(path) if path.startswith(("/v2/inputs/", "/v2/contracts/")) else bodies[path])
+    monkeypatch.setattr(daemon, "time", SimpleNamespace(time=lambda: 1000))
+    monkeypatch.setattr(daemon, "bootstrap_worker", lambda *_: job.worker)
+    monkeypatch.setattr(daemon, "_enroll", lambda *_: args["consent"])
+    job.network.transport = fetch
+    for _ in range(2):
+        stop = daemon.Event()
+        execute = Mock(side_effect=lambda *a, **kw: stop.set())
+        monkeypatch.setattr(job.worker, "execute", execute)
+        assert daemon.serve_v2({"campaign": "campaign"}, stop) == 0
+        execute.assert_called_once_with(args["manifest"], args["inputs"], args["consent"], offer=args["offer"],
+                                        controller_utc_s=1000, numeric_contract=args["numeric_contract"])
+    assert len(bodies) == 2
+    bodies["/v2/time"] = wire.codec.encoded(dict(sample, utc_s=1001))
+    with pytest.raises(ValueError, match="clock"):
+        daemon._controller_utc(job.worker)
+    for kwargs in (dict(limit=65), dict(cursor=-1)):
+        with pytest.raises(ValueError):
+            job.network.fetch_offers("campaign", **kwargs)
+    for reply in (response(302, Location=HUB + "/clock"), response(200, b"x" * 4097)):
+        job.network.transport = Mock(return_value=reply)
+        with pytest.raises(ValueError, match="redirect|oversized"):
+            job.network.fetch_controller_time()
+
+
+def test_deploy_and_restore(tmp_path):
+    paths = {p.name: p for p in (Path(__file__).absolute().parents[1] / "deploy").rglob("*") if p.is_file()}
+    script, stub, config = paths["pq-deploy"], tmp_path / "docker", tmp_path / "config"
+    for path in (script, paths["init-project.sh"]):
+        subprocess.run(["bash", "-n", path], check=True)
+    compose = (script.parent / "relay/compose.yml").read_text()
+    assert all(x in compose for x in ('FORWARDED_ALLOW_IPS: "172.31.254.1"', "gateway: 172.31.254.1", "127.0.0.1:8443:8443"))
+    stub.write_text("""#!/bin/bash
+cd "$PQ_DEPLOY_STATE" && echo "$@" >> commands
+case "$*" in
+  network*) echo 172.17.0.1;; container*) test -f pq-relay.mount;; inspect*deploy*) echo "$PWD/pq-relay";;
+  inspect*spec*) echo true:old;; inspect*) echo true;;
+  create*) for arg; do [[ $arg == *:/run/secrets/pq-relay.json:ro ]] && echo "${arg%%:*}" > new.mount; done; echo new;;
+  rename*) test ! -f "$3.mount" && mv "$2.mount" "$3.mount";;
+  "rm -f new") rm pq-relay.mount;; "rm pq-relay.prev") rm pq-relay.prev.mount;;
+  start*) [[ $(cat "$(cat pq-relay.mount)") != broken ]];;
+  exec*) [[ $(cat "$(cat pq-relay.mount)") == good* && ! -e offline ]];;
+esac""")
+    stub.chmod(0o755)
+    (tmp_path / "cosign").symlink_to(stub)
+    env = dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}", PQ_DEPLOY_READY_TIMEOUT="0",
+               PQ_DEPLOY_STATE=str(tmp_path), PQ_RELAY_CONFIG=str(config), FLUX_JOB_ID="fake")
+    catalog, state = tmp_path / "deploy-catalog.json", tmp_path / "pq-relay"
+    Path(str(catalog) + ".sigstore.json").touch()
+    def deploy(*args):
+        return subprocess.run(["bash", script, "relay", "--catalog", catalog, *args], env=env, capture_output=True, text=True)
+    arch = "arm64" if os.uname().machine == "aarch64" else "amd64"
+    identity = "https://github.com/RobTand/prismaquant/.github/workflows/release.yml@refs/tags/v2.9.0"
+    config.write_text("good0")
+    for ref in (":latest", "@sha256:" + PIN):
+        row = dict(backend="relay", platform="linux/" + arch, registry_ref="ghcr.io/robtand/pq-relay" + ref,
+                   digest="sha256:" + PIN, oidc_identity=identity, oidc_issuer="https://token.actions.githubusercontent.com")
+        catalog.write_bytes(wire.codec.encoded(dict(schema="prismaquant.deploy.v1", tag="v2.9.0", images=[row])))
+        run, valid = deploy("--preflight-only"), ref.startswith("@")
+        log = (tmp_path / "commands").read_text()
+        assert "verify-blob" in log and ("pull " in log) == valid == (run.returncode == 0) == ("READY" in run.stdout)
+    run = deploy("--flux-job")
+    assert not run.returncode and "STAGED" in run.stdout and "READY" not in run.stdout and not (state / "current").is_symlink()
+    assert deploy().returncode == 0
+    config.write_text("goodA")
+    assert deploy().returncode == 0
+    pointers = [state / "current", state / "previous"]
+    targets = [p.resolve(strict=True) for p in pointers]
+    assert [(t / "config.json").read_text() for t in targets] == ["goodA", "good0"]
+    for bad, expected in (("broken", "Rollback verified"), ("timeout", "Rollback verified"), ("offline", "Rollback failed")):
+        config.write_text(bad)
+        (tmp_path / bad).touch()
+        run = deploy()
+        assert run.returncode and expected in run.stderr and "READY" not in run.stdout
+        assert ("timed out" in run.stderr) == (bad != "broken")
+        assert [p.resolve(strict=True) for p in pointers] == targets
+        assert Path((tmp_path / "pq-relay.mount").read_text().strip()).read_text() == "goodA"
+    (tmp_path / "offline").unlink()
+    assert deploy("--rollback").returncode == 0 and pointers[0].resolve() == targets[1]
+    log = (tmp_path / "commands").read_text()
+    assert log.count("rename pq-relay.prev pq-relay\nstart pq-relay\nexec pq-relay") == 3
+    assert "FORWARDED_ALLOW_IPS=172.17.0.1" in log and "127.0.0.1:8443:8443" in log
+
+
+def test_fleet_data_stays_off_relay_and_cloud(job):
+    storage = "https://storage.example.org"
+    entry = next(e for e in job.args["inputs"].entries if e.role.startswith("WEIGHT"))
+    origin = Mock(side_effect=[response(302, Location=HUB + "/weights"), response(200, b"immutable")])
+    policy = sandbox.OriginRedirectPolicy(API, METER, input_origin=storage, transport=origin)
+    with pytest.raises(ValueError, match="unlisted origin"):
+        policy.fetch(entry, job.args["manifest"].binding)
+    assert origin.call_count == 1 and origin.call_args.args[1].startswith(storage + "/source/model/resolve/")
+    assert policy.fetch_contract(digest(b"immutable")) == b"immutable"
+    assert origin.call_args.args[1] == storage + "/v2/contracts/" + digest(b"immutable")
+
+
+def test_bootstrap_signs_only_local_consent(job, tmp_path, monkeypatch):
+    config = tmp_path / "worker.json"
+    config.write_bytes(wire.codec.encoded(dict(
+        controller_public_key=PUBLIC.hex(), controller_origin=API, meter_origin=METER,
+        input_origin="https://storage.example.org", campaign="campaign", state_dir=str(tmp_path),
+        consent=dict(campaigns=["campaign"], max_gpu_temp_c=63, max_power_watts=99, transfer_limit_bytes=77))))
+    monkeypatch.setattr(daemon, "preflight_worker", lambda _: (job.launcher.capability, job.probe))
+    monkeypatch.setattr(daemon, "secrets", Mock(token_hex=lambda _: "tmp", token_bytes=Mock(side_effect=[WORKER, CONTROLLER])))
+    worker = daemon.bootstrap_worker(daemon.load_v2_config(config))
+    state, seed = daemon.open_worker_state(tmp_path, 3)
+    assert seed == WORKER and (state / "worker.seed").stat().st_mode & 0o777 == 0o600
+    assert daemon.open_worker_state(tmp_path, 4)[1] == CONTROLLER
+    assert worker.launcher.gpu == 3 and worker.network.accounting.limit == 77
+    worker.network.transport = job.http
+    binding = job.args["manifest"].binding
+    request, consent, _ = worker.enroll(binding, mode="BOINC_WEAK_KEY", account_key_digest_sha256=PIN, controller_utc_s=1000)
+    assert request.authentic(KEY) and consent.authentic(KEY)
+    post = job.http.posts[0][1]
+    assert post["consent"]["max_gpu_temp_c"] == 63 and post["consent"]["max_power_watts"] == 99
+    if "capability" in daemon.EnrollmentRequest.__dataclass_fields__:
+        assert post["capability"] == wire.loads(job.launcher.capability.canonical_bytes())
+    worker.enroll = Mock(side_effect=[ConnectionError(), wire.WorkerRefused()])
+    with pytest.raises(ConnectionError):
+        daemon._enroll(worker, binding, 1000)
+    pinned = next((worker.progress.parent / "enrolled/consent").iterdir())
+    assert daemon._enroll(worker, binding, 1001).authentic(KEY) and wire.loads(pinned.read_bytes())["digest"] == consent.sha256
+    restarted = daemon.bootstrap_worker(daemon.load_v2_config(config))
+    restarted.network.transport = job.http
+    for key, leader in ((PUBLIC, "other"), (KEY, binding.campaign_leader_id)):
+        restarted.launcher.controller_key = key
+        with pytest.raises(ValueError, match="consent changed"):
+            daemon._enroll(restarted, replace(binding, campaign_leader_id=leader), 1002)
+    (state / "worker.seed").chmod(0o644)
+    with pytest.raises(ValueError, match="unsafe"):
+        daemon.open_worker_state(tmp_path, 3)

@@ -27931,6 +27931,7 @@ pq_py_test(
         "//:tools/prismaquant_runtime_snapshot",
         "//:tools/prismaquant_source_bootstrap",
         "//:tools/publish_artifact",
+        "//:tools/qualify_fleet_host",
         "//:tools/quality_cpu_parity",
         "//:tools/quality_cpu_smoke",
         "//:tools/refresh_hosted_migration_pins",
@@ -28963,6 +28964,7 @@ pq_py_test(
         "//:tools/pq_profile_child.py",
         "//:tools/pq_row_profile_observer.py",
         "//:tools/publish_artifact.py",
+        "//:tools/qualify_fleet_host.py",
         "//:tools/quality_cpu_parity.py",
         "//:tools/quality_cpu_smoke.py",
         "//:tools/render_identity.py",
@@ -30808,6 +30810,10 @@ pq_py_test(
 pq_py_library(
     name = "test_pq_worker_sandbox_lib",
     srcs = [
+        "test_pq_worker_sandbox.py",
+    ],
+    data = [
+        "//:files/deploy",
         "test_pq_worker_sandbox.py",
     ],
     deps = [

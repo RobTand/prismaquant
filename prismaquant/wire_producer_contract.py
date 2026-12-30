@@ -1,5 +1,6 @@
 """Image and source pins shared by the wire launcher, encoder and reader."""
 from dataclasses import dataclass
+from pathlib import Path
 import re
 
 
@@ -30,18 +31,50 @@ def require_wire_serving_image(planned, image):
             raise ValueError("wire producers require the pinned serving image in the plan")
 
 
-def probed_wire_gpu_arch(torch_module) -> str:
+def probed_wire_gpu_arch(torch_module=None, device: int = 0) -> str:
     """Measure the visible GPU ISA token without importing the serving package."""
+    if type(torch_module) is int:
+        device, torch_module = torch_module, None
+    if torch_module is None:
+        import torch as torch_module
     if getattr(getattr(torch_module, "version", None), "hip", None):
-        name = getattr(torch_module.cuda.get_device_properties(0), "gcnArchName", None)
+        name = getattr(torch_module.cuda.get_device_properties(device), "gcnArchName", None)
         if not isinstance(name, str) or not name.strip():
             raise ValueError("ROCm wire producer reports no gcnArchName")
         token = name.strip().split(":", 1)[0]
         if not re.fullmatch(r"gfx[0-9a-z]+", token):
             raise ValueError(f"unexpected ROCm gcnArchName {name!r}")
         return token
-    major, minor = torch_module.cuda.get_device_capability(0)
+    major, minor = torch_module.cuda.get_device_capability(device)
     return f"sm_{major}{minor}"
+
+
+def detect_device_memory_domain(device: int = 0, *, torch_module=None):
+    """Report available bytes. Never count a shared memory pool twice."""
+    domain = dict(device=device, gpu_isa=None, is_uma=False, host_spill_bytes=0,
+                  vram_total_bytes=0, vram_free_bytes=0)
+    try:
+        if torch_module is None:
+            import torch as torch_module
+        cuda = torch_module.cuda
+        if not cuda.is_available():
+            return domain
+        isa = probed_wire_gpu_arch(torch_module, device)
+        props = cuda.get_device_properties(device)
+        uma = (isa.startswith("sm_121") or isa in {"gfx1151", "gfx1150", "gfx1103", "gfx1036", "sm_87"}
+               or getattr(props, "integrated", False) is True)
+        domain.update(gpu_isa=isa, is_uma=uma)
+        free, total = cuda.mem_get_info(device)
+        if type(free) is int and type(total) is int and 0 <= free <= total:
+            domain.update(vram_total_bytes=total, vram_free_bytes=free)
+        if not uma:
+            for line in Path("/proc/meminfo").read_text().splitlines():
+                if line.startswith("MemAvailable:"):
+                    domain["host_spill_bytes"] = int(line.split()[1]) * 1024
+                    break
+    except (ImportError, AttributeError, AssertionError, RuntimeError, ValueError, OSError, TypeError, IndexError):
+        pass
+    return domain
 
 
 # Discovery is separate from encoder qualification. A device also needs a qualified kernel.
@@ -72,6 +105,12 @@ def validate_volunteer_encoder_isa(isa: str, *, encoding: bool = True) -> str:
     return isa
 
 
+def encoder_qualified_gpu_arch(device=0):
+    domain = detect_device_memory_domain(device)
+    validate_volunteer_encoder_isa(domain["gpu_isa"])
+    return domain
+
+
 @dataclass(frozen=True)
 class ReleaseSigningPolicy:
     """Use independent pins from the verified release, never from the worker claim."""
@@ -82,3 +121,14 @@ class ReleaseSigningPolicy:
     image_or_wheel_sha256: str
     min_tuf_metadata_version: int
     min_client_version: str
+
+
+def measured_host_evidence(host, role, *, schema):
+    """Keep measured parity counts with the exact device, image and kernel that produced them."""
+    claim = host["qualifications"][role]
+    if host["uma"] and host["host_bytes"]:
+        raise ValueError("UMA has no independent host spill")
+    if not re.fullmatch(r"[^@\s]+@sha256:[0-9a-f]{64}", claim["image"]):
+        raise ValueError("qualification requires an immutable image")
+    fields = ("host", "platform", "device", "gpus", "shares_per_gpu", "uma", "device_bytes", "host_bytes")
+    return dict(schema=schema, role=role, **{key: host[key] for key in fields}, **claim)

@@ -2,6 +2,7 @@
   <!-- Publish code_sign_public SHA-256 = REPLACE_WITH_OFFLINE_FINGERPRINT before attachment.
        cs_scheduler.cpp:825 uses trust on first use (TOFU). Verify the fingerprint independently.
        Sign only the static pq_routed_encode binary offline with crypt_prog. Install its signature with update_versions. -->
+  <!-- init-project.sh sets the DB password, public origin and offline fingerprint on first use. -->
   <config>
     <long_name>PrismaQuant routed encode</long_name>
     <host>pqboinc</host>

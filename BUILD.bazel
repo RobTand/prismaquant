@@ -6101,6 +6101,9 @@ pq_py_library(
     srcs = [
         "prismaquant/wire_producer_contract.py",
     ],
+    deps = [
+        "@pq_pip//torch",
+    ],
 )
 
 pq_py_library(
@@ -6354,6 +6357,24 @@ pq_py_library(
         ":prismaquant/measured_runtime_prices",
         ":prismaquant/runtime_provenance",
         ":prismaquant/schemas",
+    ],
+)
+
+pq_py_library(
+    name = "tools/qualify_fleet_host",
+    srcs = [
+        "tools/qualify_fleet_host.py",
+    ],
+    data = [
+        "tools/qualify_fleet_host.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/artifact_store",
+        ":prismaquant/contract_checks",
+        ":prismaquant/digests",
+        ":prismaquant/fleet_defaults",
+        ":prismaquant/wire_producer_contract",
     ],
 )
 
@@ -7598,7 +7619,9 @@ pq_py_library(
         ":prismaquant/pq_worker_daemon",
         ":prismaquant/pq_worker_sandbox",
         ":prismaquant/staged_manifest",
+        ":prismaquant/urtq_encode_fast",
         ":prismaquant/urtq_names",
+        "@pq_pip//torch",
     ],
 )
 

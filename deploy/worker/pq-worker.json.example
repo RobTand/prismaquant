@@ -1,0 +1,13 @@
+{
+  "controller_origin": "https://relay.example.org",
+  "input_origin": "https://storage.example.org",
+  "meter_origin": "https://meter.example.org",
+  "controller_public_key": "REPLACE_WITH_CONTROLLER_PUBLIC_KEY_HEX",
+  "campaign": "example",
+  "consent": {
+    "campaigns": [],
+    "max_gpu_temp_c": 75,
+    "max_power_watts": 140,
+    "transfer_limit_bytes": 10737418240
+  }
+}

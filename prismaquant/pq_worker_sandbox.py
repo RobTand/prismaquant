@@ -168,9 +168,14 @@ class OriginRedirectPolicy:
     """Only GET may redirect. Keep controller and upload bodies on their own origins."""
 
     def __init__(self, controller_origin, meter_origin, *, hf_origins=HF_ORIGINS, transport=_https,
-                 accounting=None):
+                 accounting=None, input_origin=None):
         self.controller = _origin(controller_origin, pin=True)
         self.meter = _origin(meter_origin, pin=True)
+        self.input_origin = _origin(input_origin, pin=True) if input_origin is not None else None
+        if self.input_origin:
+            check.require(self.input_origin not in HF_ORIGINS and self.controller != self.meter,
+                          "use separate fleet storage and coordination origins")
+            hf_origins = (self.input_origin,)
         self.hf = frozenset(_origin(url, pin=True) for url in hf_origins)
         self.pq_origins = frozenset((self.controller, self.meter))
         self.transport, self.accounting = transport, accounting or BoincAccountingHook()
@@ -192,12 +197,15 @@ class OriginRedirectPolicy:
         first = self.validate(url)
         for _ in range(6):
             origin = self.validate(url)
-            check.require(origin == first or method == "GET" and origin in self.hf, "foreign redirect")
+            check.require(origin == first or (not self.input_origin and entry is not None
+                                              and method == "GET" and origin in self.hf), "foreign redirect")
             headers = strip_pq_headers_for_origin(url, headers, pq_origins=self.pq_origins)
             if active:
                 active()
             with closing(self.transport(method, url, headers, body)) as response:
                 status = response.status
+                if status == 403 and url == self.controller + "/v2/enroll/register":
+                    raise wire.WorkerRefused("enrollment refused")
                 if status in (408, 429) or 500 <= status < 600:
                     raise ConnectionError(f"HTTP {status}")
                 meta = {k.lower(): v for k, v in response.headers.items()}
@@ -243,7 +251,8 @@ class OriginRedirectPolicy:
         if not urlsplit(url).scheme:
             check.require(re.fullmatch(r"[A-Za-z0-9_./-]+", url) and not url.startswith("/")
                           and ".." not in url.split("/"), "invalid input path")
-            base = (f"https://huggingface.co/{binding.public_source_hf_repo}/resolve/{binding.source_commit_sha}"
+            source = self.input_origin or "https://huggingface.co"
+            base = (f"{source}/{binding.public_source_hf_repo}/resolve/{binding.source_commit_sha}"
                     if weights else self.meter)
             url = f"{base}/{url}" if weights else f"{base}/v2/object"
         origin = self.validate(url)
@@ -257,6 +266,34 @@ class OriginRedirectPolicy:
         check.require(len(data) == entry.byte_size and bytes_sha256hex(data) == entry.sha256, "input mismatch")
         return data
 
+    def fetch_offers(self, campaign_id, cursor=0, limit=32):
+        check.string(campaign_id, where="campaign", pattern=wire._ID)
+        check.integer(cursor, where="offer cursor", minimum=0)
+        check.integer(limit, where="offer limit", minimum=1, maximum=64)
+        url = f"{self.controller}/v2/offers/{campaign_id}?cursor={cursor}&limit={limit}"
+        page = check.mapping(wire.loads(self._request("GET", url, limit=4 << 20)), where="offer page")
+        check.require(type(page.get("offers")) is list and len(page["offers"]) <= limit, "invalid offer page")
+        if page["next_cursor"] is not None:
+            check.integer(page["next_cursor"], where="next cursor", minimum=0)
+        return page
+
+    def fetch_input_manifest(self, sha256):
+        check.sha256(sha256, where="input manifest")
+        raw = self._request("GET", self.controller + "/v2/inputs/" + sha256, limit=1 << 20)
+        record = wire.ComputeInputManifestV2.parse(wire.loads(raw))
+        check.require(record.sha256 == sha256, "wrong input manifest")
+        return record
+
+    def fetch_contract(self, sha256):
+        check.sha256(sha256, where="numeric contract")
+        origin = self.input_origin or self.controller
+        raw = self._request("GET", origin + "/v2/contracts/" + sha256, limit=16 << 20)
+        check.require(bytes_sha256hex(raw) == sha256, "wrong numeric contract")
+        return bytes(raw)
+
+    def fetch_controller_time(self):
+        return wire.loads(self._request("GET", self.controller + "/v2/time", limit=4096))
+
     def request_enrollment_challenge(self):
         from .dag_federated_enrollment import PowChallenge
 
@@ -265,14 +302,16 @@ class OriginRedirectPolicy:
         return PowChallenge.parse(wire.loads(raw))
 
     def post_enrollment(self, action, record):
-        check.require(action in ("register", "consent"), "invalid enrollment action")
+        check.require(action in ("register", "consent", "capability"), "invalid enrollment action")
         reply = self.post("enroll/" + action, record)
         check.require(reply.get("worker_key_id") == record.worker_key_id, "enrollment worker mismatch")
         return reply
 
     def post(self, action, record):
+        body = record.canonical_bytes()
+        check.require(len(body) <= 65536, "oversized relay request")
         raw = self._request("POST", self.controller + "/v2/" + action, limit=1 << 20,
-                            body=record.canonical_bytes(), headers={"Content-Type": "application/json"})
+                            body=body, headers={"Content-Type": "application/json"})
         reply = check.mapping(wire.loads(raw), where="relay response")
         check.require(reply.get("id") == record.sha256, "relay acknowledgment mismatch")
         return reply
@@ -369,12 +408,15 @@ class SandboxLauncher:
     """The installed runtime owns the command. Only the request and verified input files enter the sandbox."""
 
     def __init__(self, controller_public_key, worker_public_key, capability, probe, *, client_version,
-                 gpu_device_num=None, cancellation=wire.ChildCancellationPolicy(), test_runner=None,
+                 trust_class=wire.TrustClass.PUBLIC_VOLUNTEER, gpu_device_num=None, cancellation=wire.ChildCancellationPolicy(), test_runner=None,
                  clock=suspend_clock, sleep=time.sleep, device_resolver=resolve_gpu_node):
         wire.check_ed25519_public_key(controller_public_key)
         wire.check_ed25519_public_key(worker_public_key)
         self.controller_key, self.worker_key = controller_public_key, worker_public_key
         self.worker_id = wire.worker_key_id_from_public_key(worker_public_key)
+        self.trust_class = wire.TrustClass(trust_class)
+        check.require(self.trust_class in (wire.TrustClass.PUBLIC_VOLUNTEER, wire.TrustClass.TRUSTED_REMOTE_FLEET),
+                      "unsupported worker trust class")
         self.capability, self.probe, self.cancellation = capability, probe, cancellation
         self.clock, self.sleep, self.test_runner = clock, sleep, test_runner
         check.require(re.fullmatch(r"[0-9]+(?:\.[0-9]+){2}", client_version), "invalid client version")
@@ -383,6 +425,14 @@ class SandboxLauncher:
             gpu_device_num = parse_gpu_device_num(os.environ.get("GPU_DEVICE_NUM", "0"))
         self.gpu = check.integer(gpu_device_num, where="GPU_DEVICE_NUM", minimum=0, maximum=63)
         self.device_resolver = device_resolver
+
+    def require_runtime(self, manifest):
+        check.require(self.version >= tuple(map(int, manifest.software.min_client_version.split("."))),
+                      "TUF minimum client version")
+        cap = self.capability
+        check.require(cap.encoding and cap.image_or_wheel_sha256 == manifest.software.image_or_wheel_sha256
+                      and manifest.k <= cap.shape_bounds[0] and manifest.n <= cap.shape_bounds[1]
+                      and set(manifest.computation.candidate_rate_menu) <= set(cap.rate_menu), "unqualified runtime")
 
     def preflight(self, manifest, inputs, consent, numeric_contract):
         check.require(type(manifest) is wire.WorkManifestV2 and manifest.authentic(self.controller_key),
@@ -394,17 +444,14 @@ class SandboxLauncher:
         check.require(type(numeric_contract) is bytes and len(numeric_contract) <= 16 << 20
                       and bytes_sha256hex(numeric_contract) == manifest.computation.numeric_contract_sha256,
                       "numeric contract mismatch")
-        check.require(self.version >= tuple(map(int, manifest.software.min_client_version.split("."))),
-                      "TUF minimum client version")
-        cap = self.capability
-        check.require(cap.encoding and cap.image_or_wheel_sha256 == manifest.software.image_or_wheel_sha256
-                      and manifest.k <= cap.shape_bounds[0] and manifest.n <= cap.shape_bounds[1]
-                      and set(manifest.computation.candidate_rate_menu) <= set(cap.rate_menu), "unqualified runtime")
+        self.require_runtime(manifest)
         if self.test_runner is None:
             check.require(os.access("/usr/bin/bwrap", os.X_OK), "network sandbox unavailable")
 
     def authorize(self, manifest, consent, lease, offer, controller_utc_s):
-        worker = wire.WorkerIdentity(self.worker_id, wire.TrustClass.PUBLIC_VOLUNTEER, (manifest.operation,))
+        worker = wire.WorkerIdentity(self.worker_id, self.trust_class, (manifest.operation,))
+        if self.trust_class == wire.TrustClass.PUBLIC_VOLUNTEER:
+            check.require(type(offer) is wire.BoincWorkOfferRef, "public worker requires signed BOINC offer")
         check.require(type(lease) is wire.ControllerSignedLeaseGrant, "expected signed grant")
         lease.require_authorized(manifest, worker, self.controller_key, controller_utc_s=controller_utc_s,
                                  offer=offer, consent=consent, worker_public_key=self.worker_key)

@@ -14,11 +14,20 @@ ENV PQ_REQUIRE_HOST_PID=1 PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/tmp
     NVIDIA_DRIVER_CAPABILITIES=compute,utility
 RUN apt-get update && apt-get install -y --no-install-recommends \
     bubblewrap ca-certificates python3-venv libgomp1 && rm -rf /var/lib/apt/lists/* && \
-    python3 -m venv /opt/prismaquant && install -d -o 65532 -g 65532 /cache
+    python3 -m venv /opt/prismaquant && install -d -o 65532 -g 65532 /cache /var/lib/prismaquant/volunteer
 # The NVIDIA container runtime supplies libnvidia-ml and nvidia-smi.
-RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cu130 torch==2.14.1+cu130 && \
-    pip install --no-cache-dir numpy==2.3.5 urllib3==2.6.3 packaging==25.0 cryptography==46.0.5 \
-    nvidia-ml-py==13.580.82 pqx-ext==0.4.1
+ARG TARGETARCH
+RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
+    case "$TARGETARCH" in \
+      amd64) sha=e3ec9b662234fdd4b147414ad53ac78ff5aa17cd9286762d8257b92418f5d4e9 ;; \
+      arm64) sha=3b14005dace6178e6481e7930bcbf38890889d87e53a4f9afe137c75c19fff63 ;; \
+      *) exit 1 ;; \
+    esac && \
+    pip install --only-binary=:all: --index-url https://download.pytorch.org/whl/cu130 torch==2.14.1+cu130 && \
+    pip install --only-binary=:all: numpy==2.3.5 urllib3==2.6.3 packaging==25.0 cryptography==46.0.5 \
+    nvidia-ml-py==13.580.82 && \
+    echo "pqx-ext==0.4.1 --hash=sha256:$sha" | \
+    pip install --only-binary=:all: --no-deps --require-hashes -r /dev/stdin
 WORKDIR /opt/prismaquant
 COPY prismaquant/__init__.py prismaquant/contract_checks.py prismaquant/digests.py \
      prismaquant/file_identity.py prismaquant/io_buffers.py prismaquant/io_rs.py prismaquant/io_engine.py \
@@ -40,7 +49,8 @@ COPY prismaquant/__init__.py prismaquant/contract_checks.py prismaquant/digests.
      prismaquant/pqx_backend.py prismaquant/pqx_header.py prismaquant/pqx_pool.py \
      prismaquant/pqx_spec.py prismaquant/pqx_rates.py prismaquant/pqx_dsv41_contract.py \
      ./lib/python3.12/site-packages/prismaquant/
+RUN chmod -R a-w ./lib/python3.12/site-packages/prismaquant
 USER 65532:65532
-VOLUME ["/cache", "/tmp"]
+VOLUME ["/cache", "/tmp", "/var/lib/prismaquant/volunteer"]
 ENTRYPOINT ["python", "-I", "-B", "-u", "-m", "prismaquant.pq_worker_daemon_v2"]
 CMD ["--config", "/run/secrets/pq-worker.json"]

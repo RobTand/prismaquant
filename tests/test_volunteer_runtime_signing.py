@@ -392,3 +392,44 @@ def test_release_job_and_keyless_handoff():
         assert token in commands
     assert not re.search(r"secrets[.\[]|private[_ -]?key|crypt_prog\s+-sign|--key\b", str(job), re.I)
     assert job["steps"][-1]["uses"].startswith("actions/upload-artifact@")
+    assert [k for k, v in jobs.items() if v.get("permissions", {}).get("packages") == "write"] == ["registry-publish"]
+    job = jobs["registry-publish"]
+    assert all(x in job["if"] for x in ("RobTand/prismaquant", "refs/tags/v", "PQ_FREE_PUBLIC_RELEASE", "!github.event.repository.private"))
+    assert job["permissions"]["id-token"] == "write"
+    assert all(x in str(job) for x in ("ghcr.io/robtand/pq-worker-cuda", "imagetools create", "sign-blob", "deploy-catalog.json"))
+    assert "ubuntu-24.04-arm" in str(jobs["volunteer-runtime-native"])
+
+
+def test_native_image_pins():
+    images = ROOT / "docker"
+    cuda = (images / "Dockerfile.pq-worker").read_text()
+    assert "ARG TARGETARCH" in cuda and "--require-hashes" in cuda
+    for arch, sha in (("amd64", "e3ec9b662234fdd4b147414ad53ac78ff5aa17cd9286762d8257b92418f5d4e9"),
+                      ("arm64", "3b14005dace6178e6481e7930bcbf38890889d87e53a4f9afe137c75c19fff63")):
+        assert f"{arch}) sha={sha}" in cuda
+    rocm = (images / "Dockerfile.pq-worker-rocm").read_text()
+    assert "#sha256=126f00ae5c014c4ec919e30ab08dd59a934f0686ffd16ee2eedcc71c1c83e6ee" in rocm
+    relay = (images / "Dockerfile.pq-relay").read_text()
+    for token in ("USER 65532:65532", "HEALTHCHECK", "8443/healthz", '"--host", "0.0.0.0", "--port", "8443"',
+                  "prismaquant.dag_federated_relay", "/var/lib/prismaquant/relay"):
+        assert token in relay
+    assert all("--only-binary=:all:" in line for image in (cuda, rocm, relay)
+               for line in image.splitlines() if "pip install" in line)
+
+
+@pytest.mark.parametrize("isa,uma", [("gfx1151", True), ("sm_121", True), ("sm_120", False)])
+def test_device_memory_and_qualification_evidence(isa, uma):
+    from types import SimpleNamespace as Obj
+    cuda = Obj(is_available=lambda: True, get_device_properties=lambda i: {2: Obj(gcnArchName=isa + ":xnack-")}[i],
+               get_device_capability=lambda i: {2: (12, int(isa[-1]))}[i], mem_get_info=lambda i: {2: (5, 8)}[i])
+    torch = Obj(cuda=cuda, version=Obj(hip=isa.startswith("gfx")))
+    assert producer.probed_wire_gpu_arch(torch, device=2) == isa
+    domain = producer.detect_device_memory_domain(2, torch_module=torch)
+    assert domain["is_uma"] == uma and domain["vram_free_bytes"] == 5
+    assert not uma or domain["host_spill_bytes"] == 0
+    role = dict(image="example.org/worker@sha256:" + IMAGE, kernel=DSSE, numeric_class=isa, rate=1.5)
+    host = dict(host="new", device=isa, gpus=1, shares_per_gpu=1, device_bytes=8, host_bytes=0 if uma else 4,
+                uma=uma, platform="x86_64-rocm" if isa.startswith("gfx") else "aarch64-cuda",
+                qualifications={"encode": role})
+    proof = producer.measured_host_evidence(host, "encode", schema="prismaquant.host_evidence.v1")
+    assert proof["image"] == role["image"] and proof["device"] == isa and proof["rate"] == 1.5
