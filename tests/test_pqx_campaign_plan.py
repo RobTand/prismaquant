@@ -890,3 +890,32 @@ def test_release_declaration_is_closed():
                 spec | dict(kv_record_bytes=[584, 0])):
         with pytest.raises(ValueError, match="release"):
             ReleaseSpec.from_dict(bad)
+
+
+def test_engram_mxfp8_keeps_both_planes_only_for_an_admitted_role(monkeypatch):
+    from prismaquant import pqx_runtime, pqx_topology
+    from prismaquant.model_profiles.registry import resolve_profile
+
+    release = resolve_profile("deepseek_v41", ["DeepseekV41ForCausalLM"]).release()
+    header = {f"layers.{layer}.engram.wkv.{suffix}": dict(shape=shape, dtype=dtype)
+              for layer in (1, 14) for suffix, shape, dtype in
+              [("weight", [25600, 6144], "F8_E4M3"), ("scale", [800, 192], "F8_E8M0")]}
+    sizes = {key: prod(row["shape"]) for key, row in header.items()}
+    pairs, _ = source_read_plan.bind_source_scales(header, {"quantization_config": {"weight_block_size": [32, 32]}})
+    widened, dropped = pqx_topology.fixed_conversions(sizes, pairs, [])
+    assert sum(x for x, _ in pqx_topology.served_fixed_bytes(sizes, header, widened, dropped, release, "tp1").values()) == 629_145_600
+    tokens = ["dsv41_native_mx_v1"]
+    with pytest.raises(ValueError, match="must_understand"):
+        pqx_spec.resolve_cohort_capabilities("extended", tokens)
+    contract = SimpleNamespace()
+    monkeypatch.setattr(pqx_runtime, "contract_v2", lambda: contract)
+    with pytest.raises(ValueError, match="lacks mxfp8"):
+        pqx_topology.fixed_conversions(sizes, pairs, tokens)
+    contract.DSV41_NATIVE_CONTRACT = dict(schema="vllm_pqx.dsv41_native.v1", capability_token=tokens[0], targets=("sm_121a",),
+         routes={"mxfp8_32x32": "native"}, planes={"mxfp8_32x32": ("F8_E4M3[N,K]", "F8_E8M0[N/32,K/32]")})
+    conversions = pqx_topology.fixed_conversions(sizes, pairs, tokens)
+    for topology, per_rank in [("tp1", 314_880_000), ("tp2", 157_440_000)]:
+        held = pqx_topology.served_fixed_bytes(sizes, header, *conversions, release, topology)
+        assert sum(n for _, n in held.values()) == per_rank
+        assert held["layers.14.engram.wkv.scale"] == (153600, 153600 if topology == "tp1" else 76800)
+        assert not pqx_topology.artifact_contract(sizes, *conversions, release, topology)["fixed_tensors"]

@@ -1,0 +1,279 @@
+"""One CPU, 1 GiB. Synthetic reports for two distinct worker lifetimes on each host."""
+import json
+
+import pytest
+
+from prismaquant import pqx_runtime, pqx_stage4_qual as qual
+from prismaquant.digests import bytes_sha256hex, file_sha256hex
+from prismaquant.spark_mem_profile import HEADER, PHASES, PYNCCL
+
+
+def write(path, obj):
+    path.write_text(json.dumps(obj))
+
+
+def edit(path, **change):
+    write(path, json.loads(path.read_bytes()) | change)
+
+
+def arm(root, tp=2, sequences=1):
+    (root / "release").mkdir()
+    sums = b"f" * 64 + b"  config.json\n"
+    (root / "release/SHA256SUMS").write_bytes(sums)
+    release = bytes_sha256hex(sums)
+    if tp == 2:
+        weights, utilization = 90_000_000_000, 0.86
+        ctx, blocks, kv, required = 1048576, 17317, 2024842176, 117794645952
+        if sequences == 2:
+            blocks, kv, required = 34633, 4049567424, 119819371200
+    else:
+        weights, utilization = 100_000_000_000, 0.9
+        ctx, blocks, kv, required = 8192, 1061, 124060608, 115057998528
+    cond = dict(context_tokens=ctx - 1, max_model_len=ctx, sequences=sequences, kv_cache_bytes=kv, embed_mode="nvme", admission_limit_bytes=108 << 30,
+                free_floor_bytes=6 << 30, required_mem_available_bytes=[required] * tp)
+    if tp == 2:
+        cond["reserve_bytes"] = 19327352832
+    env = dict(PQX_RELEASE_SHA256=release, PQX_EMBED_MODE="nvme", PQX_ENGRAM_MODE="nvme", PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True")
+    args = ["--load-format", "pqx", "--language-model-only", "--enforce-eager", "--no-enable-prefix-caching",
+            "--max-model-len", str(ctx), "--max-num-seqs", str(sequences), "--max-num-batched-tokens", "2048",
+            "--kv-cache-memory-bytes", str(kv), "--gpu-memory-utilization", str(utilization)]
+    if tp == 2:
+        args += ["--tensor-parallel-size", "2"]
+    exp = root / "export.json"
+    write(exp, dict(schema="prismaquant.pqx_export.v2", runtime=pqx_runtime.PIN_V2, topology=f"tp{tp}", use="release",
+                    tables={"embed.weight": "local_nvme", "layers.1.engram.embed.weight": "local_nvme"},
+                    must_understand=["urtq1", "urtq1_quarter_rates_v1", "moe_tp_fp32_partial" if tp == 2 else "moe_reference_boundaries"],
+                    conditions=cond, delta_bytes=[0] * (tp + 1), resident_by_rank=[weights] * tp, serve=dict(env=env, args=args)))
+    live = qual.PINS | dict(release_sha256=release, tp=tp, max_model_len=ctx, sequences=sequences, expert_parallel=False, admission_limit_bytes=108 << 30,
+                            prefix_caching=False, max_num_batched_tokens=2048, num_blocks=blocks, kv_cache_bytes=kv,
+                            free_floor_bytes=6 << 30, embed_mode="nvme", engram_mode="nvme", gpu_memory_utilization=utilization,
+                            allocator="expandable_segments:True")
+    routes = dict(urtq1=dict(native=1, plain=0, fallback=0))
+    resident = weights + 537716544
+    for mode in ("eager", "graph"):
+        folder = root / mode
+        folder.mkdir()
+        eager = mode == "eager"
+        for rank in range(tp):
+            host, pid = ("sparky", "sparklina")[rank], 99 + rank
+            identity = dict(rank=rank, host_id=host, job_id="f123" if eager else "f456")
+            lifetime = f"boot{rank}:{123 if eager else 345}"
+            trace = identity | dict(export_sha256=file_sha256hex(exp), release_sha256=release)
+            process = dict(pid=pid, process_lifetime=lifetime, RssAnon=123, RssShmem=7, smaps_rollup={"Pss": 111})
+            rows = []
+            for i, phase in enumerate(PHASES):
+                if eager and phase == "graph_capture":
+                    continue
+                model, cache = resident if i >= 2 else 0, kv if i >= 3 else 0
+                cuda = dict(model_bytes=model, kv_bytes=cache, unique_bytes=model + cache, allocated=model + cache, reserved=model + cache, workspace_bytes=0)
+                row = trace | dict(phase=phase, pid=pid, start=101 + i, end=101.5 + i, available=22 << 30, swap_free=700 << 10, cuda=cuda, processes=[process])
+                if phase == "nccl_init":
+                    row["pynccl"] = dict(disabled=False, owners=dict(tp="tp", ep="ep")) if tp == 2 else None
+                if phase == "nccl_init" and tp == 2:
+                    for j, event in enumerate(PYNCCL):
+                        rows.append(json.dumps(row | dict(phase=event, start=101.6+j/10, end=101.65+j/10, group=event[:2]+":0",
+                                  world_size=2, nccl_version=23000, available=(22 << 30)-j*50, cuda=cuda | dict(free=[900, 530, 500, 200][j]))))
+                if phase == "weight_load":
+                    row.update(runtime=pqx_runtime.PIN_V2, routes=routes, activations=[["bf16", "bf16", 1]])
+                    row["engram_wkv_bytes"] = {f"layers.{k}.engram.wkv": 314572800 // tp for k in (1, 14)}
+                if phase == "kv_init":
+                    row["live"] = live | dict(eager=eager)
+                if phase == "graph_capture":
+                    row["graph"] = dict(cudagraph_mode="PIECEWISE", use_breakable_cudagraph=True, cudagraph_capture_sizes=[1, 2, 4, 8])
+                if phase == "prefill":
+                    row.update(memory_prompt_tokens=ctx - 1, requests=sequences)
+                    if rank == 0:
+                        write(folder / "memory_proof.json", trace | dict(pid=pid, end=row["end"], memory_prompt_tokens=ctx - 1, requests=sequences))
+                if phase == "decode":
+                    row.update(t_start=107.75, t_end=107.95)
+                    if not eager:
+                        row.update(replays_before=19, replays_after=20)
+                rows.append(json.dumps(row))
+            profile, memory = folder / f"profile_rank{rank}.jsonl", folder / f"memory_rank{rank}.csv"
+            profile.write_text("\n".join(rows) + "\n")
+            memory.write_text(",".join(HEADER) + "\n" + "".join(
+                f"{i},{125000000 if i == 100 else 21000000},1,2,{i},4,{800-i}\n" for i in range(100, 221)))
+            write(folder / f"trace_rank{rank}.json", trace | dict(exit_code=0, profile_sha256=file_sha256hex(profile), memory_sha256=file_sha256hex(memory)))
+            def chart(name, units, label, value):
+                return dict(chart=name, labels=["time", label], units=units, update_every=10, data=[[s, value] for s in range(90, 231, 10)])
+            write(folder / f"netdata_rank{rank}.json", identity | dict(memory=chart("system.ram", "MiB", "free", 8000),
+                  power=chart("nvidia_smi.gpu0_power_draw", "W", "power_draw", 100 + rank * 20)))
+            if eager:
+                tensor = dict(pid=pid, process_lifetime=lifetime, device="cuda:0", storage_ptr=4096, storage_bytes=resident)
+                write(folder / f"inspect_rank{rank}.json", dict(host_id=host, rank=rank, urtq1_routes=routes["urtq1"], routes_all=routes,
+                      accounting_scope="vllm_resident_tensors_cuda_unique_v1", cross_process_pointer_join=False, unexplained_storage_bytes=0,
+                      resident_bytes=resident, resident_tensors=[tensor, tensor], engram_resident_bytes=0,
+                      h16=dict(total=193, matched=192, fp32_small_m_bit_equal_pct=100, h16_rel_l2_error=.004)))
+        windows = dict(prefill=dict(t_start=110, t_end=160, requests=2, prompt_tokens=4096, completion_tokens=2, tokens=4096),
+                       decode=dict(t_start=165, t_end=215, requests=4, prompt_tokens=256, completion_tokens=1024, tokens=1024))
+        write(folder / "probe.json", dict(mode=mode, export_sha256=file_sha256hex(exp), job_id=identity["job_id"],
+              memory=dict(t_start=106.6, t_end=107.6, requests=sequences, prompt_tokens=sequences*(ctx-1), completion_tokens=sequences),
+              parity=dict(t_start=107.7, t_end=109.5, requests=4, prompt_tokens=421, completion_tokens=64),
+              tokens=[7]*64, logprobs=[0. if eager else -.01]*64, windows=windows))
+    return root
+
+
+@pytest.mark.parametrize("tp", [1, 2])
+def test_qualify_requires_shared_backing_once_and_aggregates_board_energy(tmp_path, tp):
+    result = qual.qualify(arm(tmp_path, tp), tmp_path)
+    assert result["status"] == "PASS"
+    assert result["runs"]["eager"]["ranks"][-1]["min_mem_available_bytes"] == 21504000000
+    assert result["runs"]["graph"]["ranks"][0]["peak_uma_used_bytes"] == 106496122880
+    assert result["runs"]["graph"]["ranks"][-1]["replay_delta"] == 1
+    assert result["runs"]["graph"]["power"]["decode"]["tok_per_joule"] == 1024 / (5000 if tp == 1 else 11000)
+    assert result["runs"]["graph"]["parity"] == dict(tokens=64, max_logprob_abs_diff=.01)
+    if tp == 2:
+        comms = result["runs"]["graph"]["ranks"][1]["pynccl"]
+        assert (comms["tp"]["cuda_free_drop"], comms["ep"]["cuda_free_drop"]) == (370, 300)
+
+
+@pytest.mark.parametrize("path", ["eager/memory_rank0.csv", "graph/memory_rank1.csv", "eager/memory_proof.json",
+                                  "graph/memory_proof.json", "graph/netdata_rank1.json", "eager/profile_rank1.jsonl"])
+def test_missing_evidence_never_qualifies(tmp_path, path):
+    root = arm(tmp_path)
+    (root / path).unlink()
+    with pytest.raises(FileNotFoundError):
+        qual.qualify(root, root)
+
+
+@pytest.mark.parametrize("fault,error", [
+    ("empty", "missing memory CSV header"), ("header", "incomplete memory trace"), ("short", "incomplete memory trace"),
+    ("gap", "memory trace gap"), ("floor", "free floor breached"), ("garbage", "malformed memory sample"),
+    ("wrong_hash", "trace receipt differs"), ("peak", "peak UMA exceeds rank budget"), ("startup", "insufficient startup memory"),
+])
+def test_incomplete_memory_trace(tmp_path, fault, error):
+    root = arm(tmp_path)
+    path = root / "graph/memory_rank1.csv"
+    lines = path.read_text().splitlines()
+    if fault in ("empty", "header", "short"):
+        lines = lines[:["empty", "header", "short"].index(fault)]
+    elif fault == "startup":
+        lines[1] = lines[1].replace("125000000", "110000000")
+    elif fault in ("gap", "garbage"):
+        lines[20] = lines[19] if fault == "gap" else "?"
+    else:
+        lines[20] = lines[20].replace("21000000", dict(floor="10", peak="8000000", wrong_hash="22000000")[fault])
+    path.write_text("\n".join(lines) + ("\n" if lines else ""))
+    if fault != "wrong_hash":
+        edit(root / "graph/trace_rank1.json", memory_sha256=file_sha256hex(path))
+    with pytest.raises(ValueError, match=error):
+        qual.qualify(root, root)
+
+
+@pytest.mark.parametrize("key,value", [("kv_cache_bytes", 2229041152), ("free_floor_bytes", 1 << 30), ("embed_mode", "rdma"),
+                                       ("num_blocks", 17316), ("tp", True), ("max_model_len", 128000), ("wheel_sha256", "e"*64),
+                                       ("gpu_memory_utilization", 0.9), ("admission_limit_bytes", 109 << 30)])
+def test_reject_live_drift_even_with_matching_trace_pin(tmp_path, key, value):
+    root = arm(tmp_path)
+    reprofile(root / "eager", 1, lambda rows: next(row for row in rows if row["phase"] == "kv_init")["live"].update({key: value}))
+    with pytest.raises(ValueError, match="live serve contract"):
+        qual.qualify(root, root)
+
+
+@pytest.mark.parametrize("path,change,error", [
+    ("eager/memory_proof.json", dict(memory_prompt_tokens=128000), "declared context"),
+    ("graph/memory_proof.json", dict(memory_prompt_tokens=True), "integer"),
+    ("eager/memory_proof.json", dict(job_id="other"), "proof identity"),
+    ("graph/probe.json", dict(logprobs=[-1.] * 64), "logprob difference"),
+    ("graph/probe.json", dict(tokens=[8] * 64), "graph tokens"),
+    ("export.json", dict(runtime=pqx_runtime.PIN_V2 | dict(commit="a"*40)), "runtime pin differs"),
+    ("export.json", dict(must_understand=["urtq1", "moe_tp_fp32_partial", "urtq1_quarter_rates_v1", "dsv41_native_mx_v1"]), "unsupported PQX 1.1 must_understand"),
+    ("eager/inspect_rank0.json", dict(h16=dict(matched=1, total=1)), "H16"),
+    ("graph/netdata_rank1.json", dict(host_id="sparky"), "Netdata identity"),
+    ("eager/inspect_rank1.json", dict(resident_bytes=100537716543), "resident bytes"),
+])
+def test_refuse_invalid_evidence(tmp_path, path, change, error):
+    root = arm(tmp_path)
+    edit(root / path, **change)
+    with pytest.raises(ValueError, match=error):
+        qual.qualify(root, root)
+
+
+def reprofile(folder, rank, change):
+    path = folder / f"profile_rank{rank}.jsonl"
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    change(rows)
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    edit(folder / f"trace_rank{rank}.json", profile_sha256=file_sha256hex(path))
+
+
+@pytest.mark.parametrize("phase,change,error", [
+    ("decode", dict(replays_after=19), "no graph replay during real decode"),
+    ("decode", dict(replays_before=21), "no graph replay during real decode"),
+    ("decode", dict(t_start=106.5), "worker outside request interval"),
+    ("weight_load", dict(runtime={"commit": "different"}), "runtime identity differs"),
+    ("weight_load", dict(routes={"urtq1": dict(native=99, fallback=1, plain=0)}), "non-native routes"),
+    ("weight_load", dict(routes={"urtq1": dict(native=99, fallback=0, plain=1)}), "non-native routes"),
+    ("weight_load", dict(engram_wkv_bytes={"layers.1.engram.wkv": 78720000, "layers.14.engram.wkv": 157286400}), "Engram WKV census"),
+    ("prefill", dict(requests=2), "concurrent requests"),
+    ("prefill", dict(available=8 << 30), "phase peak UMA exceeds rank budget"),
+    ("prefill", dict(available=(6 << 30) - 1), "phase crossed free floor"),
+])
+def test_refuse_invalid_worker_even_after_repin(tmp_path, phase, change, error):
+    root = arm(tmp_path)
+    reprofile(root / "graph", 1, lambda rows: next(row for row in rows if row["phase"] == phase).update(change))
+    with pytest.raises(ValueError, match=error):
+        qual.qualify(root, root)
+
+
+@pytest.mark.parametrize("change,error", [
+    (dict(required_mem_available_bytes=[117794645952, 117794645951]), "rank budget differs"),
+    (dict(admission_limit_bytes=111352195007), "rank exceeds admission_limit_bytes"),
+    (dict(admission_limit_bytes=None), "admission_limit_bytes"),
+])
+def test_refuse_invalid_budget_before_reading_live_receipts(tmp_path, change, error):
+    root = arm(tmp_path)
+    export = root / "export.json"
+    condition = json.loads(export.read_bytes())["conditions"]
+    edit(export, conditions=condition | change)
+    with pytest.raises(ValueError, match=error):
+        qual.qualify(root, root)
+
+
+@pytest.mark.parametrize("change,error", [
+    (dict(tokens=1025), "window tokens differs"), (dict(requests=5), "observed workload differs"),
+    (dict(completion_tokens=1025, tokens=1025), "observed workload differs"), (dict(t_end=221), "power window outside run"),
+])
+def test_refuse_impossible_power_window(tmp_path, change, error):
+    root = arm(tmp_path)
+    path = root / "graph/probe.json"
+    probe = json.loads(path.read_bytes())
+    probe["windows"]["decode"].update(change)
+    write(path, probe)
+    with pytest.raises(ValueError, match=error):
+        qual.qualify(root, root)
+
+
+def test_both_ranks_and_http_must_see_the_full_memory_batch(tmp_path):
+    root = arm(tmp_path, sequences=2)
+    result = qual.qualify(root, root)
+    assert result["runs"]["graph"]["memory"]["prompt_tokens"] == 2097150
+    assert [r["requests"] for r in result["runs"]["graph"]["ranks"]] == [2, 2]
+    path = root / "graph/probe.json"
+    probe = json.loads(path.read_bytes())
+    probe["memory"].update(requests=1, prompt_tokens=1048575, completion_tokens=1)
+    write(path, probe)
+    with pytest.raises(ValueError, match="observed workload"):
+        qual.qualify(root, root)
+
+
+@pytest.mark.parametrize("shared", [True, False])
+def test_observed_communicators_require_exact_warmup_pairs(tmp_path, shared):
+    root = arm(tmp_path)
+
+    def collapse(rows):
+        groups = dict(disabled=not shared, owners={"tp": "tp", "ep": "tp"} if shared else {"tp": None, "ep": None})
+        next(r for r in rows if r["phase"] == "nccl_init")["pynccl"] = groups
+        rows[:] = [r for r in rows if r["phase"] not in (PYNCCL[2:] if shared else PYNCCL)]
+
+    for mode in ("eager", "graph"):
+        for rank in (0, 1):
+            reprofile(root / mode, rank, collapse)
+    result = qual.qualify(root, root)
+    rank = result["runs"]["graph"]["ranks"][1]
+    assert rank["pynccl_groups"]["disabled"] is not shared
+    assert list(rank["pynccl"]) == (["tp"] if shared else [])
+    if shared:
+        reprofile(root / "graph", 1, lambda rows: rows.pop(2))
+        with pytest.raises(ValueError, match="profile phases"):
+            qual.qualify(root, root)

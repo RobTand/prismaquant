@@ -529,7 +529,7 @@ def _pqx_plan(spec, model, config, config_bytes, profile, structure, lane):
     )
     from .urtq_names import MXL1_TOKEN, URTQ1_QUARTER_RATES_TOKEN, QUARTER_RATES
     from .pqx_topology import (
-        TOPOLOGIES, artifact_contract, kv_layout, pipeline_stages, place_units, pool_roster_sha256, served_fixed_bytes, unit_shard_shape,
+        TOPOLOGIES, artifact_contract, fixed_conversions, kv_layout, pipeline_stages, place_units, pool_roster_sha256, served_fixed_bytes, unit_shard_shape,
     )
     from .source_read_plan import read_tensor_header
 
@@ -802,7 +802,11 @@ def _pqx_plan(spec, model, config, config_bytes, profile, structure, lane):
     tabled = {k for p in placements for k in plane(p["tensor"])}
     sizes = {k: n for k, n in spans.items() if k not in selected and k not in excluded and k not in tabled}
     require(not layout_name or not backed & sizes.keys(), "a served PQX release places each file-backed table")
-    served = served_fixed_bytes(sizes, header, pairs, scales, release, layout_name) if layout_name else {k: (n, n) for k, n in sizes.items()}
+    if layout_name:
+        widened, dropped = fixed_conversions(sizes, pairs, must_understand)
+        served = served_fixed_bytes(sizes, header, widened, dropped, release, layout_name)
+    else:
+        served = {k: (n, n) for k, n in sizes.items()}
     wire, claims = sum(n for n, _ in served.values()), {}
     base = [sum(n for _, n in served.values())] * (TOPOLOGIES[layout_name][0] if layout_name else 1)
     if owner is not None:
@@ -847,7 +851,7 @@ def _pqx_plan(spec, model, config, config_bytes, profile, structure, lane):
                 **dict(roster_sha256=pool_roster_sha256(config_sha256, index_sha256, units, sources, source_rows, routed, {
                     b.module: [f for _, f in b.candidate_formats] for b in chain.from_iterable(layers.values())}),
                        release_topology=layout_name, kv=kv_layout(text, count, release, layout_name),
-                       artifact=artifact_contract(sizes, pairs, scales, release, layout_name)) if layout_name else {},
+                       artifact=artifact_contract(sizes, widened, dropped, release, layout_name)) if layout_name else {},
                 **dict(excluded_source_bytes={k: spans[k] for k in header if k in excluded}) if components else {},
                 **dict(fixed_wire=wire, fixed_resident=base, **uma, **dict(tables=tables) if tables else {},
                        **dict(partition=spec["partition"]) if owner is not None else {}) if owner is not None or tables or uma or layout_name
