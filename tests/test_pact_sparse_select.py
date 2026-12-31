@@ -478,6 +478,23 @@ def test_horvitz_thompson_exact_fraction_oracle_all_subsets_and_false_zero_var_g
     assert s_b.var_log_s[0][0, 2] == 1.0
 
 
+def test_depth_predictions_match_exact_weighted_line_in_either_order():
+    from prismaquant.pact_sparse_surface import _depth_predictions
+
+    # At depths -1, 0 and 1 the weights 1, 2 and 1 give orthogonal columns.
+    x = np.array([[1., -1.], [1., 0.], [1., .5], [1., 1.]])
+    r = Fraction(1e-8)
+    intercept, slope = 12 / (4 + r), 2 / (2 + r)
+    full = [float(intercept + z * slope) for z in (-1, 0, Fraction(1, 2), 1)]
+    # Each end fold has determinant (3 + r)(1 + r) - 1. The middle fold is symmetric.
+    det = (3 + r) * (1 + r) - 1
+    loo = [float((10 + 8*r) / det), float(4 / (2 + r)), float((14 + 8*r) / det)]
+    for step in (1, -1):
+        cv, fitted = _depth_predictions(x, [0, 1, 3][::step], np.array([1., 4., 3.])[::step], np.array([1., .5, 1.]))
+        np.testing.assert_array_equal(cv, loo[::step])
+        np.testing.assert_array_equal(fitted, full)
+
+
 def test_depth_eb_independent_numerical_oracle_and_imputation():
     """Independently verify LOO WLS trend, tau2, EB shrinkage, and unsampled-layer imputation to 1e-12."""
     # First discover layer 2's Wave-0 panel experts so we can escape ALL of them on (proj 0, rung 2) to trigger imputation.

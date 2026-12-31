@@ -111,6 +111,7 @@ def test_an_export_holds_the_selected_pool_bytes_and_the_release_contract(tmp_pa
                                           PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True")
     assert record["runtime"] == pqx_runtime.identity() and record["use"] == "release" and record["decision_sha256"] == sha((tmp_path / "decision.json").read_bytes())
     told = record["conditions"]
+    assert "flip_mu" not in told
     assert (told["admission_limit_bytes"], told["max_model_len"]) == (108 << 30, 8192)
     assert (told["context_tokens"], told["sequences"], told["kv_cache_bytes"]) == (8192, 1, KV) and told["required_mem_available_bytes"] == solved["required_mem_available_bytes"]
     assert (record["dense_mix"], told["memory_basis"], bool(told["envelope"]) and "dense_bits" in told["envelope"]) == (
@@ -124,6 +125,14 @@ def test_an_export_holds_the_selected_pool_bytes_and_the_release_contract(tmp_pa
         assert told["reserve_basis"] == "tp1_reserve_plus_runtime_buffers"
         assert told["mem_available_basis"] == "minimum_across_hosts"
     assert "engram/L0.safetensors" in sums and "tokenizer.json" in sums and (release / "encoding/encoding.py").read_bytes() == (tmp_path / "source/encoding/encoding.py").read_bytes()
+
+
+@pytest.mark.parametrize("mu", [0, .97])
+def test_export_records_explicit_flip_weight(tmp_path, mu):
+    _, docs = campaign(tmp_path)
+    solve(tmp_path, docs, flip_mu=mu, target_rungs=[336], uniform_rungs=[])
+    _, record = export(tmp_path, "tier-336", experiment=True)
+    assert record["conditions"]["flip_mu"] == mu
 
 
 def _flip(path, name):

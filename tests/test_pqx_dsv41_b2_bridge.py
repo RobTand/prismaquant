@@ -308,6 +308,10 @@ def test_sparse_release_replay_rejects_changed_pins_prices_and_missing_cells(tmp
     down = next(m[0] for m in altered["blocks"] if "layers.0.ffn.experts.0.w2" in m[0]["assignment"])
     down["loss"] = str(2 * Fraction(down["loss"]))
     replay(dict(schedule=put(root / "twice.json", altered)), "twice", "routed block menus or losses")
+    altered = deepcopy(schedule)
+    dense = next(m[-1] for m in altered["blocks"] if "layers.0.attn.wkv" in m[0]["assignment"])
+    dense["loss"] = str(Fraction(dense["loss"]) + 1)
+    replay(dict(schedule=put(root / "dense.json", altered)), "dense", "dense loss differs from pinned sensitivity")
     for label in ("reprice", "missing", "pool"):
         changed = deepcopy(costs)
         if label == "reprice":

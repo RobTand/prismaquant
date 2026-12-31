@@ -654,6 +654,7 @@ def _add_pqx_menus(spec, menus, costs, escapes, **policy):
 
 
 def _check_pqx_roster(spec, base, costs, escapes, missing):
+    require(costs.keys() == spec["units"].keys() and costs, "incomplete PQX B2 unit roster")
     require(isinstance(missing, dict) and (not missing or "topology" in spec and missing.keys() <= costs.keys()),
             "unknown not_encoded units")
     if "topology" not in spec:
@@ -665,8 +666,6 @@ def _check_pqx_roster(spec, base, costs, escapes, missing):
     for block in planned["blocks"]:
         menu = {fmt for _, fmt in block["candidate_formats"]}
         for name in block["members"]:
-            if name not in costs:  # Replay checks the routed units.
-                continue
             offered, rejected, absent = costs[name].keys(), escapes.get(name, {}).keys(), missing.get(name, ())
             require(isinstance(absent, (list, tuple)) and all(isinstance(f, str) for f in absent)
                     and len(offered) + len(rejected) + len(absent) == len(menu) and offered | rejected | set(absent) == menu,
@@ -688,7 +687,7 @@ def _routing_prior(spec, costs, evidence_docs, unrouted, v11, sparse):
 
 
 def verify_pqx_routing_prior(schedule, prices_inputs, root, *, sparse=None):
-    """Recompute and verify ``schedule['routing_prior']``, routed admitted menus, escapes and losses against pinned sensitivity."""
+    """Check the routing prior, escapes and all block losses against the pinned B2 documents."""
     from .pact_campaign_io import campaign_json
     from .pact_v2_binder import pqx_cohorts, pqx_schedule_policy
     from .urtq_spec import URTQ1_QUARTER_RATES_TOKEN
@@ -719,9 +718,8 @@ def verify_pqx_routing_prior(schedule, prices_inputs, root, *, sparse=None):
         else:
             require("routing_evidence" not in doc,
                     "non-routed sensitivity document must not carry routing_evidence")
-        _add_pqx_menus(prices_inputs, {n: doc["per_unit"][n] for n in doc_routed}, raw_costs, expected_escapes,
+        _add_pqx_menus(prices_inputs, doc["per_unit"], raw_costs, expected_escapes,
                        compat_profile=compat_profile, tokens=tokens, v11=v11)
-    require(raw_costs.keys() == routed_units, "pinned sensitivity documents do not cover all routed_moe units")
     missing = sparse["not_encoded"] if sparse else {}
     require(schedule.get("not_encoded") == (missing if sparse and "routing_prior" in sparse else None),
             "schedule not_encoded differs from the pinned pool")
@@ -730,12 +728,8 @@ def verify_pqx_routing_prior(schedule, prices_inputs, root, *, sparse=None):
     require(schedule.get("routing_prior") == campaign_json(codec.encoded(expected_prior)),
             "schedule routing_prior differs from recomputed pinned sensitivity moments")
 
-    sched_escapes = schedule.get("row_collapse_escapes", {})
-    require(isinstance(sched_escapes, dict), "invalid schedule row_collapse_escapes")
-    for name in sorted(routed_units):
-        want_esc = campaign_json(codec.encoded(expected_escapes.get(name, {})))
-        got_esc = sched_escapes.get(name, {})
-        require(got_esc == want_esc, f"{name}: schedule row_collapse_escapes differs from pinned sensitivity")
+    require(schedule.get("row_collapse_escapes", {}) == campaign_json(codec.encoded(expected_escapes)),
+            "schedule row_collapse_escapes differs from pinned sensitivity")
 
     allowed = set(prices_inputs["allowed_formats"]) if "allowed_formats" in prices_inputs else None
     routed_groups, _ = pqx_cohorts(
@@ -758,6 +752,13 @@ def verify_pqx_routing_prior(schedule, prices_inputs, root, *, sparse=None):
         require(isinstance(menu, list) and bool(menu), "empty block menu in schedule")
         members = frozenset(menu[0]["assignment"])
         if not (members & routed_units):
+            # Fused dense projections can select different formats in the same option.
+            for opt in menu:
+                assignment = opt["assignment"]
+                require(assignment.keys() == members and all(f in raw_costs.get(n, {}) for n, f in assignment.items()),
+                        f"invalid dense option in block {sorted(members)}")
+                loss = sum(Fraction(raw_costs[n][f]["b2"]) for n, f in assignment.items())
+                require(opt["loss"] == str(loss), f"{sorted(members)}: dense loss differs from pinned sensitivity")
             continue
         require(members <= routed_units, f"schedule block mixes routed and non-routed units: {sorted(members)}")
         require(members not in actual_menus, f"duplicate routed block menu for {sorted(members)}")
@@ -836,7 +837,6 @@ def assemble_pqx_prices(spec, base, output, *, gate_estimator=GATE_ESTIMATOR, sp
         elif doc_routed:
             routed_docs_without_evidence = True
         _add_pqx_menus(spec, doc["per_unit"], costs, escapes, compat_profile=compat_profile, tokens=tokens, v11=v11)
-    require(costs.keys() == units.keys() and costs, "incomplete PQX B2 unit roster")
     missing = sparse["not_encoded"] if sparse else {}
     _check_pqx_roster(spec, base, costs, escapes, missing)
     routed_names = {n for n, u in units.items() if u.get("structure") == "routed_moe"}

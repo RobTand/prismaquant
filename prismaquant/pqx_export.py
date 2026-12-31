@@ -584,6 +584,7 @@ def _finalize_arm_export(prepared, result, output):
         dense_mix=prepared.arm["dense_mix"], must_understand=result["summary"]["must_understand"], stored_bytes=stored,
         resident_by_rank=resident, delta_bytes=delta,
         conditions={k: prepared.inputs[k] for k in ("context_tokens", "sequences", "kv_cache_bytes", "admission_limit_bytes")} | dict(
+            **({"flip_mu": prepared.inputs["flip_mu"]} if "flip_mu" in prepared.inputs else {}),
             max_model_len=prepared.inputs.get("max_model_len", prepared.inputs["context_tokens"]),
             free_floor_bytes=prepared.summary["free_floor_bytes"], embed_mode=prepared.modes["PQX_EMBED_MODE"],
             required_mem_available_bytes=prepared.arm["required_mem_available_bytes"], envelope=prepared.summary["envelope"],

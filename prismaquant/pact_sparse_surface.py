@@ -151,6 +151,30 @@ def _nearest_anchor_index(rung_q256: int, anchor_indices: Sequence[int], tier_ru
     return min(anchor_indices, key=lambda ai: (abs(tier_rungs[ai] - rung_q256), tier_rungs[ai]))
 
 
+def _depth_predictions(design, observed, target, variance):
+    """Fit ridge WLS with exact binary fractions. Round only the predictions that enter the price."""
+    exact = np.frompyfunc(Fraction, 1, 1)
+    x = exact(design)
+    rows = x[observed]
+    # Each layer contributes w x [x, y] to the augmented normal equations. Subtract it once per fold.
+    weighted = rows * exact(1.0 / variance)[:, None]
+    terms = weighted[:, :, None] * np.column_stack((rows, exact(target)))[:, None, :]
+    system = terms.sum(axis=0)
+    system[np.diag_indices(len(system))] += Fraction(_DEPTH_EB_RIDGE)
+
+    def solve(a):
+        # The ridge keeps all pivots positive, even with one remaining layer.
+        for i, row in enumerate(a):
+            row /= row[i]
+            for j, other in enumerate(a):
+                if i != j:
+                    other -= row * other[i]
+        return a[:, -1]
+
+    loo = [row @ solve(system - term) for row, term in zip(rows, terms, strict=True)]
+    return np.asarray(loo, dtype=float), np.asarray(x @ solve(system), dtype=float)
+
+
 def fit_wave0_surface(
     layer_evidences: Sequence[Wave0LayerEvidence],
     tier_rungs: Sequence[int],
@@ -486,10 +510,6 @@ def fit_wave0_surface(
                 )
                 continue
 
-            x_all = _depth_design_matrix(layers, deg)
-            n_cols = x_all.shape[1]
-            ridge = _DEPTH_EB_RIDGE * np.eye(n_cols, dtype=np.float64)
-
             y_obs = np.array(
                 [math.log(s_hat_by_layer[layer][pi, ri]) - math.log(s_hat_by_layer[layer][pi, ref_ri]) for layer in obs_layers],
                 dtype=np.float64,
@@ -498,20 +518,7 @@ def fit_wave0_surface(
                 [max(float(var_log_by_layer[layer][pi, ri]), _VAR_LOG_FLOOR) for layer in obs_layers],
                 dtype=np.float64,
             )
-            x_obs = x_all[obs_idx]
-
-            # Leave-one-layer-out cross-fitted trend m_cv for observed layers.
-            m_cv = np.zeros(n_obs, dtype=np.float64)
-            for j in range(n_obs):
-                keep = [idx for idx in range(n_obs) if idx != j]
-                w_k = 1.0 / v_obs[keep]
-                xk = x_obs[keep]
-                beta_w = np.linalg.solve((xk.T * w_k) @ xk + ridge, (xk.T * w_k) @ y_obs[keep])
-                m_cv[j] = float(x_obs[j] @ beta_w)
-
-            # Full WLS fit for any layer where panel sample had zero positive Tx (imputed with lam_eb = 0).
-            w_all = 1.0 / v_obs
-            beta_full = np.linalg.solve((x_obs.T * w_all) @ x_obs + ridge, (x_obs.T * w_all) @ y_obs)
+            m_cv, m_full = _depth_predictions(_depth_design_matrix(layers, deg), obs_idx, y_obs, v_obs)
 
             resid2 = (y_obs - m_cv) ** 2
             tau2 = max(_DEPTH_EB_TAU2_FLOOR, float(np.mean(resid2 - v_obs)))
@@ -530,8 +537,7 @@ def fit_wave0_surface(
                         log_post = lam_eb * float(y_obs[j]) + (1.0 - lam_eb) * float(m_cv[j])
                         s_tilde_by_layer[layer][pi, ri] = s_ref * math.exp(log_post)
                 else:
-                    log_imp = float(x_all[i] @ beta_full)
-                    s_tilde_by_layer[layer][pi, ri] = s_ref * math.exp(log_imp)
+                    s_tilde_by_layer[layer][pi, ri] = s_ref * math.exp(m_full[i])
 
     # 5. Compute frozen Wave-0 planned B2 using exact beta-uniform mixture exposure.
     beta = float(config.routing_prior_beta)

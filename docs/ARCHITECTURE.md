@@ -15143,8 +15143,10 @@ The second wave appends one manifest at the next index.
 * `dsv41_solve` uses only admitted triples. It emits a `prismaquant.dsv41_sparse_solve.v1` research
   proposal in layer and expert order. Each pair records the family and rate.
 * The release solver reads the approved pool and B2 receipts directly. It writes `tiered_frontier.json`.
-  For a complete URTQ1 grid, it rebuilds all common span cells and uses the dense estimator.
-  For a partial grid, it fits the verified pool with the requested `routing_prior_beta` and the executable sparse price function.
+  A complete URTQ1 grid uses the dense estimator over all common span cells.
+  A complete mixed grid also uses it when the solve omits `flip_mu`.
+  A partial grid or a mixed grid with explicit `flip_mu` (including zero) uses the sparse estimator and the requested `routing_prior_beta`.
+  The depth fit uses exact rational weighted least squares so the choice of BLAS kernel cannot change the replay digest.
   It uses the same fitted triple losses and `flip_mu` rule as the sparse solve. The down projection carries the joint loss once.
   The other projections contribute bytes. A missing or rejected projection makes the whole triple unavailable.
   Prices, guard refusals and `not_encoded` entries must partition each planned menu exactly.
@@ -15153,7 +15155,7 @@ The second wave appends one manifest at the next index.
   A lower URTQ1 rate gets a discount only if it beats the higher rate in every paired span.
   A sparse MXL1 flip uses only URTQ1 rates to estimate sensitivity and scales the fitted MXL1 cost by the flip penalty.
   The price inputs bind the pool pins and their base directory. Keep these inputs available for `verify_arm`.
-  It reopens the pool, checks the receipts and repeats the fit before replay. A saved price file alone cannot authorize a sparse solve.
+  It reopens the pool, checks the receipts and repeats the fit before replay. It checks dense and routed losses against the pinned B2 data.
   Export still requires human `approved_solve_sha256`. This path changes no serving default.
 
 Each encode unit uses `cache_group=dsv41_source:L<layer>` with a two-digit layer number, or `dsv41_source:head`.
@@ -16846,8 +16848,8 @@ MXL1 has no rotation, runtime de-rotation, diagonal scales, marker or codebook f
 
 For each matrix, `pqx_ext.mxfp4_plane` uses all weights with exponent e to compute
 `S_e = max(1.1 * RMS(W_e) / RMS(book), 3.53125 * 2^(e-127))` in FP64. It stores each result in FP32.
-The worker reuses this plane at each rate. `encode_mxl1_linear` searches the 16-input blocks in the reverse
-order of `encode_urtq_batch` with the same LDL error feedback. The marker records its `beta`. Under
+The worker reuses this plane at each rate. Both `encode_mxl1_linear` and `encode_urtq_batch` search the
+16-input blocks from last to first with the same LDL error feedback. The marker records its `beta`. Under
 `urtq1-2` both codecs use `routed_schedule`: `beta=1` for w1 and w3 and `beta=0.5` for w2. The reader
 refuses a cell with another `beta`. The search gets FP32 targets and gains in ring order. The gains use
 the search weights of that feedback.
@@ -16894,7 +16896,7 @@ Replay removes only pricing inputs and per-expert plane inventories to check the
 Both export paths derive the boundary from the pinned model profile and release topology.
 Only an effective URTQ1 quarter rate selects PQX 1.1. The exporter checks stored and per-rank resident
 bytes against the solve and writes `SHA256SUMS`. MXL1 plans require the separate `PIN_MXL1` reader
-at `412a4f3cddc8b80dd621ae5ad24f651208125576` and explicit experiment export.
+at `24cce3698ff4a2128d663bde0910fd152e5f9390` and explicit experiment export.
 Native search and serving parity, live allocation, KL, bpp and work
 per joule on the target hardware remain release gates. No default menu changes.
 
@@ -19734,6 +19736,7 @@ The solver fits one expert sensitivity across common positive cells. It takes th
 Zero selects this pooled loss alone. A positive value adds `flip_mu` times the projection's share of stack visits times the URTQ1 weight error, divided by the stack count.
 The relative squared error at rate R is `(1.145 if R <= 1 else 1.17) * 4^-R`.
 The prices and solve inputs pin the weight. Replay checks the objective, prices and assignment.
+The exporter copies an explicit weight to `conditions.flip_mu` in `export.json`. Standard exports omit the field.
 
 **PQX tiers and solve.** `pact_campaign solve` with `lane: "pqx"` prices a campaign and
 solves its arms (`prismaquant/pqx_tiered_solve.py`). Its decoder costs come from a published
