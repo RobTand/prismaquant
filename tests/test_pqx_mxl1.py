@@ -458,13 +458,14 @@ def test_full_plan_uses_existing_depth_gate_and_native_hosts(tmp_path):
             dag.make_plan(world.gen["plan"], dict(encode, codec_family=bad))
 
 
-def test_dag_encoder_reads_original_exponents_and_publishes_cells(tmp_path, monkeypatch):
+@pytest.mark.parametrize("priced", [False, True], ids=["legacy", "swiglu"])
+def test_dag_encoder_reads_original_exponents_and_publishes_cells(tmp_path, monkeypatch, priced):
     from contextlib import nullcontext
 
     base = cue.plan_for(second=False, native=False)
     wave, = base["waves"]
     wave["codec_family"]["640"] = "MXL1"
-    encode = dict(experts=6, o_groups=1, menus=base["menus"], depth_layers=[0])
+    encode = dict(experts=6, o_groups=1, menus=base["menus"], depth_layers=[0], allow_v11=priced)
     plan = dag.make_sparse_plan(dict(layers=1), encode, [wave], source_tensors_sha256=A)
     unit = next(u for u in plan["units"] if 2.5 in u.get("rates", []))
     spec = dict(cue.work_spec(tmp_path, plan, unit), op="encode", guard=GUARD, budget=cue.BUDGET, digests=cue.DIGESTS,
@@ -473,6 +474,9 @@ def test_dag_encoder_reads_original_exponents_and_publishes_cells(tmp_path, monk
                 policy={"sparky": dict(kind="spark", stages=["encode"], max_experts=4)})
     spec["plan_doc"]["codec_family"] = plan["codec_family"]
     spec["mxl1"] = True
+    if priced:
+        spec["allow_v11"] = True
+        spec["plan_doc"].update(allow_v11=True, numeric_contract=plan["numeric_contract"])
     assert dag.uses_mxl1(plan, unit) and not dag.uses_mxl1(plan, dict(unit, rates=[1]))
     for files in (dag.worker_files, dag.b2_writer_files):
         assert "mxl1.py" in files(plan=plan) and "mxl1.py" not in files(allow_v11=True)
@@ -489,6 +493,9 @@ def test_dag_encoder_reads_original_exponents_and_publishes_cells(tmp_path, monk
         return torch.full((n, k//32), 127, dtype=torch.uint8)
 
     def stats(_, gate, up, down):
+        if priced:
+            gram = torch.eye(32), 512, torch.eye(32)
+            return dict(w1=gram, w3=gram, w2=(torch.eye(64), 512, None)), dict.fromkeys(("w1", "w3"), torch.arange(1., 65.))
         return {f"w{p}": (torch.eye(64 if p == 2 else 32), 64, None) for p in (1, 2, 3)}, {}
 
     kernel = Kernel()
@@ -499,7 +506,7 @@ def test_dag_encoder_reads_original_exponents_and_publishes_cells(tmp_path, monk
     c = SimpleNamespace(strict_ieee_fp32_matmul=nullcontext, live_memory=lambda: (0, 0, 0, 1))
     common = SimpleNamespace(C=c, Q=enc, Store=cue.Store, leaves=leaves, Phases=lambda _: cue.SimplePhases(),
                              fp32_weight=lambda w, s, name: torch.full((len(w), w.shape[1]*2), -6.))
-    inputs = SimpleNamespace(spec=spec, common=common, kind="bank", lattice=True, contract=None, unit=unit, dev="cpu", reader=SimpleNamespace(raw=raw), checked=[],
+    inputs = SimpleNamespace(spec=spec, common=common, kind="bank", lattice=True, contract=plan.get("numeric_contract"), unit=unit, dev="cpu", reader=SimpleNamespace(raw=raw), checked=[],
                              price=lambda k: (None, "unit (routed policy)"), bank=lambda h: SimpleNamespace(stats=stats))
     inputs.factor = workers.Inputs.factor.__get__(inputs)
     batch = workers.Inputs.batch
@@ -516,6 +523,13 @@ def test_dag_encoder_reads_original_exponents_and_publishes_cells(tmp_path, monk
     ref = dag.accept_dsv41("dsv41_encode", spec, out)["unit"]
     record = dag.load_dsv41_json(**ref)[0]
     assert [c for c in record["cells"] if c[1] == 2.5] == [[x, 2.5, True] for x in sorted(leaves(None, 0, unit["expert_ids"]))]
+    if priced:
+        for marker in record["markers"]:
+            for row in dag.read(out / marker)["rows"]:
+                down = row["leaf"].endswith(".w2")
+                assert row["numeric_contract"] == "urtq1-2" and row["samples"] == 512
+                assert row["price"] == ("unit (routed policy)" if down else "swiglu_vjp_w2_norm2")
+                assert row["beta"] == (0. if row["rate"] == 2.5 else .5 if down else 1.)
     stored = tensors_of(out)
     for leaf in leaves(None, 0, unit["expert_ids"]):
         n, k = cue.shape_of(leaf)
