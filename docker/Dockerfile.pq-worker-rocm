@@ -73,7 +73,7 @@ COPY prismaquant/__init__.py prismaquant/contract_checks.py prismaquant/digests.
      prismaquant/urtq_names.py prismaquant/urtq_spec.py prismaquant/urtq_encode_fast.py \
      prismaquant/ieee_matmul.py prismaquant/trace_disjointness.py prismaquant/tensor_digests.py \
      prismaquant/pqx_backend.py prismaquant/pqx_header.py prismaquant/pqx_pool.py \
-     prismaquant/pqx_spec.py prismaquant/pqx_rates.py prismaquant/pqx_dsv41_contract.py \
+     prismaquant/pqx_spec.py prismaquant/pqx_rates.py prismaquant/mxl1.py prismaquant/pqx_dsv41_contract.py \
      ./lib/python3.12/site-packages/prismaquant/
 RUN chmod -R a-w ./lib/python3.12/site-packages/prismaquant
 USER 65532:65532
