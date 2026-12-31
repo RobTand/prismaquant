@@ -125,11 +125,11 @@ class Scalar(Kernel):
     LEVELS = torch.tensor([-6., -3., -1.5, -.5, .5, 1.5, 3., 6.])
 
     def __init__(self):
-        self.tiles = []
+        self.gains = []
 
     def mxfp4_search(self, x, gains, exps, plane, q, work, status):
         assert q == 12 and work.numel() == len(x)*q and all(t.is_contiguous() for t in (x, gains, exps))
-        self.tiles.append(len(x))
+        self.gains.append(gains)
         code = (x[..., None] - self.LEVELS).abs().argmin(-1)
         bits = (code[..., None] >> torch.tensor([2, 1, 0]) & 1).flatten(1).byte()
         return torch.from_numpy(np.packbits(bits.numpy(), axis=1).view("<i2").copy()), self.LEVELS[code]
@@ -144,13 +144,12 @@ def constant_source(n, k, kernel):
     return enc.prepare_mxl1(torch.full((n, k//32), 127, dtype=torch.uint8), torch.full((n, k//2), -1, dtype=torch.int8), "cpu", ext=kernel)
 
 
-def input_gram(kind, k=64):
-    """``L0/e79`` has 98% of its input energy in one direction."""
+def input_gram(kind):
+    """64 inputs, so the block energies give the order 1, 3, 0, 2. ``L0/e79`` has 98% of its input energy in one direction."""
+    at, scale = torch.arange(64.), torch.tensor([1.2, .8, 1.4, 1.]).repeat_interleave(16)
     if kind == "correlated":
-        at = torch.arange(float(k))
-        return .97 ** (at[:, None] - at).abs()
-    v = torch.linspace(.5, 1.5, k)
-    return .98 * k / v.square().sum() * torch.outer(v, v) + .02 * torch.eye(k)
+        return scale[:, None] * .97 ** (at[:, None] - at).abs() * scale
+    return .98 * 64 / scale.square().sum() * torch.outer(scale, scale) + .02 * torch.eye(64)
 
 
 @pytest.mark.parametrize("role", ["w1", "w2"])
@@ -163,10 +162,14 @@ def test_feedback_lowers_the_full_gram_error_of_the_stored_words(kind, limit, ro
     ctx, src = enc.DeviceEncoderContext("cpu", kernel), constant_source(n, k, kernel)
     factor = factor_dsv41_gram(enc, hess, samples, prior, role)
     control = enc.factor_routed_gram(hess, samples, prior, 0., factor.sigma_reg)
-    assert factor.beta == (1. if role == "w1" else .5) and torch.equal(factor.h, control.h)
+    assert factor.beta == (1. if role == "w1" else .5) and torch.equal(factor.h, control.h) and factor.order.tolist() == [1, 3, 0, 2]
     errors = []
     for f in (factor, control):
+        kernel.gains.clear()
         got = enc.encode_mxl1_linear(ctx, src, weight, f, 3, p_out=price)
+        # The search weights are the pivots of the feedback, from the last block of the encode order to the first.
+        weights = (f.omega * enc.output_price(price, n, "cpu")[0]).sqrt()
+        assert torch.equal(enc.unpack_tiles(torch.stack(kernel.gains)), weights[enc._block_rows(f.order.flip(0))])
         delta = (kernel.render(got.tensors["mxl1_trellis"]) - weight).double()
         damped, plain = (float(((delta @ h.double() * delta).sum(1) * (.9 * price + .1 * price.mean())).sum()) for h in (f.h, hess))
         assert (got.beta, got.sigma_reg) == (f.beta, f.sigma_reg) and got.proxy_error == pytest.approx(damped, rel=1e-5)
@@ -181,7 +184,7 @@ def test_search_chunks_do_not_change_the_result():
     for tiles, launches in ((2048, [3]*4), (2, [2, 1]*4)):
         kernel = Scalar()
         results.append(enc.encode_mxl1_linear(enc.DeviceEncoderContext("cpu", kernel, max_tiles=tiles), constant_source(n, k, kernel), weight, factor, 3))
-        assert kernel.tiles == launches
+        assert [len(g) for g in kernel.gains] == launches
     whole, parts = results
     assert all(torch.equal(t, parts.tensors[name]) for name, t in whole.tensors.items())
     assert (whole.proxy_error, whole.guard) == (parts.proxy_error, parts.guard)
