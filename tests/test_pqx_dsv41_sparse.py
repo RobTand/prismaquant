@@ -1043,6 +1043,12 @@ def test_mixed_tp2_cap_charges_each_local_plane_and_one_workspace(larger_rank):
     with pytest.raises(ValueError, match="each rank budget"):
         arms(3647, np.array([[False, True, False]] * 2))
 
+    # With no observation, each local plane needs room for 27 stretches and two exceptions.
+    for menu in units.values():
+        menu[R1] = dict(shape=menu.pop("MXL1_K4_10")["shape"])
+    assert arms(4440, all_rates)[0][2]["payload_bytes_by_rank"] == [4440, 4440]
+    assert sorted(arms(4439, all_rates)[0][1]) == [256, 640]
+
 
 @pytest.mark.parametrize("sealed", [dict(second=False, native=False)], indirect=True)
 def test_mxl1_competes_at_the_same_rate_without_claiming_an_urtq1_wire(sealed, scored, tmp_path):
@@ -1065,6 +1071,32 @@ def test_mxl1_competes_at_the_same_rate_without_claiming_an_urtq1_wire(sealed, s
             validate_policy(dict(policy, solve=dict(solve, flip_mu=invalid)), sealed.plan)
         with pytest.raises(ValueError, match="MXL1"):
             validate_policy(dict(policy, mxl1={"256": invalid}), sealed.plan)
+
+
+def test_mixed_flip_uses_only_urtq1_to_normalize_the_fitted_lattice_cost():
+    from prismaquant.pqx_sparse_wave import _sparse_rate_menu
+
+    families = {"256": "URTQ1", "640": "MXL1"}
+    plan = dict(codec_family=families, waves=[dict(codec_family=families, units=[])],
+                cell_states={"0": [[sparse.ENCODED] * 2]})
+    doc = dict(sparse_evidence=dict(seal=dict(plan=plan)), routing_evidence=dict(stacks={
+        STACK: dict(span_exposure=[[[1]]] * 3)}), per_unit={
+            f"{STACK}.0.w{w}": {R1: dict(span_b2=[1.])} for w in (1, 2, 3)})
+    # Each projection has unit URTQ1 sensitivity and a lattice loss of 1/8.
+    shape = np.array([[.28625, .125]] * 3)
+    surface = SimpleNamespace(tier_rungs=(256, 640), layers=(0,), projections=(2, 1, 3),
+                              routing_prior_beta=.1, s_tilde={0: shape})
+    prices = SimpleNamespace(surface=surface, available_mask={0: np.ones((1, 2), bool)},
+                             theta={0: np.ones(1)}, observed_b2={0: shape[:, None, :]})
+
+    def costs(mu):
+        return _sparse_rate_menu(doc, prices, dict(solve=dict(flip_mu=mu)), False)[0][0]
+
+    assert costs(3.) == pytest.approx([1.7175, .75])
+    shape[:, 0] = 0.
+    assert costs(0.).tolist() == [0., .375]
+    with pytest.raises(ValueError, match="positive URTQ1 sensitivity"):
+        costs(3.)
 
 
 def test_flip_priority_uses_exposure_in_the_first_seven_layers_only():
