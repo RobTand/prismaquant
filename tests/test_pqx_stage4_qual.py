@@ -16,7 +16,7 @@ def edit(path, **change):
     write(path, json.loads(path.read_bytes()) | change)
 
 
-def arm(root, tp=2, sequences=1):
+def arm(root, tp=2, sequences=1, *, extra_routes=None):
     (root / "release").mkdir()
     sums = b"f" * 64 + b"  config.json\n"
     (root / "release/SHA256SUMS").write_bytes(sums)
@@ -48,7 +48,7 @@ def arm(root, tp=2, sequences=1):
                             prefix_caching=False, max_num_batched_tokens=2048, num_blocks=blocks, kv_cache_bytes=kv,
                             free_floor_bytes=6 << 30, embed_mode="nvme", engram_mode="nvme", gpu_memory_utilization=utilization,
                             allocator="expandable_segments:True")
-    routes = dict(urtq1=dict(native=1, plain=0, fallback=0))
+    routes = dict(urtq1=dict(native=1, plain=0, fallback=0)) | (extra_routes or {})
     resident = weights + 537716544
     for mode in ("eager", "graph"):
         folder = root / mode
@@ -125,6 +125,35 @@ def test_qualify_requires_shared_backing_once_and_aggregates_board_energy(tmp_pa
     if tp == 2:
         comms = result["runs"]["graph"]["ranks"][1]["pynccl"]
         assert (comms["tp"]["cuda_free_drop"], comms["ep"]["cuda_free_drop"]) == (370, 300)
+
+
+def test_plain_bf16_and_native_urtq1_qualify_on_each_rank(tmp_path):
+    root = arm(tmp_path, extra_routes=dict(bf16=dict(native=0, plain=3, fallback=0)))
+    report = qual.qualify(root, root)
+    assert report["status"] == "PASS"
+    for mode in ("eager", "graph"):
+        for rank in report["runs"][mode]["ranks"]:
+            assert rank["routes"]["bf16"] == dict(native=0, plain=3, fallback=0)
+            assert rank["routes"]["urtq1"] == dict(native=1, plain=0, fallback=0)
+
+
+@pytest.mark.parametrize("name", ["urtq1", "mxfp4", "mxfp8", "mxfp8_32x32", "mxl1", "fp8_e4m3_channel"])
+def test_quantized_plain_route_fails_even_with_a_valid_bf16_peer(tmp_path, name):
+    routes = {"bf16": dict(native=0, plain=3, fallback=0), name: dict(native=1, plain=1, fallback=0)}
+    with pytest.raises(ValueError, match="non-native routes"):
+        qual.qualify(arm(tmp_path, extra_routes=routes), tmp_path)
+
+
+@pytest.mark.parametrize("native,fallback", [(1, 0), (0, 1)])
+def test_bf16_accepts_only_plain_routes(tmp_path, native, fallback):
+    with pytest.raises(ValueError, match="invalid BF16 routes"):
+        qual.qualify(arm(tmp_path, extra_routes={"bf16": dict(native=native, plain=3, fallback=fallback)}), tmp_path)
+
+
+@pytest.mark.parametrize("name", ["bf16", "mxl1"])
+def test_reported_codec_must_have_a_route(tmp_path, name):
+    with pytest.raises(ValueError, match="count must be an integer"):
+        qual.qualify(arm(tmp_path, extra_routes={name: dict(native=0, plain=0, fallback=0)}), tmp_path)
 
 
 @pytest.mark.parametrize("path", ["eager/memory_rank0.csv", "graph/memory_rank1.csv", "eager/memory_proof.json",

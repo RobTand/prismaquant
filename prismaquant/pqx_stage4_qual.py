@@ -244,9 +244,13 @@ def _qualify_rank(root, rank, eager, spec, digest, live, buffers, wkv, probe, pr
     _equal(load["runtime"], spec["runtime"], "runtime identity")
     _equal(load["engram_wkv_bytes"], {f"layers.{i}.engram.wkv": wkv for i in (1, 14)}, "Engram WKV census")
     routes = load["routes"]
-    for counts in routes.values():
-        _equal([counts["fallback"], counts["plain"]], [0, 0], "non-native routes")
-        _positive(counts["native"])
+    for codec_name, counts in routes.items():
+        if codec_name == "bf16":
+            _equal([counts["fallback"], counts["native"]], [0, 0], "invalid BF16 routes")
+            _positive(counts["plain"])
+        else:
+            _equal([counts["fallback"], counts["plain"]], [0, 0], "non-native routes")
+            _positive(counts["native"])
     check.require(load["activations"] and all(type(a) is str and a and a == b and _positive(n) for a, b, n in load["activations"]),
                   "activation census mismatch")
     pqx_runtime.require_census(load["cuda"]["model_bytes"], routes, expected, urtq_selected=True)

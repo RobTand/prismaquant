@@ -20172,8 +20172,10 @@ of 0.86 for TP2 or 0.90 for TP1 and the parallelism of the topology. Two hosts a
 
 For [DSV4.1 Stage 4](DSV41_STAGE4.md), `spark_mem_profile` records process and CUDA storage at worker
 phase boundaries. The host reads local Netdata power and RAM after each run. `pqx_stage4_qual`
-checks the eager and PIECEWISE runs against the same export. Each rank must start with the required
-available memory. Its peak UMA use must fit the requirement less the free floor. Each worker must
+checks the eager and PIECEWISE runs against the same export. The route census permits only plain
+routes for BF16 and only native routes for quantized codecs. Any fallback fails the check.
+Each rank must start with the required available memory.
+Its peak UMA use must fit the requirement less the free floor. Each worker must
 complete the declared number of concurrent prompts. PIECEWISE must replay a graph during real decode.
 A missing trace, floor breach, short prompt, rank mismatch, or change to KV bytes, free floor or embedding tier prevents a serving PASS.
 The verifier reports tokens per joule across the assigned boards. The model quality gate stays separate.
