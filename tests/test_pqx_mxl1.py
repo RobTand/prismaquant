@@ -14,17 +14,12 @@ from prismaquant.pqx_topology import mxl1_rank_bytes
 from prismaquant.urtq_names import MXL1_TOKEN, format_mxl1_name, parse_mxl1_format_name, parse_urtq_format_name
 from tests import pqx_dsv41_fixtures as fx
 from tests.dag_fixtures import pqx_dsv41_sparse as cue
-from tests.dag_fixtures.pqx_dsv41_dag import A, GUARD, NUMERICS, SPARKS, fake_triton, make_world, sample
+from tests.dag_fixtures.pqx_dsv41_dag import A, GUARD, NUMERICS, SPARKS, fake_triton, make_world, sample, single
 from tests.dag_fixtures.pqx_export import export, tensors_of
 from tests.urtq_tile_backend import TileBackend
 
 RATES = {2.5: 10, 3: 12, 3.25: 13, 3.5: 14, 3.75: 15}
 LEAF = "layers.0.ffn.experts.0.w1"
-
-
-def single(n=16, k=32):
-    # Every low and high E2M1 nibble is 0xf (-6). All of them have exponent 127.
-    return struct.pack("<4s4BIIf", b"MXL1", 127, 1, 127, 127, n, k, 6.6 / 0.293886130554747) + bytes(72)
 
 
 def rare():
