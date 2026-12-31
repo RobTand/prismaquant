@@ -14412,6 +14412,7 @@ pq_py_library(
         "//:prismaquant/__init__",
         "//:prismaquant/dag_federated_protocol",
         "//:prismaquant/dag_telemetry",
+        "//:prismaquant/mxl1",
         "//:prismaquant/pact_campaign_prices",
         "//:prismaquant/pact_campaign_reconcile",
         "//:prismaquant/pact_sparse_select",
