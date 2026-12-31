@@ -1,0 +1,21 @@
+FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
+ENV PATH=/opt/prismaquant/bin:$PATH PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
+    PQ_RELAY_CONFIG=/run/secrets/pq-relay.json
+WORKDIR /opt/prismaquant
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates python3-venv && \
+    rm -rf /var/lib/apt/lists/* && python3 -m venv . && install -d -o 65532 -g 65532 /var/lib/prismaquant/relay
+RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
+    pip install --only-binary=:all: uvicorn==0.34.3 cryptography==46.0.5
+COPY prismaquant/__init__.py prismaquant/dag_federated_relay.py prismaquant/dag_federated_enrollment.py \
+     prismaquant/wire_producer_contract.py prismaquant/dag_federated_r2_meter.py \
+     prismaquant/dag_federated_protocol.py prismaquant/dag_federated_protocol_v2.py \
+     prismaquant/dag_federated_contracts.py prismaquant/trust_policy_env.py prismaquant/vendored_pin_contract.py \
+     prismaquant/contract_checks.py prismaquant/digests.py prismaquant/file_identity.py prismaquant/staged_manifest.py \
+     prismaquant/staged_tier_policy.py prismaquant/io_buffers.py prismaquant/io_rs.py prismaquant/rust_engines.py \
+     ./lib/python3.12/site-packages/prismaquant/
+USER 65532:65532
+VOLUME ["/var/lib/prismaquant/relay"]
+EXPOSE 8443
+HEALTHCHECK --interval=30s --timeout=5s CMD ["python", "-I", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8443/healthz', timeout=3).close()"]
+# The module starts uvicorn with prismaquant.dag_federated_relay:create_relay_app.
+ENTRYPOINT ["python", "-I", "-B", "-u", "-m", "prismaquant.dag_federated_relay", "--host", "0.0.0.0", "--port", "8443"]

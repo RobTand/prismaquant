@@ -260,7 +260,7 @@ def test_routed_markers_bind_prices_to_the_expert_and_plan(tmp_path):
 def test_b2_accepts_legacy_units_and_only_provenanced_gate_and_up_prices(tmp_path):
     plan = D.make_plan(CAPTURE, dict(ENCODE, menus=dict(ENCODE["menus"], routed=[1])))
     unit = plan["units"][-1]
-    unit_files(tmp_path, unit, plan, {}, dict(unit=unit["id"]))
+    unit_files(tmp_path, unit, {k: v for k, v in plan.items() if k != "numeric_contract"}, {}, dict(unit=unit["id"]))
     for i in range(2):
         head = D.dsv41_header(tmp_path / f"part{i}.safetensors")
         for row in D.read(tmp_path / f"part{i}.json")["rows"]:

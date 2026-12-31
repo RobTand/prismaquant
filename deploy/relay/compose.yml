@@ -1,0 +1,36 @@
+# Keyless pq-relay Compose contract (fail-closed):
+# - Authoritative config: JSON mounted read-only at /run/secrets/pq-relay.json
+#   (env PQ_RELAY_CONFIG inside the image; required keys: db_path, controller_public_key,
+#   bindings; optional: account_links). Host file must be readable by UID/GID 65532 (e.g.
+#   65532:65532 mode 0400). Legacy relay.env vars (PQ_CONTROLLER_PUBLIC_KEY_HEX,
+#   PQ_RELAY_PORT) are rejected fail-closed.
+# - Durable state: named volume pq-relay-state mounted at /var/lib/prismaquant/relay
+#   (image directory pre-owned by 65532:65532; db_path must resolve inside
+#   /var/lib/prismaquant/relay, e.g. /var/lib/prismaquant/relay/relay.db — /tmp is refused).
+# - Proxy trust: FORWARDED_ALLOW_IPS is pinned to the dedicated bridge gateway 172.31.254.1
+#   (wildcard '*', unbounded CIDRs, and non-canonical CIDRs are rejected; topology must be
+#   verified separately).
+name: pq-relay
+services:
+  relay:
+    image: ghcr.io/robtand/pq-relay@sha256:${PQ_RELAY_DIGEST:?Set the verified relay digest}
+    user: "65532:65532"
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges]
+    ports: ["127.0.0.1:8443:8443"]
+    environment:
+      FORWARDED_ALLOW_IPS: "172.31.254.1"
+    volumes:
+      - ${PQ_RELAY_CONFIG:-/etc/prismaquant/pq-relay.json}:/run/secrets/pq-relay.json:ro
+      - state:/var/lib/prismaquant/relay
+volumes:
+  state:
+    name: pq-relay-state
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.31.254.0/29
+          gateway: 172.31.254.1

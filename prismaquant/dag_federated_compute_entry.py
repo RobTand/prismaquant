@@ -7,11 +7,9 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import suppress
 import math
 import os
 from pathlib import Path
-from secrets import token_hex
 import signal
 import sys
 import time
@@ -30,7 +28,8 @@ from .dag_federated_protocol import (
 )
 from .digests import bytes_sha256hex
 from .io_engine import BoundedAsyncWriter, ordered_thread_map
-from .staged_manifest import open_directory, read_document
+from .staged_manifest import read_document, replace_private_file
+from .urtq_names import is_v11_quarter_rate
 from .urtq_spec import codeword_table, collapse_reasons, urtq_linear_bytes
 
 Inputs = Mapping[InputRole, np.ndarray]
@@ -75,7 +74,7 @@ def _verified_inputs(request: SandboxChildRequest) -> dict[InputRole, np.ndarray
 
 
 class ReferenceCpuWireBackend:
-    """Test double. Each all-zero trellis window selects the same real codeword."""
+    """Test double. Fit row scales to the first codeword and score the zero trellis."""
 
     encoder_contract_version = "urtq1-numpy-test-1"
     numeric_contract_sha256 = codec.sha256(dict(encoder=encoder_contract_version, scale=WIRE_SCALE_DTYPE))
@@ -86,14 +85,22 @@ class ReferenceCpuWireBackend:
 
         def projection(role, weight, rate):
             n, k = weight.shape
-            layout = urtq_linear_bytes(k, n, rate)
+            layout = urtq_linear_bytes(k, n, rate, allow_v11=is_v11_quarter_rate(rate))
             # Fit constant rows. Mixed signs can cause a real rejection of the stored render.
             su = np.where(np.any(weight != 0, axis=0), 0x3F80, 0).astype("<u2")
             peak = np.max(np.abs(weight), axis=1)
             value = np.copysign(peak, weight.sum(axis=1, dtype=np.float64)).astype(np.float32) / code
             bits = value.view(np.uint32)
             sv = ((bits + 0x7FFF + ((bits >> 16) & 1)) >> 16).astype("<u2")
-            render = (code * _bf16_values(su)) * _bf16_values(sv)[:, None]
+            if rate < 1:
+                # A zero shift rotates the repeated state even when the trellis is zero.
+                import torch
+                from .urtq_spec import render_urtq1
+
+                scales = (torch.from_numpy(s.view("<i2")).view(torch.bfloat16) for s in (su, sv))
+                render = render_urtq1(torch.zeros(layout.trellis_shape, dtype=torch.int16), *scales, rate).numpy()
+            else:
+                render = (code * _bf16_values(su)) * _bf16_values(sv)[:, None]
             source = weight.astype(np.float64)
             ref = np.square(source).sum(axis=1)
             err = np.square(render - source).sum(axis=1)
@@ -152,7 +159,8 @@ class UrtqGpuBackend:
         check.require(request.gpu_device_num < torch.cuda.device_count(), "unavailable GPU device")
         device = torch.device("cuda", request.gpu_device_num)
         torch.cuda.set_device(device)
-        ctx = encoder.DeviceEncoderContext(device)
+        allow_v11 = any(map(is_v11_quarter_rate, request.rate_menu))
+        ctx = encoder.DeviceEncoderContext(device, allow_v11=allow_v11)
 
         def factor(observed, prior):
             h, p = inputs[observed], inputs.get(prior)
@@ -181,33 +189,13 @@ class UrtqGpuBackend:
             return ExpertRoleWire(role, leaves[role], guard.escape, planes)
 
         def encode(rate):
-            batch = encoder.encode_urtq_batch(ctx, weights[:2], (h13, h13), rate)
-            batch.append(encoder.encode_urtq_linear(ctx, weights[2], h2, rate))
+            quarter = is_v11_quarter_rate(rate)
+            batch = encoder.encode_urtq_batch(ctx, weights[:2], (h13, h13), rate, allow_v11=quarter)
+            batch.append(encoder.encode_urtq_linear(ctx, weights[2], h2, rate, allow_v11=quarter))
             return tuple(projection(role, weight, encoded, rate)
                          for role, weight, encoded in zip(EXPERT_ROLE_ORDER, weights, batch, strict=True))
 
         return encode
-
-
-def _publish_child_file(path: Path, raw: bytes) -> None:
-    """Replace one file in the private output directory without following directory links."""
-    directory = open_directory(path.parent, create=True)
-    temporary = ".tmp-" + token_hex(16)
-    try:
-        fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=directory)
-        try:
-            with os.fdopen(fd, "wb") as stream:
-                stream.write(raw)
-                stream.flush()
-                os.fsync(fd)
-            os.replace(temporary, path.name, src_dir_fd=directory, dst_dir_fd=directory)
-            os.fsync(directory)
-        except BaseException:
-            with suppress(FileNotFoundError):
-                os.unlink(temporary, dir_fd=directory)
-            raise
-    finally:
-        os.close(directory)
 
 
 def run_compute_child(request_path: Path, result_path: Path, *, backend: ExpertEncoderBackend | None = None,
@@ -238,14 +226,23 @@ def run_compute_child(request_path: Path, result_path: Path, *, backend: ExpertE
         completed = []
 
         def publish(raw, result):
-            _publish_child_file(Path(result.output_path(request)), raw)
+            replace_private_file(Path(result.output_path(request)), raw)
             completed.append(result.canonical_bytes())
-            _publish_child_file(result_path, b"[" + b",".join(completed) + b"]")
+            replace_private_file(result_path, b"[" + b",".join(completed) + b"]")
 
         def stop():
-            return cancelled or monotonic() >= request.deadline_monotonic_s
+            if cancelled:
+                return True
+            if monotonic() < request.deadline_monotonic_s:
+                return False
+            # The supervisor alone can extend the deadline in this read-only mount.
+            try:
+                raw, _ = read_document(request_path.parent / "lease" / "deadline", 64)
+            except FileNotFoundError:
+                return True
+            return monotonic() >= float(raw)
 
-        _publish_child_file(result_path, b"[]")
+        replace_private_file(result_path, b"[]")
         if stop():
             return request.cancellation.yield_exit_code
         arrays = _verified_inputs(request)

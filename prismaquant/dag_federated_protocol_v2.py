@@ -1,6 +1,8 @@
 """Closed JSON v2 records and Ed25519/DSSE primitives for pull workers."""
 
 from dataclasses import asdict, dataclass, field as dataclass_field, fields, replace
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 from enum import StrEnum
 import math
 import re
@@ -8,11 +10,20 @@ from urllib.parse import urlsplit
 
 from .contract_checks import Contract, strict_json_loads
 from .dag_federated_contracts import (
-    FEDERATED_URTQ_RATES, fed_format_urtq_name, fed_parse_urtq_name, fed_urtq_linear_disk_bytes, fed_urtq_rate,
+    FEDERATED_URTQ_RATES_V11, fed_format_urtq_name, fed_parse_urtq_name, fed_urtq_linear_disk_bytes, fed_urtq_rate,
 )
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, bytes_sha512digest
 
 check = Contract()
+MAX_RELAY_METADATA_BYTES = 65536
+EX_UPGRADE_REQUIRED = 76
+SOFTWARE_POLICY_TYPE = "application/vnd.prismaquant.software-policy.v2+json"
+SOFTWARE_POLICY_SCHEMA = "pq.software-policy.v2"
+_SOFTWARE_TARGET_RE = re.compile(r"linux/(?:amd64|arm64):(?:cuda|rocm)")
+_CLIENT_VERSION_RE = re.compile(r"[0-9]+(?:\.[0-9]+){2}")
+_POLICY_REASON = re.compile(r"[A-Za-z0-9_ .:/+-]{1,200}")
+RELAY_LEASE_TYPE = "application/vnd.prismaquant.relay-lease-read.v2+json"
+RELAY_TOKENS_TYPE = "application/vnd.prismaquant.relay-lease-tokens.v2+json"
 ROUTED_ONLY_OPERATIONS = frozenset(("routed_moe_encode", "routed_expert_quantize", "routed_expert_cost_eval"))
 TIER_A_ONLY_OPERATIONS = frozenset(("dense_linear_encode", "output_head_encode", "embedding_encode",
                                     "parity_verify", "canary_eval"))
@@ -31,6 +42,20 @@ def loads(raw):
     doc = strict_json_loads(raw, duplicate=ValueError, constant=ValueError)
     codec.encoded(doc)  # Also reject overflow such as 1e999.
     return doc
+
+
+def retry_after(value, now):
+    if value:
+        try:
+            if value.isdecimal():
+                return int(value)
+            date = parsedate_to_datetime(value)
+            if date.tzinfo is None:
+                date = date.replace(tzinfo=timezone.utc)
+            return max(0, date.timestamp() - now)
+        except (ValueError, TypeError, OverflowError, OSError):
+            pass
+    return None
 
 
 def federated_number(x, *, positive=False):
@@ -207,7 +232,7 @@ def _rate(value):
 
 def validate_rate_menu(menu):
     """Keep roster order. Map canonical URTQ1 names to exact numeric rates."""
-    check.require(type(menu) in (tuple, list) and 0 < len(menu) <= len(FEDERATED_URTQ_RATES), "invalid rate menu")
+    check.require(type(menu) in (tuple, list) and 0 < len(menu) <= len(FEDERATED_URTQ_RATES_V11), "invalid rate menu")
     rates = tuple(map(_rate, menu))
     check.require(len(set(rates)) == len(rates), "duplicate rate")
     return rates
@@ -244,6 +269,7 @@ class TrustClass(StrEnum):
 class LeaseTransition(StrEnum):
     GRANT = "GRANT"
     RENEW = "RENEW"
+    CANCEL = "CANCEL"
     REVOKE = "REVOKE"
     EXPIRE = "EXPIRE"
     SUPERSEDE = "SUPERSEDE"
@@ -576,7 +602,7 @@ class SoftwareProvenanceRef(_V2):
         _protocol_sources(None, self.cosign_oidc_issuer)
         check.require(self.cosign_oidc_issuer.startswith("https://") and "?" not in self.cosign_oidc_issuer,
                       "invalid OIDC issuer")
-        check.require(self.tuf_metadata_version and re.fullmatch(r"[0-9]+(?:\.[0-9]+){2}", self.min_client_version),
+        check.require(self.tuf_metadata_version and _CLIENT_VERSION_RE.fullmatch(self.min_client_version),
                       "invalid TUF version pin")
 
 
@@ -1050,6 +1076,125 @@ class SandboxChildResult(_V2):
         return f"{request.output_dir}/{self.upload.rate_label}.bin"
 
 
+START_REJECTION_TYPE = "application/vnd.prismaquant.start-rejection.v2+json"
+MAX_SAFE_INTEGER = (1 << 53) - 1
+
+
+def parse_client_version(version: str | tuple[int, ...]) -> tuple[int, int, int]:
+    if type(version) is str and _CLIENT_VERSION_RE.fullmatch(version):
+        return tuple(map(int, version.split(".")))
+    check.require(type(version) is tuple and len(version) == 3
+                  and all(type(v) is int and v >= 0 for v in version), "invalid client version")
+    return version
+
+
+def worker_policy_target(capability: HardwareCapabilityRecord) -> str:
+    arch = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}.get(capability.cpu_arch)
+    isa = capability.gpu_isa
+    check.require(capability.os == "linux" and arch and isa.startswith(("gfx", "sm_")), "unsupported worker target")
+    backend = "rocm" if isa.startswith("gfx") else "cuda"
+    return f"linux/{arch}:{backend}"
+
+
+def _policy_digests(values):
+    check.require(type(values) in (tuple, list), "expected image digests")
+    digests = tuple(check.sha256(d, where="worker image digest") for d in values)
+    check.require(digests == tuple(sorted(set(digests))), "expected sorted unique image digests")
+    return digests
+
+
+@dataclass(frozen=True)
+class SoftwarePolicy(_SignedV2):
+    policy_epoch: int
+    issued_utc_s: int
+    min_client_version: str
+    allowed_worker_image_digests: dict
+    revoked_worker_image_digests: tuple[str, ...]
+    min_manifest_issued_utc_s: int
+    reason: str
+    schema_version: str = SOFTWARE_POLICY_SCHEMA
+    payload_type: str = SOFTWARE_POLICY_TYPE
+
+    def __post_init__(self):
+        super().__post_init__()
+        for name in ("policy_epoch", "issued_utc_s", "min_manifest_issued_utc_s"):
+            check.integer(getattr(self, name), where=name, minimum=int(name != "min_manifest_issued_utc_s"),
+                          maximum=MAX_SAFE_INTEGER)
+        parse_client_version(self.min_client_version)
+        check.require(_POLICY_REASON.fullmatch(self.reason), "invalid policy reason")
+        revoked = set(_policy_digests(self.revoked_worker_image_digests))
+        allowed = {}
+        for target, values in self.allowed_worker_image_digests.items():
+            check.string(target, where="worker target", pattern=_SOFTWARE_TARGET_RE)
+            digests = _policy_digests(values)
+            check.require(digests and revoked.isdisjoint(digests), "empty or revoked worker digest list")
+            allowed[target] = digests
+        object.__setattr__(self, "allowed_worker_image_digests", _Counts(allowed))
+        check.require(len(self.canonical_bytes()) <= MAX_RELAY_METADATA_BYTES, "oversized software policy")
+
+    @property
+    def etag(self) -> str:
+        return f'"{self.policy_epoch}-{self.sha256[:16]}"'
+
+    def _stale(self, offer, lease):
+        if self.min_manifest_issued_utc_s:
+            if offer is not None and offer < self.min_manifest_issued_utc_s:
+                return "offer predates policy min_manifest_issued_utc_s"
+            if lease is not None and lease < self.min_manifest_issued_utc_s:
+                return "lease predates policy min_manifest_issued_utc_s"
+        return None
+
+    def check_image(self, capability: HardwareCapabilityRecord) -> str | None:
+        digest = capability.image_or_wheel_sha256
+        if digest in self.revoked_worker_image_digests:
+            return "worker image digest revoked by software policy"
+        if self.allowed_worker_image_digests:
+            try:
+                target = worker_policy_target(capability)
+            except ValueError:
+                return "unsupported worker target for software policy"
+            if digest not in self.allowed_worker_image_digests.get(target, ()):
+                return "worker image digest not allowed by software policy"
+        return None
+
+    def check_runtime(self, client_version, capability: HardwareCapabilityRecord) -> str | None:
+        if parse_client_version(client_version) < parse_client_version(self.min_client_version):
+            return "client version below policy min_client_version"
+        return self.check_image(capability)
+
+    def check_work_freshness(self, *, offer_issued_utc_s: int | None = None,
+                             lease_issued_utc_s: int | None = None) -> str | None:
+        return self._stale(offer_issued_utc_s, lease_issued_utc_s)
+
+    def check_worker(self, client_version, capability: HardwareCapabilityRecord, *,
+                     offer_issued_utc_s: int | None = None, lease_issued_utc_s: int | None = None) -> str | None:
+        return self.check_runtime(client_version, capability) or self.check_work_freshness(
+            offer_issued_utc_s=offer_issued_utc_s, lease_issued_utc_s=lease_issued_utc_s)
+
+    def allows_manifest(self, manifest: WorkManifestV2, *, offer_issued_utc_s: int | None = None,
+                        lease_issued_utc_s: int | None = None) -> bool:
+        digest = manifest.software.image_or_wheel_sha256
+        allowed = self.allowed_worker_image_digests
+        return (digest not in self.revoked_worker_image_digests
+                and (not allowed or any(digest in values for values in allowed.values()))
+                and not self._stale(offer_issued_utc_s, lease_issued_utc_s))
+
+
+@dataclass(frozen=True)
+class StartRejection(_SignedV2):
+    offer_id: str
+    manifest_sha256: str
+    worker_key_id: str
+    reason: str
+    rejected_utc_s: int
+    payload_type: str = START_REJECTION_TYPE
+
+    def __post_init__(self):
+        super().__post_init__()
+        check.string(self.reason, where="reason", pattern=re.compile(r"[A-Za-z0-9_ .-]{1,96}"))
+        check.require(self.rejected_utc_s > 0, "invalid rejection timestamp")
+
+
 @dataclass(frozen=True)
 class PublicCampaignStatusSnapshot(_SignedV2):
     campaign_id: str
@@ -1067,9 +1212,12 @@ class PublicCampaignStatusSnapshot(_SignedV2):
 
     def __post_init__(self):
         super().__post_init__()
+        for field in fields(self):
+            if field.type is int:
+                check.integer(getattr(self, field.name), where=field.name, minimum=0, maximum=MAX_SAFE_INTEGER)
         check.require("." not in self.campaign_id and self.as_of_utc_s and self.freshness_sla_s, "invalid public status")
         check.require(self.reencoded_cells <= self.verified_cells <= self.completed_cells <= self.total_cells
                       and self.eta_low_s <= self.eta_high_s, "inconsistent campaign progress")
         for isa, count in self.active_hardware_class_counts.items():
             check.string(isa, where="hardware class", pattern=re.compile(r"(?:sm_[0-9]{2,3}|gfx[0-9]{3,4})[a-z]?"))
-            check.integer(count, where="hardware count", minimum=0)
+            check.integer(count, where="hardware count", minimum=0, maximum=MAX_SAFE_INTEGER)

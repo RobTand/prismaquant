@@ -515,6 +515,22 @@ def test_a_test_file_holds_its_closure_its_library_data_and_never_another_tests_
     assert 'prismaquant/table.json' in tests.test_files('tests/test_c.py')
 
 
+def test_federated_fixture_and_deploy_runfiles(tmp_path):
+    fixture = 'tests/dag_fixtures/federated_expert.py'
+    golden = 'tests/dag_fixtures/dag_federated_v2_golden.json'
+    script = 'deploy/boinc-server/init-project.sh'
+    worker = 'tests/test_pq_worker_sandbox.py'
+    suites = ('tests/test_federated_e2e_zero_r2.py', 'tests/test_dag_federated_enrollment_and_edge.py')
+    tests = graph(tmp_path, {
+        'tests/__init__.py': '', 'tests/dag_fixtures/__init__.py': '', golden: '{}', script: '',
+        fixture: 'from pathlib import Path\nPath(__file__).with_name("dag_federated_v2_golden.json").read_bytes()',
+        worker: 'from pathlib import Path\n(Path(__file__).absolute().parents[1] / "deploy").rglob("*")',
+        **{suite: 'from tests.dag_fixtures.federated_expert import golden' for suite in suites}})
+    for suite in suites:
+        assert build_files.is_test(suite) and {fixture, golden} <= tests.test_files(suite)
+    assert script in tests.test_files(worker)
+
+
 def test_the_graph_record_names_edges_cycles_tests_and_uncertain_modules(tmp_path):
     tests = graph(tmp_path, {
         'tests/conftest.py': '', 'tests/test_a.py': 'from tools import alpha\n',

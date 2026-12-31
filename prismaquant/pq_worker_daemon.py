@@ -79,15 +79,30 @@ class NvmlProbe:
 
     def sample(self):
         api, gpu = self.api, self.device
-        processes = (*api.nvmlDeviceGetComputeRunningProcesses(gpu), *api.nvmlDeviceGetGraphicsRunningProcesses(gpu))
+        unsupported = getattr(api, "NVMLError_NotSupported", ())
+        compute = api.nvmlDeviceGetComputeRunningProcesses(gpu)
+        try:
+            graphics = api.nvmlDeviceGetGraphicsRunningProcesses(gpu)
+        except unsupported:
+            graphics = ()
+        name_errors = tuple(getattr(api, name) for name in (
+            "NVMLError_NoData", "NVMLError_NotFound", "NVMLError_NoPermission",
+            "NVMLError_NotSupported", "NVMLError_InsufficientSize") if hasattr(api, name))
+        processes = []
+        for p in (*compute, *graphics):
+            try:
+                name = api.nvmlSystemGetProcessName(p.pid)
+            except name_errors:
+                name = ""
+            processes.append((p.pid, os.fsdecode(name)))
         try:
             free = api.nvmlDeviceGetMemoryInfo(gpu).free / 2**30
-        except api.NVMLError_NotSupported:
+        except unsupported:
             free = _available(self.meminfo_reader)
         return GpuSample(free,
                          api.nvmlDeviceGetTemperature(gpu, api.NVML_TEMPERATURE_GPU),
                          api.nvmlDeviceGetPowerUsage(gpu) / 1000,
-                         tuple((p.pid, os.fsdecode(api.nvmlSystemGetProcessName(p.pid))) for p in processes),
+                         tuple(processes),
                          os.fsdecode(api.nvmlSystemGetDriverVersion()))
 
 
@@ -109,7 +124,7 @@ class NvidiaSmiProbe:
         free = gpu.findtext("fb_memory_usage/free").strip()
         return GpuSample(_available(self.meminfo_reader) if free == "N/A" else float(free.split()[0]) / 1024,
                          float(gpu.findtext("temperature/gpu_temp").split()[0]), float(power.split()[0]),
-                         tuple((int(p.findtext("pid")), p.findtext("process_name")) for p in processes),
+                         tuple((int(p.findtext("pid")), p.findtext("process_name") or "") for p in processes),
                          root.findtext("driver_version"))
 
 

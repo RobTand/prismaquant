@@ -16,6 +16,7 @@ import subprocess
 import sys
 from threading import Barrier, Event, Thread
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -372,7 +373,8 @@ def test_idle_signals():
     assert not guard(None).idle(0)
 
 
-def test_probes():
+@pytest.fixture
+def nvml():
     api = SimpleNamespace(nvmlInit=lambda: None, nvmlDeviceGetHandleByIndex=lambda i: i, NVML_TEMPERATURE_GPU=0,
                           nvmlDeviceGetComputeRunningProcesses=lambda i: [],
                           nvmlDeviceGetGraphicsRunningProcesses=lambda i: [SimpleNamespace(pid=42)],
@@ -380,7 +382,39 @@ def test_probes():
                           nvmlDeviceGetPowerUsage=lambda i: 40000,
                           nvmlSystemGetDriverVersion=lambda: b"595",
                           nvmlDeviceGetMemoryInfo=lambda i: SimpleNamespace(free=12 << 30))
-    assert daemon.NvmlProbe(nvml=api).sample() == replace(IDLE, driver_version="595")
+    return api
+
+
+@pytest.mark.parametrize("error", ["NVMLError_NoData", "NVMLError_NotFound", "NVMLError_NoPermission",
+                                   "NVMLError_NotSupported", "NVMLError_InsufficientSize"])
+def test_nvml_unavailable_process_name(nvml, error):
+    setattr(nvml, error, LookupError)
+    nvml.nvmlDeviceGetComputeRunningProcesses = lambda gpu: [SimpleNamespace(pid=17)]
+    nvml.nvmlSystemGetProcessName = Mock(side_effect=[LookupError, b"desktop"])
+    sample = daemon.NvmlProbe(nvml=nvml).sample()
+    assert sample.processes == ((17, ""), (42, "desktop"))
+    assert not guard(sample).idle(1)
+    assert guard(sample).idle(1, (17,))
+
+
+def test_nvml_fatal_process_name_error(nvml):
+    nvml.NVMLError = Exception
+    nvml.NVMLError_NoData = LookupError
+    nvml.NVMLError_GpuIsLost = RuntimeError
+    nvml.nvmlSystemGetProcessName = Mock(side_effect=nvml.NVMLError_GpuIsLost)
+    with pytest.raises(nvml.NVMLError_GpuIsLost):
+        daemon.NvmlProbe(nvml=nvml).sample()
+
+
+def test_nvml_unsupported_graphics(nvml):
+    nvml.NVMLError_NotSupported = NotImplementedError
+    nvml.nvmlDeviceGetGraphicsRunningProcesses = Mock(side_effect=nvml.NVMLError_NotSupported)
+    nvml.nvmlDeviceGetComputeRunningProcesses = lambda gpu: [SimpleNamespace(pid=17)]
+    assert daemon.NvmlProbe(nvml=nvml).sample().processes == ((17, "desktop"),)
+
+
+def test_probes(nvml):
+    assert daemon.NvmlProbe(nvml=nvml).sample() == replace(IDLE, driver_version="595")
     report = {"card0": {"VRAM Total Memory (B)": 16 << 30, "VRAM Total Used Memory (B)": 4 << 30,
                         "Temperature (Sensor edge) (C)": "50", "Average Graphics Package Power (W)": 40},
               "system": {"PID 42": {"Process Name": "desktop"}}}
@@ -389,6 +423,8 @@ def test_probes():
         <temperature><gpu_temp>50 C</gpu_temp></temperature><power_readings><power_draw>40 W</power_draw></power_readings>
         <processes><process_info><pid>42</pid><process_name>desktop</process_name></process_info></processes></gpu></smi>"""
     assert daemon.NvidiaSmiProbe(run=lambda *args: xml).sample() == IDLE
+    xml = xml.replace("<process_name>desktop</process_name>", "")
+    assert daemon.NvidiaSmiProbe(run=lambda *args: xml).sample().processes == ((42, ""),)
 
 
 def request(client, path, raw=b"", headers=None, method="POST"):
@@ -1473,17 +1509,11 @@ def test_pinned_expiry_class(backend):
     assert not backend.summary()["fleet"]["yield_count"]
 
 
-def test_nvml_uma():
-    class Unsupported(Exception):
-        pass
-    def memory(device):
-        raise Unsupported
-    api = SimpleNamespace(nvmlInit=lambda: None, nvmlDeviceGetHandleByIndex=lambda i: i, NVML_TEMPERATURE_GPU=0,
-                          nvmlDeviceGetComputeRunningProcesses=lambda i: [], nvmlDeviceGetGraphicsRunningProcesses=lambda i: [],
-                          nvmlDeviceGetTemperature=lambda i, k: 50, nvmlDeviceGetPowerUsage=lambda i: 40000,
-                          nvmlSystemGetDriverVersion=lambda: "595", NVMLError_NotSupported=Unsupported,
-                          nvmlDeviceGetMemoryInfo=memory)
-    sample = daemon.NvmlProbe(nvml=api, meminfo_reader=lambda: "MemAvailable: 12582912 kB").sample()
+def test_nvml_uma(nvml):
+    nvml.NVMLError_NotSupported = NotImplementedError
+    nvml.nvmlDeviceGetGraphicsRunningProcesses = lambda gpu: []
+    nvml.nvmlDeviceGetMemoryInfo = Mock(side_effect=nvml.NVMLError_NotSupported)
+    sample = daemon.NvmlProbe(nvml=nvml, meminfo_reader=lambda: "MemAvailable: 12582912 kB").sample()
     assert sample == daemon.GpuSample(12, 50, 40, (), "595")
 
 

@@ -1,7 +1,9 @@
 """Immutable staged extents. Publication is offline; launch never hashes sources."""
 from __future__ import annotations
 
+from contextlib import suppress
 from dataclasses import dataclass
+from secrets import token_hex
 import json
 import os
 from pathlib import Path
@@ -77,6 +79,27 @@ def open_regular(filename):
             os.close(fd)
             raise ManifestRefused('staged input must be a regular file')
         return fd
+    finally:
+        os.close(directory)
+
+
+def replace_private_file(path: Path, raw: bytes) -> None:
+    """Replace one file in the private directory without following directory links."""
+    directory = open_directory(path.parent, create=True)
+    temporary = ".tmp-" + token_hex(16)
+    try:
+        fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=directory)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(raw)
+                stream.flush()
+                os.fsync(fd)
+            os.replace(temporary, path.name, src_dir_fd=directory, dst_dir_fd=directory)
+            os.fsync(directory)
+        except BaseException:
+            with suppress(FileNotFoundError):
+                os.unlink(temporary, dir_fd=directory)
+            raise
     finally:
         os.close(directory)
 

@@ -1,5 +1,6 @@
 """CPU release checks. Each worker needs one CPU and 256 MiB. No network or GPU."""
 
+import ast
 from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
 import re
@@ -354,21 +355,68 @@ def test_even_a_signed_dynamic_or_invalid_elf_fails(data):
         verify_bundle(bundle, verified, data)
 
 
+def _dockerfile_copied_modules(path):
+    text = path.read_text().replace("\\\n", " ")
+    copies = "\n".join(re.findall(r"^COPY .+$", text, re.M))
+    return set(re.findall(r"prismaquant/([A-Za-z0-9_]+\.py)\b", copies))
+
+
+def _prismaquant_import_closure(roots):
+    pkg = ROOT / "prismaquant"
+    seen, stack = set(), list(roots)
+    while stack:
+        mod = stack.pop()
+        if mod in seen or not (pkg / mod).is_file():
+            continue
+        seen.add(mod)
+        for node in ast.walk(ast.parse((pkg / mod).read_text())):
+            if isinstance(node, ast.ImportFrom):
+                if node.level == 1 and node.module:
+                    stack.append(f"{node.module.split('.')[0]}.py")
+                if node.level == 1 or (node.level == 0 and node.module == "prismaquant"):
+                    stack.extend(f"{alias.name.split('.')[0]}.py" for alias in node.names)
+                elif node.level == 0 and node.module and node.module.startswith("prismaquant."):
+                    stack.append(f"{node.module.split('.')[1]}.py")
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name.startswith("prismaquant."):
+                        stack.append(f"{alias.name.split('.')[1]}.py")
+    return seen
+
+
+def test_import_closure_follows_package_aliases(tmp_path, monkeypatch):
+    monkeypatch.setitem(globals(), "ROOT", tmp_path)
+    pkg = tmp_path / "prismaquant"
+    pkg.mkdir()
+    (pkg / "entry.py").write_text("from prismaquant import first as renamed, second")
+    (pkg / "first.py").write_text("from . import entry")
+    (pkg / "second.py").touch()
+    assert _prismaquant_import_closure(["entry.py"]) == {"entry.py", "first.py", "second.py"}
+
+
 @pytest.mark.parametrize("path", [ROOT / "docker/Dockerfile.pq-worker", ROOT / "docker/Dockerfile.pq-worker-rocm"])
 def test_nonroot_offline_worker_images(path):
     text = path.read_text()
     assert re.search(r"^FROM \S+@sha256:[0-9a-f]{64}$", text, re.M)
     assert re.findall(r"^USER (.+)$", text, re.M) == ["65532:65532"]
     for token in ("HF_HUB_OFFLINE=1", "TRANSFORMERS_OFFLINE=1", "PYTHONDONTWRITEBYTECODE=1",
+                  "ENV PQ_WORKER_MODE=v2", 'CMD ["--v2-config", "/run/secrets/pq-worker.json"]',
                   "PQ_REQUIRE_HOST_PID=1", "bubblewrap", "bwrap --unshare-all --proc /proc", "PQ_WORKER_IMAGE_DIGEST",
                   "/etc/pq-worker-image-digest", "systempaths=unconfined", "pq_worker_sandbox.py", "pq_worker_daemon.py",
-                  "pq_worker_daemon_v2.py", "dag_federated_protocol_v2.py", "trust_policy_env.py",
-                  "vendored_pin_contract.py",
+                  "pq_worker_daemon_v2.py", "dag_federated_protocol_v2.py", "dag_federated_r2_meter.py",
+                  "trust_policy_env.py", "vendored_pin_contract.py",
                   "dag_boinc_adapter.py", "dag_federated_compute_entry.py", "dag_federated_contracts.py",
                   "dag_federated_enrollment.py", "mount_facts.py", "staged_launch.py",
                   "federated_release_contracts.py", "trust_policy.py", "site-packages/prismaquant/"):
         assert token in text
     assert "trust_remote_code" not in text.lower()
+    copied = _dockerfile_copied_modules(path)
+    required = _prismaquant_import_closure(("pq_worker_daemon_v2.py", "pq_worker_daemon.py",
+                                            "dag_federated_compute_entry.py", "wire_producer_contract.py"))
+    assert not (required - copied), f"{path.name} missing COPY modules: {sorted(required - copied)}"
+    relay_copied = _dockerfile_copied_modules(ROOT / "docker/Dockerfile.pq-relay")
+    relay_required = _prismaquant_import_closure(("dag_federated_relay.py",))
+    assert not (relay_required - relay_copied), f"Dockerfile.pq-relay missing: {sorted(relay_required - relay_copied)}"
     rocm = path.name.endswith("-rocm")
     for token in (("rocm-smi", "/dev/kfd", "/dev/dri", "--group-add") if rocm else ("nvidia-ml-py", "nvidia-smi")):
         assert token in text
@@ -392,3 +440,79 @@ def test_release_job_and_keyless_handoff():
         assert token in commands
     assert not re.search(r"secrets[.\[]|private[_ -]?key|crypt_prog\s+-sign|--key\b", str(job), re.I)
     assert job["steps"][-1]["uses"].startswith("actions/upload-artifact@")
+    assert [k for k, v in jobs.items() if v.get("permissions", {}).get("packages") == "write"] == ["registry-publish"]
+    job = jobs["registry-publish"]
+    assert all(x in job["if"] for x in ("RobTand/prismaquant", "refs/tags/v", "PQ_FREE_PUBLIC_RELEASE", "!github.event.repository.private"))
+    assert job["permissions"]["id-token"] == "write"
+    assert all(x in str(job) for x in ("ghcr.io/robtand/pq-worker-cuda", "imagetools create", "sign-blob", "deploy-catalog.json"))
+    native = jobs["volunteer-runtime-native"]
+    assert native["permissions"] == {"contents": "read", "id-token": "write"}
+    assert {row["target"]: row["runner"] for row in native["strategy"]["matrix"]["include"]} == {
+        "worker-cuda-arm64": "ubuntu-24.04-arm", "relay-arm64": "ubuntu-24.04-arm", "relay-amd64": "ubuntu-24.04"}
+    assert native["steps"][-1]["with"]["path"] == "handoff/"
+    assert native["steps"][-2] == jobs["volunteer-runtime"]["steps"][-2]
+    commands = "\n".join(step.get("run", "") for step in native["steps"])
+    for token in ("cosign-linux-arm64", "cosign-linux-amd64", "sha256sum --check", "handoff/oci/blobs/sha256/",
+                  "attest-blob", "verify-blob-attestation", "slsaprovenance1", "provenance.json", "sigstore.json",
+                  "slsa.dsse.json", "SHA256SUMS", "target.json"):
+        assert token in commands
+    for sha in ("c84ae4e7cf6e53144927a255cc74f160d737d916332d2e78eec681ec33b90977",
+                "51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe"):
+        assert sha in commands
+
+
+def test_native_image_pins():
+    from tools.pqx_wheel_handoff import check_repo_pins
+
+    pins = check_repo_pins(ROOT)
+    images = ROOT / "docker"
+    bake = (images / "docker-bake.hcl").read_text()
+    for target in pins["sha256"]:
+        _, backend, arch = target.upper().split("-")
+        block = bake.split(f'target "{target}" {{', 1)[1].split("\n}", 1)[0]
+        assert "inherits" not in block and f'platforms = ["linux/{arch.lower()}"]' in block
+        prefix = f"PQX_EXT_{backend}_{arch}"
+        sha_arg = arch if backend == "CUDA" else "ROCM_AMD64"
+        assert dict(re.findall(r"(PQX_EXT_\w+)\s*=\s*(PQX_EXT_\w+)", block)) == {
+            "PQX_EXT_VERSION": f"PQX_EXT_{backend}_VERSION",
+            f"PQX_EXT_SHA256_{sha_arg}": f"{prefix}_SHA256",
+            **{f"PQX_EXT_WHEEL_{k}": f"{prefix}_WHEEL_{k}" for k in ("URL", "FILE", "SHA256")},
+        }
+    cuda = (images / "Dockerfile.pq-worker").read_text()
+    assert "ARG TARGETARCH" in cuda and "--require-hashes" in cuda
+    for arch, sha in (("amd64", "e3ec9b662234fdd4b147414ad53ac78ff5aa17cd9286762d8257b92418f5d4e9"),
+                      ("arm64", "3b14005dace6178e6481e7930bcbf38890889d87e53a4f9afe137c75c19fff63")):
+        assert f"ARG PQX_EXT_SHA256_{arch.upper()}={sha}" in cuda
+    rocm = (images / "Dockerfile.pq-worker-rocm").read_text()
+    assert "ARG PQX_EXT_SHA256_ROCM_AMD64=126f00ae5c014c4ec919e30ab08dd59a934f0686ffd16ee2eedcc71c1c83e6ee" in rocm
+    assert "ARG PQX_EXT_DEFAULT_WHEEL_URL=https://github.com/RobTand/pqx-ext/releases/download/v0.4.1/" in rocm
+    for image in (cuda, rocm):
+        for arg in ("VERSION=0.4.1", "WHEEL_FILE=", "WHEEL_URL=", "WHEEL_SHA256="):
+            assert f"ARG PQX_EXT_{arg}" in image.splitlines()
+        for token in ("--mount=type=bind,source=.,target=/src,readonly", "sha256sum --check",
+                      "chmod 0444 /opt/prismaquant/pqx-ext-wheel.sha256"):
+            assert token in image
+    relay = (images / "Dockerfile.pq-relay").read_text()
+    for token in ("USER 65532:65532", "HEALTHCHECK", "8443/healthz", '"--host", "0.0.0.0", "--port", "8443"',
+                  "prismaquant.dag_federated_relay", "/var/lib/prismaquant/relay"):
+        assert token in relay
+    assert all("--only-binary=:all:" in line for image in (cuda, rocm, relay)
+               for line in image.splitlines() if "pip install" in line)
+
+
+@pytest.mark.parametrize("isa,uma", [("gfx1151", True), ("sm_121", True), ("sm_120", False)])
+def test_device_memory_and_qualification_evidence(isa, uma):
+    from types import SimpleNamespace as Obj
+    cuda = Obj(is_available=lambda: True, get_device_properties=lambda i: {2: Obj(gcnArchName=isa + ":xnack-")}[i],
+               get_device_capability=lambda i: {2: (12, int(isa[-1]))}[i], mem_get_info=lambda i: {2: (5, 8)}[i])
+    torch = Obj(cuda=cuda, version=Obj(hip=isa.startswith("gfx")))
+    assert producer.probed_wire_gpu_arch(torch, device=2) == isa
+    domain = producer.detect_device_memory_domain(2, torch_module=torch)
+    assert domain["is_uma"] == uma and domain["vram_free_bytes"] == 5
+    assert not uma or domain["host_spill_bytes"] == 0
+    role = dict(image="example.org/worker@sha256:" + IMAGE, kernel=DSSE, numeric_class=isa, rate=1.5)
+    host = dict(host="new", device=isa, gpus=1, shares_per_gpu=1, device_bytes=8, host_bytes=0 if uma else 4,
+                uma=uma, platform="x86_64-rocm" if isa.startswith("gfx") else "aarch64-cuda",
+                qualifications={"encode": role})
+    proof = producer.measured_host_evidence(host, "encode", schema="prismaquant.host_evidence.v1")
+    assert proof["image"] == role["image"] and proof["device"] == isa and proof["rate"] == 1.5

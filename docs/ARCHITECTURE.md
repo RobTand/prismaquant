@@ -15052,8 +15052,9 @@ and a predicted duration of at most 555 seconds. `pqx_dsv41_sparse.expert_rate_b
 `EXPERT_RATE_ENCODE` batch with a descriptor for each expert and rate. The inverse checks the entire batch
 against the pinned manifest. The `codec_family` metadata describes each rung. The federated adapter
 accepts only URTQ1 work. It uses the federation rate contract and creates no leases. The federated unit writer
-checks the same pinned v6 work as the native worker before it accepts signed candidate wires. Its v1.0
-rate gate still applies.
+checks the same pinned v6 work as the native worker before it accepts signed candidate wires.
+The signed URTQ1 rates must match the pinned plan and its v1.1 capability. Delta units remain ineligible.
+The routed numeric contract still requires a native seal.
 
 The selector and release reader share `pqx_b2_receipts.pool_cost_document`. It emits `prismaquant.pqx_routing_evidence.v2` with exposure by span and
 scores for `C_0`. Once B2 has measured exposure, `sparse_evidence` records the seal and freezes `C_0` for each
@@ -20768,10 +20769,13 @@ BOINC results are `ADVISORY_ONLY`. Host yields do not count toward the
 failure limit for trusted Flux fallback.
 
 **Worker isolation.** The supervisor checks signatures and fetches pinned
-ranges. `pq_worker_sandbox.py` restricts HTTPS origins and redirects,
-rejects nonpublic addresses including private IPv4 targets through NAT64,
-and removes PQ credentials from Hub and CDN requests. The compute child
-runs under `bwrap --unshare-net` with `HF_HUB_OFFLINE=1` and
+ranges. `pq_worker_sandbox.py` restricts HTTPS origins and redirects.
+By default, it rejects private addresses, including IPv4 targets through NAT64.
+Only fleet deployments and local tests can set `allow_private_fleet_origins`
+to `true` for the configured controller, staging server, contract server and
+input mirror. TLS checks still apply. Hugging Face and its CDN must always
+use public addresses. The worker removes PQ credentials from their requests.
+The compute child runs under `bwrap --unshare-net` with `HF_HUB_OFFLINE=1` and
 `TRANSFORMERS_OFFLINE=1`. The protocol accepts only listed operations.
 `trust_policy.py` rejects remote code execution and `auto_map` in campaign
 inputs. The audited DeepSeek profile permits digest checks on inert
@@ -20792,13 +20796,44 @@ lower poll priority than active worker traffic, and public `claim`/`yield`/
 use an earlier grant digest while the same attempt remains active.
 `VolunteerSupervisorV2` uses `OriginRedirectPolicy` to request a challenge,
 register a worker and submit consent through `/v2/enroll/*`.
+For a signed `FederatedPilot`, set `execution.federated.relay_v2`
+with separate HTTPS origins in `origin` and `staging_origin`. The default
+`staging_kind` is `local`. Use `r2` for the optional metered Worker. Set
+`max_single_upload_bytes` if the service overrides its default. A pilot can
+also supply its relay client and staging store directly. Both queues require
+one campaign and a valid signature on each manifest. The public queue also
+requires registry approval before it enables enrollment and token issuance.
+BOINC submission requires an explicit submitter. `TRUSTED_REMOTE_FLEET`
+uses static worker keys and direct leases with staging tokens. It refuses
+public enrollment, a public signing key and BOINC. The campaign loop holds
+an exclusive file lock for the life of the pump. Use one controller state
+directory per queue, campaign, relay, staging destination, signing key and
+BOINC project. The pump refuses pending deliveries without a recorded destination.
+It posts signed time every 15 seconds. It publishes only aggregate public
+progress. The private campaign status stays on the controller.
+
+Set `PQ_WORKER_RATE_MENU` to a JSON array to override the worker menu.
+The default remains `[1, 1.5, 2, 2.5, 3, 3.5]`. The signed menu can include
+all 18 URTQ1 rates. Workers require every encoder ABI v2 function to advertise
+0.5, 0.75, 1.25 or 1.75 bpw. DSV4.1 accepts these rates in federated units
+only when the plan enables `allow_v11`. Federated assembly rejects delta plans and units.
+
 With `allow_public_enrollment` enabled, `FederatedControllerV2` verifies signed
 registrations and consent against approved campaigns before it processes starts.
 It stores worker keys, consent and revocations in local SQLite.
 With `mint_upload_tokens` enabled, each grant and renewal includes signed
-R2 `PUT` capabilities for each rate and `GET` capabilities for the listed
-sidecars. `/v2/start` omits expired capabilities. Workers upload wire bytes
-directly through `deploy/cloudflare/r2_upload_meter_worker.js`
+staging `PUT` capabilities for each rate and `GET` capabilities for the
+packed Grams and optional priors. The controller stages these objects and
+publishes the pinned input manifest and numeric contract before each offer.
+Each signed offer generation has its own sidecar upload IDs. A retry uses
+the same IDs until the controller issues a new offer.
+`/v2/start` omits expired capabilities and returns signed terminal refusals.
+The controller records each staging ACK with the durable collection and
+retries it on a separate schedule with per-object backoff. An incomplete
+HTTPS download leaves the claim pending for retry. Local staging reaps acknowledged
+objects immediately unless a reader still holds them. It uses a 256 MiB limit.
+The optional R2 service uses a 100 MiB limit by default. It runs
+`deploy/cloudflare/r2_upload_meter_worker.js`
 (`deploy/cloudflare/wrangler.toml`), which preflights stateless Ed25519
 capabilities before invoking the global SQLite Durable Object meter.
 `dag_federated_r2_meter.py` issues one capability per lease and rate and
@@ -20817,6 +20852,56 @@ Cosign/SLSA/TUF release pins. Non-root offline worker containers live in
 `docker/Dockerfile.pq-worker` and `docker/Dockerfile.pq-worker-rocm`;
 `.github/workflows/release.yml` adds the keyless Cosign/SLSA handoff job
 for `boinc`, `cuda` and `rocm` artifacts without touching offline keys.
+
+**Runtime invalidation and auto-upgrade.** The controller signs a
+`SoftwarePolicy` with schema `pq.software-policy.v2`. Workers save the highest
+`policy_epoch`, policy digest and controller key in `software-policy-epoch.json`.
+They reject a missing policy after the first publication, a lower epoch or
+different data at the same epoch. The relay serves `GET /v2/software` with
+`Cache-Control: no-store` and a strong `ETag`. A matching `If-None-Match`
+returns HTTP 304. Workers verify the signature before they cache a policy
+and again when they use a cached policy.
+
+Idle workers check the policy on each discovery cycle. Active workers check
+it before each lease refresh, every 15 seconds by default. If the runtime
+or attempt becomes invalid, the worker immediately sends `SIGTERM` to the
+child. It sends `SIGKILL` if the child exceeds the grace period. It discards
+the saved attempt and rate journals without a failure, yield or claim.
+The controller revokes affected leases without charging the volunteer failure budget.
+
+The worker exits with `EX_UPGRADE_REQUIRED` (76) if the client version is
+below `min_client_version` or the policy disallows or revokes its image digest.
+An offer that requires a newer client also causes exit 76. If the policy
+lists allowed digests, an approved worker skips offers for other images.
+Without that list, a digest mismatch causes exit 76 only if the worker
+cannot run any offer in the scan.
+
+If only the offer or lease predates `min_manifest_issued_utc_s`, the daemon
+stays ready and immediately scans for fresh offers. BOINC mode returns 1
+without an advisory completion or a call to `boinc_finish(0)`.
+
+`pq-worker.service` sets `StartLimitIntervalSec=0` so systemd can restart
+`deploy/pq-deploy` after each rejection. The installer records the rejected
+digest. While the signed catalog lists that digest, it waits 15, 30, 60,
+then 300 seconds per retry, plus up to 20% jitter. It then verifies, pulls
+and starts the image again. Readiness alone does not clear the rejection.
+A new catalog digest clears it immediately and skips the delay. A supervised
+exit with a code other than 76 or a graceful shutdown also clears it.
+
+Run `python -m prismaquant.federated_relay_client invalidate-runtime` with
+`--state-dir`, `--relay-origin`, `--controller-seed-file`, `--from-catalog`
+and `--reason`. The command checks the live deploy catalog before it opens
+the database. It commits the new policy, lease revocations and offer
+cancellations together. Each invalidated cell keeps a permanent `revoked_reason`.
+The command immediately sends `software`, `cancel` and `offer_cancel` to the
+relay. Failed deliveries stay in `v2_outbound`. The command also keeps
+`PUBLIC_VOLUNTEER` rows of type `offer_cancel` there. The live `RelayPump`
+repeats the relay cancellation and uses `dag_boinc_adapter.outbound_sender`
+to cancel the BOINC workunit before it deletes the row.
+`flushed_outbound` counts rows the command deleted. `pending_boinc_cancellations`
+counts rows it sent to the relay and kept for BOINC.
+Use `--allow-unlisted` only for an emergency revocation without a live
+catalog check. Specify `--min-client-version` and the digests to revoke.
 
 **Release evidence.** `dag_federated_prep.py` pins weight ranges and
 packed Grams. `dag_federated_verify.py` checks all three projections,

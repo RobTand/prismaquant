@@ -29,6 +29,10 @@ class R2MeterError(ValueError):
         super().__init__(message)
         self.status_code = status_code
 
+    @property
+    def retryable(self):
+        return self.status_code in (408, 410, 429) or self.status_code >= 500
+
 
 @dataclass(frozen=True)
 class R2SpendCeilingConfig:
@@ -151,18 +155,20 @@ class R2MeteredTokenMint:
         return self._sign(dict(op=op, object_key=object_key, expires_utc_s=expires_utc_s))
 
 
-class DurableObjectMeterSimulator:
-    """One SQLite authority. The in-memory bucket can survive a simulated DO restart."""
+class SQLiteReservationMeter:
+    """Share reservation and accounting rules between staging backends."""
 
     # Connections to the same simulated authority share in-flight operations.
     _lock = Lock()
     _inflight = WeakValueDictionary()
+    _busy_status = 409
 
     def __init__(self, config, controller_public_key, *, db_path=":memory:", clock=time.time, bucket=None):
         wire.check_ed25519_public_key(controller_public_key)
         self.config, self.public_key, self.clock = config, controller_public_key, clock
         self._bucket = {} if bucket is None else bucket
         self.r2_calls = Counter()
+        self._readers = Counter()
         with self._lock:
             self._busy = set() if db_path == ":memory:" else self._inflight.setdefault(Path(db_path).resolve(), set())
         self.db = sqlite3.connect(db_path, check_same_thread=False, isolation_level=None)
@@ -224,11 +230,15 @@ class DurableObjectMeterSimulator:
                 if now >= doc["expires_utc_s"]:
                     raise R2MeterError(410, "expired capability")
                 size = doc["expected_byte_size"]
+                if size > self.config.max_single_upload_bytes:
+                    raise R2MeterError(413, "upload too large")
                 key = "/".join((doc["kind"], doc["campaign_id"], doc["cell_id"], token, rate))
                 row = self.db.execute("SELECT key,size,digest,state,attempts,receipt FROM uploads "
                                       "WHERE token=? AND rate=?", (token, rate)).fetchone()
                 if row:
-                    if key in self._busy or row[:3] != (key, size, digest) or length != size:
+                    if key in self._busy:
+                        raise R2MeterError(self._busy_status, "upload in progress")
+                    if row[:3] != (key, size, digest) or length != size:
                         raise R2MeterError(409, "conflicting upload")
                     if row[3] in ("ready", "acked"):
                         return None, wire.loads(row[5])
@@ -238,9 +248,9 @@ class DurableObjectMeterSimulator:
                     staged_delta = size
                 if length != size:
                     raise R2MeterError(400, "Content-Length mismatch")
-                if size > self.config.max_single_upload_bytes:
-                    raise R2MeterError(413, "upload too large")
             elif op in ("GET", "HEAD"):
+                if key in self._busy:
+                    raise R2MeterError(self._busy_status, "object busy")
                 row = self.db.execute("SELECT reads FROM uploads WHERE key=? AND state IN ('ready','acked')",
                                       (key,)).fetchone()
                 if not row:
@@ -259,6 +269,24 @@ class DurableObjectMeterSimulator:
                 self._busy.add(key)
         self.r2_calls[op] += 1
         return key, dict(utc_day=day, class_a_ops=a)
+
+    def _reclaim(self, key, size):
+        with self._lock, self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            # A delete can finish after midnight. Carry the pre-delete peak into that day.
+            day = int(self.clock()) // _DAY
+            # Retain the consumption key after deletion and across UTC rollovers.
+            removed = self.db.execute("UPDATE uploads SET state='gone',due=NULL,key=NULL WHERE key=? "
+                                      "AND state IN ('pending','ready','acked')", (key,))
+            if removed.rowcount > 0:
+                for table, identifier in (("meter", 1), ("campaign_meter", key.split("/")[1])):
+                    self.db.execute(f"UPDATE {table} SET day=?,uploaded=0,a=0,b=0,peak=staged WHERE id=? AND day<?",
+                                    (day, identifier, day))
+                    self.db.execute(f"UPDATE {table} SET staged=staged-? WHERE id=?", (size, identifier))
+
+
+class DurableObjectMeterSimulator(SQLiteReservationMeter):
+    """Model R2 with an in-memory bucket that can survive a simulated restart."""
 
     def access(self, op, token):
         """Simulate the authenticated read and reconciliation routes."""
@@ -318,18 +346,7 @@ class DurableObjectMeterSimulator:
     def _delete(self, key, size):
         self.r2_calls["DELETE"] += 1
         self._bucket.pop(key, None)
-        with self._lock, self.db:
-            self.db.execute("BEGIN IMMEDIATE")
-            # A delete can finish after midnight. Carry the pre-delete peak into that day.
-            day = int(self.clock()) // _DAY
-            # Retain the consumption key after deletion and across UTC rollovers.
-            removed = self.db.execute("UPDATE uploads SET state='gone',due=NULL,key=NULL WHERE key=? "
-                                      "AND state IN ('pending','ready','acked')", (key,))
-            if removed.rowcount > 0:
-                for table, identifier in (("meter", 1), ("campaign_meter", key.split("/")[1])):
-                    self.db.execute(f"UPDATE {table} SET day=?,uploaded=0,a=0,b=0,peak=staged WHERE id=? AND day<?",
-                                    (day, identifier, day))
-                    self.db.execute(f"UPDATE {table} SET staged=staged-? WHERE id=?", (size, identifier))
+        self._reclaim(key, size)
 
 
 class R2StagingReaper:
@@ -345,16 +362,16 @@ class R2StagingReaper:
             if not updated.rowcount:
                 raise R2MeterError(409, "object is not ready")
 
-    def reap(self, limit=100):
+    def reap(self, limit=100, *, object_key=None):
         meter = self.meter
         wire.check.integer(limit, where="reap limit", minimum=1, maximum=100)
         with meter._lock:
-            keys = meter.db.execute("SELECT key,size FROM uploads WHERE due<=? ORDER BY due,key LIMIT ?",
-                                    (int(meter.clock()), limit)).fetchall()
+            keys = meter.db.execute("SELECT key,size FROM uploads WHERE due<=? AND (? IS NULL OR key=?) "
+                                    "ORDER BY due,key LIMIT ?", (int(meter.clock()), object_key, object_key, limit)).fetchall()
         removed = []
         for key, size in keys:
             with meter._lock:
-                if key in meter._busy or not meter.db.execute("SELECT 1 FROM uploads WHERE key=?", (key,)).fetchone():
+                if key in meter._busy or meter._readers[key] or not meter.db.execute("SELECT 1 FROM uploads WHERE key=?", (key,)).fetchone():
                     continue
                 meter._busy.add(key)
             try:

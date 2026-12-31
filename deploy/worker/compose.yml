@@ -1,0 +1,25 @@
+name: pq-worker
+services:
+  worker:
+    image: ${PQ_WORKER_REPOSITORY:?Set the verified worker repository}@sha256:${PQ_WORKER_IMAGE_DIGEST:?Set the verified digest}
+    user: "65532:65532"
+    stop_grace_period: 60s
+    pid: host
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges, seccomp=./bwrap-seccomp.json, systempaths=unconfined]
+    gpus: all
+    environment:
+      PQ_WORKER_MODE: v2
+      PQ_CLIENT_VERSION: ${PQ_CLIENT_VERSION:?Set the verified worker client version}
+      PQ_WORKER_IMAGE_DIGEST: ${PQ_WORKER_IMAGE_DIGEST}
+      GPU_DEVICE_NUM: ${GPU_DEVICE_NUM:-0}
+      CUDA_DEVICE_ORDER: PCI_BUS_ID
+    command: ["--v2-config", "/run/secrets/pq-worker.json"]
+    tmpfs: ["/tmp:rw,nosuid,nodev,mode=1777"]
+    volumes:
+      - ${PQ_WORKER_CONFIG:-/etc/prismaquant/pq-worker.json}:/run/secrets/pq-worker.json:ro
+      - state:/var/lib/prismaquant/volunteer
+volumes:
+  state:
+    name: pq-worker-${GPU_DEVICE_NUM:-0}-state

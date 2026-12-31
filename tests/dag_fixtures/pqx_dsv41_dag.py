@@ -159,6 +159,10 @@ def unit_files(output, unit, plan, digests, bind, refuse=(), shapes=None, render
                 routed = ".ffn.experts." in x
                 price = "unit (routed policy)" if routed else "exact completion diagonal" if x == "head" else "completion-masked Rademacher estimate"
                 rows.append(dict(leaf=x, format=name, rate=rate, shape=[n, k], scale_dtype="fp16", guard=guard, guard_version=GUARD["version"], admitted=not why, rejected=why, proxy_error=0.5, unit_price=routed, price=price, wire_bytes=lay.disk_bytes, resident_bytes=lay.resident_bytes))
+                if routed and "numeric_contract" in plan:
+                    down = x.endswith(".w2")
+                    rows[-1].update(numeric_contract=plan["numeric_contract"], samples=0, beta=0.5 if down else 1.,
+                                    sigma_reg=1.025 if down else .3, near_miss_prior=down, floored_rows=0)
         file = f"e{expert:03d}-R{int(rung * 256)}.safetensors" if sparse else f"part{i}.safetensors"
         size = (render.write_shard if render else tensor_file)(output / file, tensors)
         sha = render.tensors_sha256(tensors) if render else hashlib.sha256(json.dumps([bind["unit"], i]).encode()).hexdigest()
