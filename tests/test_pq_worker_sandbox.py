@@ -1851,6 +1851,7 @@ def test_forced_poll_waits_for_stale_poll_and_sees_cancel(job):
                         transition_seq=1, prev_lease_sha256_or_none=job.grant.sha256,
                         issued_utc_s=1016, expires_utc_s=1616).signed(CONTROLLER)
     status_calls = [0]
+    cancel_read = Event()
 
     def status_for_cancel(*args, **kwargs):
         status_calls[0] += 1
@@ -1860,6 +1861,7 @@ def test_forced_poll_waits_for_stale_poll_and_sees_cancel(job):
             started_stale.set()
             assert release_stale.wait(5)
             return job.grant
+        cancel_read.set()
         return cancelled
 
     job.network.fetch_lease_status = status_for_cancel
@@ -1878,9 +1880,11 @@ def test_forced_poll_waits_for_stale_poll_and_sees_cancel(job):
     advance = job.launcher.sleep
     advanced = [False]
 
-    def tick_cancel(seconds):
-        advance(seconds)
-        if not advanced[0] and in_claim.wait(5):
+    def tick_cancel(_):
+        if advanced[0]:
+            assert cancel_read.wait(5)
+        else:
+            assert in_claim.wait(5)
             advanced[0] = True
             advance(16)
 
