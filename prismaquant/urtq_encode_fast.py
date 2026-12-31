@@ -590,7 +590,9 @@ def prepare_mxl1(scales, packed, device, *, ext=None):
 
 @torch.no_grad()
 def encode_mxl1_linear(ctx, source, weight, factor, rate, *, p_out=None):
-    """Search the original coordinates. Score the decoded E2M1 values under the full damped Gram."""
+    """Search the original coordinates with the reverse-block LDL feedback of ``encode_urtq_batch``.
+
+    Score the decoded E2M1 values under the full damped Gram. The result does not depend on ``ctx.max_tiles``."""
     from .mxl1 import linear_bytes
 
     n, k = weight.shape
@@ -598,29 +600,37 @@ def encode_mxl1_linear(ctx, source, weight, factor, rate, *, p_out=None):
     layout = linear_bytes(k, n, rate, span=info["span"], exceptions=info["exceptions"])
     ctx._require_abi(("mxfp4_workspace_bytes", "mxfp4_search"))
     q, status = int(4 * rate), ctx.new_status()
+    nb_m, nb_n, _ = layout.trellis_shape
     p, floored = output_price(p_out, n, ctx.device)
-    gain = (factor.h.diagonal()[:, None] * p).sqrt()
-    x, gains = (pack_tiles(t).reshape(-1, 256).contiguous() for t in (weight.T, gain))
-    _check_encode(x.dtype == gains.dtype == torch.float32 and source.exponents.shape == (len(x), 16),
+    h, lower, omega, order = (t.to(ctx.device) for t in (factor.h, factor.lower, factor.omega, factor.order))
+    w, gains = weight.T[_block_rows(order)].contiguous(), pack_tiles((omega * p).sqrt()).contiguous()
+    _check_encode(w.dtype == gains.dtype == torch.float32 and source.exponents.shape == (nb_m * nb_n, 16),
                   "MXL1 targets, gains or exponent grid")
-    words = torch.empty((len(x), 4*q), device=ctx.device, dtype=torch.int16)
-    values = torch.empty_like(x)
-    for first in range(0, len(x), ctx.max_tiles):
-        part = slice(first, first + ctx.max_tiles)
-        work = ctx._reserve(ctx.backend.mxfp4_workspace_bytes(len(x[part]), q))
-        packed, decoded = ctx.backend.mxfp4_search(
-            x[part], gains[part], source.exponents[part], source.device_plane, q, work, status=status)
-        _check_encode(packed.shape == words[part].shape and packed.dtype == torch.int16 and decoded.shape == x[part].shape
-                      and decoded.dtype == torch.float32 and packed.device == decoded.device == ctx.device, "MXL1 search output")
-        words[part], values[part] = packed, decoded
-    ctx.check(status)
-    render = unpack_tiles(values.view(*layout.trellis_shape[:2], 256)).T
-    delta = render - weight
+    exps = source.exponents.view(nb_m, nb_n, 16)
+    words = torch.empty(layout.trellis_shape, device=ctx.device, dtype=torch.int16)
+    err, render = torch.zeros_like(w), torch.empty_like(w)  # Encode order and source order of the inputs.
     with ieee_matmul_ctx():
-        loss = float(((delta @ factor.h) * delta * p.T).sum(dtype=torch.float64))
+        for at, b in reversed(list(enumerate(order.tolist()))):
+            s, done = slice(16 * at, 16 * at + 16), slice(16 * at + 16, k)
+            x = pack_tiles(w[s] + factor.beta * (lower[done, s].T @ err[done]))[0].contiguous()
+            values = torch.empty_like(x)
+            for first in range(0, nb_n, ctx.max_tiles):
+                part = slice(first, first + ctx.max_tiles)
+                work = ctx._reserve(ctx.backend.mxfp4_workspace_bytes(len(x[part]), q))
+                packed, decoded = ctx.backend.mxfp4_search(
+                    x[part], gains[b, part], exps[b, part], source.device_plane, q, work, status=status)
+                _check_encode(packed.shape == words[b, part].shape and packed.dtype == torch.int16 and decoded.shape == x[part].shape
+                              and decoded.dtype == torch.float32 and packed.device == decoded.device == ctx.device, "MXL1 search output")
+                words[b, part], values[part] = packed, decoded
+            render[16 * b:16 * b + 16] = unpack_tiles(values[None])
+            err[s] = w[s] - render[16 * b:16 * b + 16]
+        ctx.check(status)
+        render = render.T
+        delta = render - weight
+        loss = float(((delta @ h) * delta * p.T).sum(dtype=torch.float64))
     _check_encode(math.isfinite(loss) and loss >= 0, "MXL1 loss")
-    tensors = dict(mxl1_trellis=words.view(layout.trellis_shape), mxl1_plane=source.plane.clone())
-    return UrtqEncoded(rate, tensors, "e8m0", loss, guard_render(weight, render, rate), 0., factor.sigma_reg, floored)
+    tensors = dict(mxl1_trellis=words, mxl1_plane=source.plane.clone())
+    return UrtqEncoded(rate, tensors, "e8m0", loss, guard_render(weight, render, rate), factor.beta, factor.sigma_reg, floored)
 
 
 @torch.no_grad()

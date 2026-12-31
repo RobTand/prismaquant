@@ -38,8 +38,6 @@ def valid_routed_price(row, *, numeric_contract):
         return False
     priced = role in PRICE_ROLES and n > 0
     beta, sigma = routed_schedule(n, row["shape"][1], role)
-    if "mxl1" in row:
-        beta = 0.0  # Lattice search uses the damped metric without LDLQ feedback.
     return (unit is (not priced) and row.get("price") == (SWIGLU_PRICE if priced else "unit (routed policy)")
             and (is_sha256hex(row.get("price_sha256")) if priced else "price_sha256" not in row and floors == 0)
             and row.get("near_miss_prior") is (role == "w2" and n == 0)

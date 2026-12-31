@@ -4,10 +4,12 @@ import struct
 import sys
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
 from prismaquant import mxl1, pqx_dsv41_dag as dag, pqx_dsv41_workers as workers, pqx_runtime, urtq_encode_fast as enc, urtq_spec
+from prismaquant.pqx_dsv41_contract import ROUTED_ENCODER, factor_dsv41_gram, valid_routed_price
 from prismaquant.pqx_release_compiler import read_checkpoint_headers
 from prismaquant.pqx_spec import expand_leaf_storage, read_pqx_sidecar
 from prismaquant.pqx_topology import mxl1_rank_bytes
@@ -118,6 +120,84 @@ class Kernel:
     urtq_trellis_search = urtq_trellis_search_workspace_bytes = urtq_pack
 
 
+class Scalar(Kernel):
+    """A 3-bit scalar codec for source exponent 127. ``render`` decodes the stored words without the encoder."""
+    LEVELS = torch.tensor([-6., -3., -1.5, -.5, .5, 1.5, 3., 6.])
+
+    def __init__(self):
+        self.tiles = []
+
+    def mxfp4_search(self, x, gains, exps, plane, q, work, status):
+        assert q == 12 and work.numel() == len(x)*q and all(t.is_contiguous() for t in (x, gains, exps))
+        self.tiles.append(len(x))
+        code = (x[..., None] - self.LEVELS).abs().argmin(-1)
+        bits = (code[..., None] >> torch.tensor([2, 1, 0]) & 1).flatten(1).byte()
+        return torch.from_numpy(np.packbits(bits.numpy(), axis=1).view("<i2").copy()), self.LEVELS[code]
+
+    def render(self, trellis):
+        bits = np.unpackbits(trellis.numpy().view("u1"), axis=-1).reshape(*trellis.shape[:2], 256, 3)
+        tiles = self.LEVELS[torch.from_numpy(bits @ [4, 2, 1])][..., urtq_spec.ring_slots()]
+        return tiles.transpose(1, 2).reshape(16*len(trellis), -1).T
+
+
+def constant_source(n, k, kernel):
+    return enc.prepare_mxl1(torch.full((n, k//32), 127, dtype=torch.uint8), torch.full((n, k//2), -1, dtype=torch.int8), "cpu", ext=kernel)
+
+
+def input_gram(kind, k=64):
+    """``L0/e79`` has 98% of its input energy in one direction."""
+    if kind == "correlated":
+        at = torch.arange(float(k))
+        return .97 ** (at[:, None] - at).abs()
+    v = torch.linspace(.5, 1.5, k)
+    return .98 * k / v.square().sum() * torch.outer(v, v) + .02 * torch.eye(k)
+
+
+@pytest.mark.parametrize("role", ["w1", "w2"])
+@pytest.mark.parametrize("kind,limit", [("correlated", .7), ("one direction", .35)])
+def test_feedback_lowers_the_full_gram_error_of_the_stored_words(kind, limit, role):
+    n, k, samples, hess = 48, 64, 512, input_gram(kind)
+    prior, price = None if role == "w2" else hess, torch.arange(1., n+1)
+    weight = 2 * torch.randn((n, k), generator=torch.Generator().manual_seed(79))
+    kernel = Scalar()
+    ctx, src = enc.DeviceEncoderContext("cpu", kernel), constant_source(n, k, kernel)
+    factor = factor_dsv41_gram(enc, hess, samples, prior, role)
+    control = enc.factor_routed_gram(hess, samples, prior, 0., factor.sigma_reg)
+    assert factor.beta == (1. if role == "w1" else .5) and torch.equal(factor.h, control.h)
+    errors = []
+    for f in (factor, control):
+        got = enc.encode_mxl1_linear(ctx, src, weight, f, 3, p_out=price)
+        delta = (kernel.render(got.tensors["mxl1_trellis"]) - weight).double()
+        damped, plain = (float(((delta @ h.double() * delta).sum(1) * (.9 * price + .1 * price.mean())).sum()) for h in (f.h, hess))
+        assert (got.beta, got.sigma_reg) == (f.beta, f.sigma_reg) and got.proxy_error == pytest.approx(damped, rel=1e-5)
+        errors.append((damped, plain))
+    assert all(a < limit * b for a, b in zip(*errors))
+
+
+def test_search_chunks_do_not_change_the_result():
+    n, k, results = 48, 64, []
+    weight = 2 * torch.randn((n, k), generator=torch.Generator().manual_seed(80))
+    factor = factor_dsv41_gram(enc, input_gram("correlated"), 512, input_gram("correlated"), "w3")
+    for tiles, launches in ((2048, [3]*4), (2, [2, 1]*4)):
+        kernel = Scalar()
+        results.append(enc.encode_mxl1_linear(enc.DeviceEncoderContext("cpu", kernel, max_tiles=tiles), constant_source(n, k, kernel), weight, factor, 3))
+        assert kernel.tiles == launches
+    whole, parts = results
+    assert all(torch.equal(t, parts.tensors[name]) for name, t in whole.tensors.items())
+    assert (whole.proxy_error, whole.guard) == (parts.proxy_error, parts.guard)
+
+
+@pytest.mark.parametrize("role,beta,sigma", [("w1", 1., .3), ("w3", 1., .3), ("w2", .5, 1.025 - 512/576)])
+def test_routed_contract_requires_the_feedback_schedule(role, beta, sigma):
+    down = role == "w2"
+    row = dict(leaf=LEAF[:-2] + role, shape=[32, 64], samples=512, floored_rows=0, numeric_contract=ROUTED_ENCODER, near_miss_prior=False,
+               unit_price=down, price="unit (routed policy)" if down else "swiglu_vjp_w2_norm2", beta=beta, sigma_reg=sigma, mxl1={},
+               **({} if down else dict(price_sha256=A)))
+    assert valid_routed_price(row, numeric_contract=ROUTED_ENCODER)
+    for stale in (0, 0., 1.5 - beta):
+        assert not valid_routed_price(row | dict(beta=stale), numeric_contract=ROUTED_ENCODER)
+
+
 @pytest.fixture
 def encoder():
     kernel = Kernel()
@@ -126,7 +206,7 @@ def encoder():
     def encode(leaf, fmt, unit):
         n, k = unit["out_features"], unit["in_features"]
         rate = parse_mxl1_format_name(fmt)
-        src = enc.prepare_mxl1(torch.full((n, k//32), 127, dtype=torch.uint8), torch.full((n, k//2), -1, dtype=torch.int8), "cpu", ext=kernel)
+        src = constant_source(n, k, kernel)
         result = enc.encode_mxl1_linear(ctx, src, torch.full((n, k), -6.), enc.factor_gram(torch.eye(k), k), rate)
         assert result.proxy_error == 0 and result.guard.record()["rel_frob"] == 0
         size = n*k*RATES[rate]//32 + 92
@@ -145,7 +225,9 @@ def test_search_sees_source_coordinates_and_exponents_in_ring_order():
     s = 6.6 / 0.293886130554747
     raw = struct.pack("<4s4BIIffII2H", b"MXL1", 127, 2, 127, 128, 16, 64, s, 2*s, 0, 0, 0xaaaa, 0x5555) + bytes(60)
     weights = torch.tensor([-6., 6.]).repeat(16, 32) * (scales - 126).repeat_interleave(32, 1)
-    factor = SimpleNamespace(h=torch.diag(torch.arange(1., 65.)**2), sigma_reg=0.)
+    # A diagonal Gram gives no feedback. The search starts at the last entry of the block order.
+    energy, searched = torch.arange(1., 65.)**2, iter((1, 3, 0, 2))
+    factor = enc.GramFactor(energy.diag(), torch.eye(64), energy[:, None], torch.tensor([2, 0, 3, 1]), 1., 0.)
 
     class Search(Kernel):
         def mxfp4_plane(self, e, w):
@@ -153,11 +235,13 @@ def test_search_sees_source_coordinates_and_exponents_in_ring_order():
             return torch.frombuffer(bytearray(raw), dtype=torch.int16)
 
         def mxfp4_search(self, x, gains, exps, plane, q, work, status):
-            assert plane.numpy().tobytes() == raw and exps.tolist() == [[127, 128]*8]*2 + [[128, 127]*8]*2
+            b = next(searched)
+            r = 16*b + 1
+            assert plane.numpy().tobytes() == raw and exps.tolist() == [[127, 128]*8 if b < 2 else [128, 127]*8]
             # Ring offsets 0,1,2,4,32 read (r,c) = (0,0),(1,0),(8,0),(0,8),(0,1).
-            assert x[:, [0, 1, 2, 4, 32]].tolist() == [[-6, 6, -6, -6, -12]]*2 + [[-12, 12, -12, -12, -6]]*2
-            assert gains[:, [0, 1, 2, 4, 32]].tolist() == [[r, r+1, r+8, r, r] for r in (1, 17, 33, 49)]
-            return torch.zeros((4, 40), dtype=torch.int16), -x.abs()
+            assert x[:, [0, 1, 2, 4, 32]].tolist() == [[-6, 6, -6, -6, -12] if b < 2 else [-12, 12, -12, -12, -6]]
+            assert gains[:, [0, 1, 2, 4, 32]].tolist() == [[r, r+1, r+8, r, r]]
+            return torch.zeros((1, 40), dtype=torch.int16), -x.abs()
 
     kernel = Search()
     src = enc.prepare_mxl1(scales, packed, "cpu", ext=kernel)
@@ -529,7 +613,11 @@ def test_dag_encoder_reads_original_exponents_and_publishes_cells(tmp_path, monk
                 down = row["leaf"].endswith(".w2")
                 assert row["numeric_contract"] == "urtq1-2" and row["samples"] == 512
                 assert row["price"] == ("unit (routed policy)" if down else "swiglu_vjp_w2_norm2")
-                assert row["beta"] == (0. if row["rate"] == 2.5 else .5 if down else 1.)
+                assert row["beta"] == (.5 if down else 1.)
+            rows, head = dag.read(out / marker)["rows"], dag.dsv41_header(out / marker.replace(".json", ".safetensors"))
+            if rows[0]["rate"] == 2.5:
+                with pytest.raises(ValueError, match="price policy"):
+                    dag.check_rows(marker, [r | dict(beta=0.) for r in rows], head, GUARD, allow_v11=True, plan=plan, numeric_contract=ROUTED_ENCODER)
     stored = tensors_of(out)
     for leaf in leaves(None, 0, unit["expert_ids"]):
         n, k = cue.shape_of(leaf)

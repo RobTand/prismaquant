@@ -182,7 +182,7 @@ def unit_files(output, unit, plan, digests, bind, refuse=(), shapes=None, render
                     if active and not down:
                         rows[-1].update(price="swiglu_vjp_w2_norm2", price_sha256=A, unit_price=False)
                 if lattice:
-                    rows[-1].update(mxl1=mxl1.plane_info(plane, k, n), scale_dtype="e8m0", beta=0.)
+                    rows[-1].update(mxl1=mxl1.plane_info(plane, k, n), scale_dtype="e8m0")
         file = f"e{expert:03d}-R{int(rung * 256)}.safetensors" if sparse else f"part{i}.safetensors"
         size = (render.write_shard if render else tensor_file)(output / file, tensors)
         sha = render.tensors_sha256(tensors) if render else hashlib.sha256(json.dumps([bind["unit"], i]).encode()).hexdigest()
