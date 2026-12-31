@@ -1156,6 +1156,24 @@ def test_wave_b_mixed_expansion_prices_and_signed_handoff(lane, tmp_path):
         fed.write_federated_unit(root, mixed, receipts, verifier_key=public)
 
 
+@pytest.mark.parametrize("lane", [dict(mixed=True, target=640)], indirect=True)
+def test_flip_zero_refuses_a_thousandfold_loss_and_needs_no_second_wave(lane, monkeypatch):
+    from functools import partial
+    from tests.dag_fixtures import pqx_dsv41_dag as lab
+
+    monkeypatch.setattr(lab, "fake_b2", partial(fake_b2, mxl1_loss=250.))
+    end = lane.run()
+    assert end["reason"] == "VERIFIED"
+    for node, role in (("dsv41_select", "wave"), ("dsv41_solve", "solve")):
+        ref = dag.read(end["attempts"][node]["pin"]["path"])["outputs"][role]
+        doc = dag.load_dsv41_json(**ref)[0]
+        if role == "wave":
+            assert doc["units"] == [] and "dsv41_encode[refine]" not in end["attempts"]
+        else:
+            assert doc["objective"]["mu"] == 0.
+            assert doc["arms"]["tier-640"]["assignments"] == [["URTQ1", 256]] * 18
+
+
 @pytest.mark.parametrize("selector", ["missing", "unpinned"])
 def test_expanded_restart_recovers_incomplete_selector_publication(lane, selector):
     end = lane.run()
@@ -1421,6 +1439,16 @@ def test_guard_floor_and_common_expert_estimator(refused):
     assert mask[0].tolist() == [q > refused for q in rungs]
     assert mask[2].tolist() == [q > refused for q in rungs]
     assert mask[1].all() and costs[1].tolist() == [30., 24., 18., 12., 6.]
+
+    # A failed 3 bpw URTQ1 guard cannot predict the guard at 2.5 bpw on the lattice.
+    surface.tier_rungs = (256, 512, 640, 768, 896)
+    plan["codec_family"] = plan["waves"][0]["codec_family"] = dict.fromkeys(map(str, surface.tier_rungs), "URTQ1")
+    plan["codec_family"]["640"] = "MXL1"
+    plan["cell_states"]["0"] = [[sparse.MISSING] * 3 + [sparse.ENCODED] * 2] * 3
+    available[:] = False
+    available[:, -1] = True
+    _, mask, *_ = _sparse_rate_menu(doc, prices, dict(solve={}), True)
+    assert mask.tolist() == [[False, False, True, False, True]] * 3
 
 
 def test_refused_panel_does_not_report_zero_uncertainty():

@@ -226,7 +226,7 @@ def fake_parity(spec, output, env):
                                      resident_delta_bytes=[0] * (len(live["linear"]) + bool(live["moe"])), timings=dict(setup_s=20.0, compute_s=60.0, cells=len(listed), units=1)))
 
 
-def fake_b2(spec, output, env):
+def fake_b2(spec, output, env, *, mxl1_loss=0.0625):
     part, e, files = spec["part"], spec["evidence_doc"], {}
     expected = D.read(spec["expected"]["path"])
     tokens = (part["rows"][1] - part["rows"][0]) * e["b2"]["seq_len"]
@@ -240,7 +240,8 @@ def fake_b2(spec, output, env):
             menu, renders = menu | entry[mk], renders | entry[rk]
         # Each token goes to two experts of the 32: the first two.
         visits = {x: tokens if ".experts." not in x or int(x.split(".")[4]) < 2 else 0 for x in menu}
-        doc = dict(layers=layers, b2={x: {f: 0.25 if visits[x] else 0.0 for f in fs} for x, fs in menu.items()}, contributing=visits, visits=visits, renders=renders)
+        loss = lambda f: mxl1_loss if f.startswith("MXL1_") else 0.25
+        doc = dict(layers=layers, b2={x: {f: loss(f) if visits[x] else 0.0 for f in fs} for x, fs in menu.items()}, contributing=visits, visits=visits, renders=renders)
         put(output / f"b2_{l:02d}.json", dict(rows=part["rows"], probes=1, contract=D.CONTRACT, b2=doc | dict(sha256=D.digest(doc))))
     if part["layers"] is None:
         put(output / "head.safetensors", b"x"), put(output / "head.meta.json", {})

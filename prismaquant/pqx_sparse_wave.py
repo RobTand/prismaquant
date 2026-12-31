@@ -104,7 +104,7 @@ def _paired_distortion(menu, rates, distortion):
 
 
 def _sparse_rate_menu(doc, prices, policy, planning, *, research=False):
-    """Price every rung with the same expert sensitivity. Keep research arms separate."""
+    """Pool URTQ1 sensitivity across rates. Preserve fitted MXL1 prices and separate research arms."""
     surface = prices.surface
     plan = doc["sparse_evidence"]["seal"]["plan"]
     rungs, families = surface.tier_rungs, plan["waves"][0]["codec_family"]
@@ -114,6 +114,10 @@ def _sparse_rate_menu(doc, prices, policy, planning, *, research=False):
     distortion = np.array([dp.rate_distortion(layout.rate(q)) if str(q) in encoded else 0. for q in rungs])
     formats = {i: routed_format(plan, layout.rate(q), allow_v11=plan_allows_v11(plan))
                for i, q in enumerate(rungs) if distortion[i]}
+    family = np.array([families[str(q)] for q in rungs])
+    cubic = [i for i in formats if family[i] == URTQ]
+    lattice = family == "MXL1"
+    need(cubic or not objective, "flip_mu needs a URTQ1 rung")
     skip = {(u["layer"], e, q) for wave in plan["waves"] for u in wave["units"] for e, q in u["fill_cells"]}
     rows, masks, codecs, exposures = [], [], [], []
     for layer in surface.layers:
@@ -128,13 +132,12 @@ def _sparse_rate_menu(doc, prices, policy, planning, *, research=False):
             allowed = prices.available_mask[layer][e].copy()
             if planning:
                 missing = states[e] == layout.MISSING
-                refused = np.flatnonzero(~missing & ~allowed)
-                if refused.size:  # The guard refused an acquired rate. Request only a higher rate of this expert.
-                    missing[:refused[-1] + 1] = False
+                for i in np.flatnonzero(~missing & ~allowed):
+                    missing[:i] &= family[:i] != family[i]
                 allowed |= missing
             costs = sum((v[e] * prices.theta[layer][e]) * shape
                         for v, shape in zip(adjusted, surface.s_tilde[layer], strict=True))
-            labels = [families[str(q)] for q in rungs]
+            labels = family.tolist()
             if objective or research:
                 paired = {}
                 for i, fmt in formats.items():
@@ -144,15 +147,19 @@ def _sparse_rate_menu(doc, prices, policy, planning, *, research=False):
                 # Each projection pools its own admitted observations. A rejected peer cannot erase those observations.
                 levels = []
                 for p in range(len(surface.projections)):
-                    valid = [i for i in formats if np.isfinite(prices.observed_b2[layer][p, e, i])
-                             and (layer, e, rungs[i]) not in skip] or formats
+                    valid = [i for i in cubic if np.isfinite(prices.observed_b2[layer][p, e, i])
+                             and (layer, e, rungs[i]) not in skip] or cubic
                     shapes = surface.s_tilde[layer][p]
                     sensitivity = adjusted[p, e] * prices.theta[layer][e]
                     levels.append(fsum(sensitivity * shapes[i] / distortion[i] for i in valid) / len(valid))
                 level = fsum(levels)
                 flip = objective["mu"] * weight if objective else 0.
                 if objective:
-                    costs = level * _paired_distortion(paired, rungs, distortion) + flip * distortion
+                    pooled = level * _paired_distortion(paired, rungs, distortion) + flip * distortion
+                    if lattice.any():
+                        need(not flip or level > 0, "MXL1 flip cost needs positive URTQ1 sensitivity")
+                        pooled[lattice] = costs[lattice] * (1 + flip / level if flip else 1)
+                    costs = pooled
                 if research and prices.available_mask[layer][e].any():
                     for q, d in policy.get("mxl1", {}).items():
                         i = rungs.index(int(q))

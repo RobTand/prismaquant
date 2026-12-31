@@ -15096,7 +15096,8 @@ The second wave appends one manifest at the next index.
   This research bound does not certify serving residency or change the pinned runtime.
 * Optional `routing_prior_beta` controls the exposure prior. Omit `flip_mu` to use the same empirical
   sensitivity for measured and missing rungs. Explicit zero selects pooled distortion. A positive value
-  adds the stack exposure share times the distortion and `flip_mu` (#6650).
+  adds the stack exposure share times the distortion and `flip_mu` (#6650). The common curve describes URTQ1
+  only. An MXL1 rung uses its fitted cost divided by the URTQ1 sensitivity as its distortion.
   A paired discount requires a strict win in every span. The optional `mxl1` map gives positive relative
   distortion by non-native rung string. The selector reports this alternative in `research_arms`.
   It cannot change acquisitions, feasibility or the final solve. A pinned MXL1 family requests a real encode. The worker checks each rate against the pinned manifest.
@@ -15105,7 +15106,7 @@ The second wave appends one manifest at the next index.
   source names, shapes, group slices and menus against the physical pool and the claimed roster.
   The frontier reader repeats the release check. A change to targets, `max_pairs` or flip weight
   invalidates selection and solve. It preserves all initial B2 results.
-* The selector requests new rates only above the highest refused rung, even if a higher anchor passed.
+* The selector requests new rates only above the highest refusal in the same codec family, even if a higher anchor passed.
   It first reserves a rate for each expert with no admission.
   It then takes the largest remaining savings in Q256 until the cheapest available or requested
   assignment fits every target and byte cap. Equal savings favor the smaller predicted loss increase.
