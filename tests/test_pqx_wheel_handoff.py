@@ -321,6 +321,8 @@ def install(request, tmp_path):
         if fails:
             assert result.returncode != 0 and not provenance.exists(), result
             assert not any("--no-deps" in call for call in calls)
+            if request.param == ROCM:
+                assert calls == []
             return
         assert result.returncode == 0, result.stderr
         if not digest:
@@ -328,13 +330,29 @@ def install(request, tmp_path):
         assert re.fullmatch("[0-9a-f]{64}", digest) and provenance.read_text() == digest + "\n"
         assert provenance.stat().st_mode & 0o777 == 0o444
         base = "install --only-binary=:all: --no-deps "
-        if file:
-            assert calls[2:] == [base + "--no-index " + str(context / file)]
-        elif url or request.param == ROCM:
-            assert calls[2:] == [base + (url or defaults["PQX_EXT_DEFAULT_WHEEL_URL"]) + "#sha256=" + digest]
+        if request.param == ROCM:
+            index = "--index-url https://download.pytorch.org/whl/rocm7.14 "
+            assert calls[:4] == [
+                base + index + "torch==2.14.1+rocm7.14 triton-rocm==3.8.0 rocm-sdk-core==7.14.1 "
+                "rocm-sdk-libraries==7.14.1 rocm-sdk-device-gfx1100==7.14.1 rocm-sdk-device-gfx1151==7.14.1 "
+                "rocm-sdk-device-gfx1200==7.14.1 rocm-sdk-device-gfx1201==7.14.1",
+                "install --only-binary=:all: filelock typing-extensions>=4.10.0 setuptools>=77.0.3 "
+                "sympy>=1.13.3 networkx>=2.5.1 jinja2 fsspec>=0.8.5 numpy==2.3.5 urllib3==2.6.3 "
+                "packaging==25.0 cryptography==46.0.5",
+                "install --only-binary=:all: --no-binary=rocm --no-deps --no-build-isolation --require-hashes "
+                + index + "-r /dev/stdin",
+                "rocm==7.14.1 --hash=sha256:ffea97f6a9da9987a9260f9e635995b27a44dd6985d1b2b1663431356aaf669b",
+            ]
+            wheel_calls = calls[4:]
         else:
-            assert calls[2:] == [base + "--require-hashes -r /dev/stdin",
-                                 f"pqx-ext=={env['PQX_EXT_VERSION']} --hash=sha256:{digest}"]
+            wheel_calls = calls[2:]
+        if file:
+            assert wheel_calls == [base + "--no-index " + str(context / file)]
+        elif url or request.param == ROCM:
+            assert wheel_calls == [base + (url or defaults["PQX_EXT_DEFAULT_WHEEL_URL"]) + "#sha256=" + digest]
+        else:
+            assert wheel_calls == [base + "--require-hashes -r /dev/stdin",
+                                   f"pqx-ext=={env['PQX_EXT_VERSION']} --hash=sha256:{digest}"]
 
     return run, request.param
 
@@ -411,3 +429,11 @@ def test_native_image_pins():
         assert token in relay
     assert all("--only-binary=:all:" in line for image in (cuda, rocm, relay)
                for line in image.splitlines() if "pip install" in line)
+    assert "--no-binary" not in cuda and "--no-binary" not in relay
+    assert rocm.count("--no-binary") == 1
+    assert "libatomic1" in rocm
+    assert (
+        r"printf 'rocm==7.14.1 --hash=sha256:ffea97f6a9da9987a9260f9e635995b27a44dd6985d1b2b1663431356aaf669b\n' | "
+        "pip install --only-binary=:all: --no-binary=rocm --no-deps --no-build-isolation --require-hashes "
+        "--index-url https://download.pytorch.org/whl/rocm7.14 -r /dev/stdin;"
+    ) in " ".join(rocm.replace("\\\n", "").split())

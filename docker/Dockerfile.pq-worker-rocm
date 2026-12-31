@@ -14,7 +14,7 @@ ENV PQ_WORKER_MODE=v2
 ENV PQ_REQUIRE_HOST_PID=1 PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/tmp \
     HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 PATH=/opt/prismaquant/bin:$PATH
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    bubblewrap ca-certificates python3-venv libgomp1 rocm-smi psmisc libnuma1 libdrm-amdgpu1 && \
+    bubblewrap ca-certificates python3-venv libgomp1 libatomic1 rocm-smi psmisc libnuma1 libdrm-amdgpu1 && \
     rm -rf /var/lib/apt/lists/* && python3 -m venv /opt/prismaquant && install -d -o 65532 -g 65532 /cache /var/lib/prismaquant/volunteer
 ARG PQX_EXT_VERSION=0.4.1
 ARG PQX_EXT_SHA256_ROCM_AMD64=126f00ae5c014c4ec919e30ab08dd59a934f0686ffd16ee2eedcc71c1c83e6ee
@@ -22,6 +22,9 @@ ARG PQX_EXT_DEFAULT_WHEEL_URL=https://github.com/RobTand/pqx-ext/releases/downlo
 ARG PQX_EXT_WHEEL_URL=
 ARG PQX_EXT_WHEEL_FILE=
 ARG PQX_EXT_WHEEL_SHA256=
+# rocm-sdk-device-gfx{1100,1151,1200,1201} covers the Wave B pqx-ext targets.
+# rocm-sdk-core and rocm-sdk-libraries retain GPU discovery on other ISAs.
+# Pin AMD's pure Python rocm==7.14.1 meta-package by SHA-256. AMD supplies only an sdist.
 RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
     --mount=type=bind,source=.,target=/src,readonly \
     set -eu; \
@@ -36,8 +39,6 @@ RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
         url="$PQX_EXT_DEFAULT_WHEEL_URL"; \
     fi; \
     printf '%s' "$sha" | LC_ALL=C grep -zEq '^[0-9a-f]{64}$'; \
-    pip install --only-binary=:all: --index-url https://download.pytorch.org/whl/rocm7.14 torch==2.14.1+rocm7.14; \
-    pip install --only-binary=:all: numpy==2.3.5 urllib3==2.6.3 packaging==25.0 cryptography==46.0.5; \
     if [ -n "$PQX_EXT_WHEEL_FILE" ]; then \
         printf '%s' "$PQX_EXT_WHEEL_FILE" | LC_ALL=C grep -zEq '^[A-Za-z0-9._+][A-Za-z0-9._/+-]*\.whl$'; \
         case "/$PQX_EXT_WHEEL_FILE" in */../*|*/./*) exit 1 ;; esac; \
@@ -46,12 +47,23 @@ RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
         printf '%s' "$real" | LC_ALL=C grep -zEq '^/[A-Za-z0-9._/+-]+\.whl$'; \
         case "${real##*/}" in pqx_ext-*.whl) ;; *) exit 1 ;; esac; \
         printf '%s  %s\n' "$sha" "$real" | sha256sum --check; \
-        pip install --only-binary=:all: --no-deps --no-index "$real"; \
+        set -- --no-index "$real"; \
     else \
         printf '%s' "$url" | LC_ALL=C grep -zEq '^https://[A-Za-z0-9._~:/@!$&()*+,;=%-]+\.whl$'; \
         case "${url##*/}" in pqx_ext-*.whl) ;; *) exit 1 ;; esac; \
-        pip install --only-binary=:all: --no-deps "${url}#sha256=${sha}"; \
+        set -- "${url}#sha256=${sha}"; \
     fi; \
+    pip install --only-binary=:all: --no-deps --index-url https://download.pytorch.org/whl/rocm7.14 \
+        torch==2.14.1+rocm7.14 triton-rocm==3.8.0 rocm-sdk-core==7.14.1 rocm-sdk-libraries==7.14.1 \
+        rocm-sdk-device-gfx1100==7.14.1 rocm-sdk-device-gfx1151==7.14.1 \
+        rocm-sdk-device-gfx1200==7.14.1 rocm-sdk-device-gfx1201==7.14.1; \
+    pip install --only-binary=:all: filelock 'typing-extensions>=4.10.0' 'setuptools>=77.0.3' \
+        'sympy>=1.13.3' 'networkx>=2.5.1' jinja2 'fsspec>=0.8.5' \
+        numpy==2.3.5 urllib3==2.6.3 packaging==25.0 cryptography==46.0.5; \
+    printf 'rocm==7.14.1 --hash=sha256:ffea97f6a9da9987a9260f9e635995b27a44dd6985d1b2b1663431356aaf669b\n' | \
+        pip install --only-binary=:all: --no-binary=rocm --no-deps --no-build-isolation --require-hashes \
+        --index-url https://download.pytorch.org/whl/rocm7.14 -r /dev/stdin; \
+    pip install --only-binary=:all: --no-deps "$@"; \
     printf '%s\n' "$sha" > /opt/prismaquant/pqx-ext-wheel.sha256 && \
     chmod 0444 /opt/prismaquant/pqx-ext-wheel.sha256
 WORKDIR /opt/prismaquant
