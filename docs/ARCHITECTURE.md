@@ -14945,6 +14945,28 @@ This path needs no `paired_l2`. The decision checks the capture digest, generati
 `evidence.bound.manifest_sha256` identifies the earlier encoder. `evidence.b2.writer_sha256` must identify the current B2 code.
 Without the pin, the graph uses the plan and pool from its own capture and encode nodes.
 
+**Fresh DSV4.1 PQX 1.1 encode (#6654).** Set `encode.allow_v11` to true and omit the base pins.
+The plan, the sealed `POOL_MANIFEST.json` and each routed marker row bind `numeric_contract="urtq1-2"`.
+If `encode.menus.routed` is absent, the menu is `[0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3, 3.5, 4, 4.5]` bpw.
+An explicit list selects exactly those rates. The other menu keys are `head`, `attn` and `shared`.
+B2 checks the recipe from the pinned pool manifest independently of the serving plan's quarter-rate token.
+For example, a pool with only 1, 1.5 and 2 bpw routed cells can use the new recipe without that token.
+Each expert has one visit count. Each leaf has one raw price digest and floor count across all rates.
+The 1.0 and incremental recipes retain their original numerical rules. The wire layout is unchanged.
+
+**Federated input contract (#6646, #6647).** The federated adapter refuses the new recipe until preparation,
+compute and trusted verification use the same signed inputs and image pins. For each expert use
+`key = codec.sha256({e.role: e.sha256 for e in manifest.entries})` and
+`experts[key] = dict(samples=n, leaves={"w1": w1_name, "w3": w3_name, "w2": w2_name})`.
+Use `DIRECT_ASCII_STRICT` as `codec`. Bind `numeric_contract_sha256` to the SHA-256 of
+`codec.encoded(dict(encoder="urtq1-2", price="swiglu_vjp_w2_norm2", scale="bfloat16", experts=experts))`.
+This replaces `urtq1-1` and `routed_unit` for the new recipe only. Keep the weights and the two observed Grams.
+Include the layer's `PRIOR_H13` for every expert. Include `PRIOR_H2` only for zero visits. Pack the Grams as
+FP32 upper triangles. For positive visits include `PRICE_W1` and `PRICE_W3`, each 2,304 contiguous little-endian
+FP32 values (9,216 bytes). Hash the raw vector before normalization. Accept finite nonnegative values, including
+an all-zero vector. Verify the exact role set, lengths, price hashes, schedule and rate layouts before admission.
+Rebuild and pin the producer, compute and verifier together before enabling this route.
+
 **Incremental PQX 1.1 extension (`#6621`).** On the same single-DAG controller, `encode.allow_v11: true` with pinned
 `encode.base_pool` and `encode.base_depth` emits a `dsv41.dag.v5` delta plan that appends disjoint routed-only delta units
 (`L<layer>-e<lo>-<hi>-v11`, carrying only the new routed rates such as `[0.5, 0.75, 1.25, 1.75, 4, 4.5]`) without
@@ -15127,8 +15149,10 @@ If a host stops before cleanup, check its local `/var/tmp/pq-dsv41-state` agains
 - Each eligible encoder must complete an attempt on that host for each applicable kind of work.
   The controller selects the largest eligible expert span and reuses depth pilots where possible.
   Additional copies do not enter the pool. The depth gate needs all producer pins before bulk work.
-  An added host needs `host_evidence.v1` for its exact image and wheel. trixie encodes only routed
-  spans of up to 16 experts. Larger spans use other eligible hosts.
+  An added host needs `host_evidence.v1` for its exact image and wheel. trixie encodes only routed spans
+  of up to 16 experts. Each new routed unit has at most 96 expert-rate pairs. Thus 12 rates allow eight experts.
+  The time estimate is 30 seconds plus four seconds per pair. The storage request includes the exact disk
+  bytes of all three projections at the unit rates, 4 KiB per cell and 1 MiB per unit for metadata.
 - The pool holds hard links to the accepted files. Its form is that of `pqx_b2_pool.read_pool`.
   Each unit requires a digest before the reader opens its record. It uses the rows from the verified marker read.
 - The release decision requires exactly a path and a SHA-256 pin before the first read.
@@ -15145,7 +15169,8 @@ If a host stops before cleanup, check its local `/var/tmp/pq-dsv41-state` agains
   The shard receipts and the decision evidence keep their original fields.
 - `prismaquant/pqx_dsv41_workers.py` runs in the pinned container. The sweep numerics and the encoder package of the
   capture are pinned files outside this checkout. The worker holds the expert Grams, the prices and the B2 sums. An edit
-  of these needs a new bit comparison with the capture tree.
+  of these needs a new bit comparison with the capture tree for unchanged recipes. Check new numerical
+  recipes against independent formulas and held-out rows before the GPU parity and B2 gates.
 
 **The B2 worker (#6597).** `b2()` wraps the pinned sweep for each forward and each reverse part. `PoolDeltas` supplies
 the deltas, and `RenderB2` makes the scores.
@@ -16721,11 +16746,9 @@ BF16 leaves. Legacy EXL3 formats serve as comparison controls.
 
 **Opt-in PQX 1.1 (#6593).** This research format keeps the original coordinates and the frozen `urtq1_cubic` codebook.
 A PACT plan must list `urtq1_quarter_rates_v1` in `must_understand` and select each candidate explicitly.
-No profile or default menu adds these rates. Use them for selected cold experts or dense projections.
+The fresh DSV4.1 1.1 routed menu includes all four rates by default. Other plans must select them explicitly.
 Output heads, MTP and token embeddings cannot use them.
-The DSV4.1 encode and parity workers use the pinned ABI 2 modules when the plan enables 1.1.
-Wire checks (`pact_campaign_wire.py`), rendering (`urtq_lane.py`), promotion (`pact_v2_promotion.py`) and gold validation (`pact_campaign_gold.py`)
-still require `pqx-1.0` and reject quarter rates.
+The DSV4.1 encode and parity workers use the pinned ABI 2 modules with the 1.1 runtime for these rates. A 1.0 reader rejects them.
 
 | bpw | k4 | q256 | PACT name | Shift widths |
 | --- | --- | --- | --- | --- |
@@ -19596,16 +19619,30 @@ in lockstep, in chunks of output columns, over the `pqx_ext.encode` search and
 packer. A dense Linear is a batch of one. `encode_urtq_lm_head` streams the head
 through the same loop with at most half feedback. The result does not depend on
 the batch or on the chunk width, and the refit and the loss use the decoded wire.
-There is one recipe and no arm selection. `factor_gram` binds the
-`nk_schedule` pair `(beta, sigma_reg)` (dense `beta=0.75`, routed experts
-`beta=0.5`), the damped Gram, the block order and the `exact_omega` search
-weights (`||row_i((I + beta (L - I))^{-1} C)||_2^2`); one factor serves all rates
-and all Linears that share the input. A cold expert gives its `nearmiss_gram` as
-`prior`, which `shrink_cold_expert_gram` blends in. The output Fisher is floored
-at `1e-2` times its positive median and damped by 0.1. Two full-Gram
-least-squares passes refit the scales. `encode_urtq_gated_ffn` encodes a dense
-gated FFN after the zero-byte `ffn_anticluster_permutation` of its hidden units.
-Open: no campaign stage applies that permutation or captures near-miss Grams.
+One factor serves all rates and all Linears that share the input. `factor_gram` uses
+`nk_schedule` (dense `beta=0.75`, routed `beta=0.5`) and accepts a cold expert's near-miss prior.
+The search weights are `||row_i((I + beta (L - I))^{-1} C)||_2^2`. Full feedback uses the exact block pivots.
+Two full-Gram least-squares passes refit the scales. `encode_urtq_gated_ffn` applies
+`ffn_anticluster_permutation` to a dense gated FFN. No campaign stage applies that permutation.
+
+For DSV4.1 `urtq1-2`, `factor_dsv41_gram` uses the following rules for an expert with `n` routed visits.
+
+- Gate (`w1`) and up (`w3`) share the input Gram. From `T` layer rows in capture order, take
+  `C = min(T, 16384)` unweighted rows at indices `floor((2i + 1) T / (2C))` for `0 <= i < C`.
+  Combine the route-weighted observed Gram and the layer Gram after trace normalization.
+  Their weights are `n/(n+K)` and `K/(n+K)`, where `K=5120`. Use the prior alone at zero visits.
+  LDLQ uses `beta=1` and `sigma_reg=0.3`.
+- Down (`w2`) uses its own SwiGLU Gram and `beta=0.5`, with `sigma_reg=1.025 - n/(n+2304)`.
+  Only an unvisited expert uses its down projection's near-miss prior.
+- For each visited gate or up channel, use the mean squared route-weighted SwiGLU derivative over all
+  visits times the squared norm of the corresponding `w2` column. For gate input `g`, up input `u`,
+  `c=min(g,10)`, `d=clip(u,-10,10)` and `q=sigmoid(c)`, the derivatives are
+  `d q (1+c (1-q))` for `g<10` and `c q` for `abs(u)<10`, respectively. Each is zero outside its mask.
+  Sum in FP64. Pin the raw FP32 price `p` in `price_sha256`. Use
+  `1 + max(0, 1 - 256/n) (p/mean(p) - 1)` to shrink noisy prices toward one.
+  An all-zero vector gives ones. Both cases retain the analytic price label and raw digest.
+  Down and unvisited projections use unit prices with no digest. The common output price floor is
+  0.01 times the positive median. Damping is 0.1.
 
 `row_collapse_guard` alone sets the URTQ1 rate-dependent collapse limits. The encoder applies
 it to its stored render, and Stage 1 (`pqx_wires`) to each URTQ1 encoder and fold

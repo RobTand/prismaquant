@@ -209,9 +209,9 @@ def encode(monkeypatch, tmp_path, request):
     def batch(group):
         if refused_leaf == "real":
             return dict(w={x: real_input(x)[0] for x in group}, price=dict.fromkeys(group, (None, "unit (routed policy)")),
-                        gram={x: real_input(x)[1] for x in group})
+                        gram={x: real_input(x)[1] for x in group}, provenance={})
         return dict(w={x: x for x in group}, price=dict.fromkeys(group, (None, "unit (routed policy)")),
-                    gram=dict.fromkeys(group, (None, 1, None)))
+                    gram=dict.fromkeys(group, (None, 1, None)), provenance={})
 
     def encoded(_, names, factors, rate, **kw):
         for name in names:
@@ -237,7 +237,8 @@ def encode(monkeypatch, tmp_path, request):
     common = SimpleNamespace(C=c, Q=q, Store=Store, leaves=leaves, Phases=lambda _: SimplePhases())
     monkeypatch.setattr(worker, "_attach", lambda _: (common, None))
     monkeypatch.setattr(worker, "_open_source", lambda spec, *_: ({}, None, spec["digests"], False))
-    monkeypatch.setattr(worker, "Inputs", lambda *_: SimpleNamespace(checked=[], bank=lambda _: None, batch=batch))
+    monkeypatch.setattr(worker, "Inputs", lambda *_: SimpleNamespace(checked=[], bank=lambda _: None, batch=batch,
+        contract=None, factor=lambda owner, gram: q.factor_gram(gram[0], gram[1], is_moe_expert=True, prior=gram[2])))
     monkeypatch.setattr(worker, "gpu_memory", lambda *_: dict(sample(BUDGET["booked_gib"]), budget=BUDGET))
     monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda: None)
     monkeypatch.setenv("WSC_HOST", "sparky")

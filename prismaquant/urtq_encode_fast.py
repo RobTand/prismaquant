@@ -241,7 +241,26 @@ def factor_gram(hess, n_samples, *, is_moe_expert=False, prior=None, max_beta=1.
     if prior is not None:
         _check_encode(is_moe_expert, "a near-miss prior belongs to a routed expert")
         hess, sigma = shrink_cold_expert_gram(hess, prior, n_samples), SIGMA_REG
-    beta, hess = min(beta, float(max_beta)), hess.detach().float()
+    return _factor_metric(hess, min(beta, float(max_beta)), sigma)
+
+
+def factor_routed_gram(hess, n_samples, prior, beta, sigma_reg) -> GramFactor:
+    """Factor a routed metric with the caller's feedback and damping schedule."""
+    _check_encode(0 <= beta <= 1 and math.isfinite(sigma_reg) and sigma_reg > 0, "routed Gram schedule")
+    if prior is not None:
+        blended = shrink_cold_expert_gram(hess, prior, n_samples)
+        _check_encode((prior.diagonal() > 0).any() and (n_samples or not hess.any()), "routed Gram signal")
+        hess = blended
+    else:
+        _check_gram(hess, "routed Gram")
+        _check_encode((hess.diagonal() > 0).any(), "routed Gram signal")
+    _check_encode(len(hess) % 16 == 0, "routed Gram width")
+    return _factor_metric(hess, beta, sigma_reg)
+
+
+def _factor_metric(hess, beta, sigma):
+    """Factor the selected input metric once, in stable block energy order."""
+    m, hess = len(hess), hess.detach().float()
     with ieee_matmul_ctx():
         d = hess.diagonal()
         if bool((d > 0).any()):
@@ -250,9 +269,9 @@ def factor_gram(hess, n_samples, *, is_moe_expert=False, prior=None, max_beta=1.
             h, sigma = torch.eye(m, device=hess.device), 0.0
         order = torch.argsort(d.reshape(-1, 16).sum(1), stable=True)
         rows = _block_rows(order)
-        chol, lower, _ = _factors(h[rows][:, rows])
+        chol, lower, piv = _factors(h[rows][:, rows])
         omega = torch.empty((m, 1), device=hess.device)
-        omega[rows] = exact_omega(chol, lower, beta)
+        omega[rows] = piv if beta == 1 else exact_omega(chol, lower, beta)
     return GramFactor(h, lower, omega, order, beta, sigma)
 
 
@@ -424,6 +443,16 @@ def store_scales(u, v, live_in=None, live_out=None):
     _check_encode(_check_stored(su, u, live_in, "bf16") and _check_stored(sv, v, live_out, "bf16"),
              "a live scale leaves the BF16 range")
     return su, sv, "bf16"
+
+
+def shrink_routed_price(raw, samples):
+    """Shrink the mean-one SwiGLU price toward one. Reserve one visit per calibration sequence for noise."""
+    _check_encode(type(samples) is int and samples > 0 and raw.ndim == 1 and raw.numel()
+                  and torch.isfinite(raw).all() and (raw >= 0).all(), "routed output price")
+    p = raw.double()
+    mean = p.mean()
+    alpha = max(0., 1. - 256 / samples)
+    return torch.where(mean == 0, 1., 1. + alpha * (p / mean - 1.)).float()
 
 
 def output_price(p_out, n, device, floor_ratio=FISHER_FLOOR_RATIO):

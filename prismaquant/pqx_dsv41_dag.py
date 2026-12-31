@@ -32,7 +32,10 @@ import shutil
 from .dag_graph import CampaignGraph, Node, stage_of
 from .dag_protocol import ResourceReq
 from .digests import DIRECT_ASCII_STRICT as codec, IncrementalSha256, bytes_sha256hex, file_sha256hex
-from .pqx_dsv41_contract import DECISION_SCHEMA_V2, PLANES, cell_layout, cell_planes, check_decision_v2_agreement, check_method, rejections
+from .pqx_dsv41_contract import (
+    DECISION_SCHEMA_V2, PLANES, ROUTED_ENCODER, RoutedInputs, cell_layout, cell_planes,
+    check_decision_v2_agreement, check_method, rejections, valid_routed_price,
+)
 from .pqx_dsv41_pool import (
     DEPTH_LAYERS, _POOL_DTYPES, _file_stamp, _fmt_name, cells, check, check_depth_layers, check_shared,
     dsv41_header, encode_dsv41_json, expert_ids, is_digest, is_sparse_plan, leaves_of, load_dsv41_json,
@@ -66,8 +69,8 @@ CONTRACT = "fp32_render_and_delta"
 KINDS = {"spark": dict(cores=10, batch=8, max_tiles=2048, unified=True, bank_cache=False),
          "celestia": dict(cores=6, batch=4, max_tiles=1024, unified=False, bank_cache=True),
          "trixie": dict(cores=4, batch=4, max_tiles=1024, unified=False, bank_cache=True, lab=True)}
-#: Measured seconds of one unit on a Spark: 16 experts at 23.6 s, a dense unit and the head, each with 30 s to start.
-ESTIMATE_S = dict(experts=410, dense=175, head=230, parity=200, b2=500)
+# 23.6 s for six rates and 593 s for 16 experts at ten rates on Spark. Keep the qualified 16 × 6 workload.
+ESTIMATE_S = dict(expert_rate=4, setup=30, dense=175, head=230, parity=200, b2=500)
 NVME = Path("/nvme")
 
 
@@ -324,6 +327,25 @@ def encode_shape(unit, memory_bounds=None):
     return "encode"
 
 
+def encode_resources(unit, plan):
+    """Estimate compute and reserve the three routed projections, headers and marker records."""
+    if unit["kind"] != "experts":
+        return ESTIMATE_S[unit["kind"]], 4 << 30
+    from .urtq_spec import urtq_linear_bytes
+
+    rates, n = unit.get("rates", plan["menus"]["routed"]), len(expert_ids(unit))
+    # Both orientations have the same wire length. Allow 4 KiB per cell and 1 MiB for unit metadata.
+    wire = 0
+    for r in rates:
+        if plan.get("codec_family", {}).get(str(int(r * 256))) == "MXL1":
+            from .mxl1 import linear_bytes
+            wire += linear_bytes(5120, 2304, r, span=27, exceptions=5120 * 2304 // 512).disk_bytes
+        else:
+            wire += urtq_linear_bytes(5120, 2304, r, allow_v11=plan_allows_v11(plan)).disk_bytes
+    seconds = unit.get("predicted_seconds", ESTIMATE_S["setup"] + n * len(rates) * ESTIMATE_S["expert_rate"])
+    return math.ceil(seconds), 3 * n * (wire + 4096 * len(rates)) + (1 << 20)
+
+
 def b2_shape(part):
     return "b2_forward" if part["layers"] is None else "b2_reverse"
 
@@ -377,6 +399,14 @@ def encode_hosts(docs, fleet, unit, *, plan=None):
 def encode_plan(spec):
     """Do not let a worker expand a different box or interpret an unknown codec as URTQ1."""
     unit, plan = spec["unit"], spec.get("plan_doc")
+    if "plan_doc" not in spec and "plan" in spec:
+        plan, _ = load_dsv41_json(**_file_pin(spec["plan"], "encode plan"))
+        entry = next((u for u in plan["units"] if u["id"] == unit["id"]), None)
+        need(codec.encoded(entry) == codec.encoded(unit) and spec_allows_v11(spec) == plan_allows_v11(plan), "another encode plan")
+        if is_sparse_plan(plan) and "waves" in plan:
+            check_sparse_plan(plan, plan)
+        check_families(plan)
+        return plan
     need(isinstance(plan, dict), "missing encode plan")
     check_families(plan)
     need(spec.get("mxl1", False) is ("codec_family" in plan), "codec family and MXL1 worker differ")
@@ -463,7 +493,7 @@ def fisher_label(leaf):
     return "exact completion diagonal" if leaf == "head" else "completion-masked Rademacher estimate"
 
 
-def check_rows(name, rows, head, guard, *, allow_v11=False, plan=None):
+def check_rows(name, rows, head, guard, *, allow_v11=False, plan=None, numeric_contract=None):
     """Each row has exactly its tensors, of the shapes and types of its rate, and no tensor is left. Its verdict follows from its record."""
     own = []
     for r in rows:
@@ -474,10 +504,12 @@ def check_rows(name, rows, head, guard, *, allow_v11=False, plan=None):
         need(set(mine.values()) <= set(head) and r["format"] == routed_format(codec, r["rate"], allow_v11=allow_v11), f"{where}: tensors")
         layout = cell_layout(r, {k: head[v] for k, v in mine.items()}, allow_v11=allow_v11)
         need((r["wire_bytes"], r["resident_bytes"]) == (layout.disk_bytes, layout.resident_bytes), f"{where}: bytes")
-        routed, price = ".ffn.experts." in r["leaf"], r.get("price")
-        valid = (price == "unit (routed policy)" or isinstance(price, str) and re.fullmatch(
-            r"unit \(verified: (?:0|[1-9][0-9]*) visits, 0 completion cotangents\)", price)) if routed else price == fisher_label(r["leaf"])
-        need(r.get("unit_price") is routed and valid, f"{where}: wrong price policy")
+        if ".ffn.experts." in r["leaf"]:
+            valid = "price" in r and valid_routed_price(r, numeric_contract=numeric_contract)
+        else:
+            valid = ("numeric_contract" not in r and "price_sha256" not in r
+                     and r.get("unit_price") is False and r.get("price") == fisher_label(r["leaf"]))
+        need(valid, f"{where}: wrong price policy")
         need(r["guard_version"] == guard["version"] and set(g) == {"rel_frob", "max_row_rel_frob", "reasons"} and type(r["admitted"]) is bool
              and r["rejected"] == rejections(r["proxy_error"], g, guard["max_row_rel_frob"]) and g["reasons"] == reasons(g, r["rate"], guard["base"]) and r["admitted"] == (not r["rejected"]), f"{where}: guard")
     need(len(own) == len(set(own)) and set(own) == set(head), f"{name}: a tensor without a row, or two rows for one tensor")
@@ -500,16 +532,23 @@ def check_unit_files(here, unit, plan, guard, digests, bind, *, rows=None, prelo
     have = {str(p.relative_to(here)) for p in here.rglob("*") if p.is_file()} - {"unit.json", "COMPLETE.json"}
     out, want = dict(files={}, markers={}, cells=[]), cells(unit, plan)
     v11 = bool(allow_v11 or plan_allows_v11(plan))
+    unit_prices, inputs = set(), RoutedInputs()
     for name in sorted(n for n in have if n.endswith(".json")):
         (m, out["markers"][name]), file = load_dsv41_json(here / name), name.removesuffix(".json") + ".safetensors"
         need(m["bind"] == bind and m["guard"] == guard and m["digests"] == digests and set(m["files"]) == {file} <= have and is_digest(m["files"][file]["tensors_sha256"]), f"{unit['id']}/{name}: another job, guard, checkpoint or file")
         head = dsv41_header(here / file, m["files"][file]["tensors_sha256"] if preload else None)
         need(sum(b - a for a, b in (h["data_offsets"] for h in head.values())) == m["files"][file]["bytes"], f"{unit['id']}/{file}: payload bytes")
-        check_rows(name, m["rows"], head, guard, allow_v11=v11, plan=plan)
+        check_rows(name, m["rows"], head, guard, allow_v11=v11, plan=plan, numeric_contract=plan.get("numeric_contract"))
         if "expert_ids" in unit:
             from .pqx_dsv41_sparse import expert_file
             need(len(m["rows"]) == 3 and all(expert_file(r["leaf"], r["rate"]) == file for r in m["rows"]),
                  f"{file}: expected one expert and rate")
+        for r in m["rows"]:
+            leaf = r["leaf"]
+            if r["unit_price"]:
+                unit_prices.add(leaf)
+            if "numeric_contract" in r:
+                need(inputs.consistent(r), f"{leaf}: inconsistent encoder inputs")
         out["files"][file] = m["files"][file]
         if rows is not None:
             rows[file] = m["rows"]
@@ -520,7 +559,7 @@ def check_unit_files(here, unit, plan, guard, digests, bind, *, rows=None, prelo
     need(len(seen) == len(want) and set(seen) == want, f"{unit['id']}: {len(seen)} cells, the plan has {len(want)}")
     lost = _without_rate(out["cells"])
     need(not lost or (is_sparse_plan(plan) and "expert_ids" in unit), f"{unit['id']}: leaves without an admitted rate: {lost[:4]}. The reader of the pool refuses a native fallback, because it has no B2")
-    out["unit_price_leaves"] = sorted({x for x, _ in seen if ".ffn.experts." in x})
+    out["unit_price_leaves"] = sorted(unit_prices)
     return out
 
 
@@ -541,7 +580,7 @@ def picked(cell_list, *, sparse=False, families=None):
             need(set(leaves) == {stem + "." + r for r in ("w1", "w2", "w3")}, f"incomplete expert {stem}")
             good[stem] = sorted(set.intersection(*(set(good.pop(x)) for x in leaves)))
     lost = sorted(x for x, v in good.items() if not v)
-    rates = {x: v[(int(x.split(".")[4]) if ".experts." in x else 0) % len(v)] for x, v in good.items() if v}
+    rates = {x: v[(int(x.split(".")[1]) + int(x.split(".")[4]) if ".experts." in x else 0) % len(v)] for x, v in good.items() if v}
     if sparse or triples:
         # Live MoE requires complete triples. Still check the stored guard on every admitted leaf.
         incomplete = {x.rpartition(".")[0] for x in lost if ".experts." in x and not triples}
@@ -757,12 +796,12 @@ def check_depth(spec):
              and unit["capture"] == spec["capture"] and unit["job"]["exit"] == 0, f"{name}: invalid producer pilot")
         check_unit(unit)
         proofs[name] = item["unit"]
+    planned = {r for u in delta_units(plan) for r in u["rates"]} if routed_only else set(plan["menus"]["routed"])
+    for family in parity_families(plan, 0):
+        missing_rates = sorted(planned - live_moe_rates[family])
+        need(not missing_rates, f"depth parity on {family} did not exercise planned {'delta ' if routed_only else ''}rates {missing_rates}")
     if routed_only:
         need(is_delta_plan(plan), "routed-only depth gate requires a dsv41.dag.v5 delta plan")
-        planned_delta_rates = {r for u in delta_units(plan) for r in u["rates"]}
-        for family in FAMILIES:
-            missing_rates = sorted(planned_delta_rates - live_moe_rates[family])
-            need(not missing_rates, f"depth parity on {family} did not exercise planned delta rates {missing_rates}")
         base_depth = spec.get("base_depth")
         base_pool = spec.get("base_pool")
         need(isinstance(base_depth, dict) and is_digest(base_depth.get("sha256")) and base_depth.get("path"),
@@ -896,6 +935,9 @@ def seal_pool(spec, output):
 
         federated = spec.get("fallback_receipts") or any(r.get("schema") == "dsv41.federated_unit.v2" for r in records.values())
         origin = dict(federated_candidate=True) if federated else {}
+        if "numeric_contract" in plan:
+            need(not federated and plan["numeric_contract"] == ROUTED_ENCODER, "unsupported pool encoder contract")
+            origin["numeric_contract"] = plan["numeric_contract"]
         write_dsv41_json(pool / "POOL_MANIFEST.json", dict(schema=schema, bound=bound, native_fallback=[], **metadata, **origin, units=dict(ordered_thread_map(seal, records.items(), max_workers=8))))
         return
 
@@ -1037,6 +1079,9 @@ class Pool:
         self.bound, self.records, self.units = m["bound"], m["units"], {u["id"]: u for u in plan["units"]}
         self.mxl1_b2 = m.get("mxl1_b2")
         self.federated = m.get("federated_candidate") is True
+        need(m.get("numeric_contract") == plan.get("numeric_contract") and
+             ("numeric_contract" not in m or m["numeric_contract"] == ROUTED_ENCODER and not self.federated and "base_pool" not in m),
+             "pool encoder contract differs from the plan")
         self.allow_v11 = plan_allows_v11(plan)
         self.base_pool = m.get("base_pool")
         if self.base_pool is not None:
@@ -1084,7 +1129,7 @@ class Pool:
             need(d["without_rate"] == _without_rate(got["cells"]), f"{u['id']}: invalid guard summary")
         if self.federated and "verified" in d:
             self._check_federated_cells(u, d)
-        need(all(got[k] == d[k] for k in ("files", "markers", "cells")), f"{u['id']}: the record is not that of its files")
+        need(all(got[k] == d[k] for k in ("files", "markers", "cells", "unit_price_leaves")), f"{u['id']}: the record is not that of its files")
 
     def unit(self, u):
         """``[(marker row, file, tensor digest)]`` of one unit."""
@@ -1309,10 +1354,12 @@ def _check_pool_plan(plan, capture_plan):
         need(plan.keys() <= {"schema", "units", "menus", "native_fallback", "layers", "experts", "groups", "depth_layers"}, "invalid B2 pool plan")
         allow_v11 = False
     else:
-        need(plan.keys() <= {"schema", "units", "menus", "native_fallback", "layers", "experts", "groups", "depth_layers", "allow_v11", "codec_family", "base_plan_sha256", "base_pool_manifest_sha256"}
+        need(plan.keys() <= {"schema", "units", "menus", "native_fallback", "layers", "experts", "groups", "depth_layers", "allow_v11", "codec_family", "numeric_contract", "base_plan_sha256", "base_pool_manifest_sha256"}
              and type(plan.get("allow_v11")) is bool, "invalid v5 B2 pool plan")
         allow_v11 = plan["allow_v11"]
         has_base = ("base_plan_sha256" in plan, "base_pool_manifest_sha256" in plan)
+        if "numeric_contract" in plan:
+            need(allow_v11 and not any(has_base) and plan["numeric_contract"] == ROUTED_ENCODER, "invalid routed encoder contract")
         need(has_base in ((False, False), (True, True)), "v5 pool plan must carry both base digests or neither")
         if has_base == (True, True):
             need("codec_family" not in plan, "a v4 delta requires URTQ1")
@@ -2024,7 +2071,9 @@ def accept_dsv41(stage, spec, output):
     if op == "seal":
         manifest = output / "pool/POOL_MANIFEST.json"
         m, sha = load_dsv41_json(manifest)
-        plan_doc, _ = load_dsv41_json(**spec["plan"])
+        plan_doc, plan_sha = load_dsv41_json(**spec["plan"])
+        need(m["bound"]["plan_sha256"] == plan_sha and m.get("numeric_contract") == plan_doc.get("numeric_contract"),
+             "pool encoder contract or plan mismatch")
         if is_sparse_plan(plan_doc):
             pool = Pool(manifest.parent, sha, plan_doc, spec["pins"]["guard"], checkpoint(spec["pins"]["source"]))
             need(pool.bound == dict(manifest_sha256=spec["code_sha256"], capture_manifest_sha256=spec["capture"]["sha256"],
@@ -2341,7 +2390,7 @@ def _encode_nodes(docs, plan, add, gpu, shared, fleet, worker_sha, base):
     code = digest([worker_sha, pins["numerics_sha256"], pins["harness"]])
     v11_flag = dict(allow_v11=True) if allow_v11 else {}
     routed_flag = dict(routed_only=True) if routed_only else {}
-    plan_doc = {k: plan[k] for k in ("menus", "groups", "codec_family") if k in plan}
+    plan_doc = {k: plan[k] for k in ("menus", "groups", "codec_family", "numeric_contract") if k in plan}
     parity_doc = plan_doc.copy()
     pilot_units = active_units
     if is_sparse_plan(plan):
@@ -2370,8 +2419,7 @@ def _encode_nodes(docs, plan, add, gpu, shared, fleet, worker_sha, base):
         need(hosts, f"no host may encode {name}")
         gate = () if name in first.values() or name in producers else ("dsv41_depth_gate",)
         make = encode(u, pilot_host=hosts[0]) if name in producers else encode(u)
-        estimate = math.ceil(u.get("predicted_seconds", ESTIMATE_S[u["kind"]]))
-        request = gpu(hosts, encode_shape(u, execution.get("memory_bounds")), estimate, 2 << 30 if u["kind"] == "experts" else 4 << 30)
+        request = gpu(hosts, encode_shape(u, execution.get("memory_bounds")), *encode_resources(u, plan))
         # A sparse job reads the capture and its own manifest by pin. The depth
         # verdict gates dispatch but its plan digest includes future waves.
         after = ("dsv41_capture", *gate)

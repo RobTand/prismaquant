@@ -493,8 +493,8 @@ def test_dag_encoder_reads_original_exponents_and_publishes_cells(tmp_path, monk
             return torch.full((n, k//2), -1, dtype=torch.int8)
         return torch.full((n, k//32), 127, dtype=torch.uint8)
 
-    def stats(_, gate, up):
-        return {f"w{p}": (torch.eye(64 if p == 2 else 32), None) for p in (1, 2, 3)}, dict(n=64)
+    def stats(_, gate, up, down):
+        return {f"w{p}": (torch.eye(64 if p == 2 else 32), 64, None) for p in (1, 2, 3)}, {}
 
     kernel = Kernel()
     ctx = enc.DeviceEncoderContext("cpu", backend=TileBackend(), max_tiles=8)
@@ -504,8 +504,9 @@ def test_dag_encoder_reads_original_exponents_and_publishes_cells(tmp_path, monk
     c = SimpleNamespace(strict_ieee_fp32_matmul=nullcontext, live_memory=lambda: (0, 0, 0, 1))
     common = SimpleNamespace(C=c, Q=enc, Store=cue.Store, leaves=leaves, Phases=lambda _: cue.SimplePhases(),
                              fp32_weight=lambda w, s, name: torch.full((len(w), w.shape[1]*2), -6.))
-    inputs = SimpleNamespace(spec=spec, common=common, kind="bank", unit=unit, dev="cpu", reader=SimpleNamespace(raw=raw), checked=[],
+    inputs = SimpleNamespace(spec=spec, common=common, kind="bank", lattice=True, contract=None, unit=unit, dev="cpu", reader=SimpleNamespace(raw=raw), checked=[],
                              price=lambda k: (None, "unit (routed policy)"), bank=lambda h: SimpleNamespace(stats=stats))
+    inputs.factor = workers.Inputs.factor.__get__(inputs)
     batch = workers.Inputs.batch
     inputs.batch = lambda group: batch(inputs, group)
     monkeypatch.setattr(workers, "_attach", lambda _: (common, None))

@@ -6,7 +6,10 @@ import re
 
 from .contract_checks import Contract, strict_json_loads
 from .digests import DIRECT_ASCII_INDENT1_STRICT, IncrementalSha256, bytes_sha256hex
+from .pqx_dsv41_contract import ROUTED_ENCODER, ROUTED_RATES
 from .urtq_names import format_urtq_name
+
+EXPERT_RATE_LIMIT = 16 * 6
 
 check = Contract(ValueError, "DSV4.1: ")
 need = check.require
@@ -93,7 +96,16 @@ def make_plan(capture_plan, encode, *, base_plan=None, base_plan_sha256=None, ba
     depths = encode.get("depth_layers", DEPTH_LAYERS)
     check_depth_layers(layers, depths)
     allow_v11 = bool(encode.get("allow_v11", False))
+    menus = check.mapping(encode["menus"], where="encode menus")
+    need(menus.keys() <= {"head", "attn", "shared", "routed"}, "unknown encode menu key")
+    if allow_v11 and base_plan is None:
+        menus = {"routed": list(ROUTED_RATES), **menus}
+    rates = menus.get("routed")
+    need(isinstance(rates, list) and rates, "missing or invalid routed rates")
+    size = min(size, EXPERT_RATE_LIMIT // len(rates))
+    need(size > 0, "too many routed rates for one expert")
     if base_plan is None:
+        encode = dict(encode, menus=menus)
         units = [dict(id="head", kind="head", layer=-1, experts=None)]
         for l in range(layers - 1, -1, -1):
             units.append(dict(id=f"L{l:02d}-dense", kind="dense", layer=l, experts=None))
@@ -106,17 +118,17 @@ def make_plan(capture_plan, encode, *, base_plan=None, base_plan_sha256=None, ba
             need(isinstance(rates, list) and rates and len({routed_format(encode, r, allow_v11=allow_v11) if key == "routed"
                  else _fmt_name(r, allow_v11=allow_v11) for r in rates}) == len(rates), f"invalid v1.1 menu for {key}")
         family = {"codec_family": encode["codec_family"]} if "codec_family" in encode else {}
+        if allow_v11:
+            family["numeric_contract"] = ROUTED_ENCODER
         return dict(schema="dsv41.dag.v5", allow_v11=allow_v11, **family, units=units, menus=encode["menus"], native_fallback=[], layers=layers, experts=experts, groups=groups, depth_layers=list(depths))
     need("codec_family" not in encode, "a v4 delta requires URTQ1")
     need(is_digest(base_plan_sha256) and is_digest(base_pool_manifest_sha256), "delta plan requires base_plan_sha256 and base_pool_manifest_sha256")
     need(isinstance(base_plan, dict) and base_plan.get("schema") == "dsv41.dag.v4", "delta plan requires a dsv41.dag.v4 base plan")
     need((base_plan["layers"], base_plan["experts"], base_plan["groups"]) == (layers, experts, groups), "delta plan dimensions differ from base plan")
-    menus_in = encode["menus"]
-    need(isinstance(menus_in, dict) and "routed" in menus_in, "delta encode menus must specify routed rates")
     for fixed in ("head", "attn", "shared"):
-        if fixed in menus_in:
-            need(menus_in[fixed] == base_plan["menus"][fixed], f"delta encode may not change {fixed} menu")
-    delta_routed = list(menus_in["routed"])
+        if fixed in menus:
+            need(menus[fixed] == base_plan["menus"][fixed], f"delta encode may not change {fixed} menu")
+    delta_routed = list(menus["routed"])
     need(delta_routed and len({_fmt_name(r, allow_v11=allow_v11) for r in delta_routed}) == len(delta_routed), "invalid delta routed menu")
     base_routed = list(base_plan["menus"]["routed"])
     base_names = {_fmt_name(r, allow_v11=allow_v11) for r in base_routed}
