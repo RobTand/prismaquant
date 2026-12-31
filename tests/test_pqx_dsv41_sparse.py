@@ -1073,6 +1073,28 @@ def test_mxl1_competes_at_the_same_rate_without_claiming_an_urtq1_wire(sealed, s
             validate_policy(dict(policy, mxl1={"256": invalid}), sealed.plan)
 
 
+def test_sparse_reservation_can_save_rank_bytes_by_raising_the_rate():
+    from prismaquant import pqx_sparse_wave as wave
+
+    # The 3 bpw URTQ1 triple fits in less space than the padded 2.5 bpw lattice triple on both ranks.
+    rungs = (640, 768)
+    payload = np.array([[[1824, 1812], [1152, 1152]]] * 2)
+    loss = np.array([[1., 4.], [1., 2.]])
+    plan = dict(experts=2, cell_states={"0": [[sparse.ENCODED, sparse.MISSING]] * 2})
+    prices = SimpleNamespace(surface=SimpleNamespace(tier_rungs=rungs, layers=(0,)),
+                             available_mask={0: np.array([[True, False]] * 2)})
+
+    def reserve(cap):
+        return wave._boundary(prices, plan, dict(solve={}, max_pairs=1), loss, np.ones_like(loss, bool),
+                              [["MXL1", "URTQ1"]] * 2, [.5, .5], [], 1536, wave._RankBudget(cap, rungs, payload))
+
+    requested, counts = reserve(2976)
+    assert requested == {0: {(1, 768): "winner"}}
+    assert counts["feasibility"] == dict(wanted=1, selected=1, dropped=0)
+    with pytest.raises(ValueError, match="too few pairs"):
+        reserve(2975)
+
+
 def test_mixed_flip_uses_only_urtq1_to_normalize_the_fitted_lattice_cost():
     from prismaquant.pqx_sparse_wave import _sparse_rate_menu
 
