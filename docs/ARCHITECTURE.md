@@ -14890,7 +14890,7 @@ g3_preflight[arm] --> g3_preflight --------------------------------+
 
 **DeepSeek-V4.1.** A recipe with the schema `prismaquant.dsv41_campaign.v1` builds the graph of
 `prismaquant/pqx_dsv41_dag.py` on the same controller. Its targets are `dsv41_capture`, `dsv41_depth_gate`,
-`dsv41_encode`, `dsv41_b2_pilot` and `dsv41_b2`.
+`dsv41_encode`, `dsv41_b2_pilot`, `dsv41_b2` and the independent validation target `dsv41_qm`.
 
 ```mermaid
 flowchart TD
@@ -14930,7 +14930,39 @@ flowchart TD
     M --> N[Selective B2 and receipt union]
     N --> O[dsv41_solve]
     Y -->|No missing pairs| O
+
+
+    QQ[Pinned source and public teacher pack] --> AQ[Six product and KV controls]
+    AQ --> JQ[Paired floor on the last source arm]
+    JQ --> BQ[BF16 PQX reference]
+    BQ --> EQ[Native Spark PQX]
+    QQ --> RQ[One route intervention per layer and rate]
+    I --> RQ
 ```
+
+Use `python -m prismaquant.pact_campaign run RECIPE OUT --until dsv41_qm` for a validation draw.
+The recipe pins three files with `path` and `sha256`. Use the original `pins`, an `execution`
+with the checkout `commit`, I/O admission files and per-host memory bounds for each `qm_<group>`,
+and a `qm` file. Set `hosts`, `walltime_s`, `scope` (`fc70` or `full_standard`) and `groups`.
+Give absolute paths for `runner_root` (the deploy directory), `pack`, `quantmark`, `deps` and
+`io_rs`. Set `runner_sha256` to the tree digest of `pq-flux-run` and `lib/podman-nvidia.sh`.
+Set `image` and `image_digest` for the cached Spark image. The DAG uses the `gpu-eval` profile,
+exclusive Spark reservations, the normal worker telemetry and the final cgroup check.
+
+Each selected group adds nodes. A score depends only on the preceding groups selected for this draw.
+Group `A` compares native FP8/FP4 and dequantized BF16 products at FP4, FP8 and BF16 KV precision.
+Each reference arm measures full-vocabulary KL and top-512 index overlap against the official FP4
+prefill at the same product precision. Groups `B` and `E` use the same TP1 `export`, `export_sha`,
+`repo` and `revision`. B uses BF16 products and KV. E also needs the extension `wheel` and runs the
+native FP8 cache and indexer. Each score must pass QuantMark's six-row strict replay. The public
+population is 70 rows with 71,874 scored tokens or 210 rows with 208,815 scored tokens.
+Each of ten domains has equal weight. The EXLR8 comparisons use the common first 70 rows.
+
+Group `ablation` uses the sealed `pool_input` and creates 18 independent nodes for layers 0 to 5
+at 1, 2 and 3 routed bits per weight. Each node replays fixed decisions, live routes, both live
+decisions and a clean control with changed route IDs and teacher weights by rank. The receipt
+includes per-layer effects, intermediate and final KL and the paired router interval.
+These diagnostics cannot promote an artifact or certify a public score.
 
 For a B2-only run, use a fresh output directory. Add the optional `pool` file pin to the recipe.
 It names `pool.json`. Each file pin has only `path` and `sha256`. The digest has 64 lowercase hex digits.
@@ -20081,7 +20113,7 @@ profile. The export stage reads the block. Tests compare the bytes of each rank 
 budget of vllm-pqx 0.3.1.
 
 **Export of solved PQX arms.** `pact_campaign export-arm` and `pact_campaign export-arms` (also accepted by `tools/pact_host_stage.py`) with `lane: "pqx"`
-(`prismaquant/pqx_export.py`) write one or more solved arms of `tiered_frontier.json` as releases; the legacy v1 PACT DAG `export-arm` path is retired, and DSV4.1 DAG solve/batch-export nodes are tracked separately from `pqx_dsv41_dag.py` (which currently ends at `dsv41_b2`). Each
+(`prismaquant/pqx_export.py`) write one or more solved arms of `tiered_frontier.json` as releases. The legacy v1 PACT DAG `export-arm` path is retired. DSV4.1 DAG solve and batch export are separate from the encode, B2 and QuantMark targets in `pqx_dsv41_dag.py`. Each
 spec pins that file and repeats the digest that a person approved (`approved_solve_sha256`). The
 exporter then derives each arm again from the priced schedule (`pqx_tiered_solve.verify_arm`): the plan of the arms, the schedule, a
 fresh solve, the assignment, the replay proposal, the use and the bytes. A summary that says something else is refused, also under a new pin.

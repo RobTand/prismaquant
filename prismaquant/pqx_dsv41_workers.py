@@ -182,6 +182,54 @@ def _container(spec, output, scratch, name, image, state):
             *(x for m in mounts for x in ("-v", m)), *(x for k, v in env.items() for x in ("-e", f"{k}={v}")), image, "python3", "-P", "-B", "-u", str(Path(__file__).resolve()), "/scratch/request.json", str(output)]
 
 
+def _qm_container(spec, output, scratch, name):
+    """Build one gpu-eval invocation inside the host and CPU set selected by Flux."""
+    cfg, case = spec["qm"], spec["case"]
+    runner = Path(cfg["runner_root"])
+    need(D.tree_sha(runner, ("pq-flux-run", "lib/podman-nvidia.sh")) == cfg["runner_sha256"], "QM runner changed")
+    mounts = {"/code": Path(__file__).resolve().parents[1], "/quantmark": cfg["quantmark"],
+              "/pack/full_standard": cfg["pack"], "/pins.json": spec["pins_file"], spec["model"]: spec["model"],
+              "/ref": Path(cfg["deps"]) / "ref", "/pq_io_rs.so": cfg["io_rs"]}
+    env = dict(HOME="/scratch", TMPDIR="/scratch", XDG_CACHE_HOME="/scratch/cache", HF_HOME="/scratch/hf",
+               TRITON_CACHE_DIR="/scratch/triton", PYTHONPATH="/code:/quantmark:/ref:/live", HF_HUB_OFFLINE=1,
+               PYTHONDONTWRITEBYTECODE=1, TOKENIZERS_PARALLELISM="false", PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True",
+               OMP_NUM_THREADS=1, MKL_NUM_THREADS=1, OPENBLAS_NUM_THREADS=1, NUMEXPR_NUM_THREADS=1)
+    args = ["--scope", cfg["scope"], "--model", spec["model"], "--prismaquant-commit", spec["commit"],
+            "--image-digest", cfg["image_digest"], "--out", "/results/measurement.json"]
+    arm = case["arm"]
+    if arm == "ablation":
+        module = "prismaquant.dsv41_route_ablation"
+        pool, _ = D.load_dsv41_json(cfg["pool_input"], D.QM_POOL)
+        plan, root = pool["plan"]["path"], str(Path(pool["pool"]["path"]).parent)
+        mounts.update({"/pool.json": cfg["pool_input"], plan: plan, root: root})
+        args.extend(["--layer", str(case["layer"]), "--rate", str(case["rate"])])
+    else:
+        module = "prismaquant.dsv41_qm_suite"
+        args.extend(["--arm", arm])
+        if arm == "A":
+            args.extend(["--product-precision", case["product_precision"], "--kv", case["kv"]])
+        else:
+            mounts["/export"] = cfg["export"]
+            args.extend(["--export-sha", cfg["export_sha"], "--repo", cfg["repo"], "--revision", cfg["revision"]])
+            if arm == "B":
+                args.extend(["--kv", case["kv"]])
+            else:
+                mounts.update({"/live": Path(cfg["deps"]) / "live", "/pqx_ext.whl": cfg["wheel"]})
+                env["VLLM_PLUGINS"] = "pqx"
+                args.extend(["--max-rank-bytes", str(spec["budget"]["vram_limit_bytes"])])
+        for i, ref in enumerate(spec["against"]):
+            path = f"/arm-{i}.json"
+            need(D.file_sha(ref["path"]) == ref["sha256"], "changed QM parent")
+            mounts[path] = ref["path"]
+            args.extend(["--against", path])
+    return [str(runner / "pq-flux-run"), "--profile", "gpu-eval", "--name", name, "--image", cfg["image"],
+            "--digest", cfg["image_digest"], "--entrypoint", "", "--workdir", "/scratch",
+            *(arg for dst, src in mounts.items() for arg in ("--ro-mount", f"{src}:{dst}")),
+            "--rw-mount", f"{scratch / 'tmp'}:/scratch", "--rw-mount", f"{output}:/results",
+            *(arg for k, v in env.items() for arg in ("--env", f"{k}={v}")),
+            "--", "python3", "-B", "-u", "-m", module, *args]
+
+
 def launch_dsv41(spec, output, telemetry, run=subprocess.run, start=subprocess.Popen):
     """Run one GPU job in its pinned container. Work of the lab on the host gives :class:`HostYield`: nothing failed, so no retry is used."""
     if spec["op"] == "b2":
@@ -191,13 +239,19 @@ def launch_dsv41(spec, output, telemetry, run=subprocess.run, start=subprocess.P
         D.admits(spec["policy"], host["name"], "encode", spec["unit"]["kind"], D.admission_span(spec["unit"]))
     if host.get("lab") and (why := lab_work(spec["budget"]["booked_gib"], run)):
         raise HostYield(f"{host['name']} has other work: {why}")
-    need(D.file_sha(host["wheel"]) == host["pins"]["wheel_sha256"], f"{host['wheel']}: not the pinned wheel")
-    image = run(["podman", "image", "inspect", "--format", "{{.Id}}", host["image"]], capture_output=True, text=True, check=True).stdout.strip()
-    need(image == host["pins"]["image_id"], f"{host['image']} is {image}, not the pinned image")
-    for d in ("site", "home", "tmp", "out/results"):
+    qm = spec["op"] == D.QM
+    timeout = spec["qm"]["walltime_s"] - 45 if qm else D.SOFT_S
+    if qm:
+        image = spec["qm"]["image_digest"]  # pq-flux-run verifies the cached image before launch.
+    else:
+        need(D.file_sha(host["wheel"]) == host["pins"]["wheel_sha256"], f"{host['wheel']}: not the pinned wheel")
+        image = run(["podman", "image", "inspect", "--format", "{{.Id}}", host["image"]], capture_output=True, text=True, check=True).stdout.strip()
+        need(image == host["pins"]["image_id"], f"{host['image']} is {image}, not the pinned image")
+    for d in (("tmp",) if qm else ("site", "home", "tmp", "out/results")):
         (scratch / d).mkdir(parents=True)
-    with zipfile.ZipFile(host["wheel"]) as wheel:
-        wheel.extractall(scratch / "site")
+    if not qm:
+        with zipfile.ZipFile(host["wheel"]) as wheel:
+            wheel.extractall(scratch / "site")
     output.mkdir(parents=True)
     forward = spec["op"] == "b2" and spec["part"]["layers"] is None
     state = None
@@ -216,9 +270,13 @@ def launch_dsv41(spec, output, telemetry, run=subprocess.run, start=subprocess.P
     handlers = {s: signal.signal(s, lambda number, _frame: sys.exit(128 + number)) for s in (signal.SIGTERM, signal.SIGINT)}
     code = None
     try:
-        code = start(_container(spec, output, scratch, name, image, state)).wait(timeout=D.SOFT_S)
+        if qm:
+            with telemetry.span("compute"):
+                code = start(_qm_container(spec, output, scratch, name)).wait(timeout=timeout)
+        else:
+            code = start(_container(spec, output, scratch, name, image, state)).wait(timeout=timeout)
     except subprocess.TimeoutExpired:
-        raise RuntimeError(f"{name} ran longer than {D.SOFT_S} s") from None
+        raise RuntimeError(f"{name} ran longer than {timeout} s") from None
     finally:
         for s, handler in handlers.items():
             signal.signal(s, handler)
@@ -232,6 +290,12 @@ def launch_dsv41(spec, output, telemetry, run=subprocess.run, start=subprocess.P
         raise HostYield(f"{host['name']}: the container ended with {code} beside other work: {why}")
     if code:
         raise subprocess.CalledProcessError(code, name)
+    if qm:
+        need(gone, "QM container still present")
+        memory = D.read(output / "measurement.memory.json")
+        sample = memory_sample(spec["budget"], memory["rss_bytes"], memory["gpu_envelope_bytes"])
+        telemetry.work(**sample, tokens=71874 if spec["qm"]["scope"] == "fc70" else 208815)
+        return D.check_memory(sample, spec["budget"])
     path = output / dict(encode="unit.json", parity="parity.json", b2="part.json")[spec["op"]]
     doc, budget = D.read(path), spec["budget"]
     D.check_memory(doc, budget)
