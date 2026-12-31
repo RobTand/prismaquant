@@ -1118,6 +1118,42 @@ def _live_linear_chunked(trellis, su, sv, rate, ref, xs_ys, dev, tile_chunk=PARI
         return row
 
 
+def _expand_mxl1(trellis, plane, verifier):
+    import torch
+    raw = plane.numpy().tobytes()
+    grid, table, facts = verifier.verify(raw, trellis.size(0)*16, trellis.size(1)*16)
+    stretch = torch.zeros(256, dtype=torch.float32)
+    stretch[raw[4]:raw[4]+len(table)] = torch.from_numpy(table.copy())
+    return torch.from_numpy(grid.T), stretch, facts
+
+
+def _verify_mxl1_b2(picks, source, dev):
+    """Exercise all five specializations on the pilot planes, even for a subset menu."""
+    import torch
+    from . import mxl1, urtq_spec
+    from .urtq_names import MXL1_RATES
+
+    kernel, verifier, samples = _triton_render_sub_kernel(), mxl1.PlaneVerifier(), {}
+    for name, (rate, planes, _) in sorted(picks.items()):
+        if "mxl1_plane" in planes:
+            samples.setdefault(rate, (name, planes))
+    need(kernel is not None and samples, "missing MXL1 B2 kernel or pilot")
+    completed = []
+    for rate in MXL1_RATES:
+        name, planes = samples.get(rate, next(iter(samples.values())))
+        tr, cpu = planes["mxl1_trellis"], planes["mxl1_plane"]
+        if rate not in samples:
+            shape = (*tr.shape[:2], int(16 * rate))
+            tr = torch.arange(math.prod(shape), dtype=torch.int32, device=dev).to(torch.int16).view(shape)
+        grid, table, _ = _expand_mxl1(tr, cpu, verifier)
+        original = source(name)
+        actual = _fused_delta(kernel, tr, grid, table, rate, original, dev, lattice=True)
+        expected = urtq_spec.render_mxl1(tr.to(dev), cpu, rate) - original
+        need(torch.equal(actual.view(torch.int32), expected.view(torch.int32)), f"MXL1 B2 bit mismatch at {rate} bpw")
+        completed.append(rate)
+    return completed
+
+
 def _live_mxl1(ext, picks, names, dev):
     """Observe the actual private device copy that pqx-ext #44 keeps for each plan."""
     import torch
@@ -1153,11 +1189,67 @@ def _live_mxl1(ext, picks, names, dev):
     return mm, render, _unique_bytes(resident) - expected
 
 
+def _pilot_routes(rates, m, topk, dev):
+    """Cycle through one expert per rate first. Each token has distinct experts."""
+    import torch
+
+    first = list(dict.fromkeys(rates))
+    order = [rates.index(r) for r in first]
+    order += sorted(set(range(len(rates))) - set(order))
+    slots = m * topk
+    for start in range(0, len(first), slots):
+        yield torch.tensor([order[(start+i) % len(order)] for i in range(slots)], device=dev).view(m, topk)
+
+
+def _mixed_terms(x, ids, weights, names, mx, mm, plan, workspace, limit, round_expert):
+    """Match vllm-pqx _mx_moe_pass. The pilot roster is in ascending global expert ID order."""
+    from torch.nn import functional as F
+    import torch
+
+    ids, order = ids.sort(dim=1)
+    weights = weights.gather(1, order)
+    rows, topk = ids.shape
+    terms = x.new_zeros((ids.numel(), x.shape[1]), dtype=torch.float32)
+    if plan is not None:
+        plan.run_into(x.repeat_interleave(topk, 0), ids.int().reshape(-1, 1), weights.reshape(-1, 1),
+                      terms, workspace(plan.workspace_bytes(ids.numel())))
+    completed = []
+    for e in ids.unique().tolist():
+        gate, up, down = names[3*e:3*e+3]
+        if gate in mx:
+            tok, slot = (ids == e).nonzero(as_tuple=True)
+            g, u = (mm(n, x[tok]).bfloat16().float() for n in (gate, up))
+            mid = (F.silu(g.clamp_max(limit)) * u.clamp(-limit, limit) * weights[tok, slot, None]).bfloat16()
+            term = mm(down, mid)
+            terms[tok*topk + slot] = term.bfloat16().float() if round_expert else term
+        completed.extend((gate, up, down))
+    terms = terms.view(rows, topk, -1)
+    total, *rest = terms.unbind(1)
+    for term in rest:
+        total = total + term
+    return total.contiguous(), terms, completed
+
+
+def _moe_errors(sweep, names, w, x, ids, wr, y, limit):
+    import torch
+    from torch.nn import functional as F
+
+    post, pre, hit = torch.zeros_like(y), torch.zeros_like(y), 0
+    for e in range(len(names)//3):
+        tok, sl = (ids == e).nonzero(as_tuple=True)
+        gate, up, down = names[3*e:3*e+3]
+        g, u = (F.linear(x[tok].float(), w[r]) for r in (gate, up))
+        s, a = sweep.swiglu(g, u, limit)[2], wr[tok, sl, None]
+        hit += int((g > limit).sum() + (u.abs() > limit).sum())
+        post.index_add_(0, tok, a * F.linear(s, w[down]))
+        pre.index_add_(0, tok, F.linear((a * s).bfloat16().float(), w[down]))
+    return dict(rel_post_down=_rel(y, post), rel_teacher_pre_down=_rel(y, pre), pre_vs_post=_rel(pre, post), clamped=hit)
+
+
 def live(sweep, picks, source, dev, limit, topk, ext=None, *, allow_v11=False):
     """Each dense leaf through ``Urtq1LinearPlan`` (or ``Urtq1LinearPlanV2`` for v1.1) and the experts through ``Urtq1MoePlan`` (or ``Urtq1MoePlanV2``):
     the error against the FP32 render, and the resident delta. ``pqx_dsv41_dag.check_live`` judges the result."""
     import torch
-    from torch.nn import functional as F
     from . import urtq_spec as U
     if ext is None:
         import pqx_ext as ext
@@ -1205,38 +1297,45 @@ def live(sweep, picks, source, dev, limit, topk, ext=None, *, allow_v11=False):
                 planes = [[picks[n][1][k].to(dev).contiguous() for n in standard] for k in ("ext.trellis", "su", "sv")]
                 slots = {n: j for j, n in enumerate(standard[::3])}
                 g2l = torch.tensor([slots.get(n, -1) for n in names[::3]], device=dev)
-                if allow_v11:
-                    plan = ext.Urtq1MoePlanV2(*planes, [1] * len(standard), [0] * len(standard), g2l, H, I, topk, "silu", limit,
-                                              k4=[U.k4_of(picks[n][0]) for n in standard])
-                else:
-                    k2 = [U.k2_of(picks[n][0]) for n in standard]
-                    plan = ext.Urtq1MoePlan(*planes, [1] * len(standard), k2, [0] * len(standard), g2l, H, I, topk, "silu", limit)
-                leaf_bytes = sum(U.urtq_linear_bytes(len(s), len(v), picks[n][0], **v11_kw).resident_bytes for n, s, v in zip(standard, *planes[1:]))
-                delta += _unique_bytes(plan.resident_tensors()) - leaf_bytes - U.moe_plan_table_bytes(local, 3, E)
-            out["moe"] = dict(experts=E, rates=sorted({picks[n][0] for n in names}), limit=limit, resident_delta=delta)
-            for m in (6, 64):  # Both sides of the staged-decode and matrix-unit boundary of a 16-expert plan.
-                x = (torch.randn(m, H, device=dev, generator=gen) * 3).bfloat16()
-                ids = torch.rand(m, E, device=dev, generator=gen).topk(topk).indices
-                wr = torch.rand(m, topk, device=dev, generator=gen)
-                wr = 1.5 * wr / wr.sum(1, keepdim=True)
-                y = torch.zeros(m, H, dtype=torch.bfloat16, device=dev)
+            moe = out["moe"] = dict(experts=E, limit=limit, resident_delta=delta)
+            completed = set()
+            for boundary in D.MIXED_BOUNDARIES if mx else (None,):
+                plan = None
                 if standard:
-                    plan.run_into(x, ids.int().contiguous(), wr.contiguous(), y, workspace(plan.workspace_bytes(m)))
-                y = y.float()
-                post, pre, hit = torch.zeros(m, H, device=dev), torch.zeros(m, H, device=dev), 0
-                for e in range(E):
-                    tok, sl = (ids == e).nonzero(as_tuple=True)
-                    g, u = (F.linear(x[tok].float(), w[f"{p}{experts[e]}.{r}"]) for r in ("w1", "w3"))
-                    s, a = sweep.swiglu(g, u, limit)[2], wr[tok, sl, None]
-                    gate, up, down = names[3*e:3*e+3]
-                    if gate in mx and len(tok):
-                        gate_y, up_y = (mm(n, x[tok]).bfloat16().float() for n in (gate, up))
-                        mid = sweep.swiglu(gate_y, up_y, limit)[2]
-                        y.index_add_(0, tok, mm(down, (a * mid).bfloat16()).bfloat16().float())
-                    hit += int((g > limit).sum() + (u.abs() > limit).sum())
-                    post.index_add_(0, tok, a * F.linear(s, w[f"{p}{experts[e]}.w2"]))
-                    pre.index_add_(0, tok, F.linear((a * s).bfloat16().float(), w[f"{p}{experts[e]}.w2"]))  # The teacher weights come before the w2 cast.
-                out["moe"][f"m{m}"] = dict(rel_post_down=_rel(y, post), rel_teacher_pre_down=_rel(y, pre), pre_vs_post=_rel(pre, post), clamped=hit)
+                    args = (*planes, [1] * len(standard))
+                    tail = ([0] * len(standard), g2l, H, I, 1 if mx else topk, "silu", limit)
+                    kw = dict(reference=True, round_expert_bf16=boundary == "complete_bf16") if mx else {}
+                    if allow_v11:
+                        plan = ext.Urtq1MoePlanV2(*args, *tail, k4=[U.k4_of(picks[n][0]) for n in standard], **kw)
+                    else:
+                        plan = ext.Urtq1MoePlan(*args, [U.k2_of(picks[n][0]) for n in standard], *tail, **kw)
+                    leaf_bytes = sum(U.urtq_linear_bytes(len(s), len(v), picks[n][0], **v11_kw).resident_bytes for n, s, v in zip(standard, *planes[1:]))
+                    diff = _unique_bytes(plan.resident_tensors()) - leaf_bytes - U.moe_plan_table_bytes(local, 3, E)
+                    if diff or delta:
+                        moe["resident_delta"] = delta or diff
+                for m in (6, 64):
+                    routes = _pilot_routes([picks[n][0] for n in names[::3]], m, topk, dev) if mx else (None,)
+                    for ids in routes:
+                        x = (torch.randn(m, H, device=dev, generator=gen) * 3).bfloat16()
+                        if ids is None:
+                            ids = torch.rand(m, E, device=dev, generator=gen).topk(topk).indices
+                        wr = torch.rand(m, topk, device=dev, generator=gen)
+                        if mx:
+                            wr.add_(0.125)
+                        wr = 1.5 * wr / wr.sum(1, keepdim=True)
+                        if mx:
+                            y, _, ran = _mixed_terms(x, ids, wr, names, mx, mm, plan, workspace, limit, boundary == "complete_bf16")
+                            completed.update((m, boundary, picks[n][0], n.rsplit(".", 1)[1]) for n in ran)
+                        else:
+                            y = torch.zeros_like(x)
+                            plan.run_into(x, ids.int().contiguous(), wr.contiguous(), y, workspace(plan.workspace_bytes(m)))
+                        worst = moe.setdefault(f"m{m}", {})
+                        for key, value in _moe_errors(sweep, names, w, x, ids, wr, y.float(), limit).items():
+                            worst[key] = max(worst.get(key, 0), value) if math.isfinite(value) else math.inf
+            if mx:
+                moe.update(completed=sorted(map(list, completed)), rates=sorted({r for _, _, r, _ in completed}))
+            else:
+                moe["rates"] = sorted({picks[n][0] for n in names})
     return out
 
 
@@ -1292,11 +1391,16 @@ def parity(spec, output, telemetry, device="cuda:0", ext=None):
         experts = {x.split(".")[4] for x in picks if ".experts." in x}
         allow_v11 = bool(spec.get("allow_v11"))
         v11_kw = dict(allow_v11=True) if allow_v11 else {}
+        if families and spec["layer"] >= 0:
+            b2_rates = _verify_mxl1_b2(picks, source, device)
         result = live(sweep, picks, source, device, t["swiglu_limit"], min(t["num_experts_per_tok"], len(experts) or 1), ext, **v11_kw)
     doc = dict(schema="dsv41.parity.v6", layer=spec["layer"], guard=spec["guard"], units={n: D.digest(u) for n, u in units.items()}, cell_list=listed, stored_guard_checked=judged, native_fallback=[], rates={k: v[0] for k, v in picks.items()},
                bundle=bundle(common, picks, Path(os.environ["TMPDIR"]) / "bundle", **v11_kw), live=result, env=_dsv41_environment(), timings=dict(setup_s=setup_s, compute_s=time.perf_counter() - start - setup_s, cells=judged, units=1))
     if families:
         doc["codec_family"] = families
+        doc["accounting_scope"] = D.PILOT_SCOPE
+        if spec["layer"] >= 0:
+            doc["mxl1_b2_rates"] = b2_rates
     doc["resident_delta_bytes"] = [v["resident_delta"] for v in (*result["linear"].values(), *filter(None, [result["moe"]]))]
     doc.update(gpu_memory(spec, common))
     doc["timings"]["peak_vram_bytes"] = doc["gpu_envelope_bytes"]
@@ -1447,6 +1551,9 @@ class PoolDeltas:
         spec = D.read(request)
         self.common, self.t, self.device, self.span, self.experts, self.upload = sys.modules["dsv41_common"], t, device, span, experts, _b2_upload_bytes(spec)
         self.plan, self.pool = D.open_pool(spec)
+        if self.plan and "codec_family" in self.plan:
+            from .mxl1 import PlaneVerifier
+            self.verifier = PlaneVerifier()
         self.allow_v11 = bool(self.plan and self.plan.get("allow_v11")) or bool(getattr(self.pool, "allow_v11", False))
         b2_cfg = spec.get("b2", {})
         routed_filter = b2_cfg.get("routed_formats_filter")
@@ -1522,17 +1629,13 @@ class PoolDeltas:
         got = self.common.read_tensors(path, sha)
         _drop_page_cache(path)
         facts = {}
+        verifier = getattr(self, "verifier", None)
         for key in tuple(got):
             if key.endswith(".mxl1_plane"):
-                import torch
-                from .mxl1 import verified_plane
-
-                raw = got[key].numpy().tobytes()
+                from .mxl1 import PlaneVerifier
+                verifier = verifier or PlaneVerifier()
                 tr = got[key.removesuffix("plane") + "trellis"]
-                grid, table, facts[key] = verified_plane(raw, tr.size(0)*16, tr.size(1)*16)
-                got[key] = torch.from_numpy(grid.T)
-                stretch = got[key + ".stretch"] = torch.zeros(256, dtype=torch.float32)
-                stretch[raw[4]:raw[4]+len(table)] = torch.from_numpy(table.copy())
+                got[key], got[key + ".stretch"], facts[key] = _expand_mxl1(tr, got[key], verifier)
         got = _upload(got, self.device, self.copies)
         for key, info in facts.items():
             got[key] = got[key], got.pop(key + ".stretch"), info

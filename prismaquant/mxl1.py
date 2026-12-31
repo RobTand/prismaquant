@@ -88,6 +88,35 @@ def plane_info(raw, k, n, *, exponents=None):
     return verified_plane(raw, k, n, exponents=exponents)[2]
 
 
+class PlaneVerifier:
+    """Share one decode across concurrent reads of the same bytes within a bounded read-ahead window."""
+
+    def __init__(self, limit=64, *, metadata_only=False):
+        from threading import Lock
+        self.lock, self.entries, self.limit = Lock(), {}, limit
+        self.metadata_only = metadata_only
+
+    def verify(self, raw, k, n):
+        from concurrent.futures import Future
+
+        key = (bytes_sha256hex(raw), k, n)
+        with self.lock:
+            pending = self.entries.get(key)
+            if pending is None:
+                if len(self.entries) >= self.limit:
+                    del self.entries[next(iter(self.entries))]
+                self.entries[key] = result = Future()
+        if pending is not None:
+            return pending.result()
+        try:
+            decoded = verified_plane(raw, k, n)
+            result.set_result((None, None, decoded[2]) if self.metadata_only else decoded)
+        except BaseException as exc:
+            result.set_exception(exc)
+            raise
+        return result.result()
+
+
 def verified_plane(raw, k, n, *, exponents=None):
     """TP2 repacks each local exponent grid. A rank can have a different pair and span."""
     import numpy as np
@@ -145,7 +174,7 @@ def inspect_plane(raw):
     return CheckedPlane((n, k), plane_info(raw, k, n))
 
 
-def read_plane(fd, start, record):
+def read_plane(fd, start, record, verifier=None):
     import os
 
     a, b = record["data_offsets"]
@@ -157,7 +186,9 @@ def read_plane(fd, start, record):
     _mxl_ok(16 <= b-a <= 16 + 108 + 72*((count+31)//32) + 16*count, "plane length")
     raw = header + os.pread(fd, b-a-16, start + a + 16)
     _mxl_ok(len(raw) == b-a, "short plane")
-    return inspect_plane(raw)
+    if verifier is None:
+        return inspect_plane(raw)
+    return CheckedPlane((n, k), verifier.verify(raw, k, n)[2])
 
 
 def check_role(name):

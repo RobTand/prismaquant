@@ -55,6 +55,8 @@ L2_LEAVES = {"model.layers.2.ffn.shared_experts.w1": "layers.2.ffn.shared_expert
              "model.layers.2.self_attn.wq_b": "layers.2.attn.wq_b"}
 L2_GROUPS = ((20, 28), (28, 36))
 FAMILIES = ("spark", "celestia")
+PILOT_SCOPE = "standalone_unpadded_trellis_plus_plane_v1"
+MIXED_BOUNDARIES = ("complete_bf16", "partial_fp32")
 NUMERICS = ("dsv41_common.py", "dsv41_engram.py", "dsv41_sweep.py")
 CONTRACT = "fp32_render_and_delta"
 #: How a kind of host encodes. The batch and the tile limit are those of the qualified runs of that kind.
@@ -417,6 +419,7 @@ def pilots(plan, *, routed_only=False, units=None):
                 slots += (1 if "codec_family" in plan else 3) * len(expert_ids(unit))
                 if slots >= len(menu):
                     break
+            need(slots >= len(menu), f"layer {layer}: too few full-menu expert slots to cover all routed rates")
     return first
 
 
@@ -573,6 +576,8 @@ def check_live(name, doc, cell_list, limits, *, head=False, routed_only=False, s
     (rates, lost), linear, moe = picked(cell_list, sparse=sparse, families=families), doc["live"]["linear"], doc["live"]["moe"]
     need(doc.get("codec_family") == families, f"{name}: another parity codec family")
     need(not lost and doc["native_fallback"] == [], f"{name}: a native fallback that the plan does not have: {lost or doc['native_fallback']}")
+    if families:
+        need(doc.get("accounting_scope") == PILOT_SCOPE, f"{name}: invalid standalone accounting scope")
     alone = {x: r for x, r in rates.items() if ".experts." not in x}
     routed = {x.rpartition(".")[0] for x in rates if ".experts." in x}
     if routed_only:
@@ -586,6 +591,12 @@ def check_live(name, doc, cell_list, limits, *, head=False, routed_only=False, s
         expected = sorted({r for x, r in rates.items() if ".experts." in x})
         need(type(moe.get("experts")) is int and moe["experts"] == len(routed) > 0 and moe.get("rates") == expected
              and all(type(r) in (int, float) for r in moe["rates"]), f"{name}: the live MoE plan does not have each expert")
+        if families:
+            from .urtq_names import MXL1_RATES
+            need({int(q) / 256 for q in families} == set(expected), f"{name}: incomplete planned routed rates")
+            required = [[m, b, r, p] for m in (6, 64) for b in MIXED_BOUNDARIES for r in expected for p in ("w1", "w2", "w3")]
+            need(moe.get("completed") == required, f"{name}: incomplete MoE calls by shape, boundary, rate and projection")
+            need(doc.get("mxl1_b2_rates") == list(MXL1_RATES), f"{name}: incomplete MXL1 B2 bit parity")
         for m in ("m6", "m64"):
             row = check.mapping(moe.get(m), where=f"{name}: moe {m}")
             errors.extend((f"moe {m}", k, row.get(k)) for k in ("rel_post_down", "rel_teacher_pre_down"))
@@ -770,8 +781,16 @@ def check_depth(spec):
              and evidence.get("plan_sha256") == plan_sha and evidence.get("capture_manifest_sha256") == spec["capture"]["sha256"],
              "paired L2 evidence needs this encode draw, plan and capture")
         check_paired_l2(evidence.get("pairs"), plan["menus"], *l2_inputs(evidence, spec["capture"], *l2))
-    return dict(schema="dsv41.depth.v4", verdict="PASS", producers=proofs, limits=spec["limits"], largest=worst, plan_sha256=plan_sha, capture_manifest_sha256=spec["capture"]["sha256"], paired_l2=paired,
+    proof = _b2_parity_proof(plan)
+    return dict(schema="dsv41.depth.v4", verdict="PASS", **proof, producers=proofs, limits=spec["limits"], largest=worst, plan_sha256=plan_sha, capture_manifest_sha256=spec["capture"]["sha256"], paired_l2=paired,
                 parity={l: {f: i["parity"] for f, i in v.items()} for l, v in spec["parity"].items()})
+
+
+def _b2_parity_proof(plan):
+    if "codec_family" not in plan:
+        return {}
+    from .urtq_names import MXL1_RATES
+    return dict(mxl1_b2=dict(rates=list(MXL1_RATES), writer_sha256=writer_sha256(plan=plan)))
 
 
 def depth_gate(spec, output):
@@ -811,6 +830,13 @@ def seal_pool(spec, output):
             if sparse.has_native(plan):
                 metadata["native_source"] = spec.get("native_source")
                 native = native_shapes(plan, metadata["native_source"], spec["pins"]["source"]["index_sha256"])
+        if "codec_family" in plan:
+            depth, _ = load_dsv41_json(spec["depth"]["path"], spec["depth"]["sha256"])
+            proof = _b2_parity_proof(plan)
+            need(depth.get("verdict") == "PASS" and depth.get("plan_sha256") == spec["plan"]["sha256"]
+                 and depth.get("capture_manifest_sha256") == spec["capture"]["sha256"] and depth.get("mxl1_b2") == proof["mxl1_b2"],
+                 "missing MXL1 depth parity for this B2 writer")
+            metadata.update(proof)
         code = {r["code_sha256"] for r in records.values()}
         need(len(code) == 1 and all(map(is_digest, code)), f"the units have {len(code)} versions of the encoder code")
         if is_sparse_plan(plan):
@@ -994,6 +1020,7 @@ class Pool:
              and m["bound"].get("pool") == str(self.root) and m.get("native_fallback") == [] and isinstance(m.get("units"), dict),
              f"{root}: the pool is of another place, or has a native fallback without a B2")
         self.bound, self.records, self.units = m["bound"], m["units"], {u["id"]: u for u in plan["units"]}
+        self.mxl1_b2 = m.get("mxl1_b2")
         self.federated = m.get("federated_candidate") is True
         self.allow_v11 = plan_allows_v11(plan)
         self.base_pool = m.get("base_pool")
@@ -1018,13 +1045,21 @@ class Pool:
             expected_code = self.base_pool["delta_code_sha256"] if u.get("delta") else self.base_pool["code_sha256"]
             need(d.get("code_sha256") == expected_code, f"{u['id']}: merged pool unit code_sha256 mismatch")
         if self.federated and "verified" in d:
+            self._check_federated_cells(u, d)
             need(u["kind"] == "experts" and not {"host", "job", "peak_bytes", "wall_s"} & d.keys()
-                 and isinstance(d["verified"], dict) and all(map(is_digest, d["verified"].values())),
+                 and all(map(is_digest, d["verified"].values())),
                  "invalid federated unit record")
         else:
             need("verified" not in d and d["job"]["exit"] == 0, "failed native job or volunteer marker")
         need(d["bind"] == bind | dict(claim=d["bind"]["claim"]), f"{u['id']}: foreign unit")
         return d
+
+    def _check_federated_cells(self, u, d):
+        need(not uses_mxl1(self.plan, u), "unsupported federated codec family")
+        planned = cells(u, self.plan)
+        need(isinstance(d["verified"], dict) and {(n, r) for n, r, _ in d["cells"]} == planned and
+             d["verified"].keys() == {f"{n}|{_fmt_name(r, allow_v11=self.allow_v11)}" for n, r in planned},
+             "invalid federated unit record")
 
     def check_files(self, u, d, *, rows=None, preload=False):
         here = self.root / u["id"]
@@ -1033,9 +1068,7 @@ class Pool:
         if is_sparse_plan(self.plan):
             need(d["without_rate"] == _without_rate(got["cells"]), f"{u['id']}: invalid guard summary")
         if self.federated and "verified" in d:
-            need("codec_family" not in self.plan, "unsupported federated codec family")
-            need(d["verified"].keys() == {f"{leaf}|{_fmt_name(rate, allow_v11=self.allow_v11)}" for leaf, rate, _ in got["cells"]},
-                 "invalid federated unit record")
+            self._check_federated_cells(u, d)
         need(all(got[k] == d[k] for k in ("files", "markers", "cells")), f"{u['id']}: the record is not that of its files")
 
     def unit(self, u):
@@ -1046,10 +1079,12 @@ class Pool:
 
     def layer(self, layer):
         """``({leaf: {format: marker row}}, {(leaf, format): file}, {file: tensor digest})`` of one layer, or of the head (-1)."""
-        rows, at, files = {}, {}, {}
+        rows, at, files, planes = {}, {}, {}, {}
         for u in self.units.values():
             for r, file, sha in self.unit(u) if u["layer"] == layer else ():
                 need((r["leaf"], r["format"]) not in at, f"{file}: repeated cell {r['leaf']}|{r['format']}")
+                if "mxl1" in r:
+                    need(planes.setdefault(r["leaf"], r["mxl1"]) == r["mxl1"], f"{file}: MXL1 plane differs across rates")
                 rows.setdefault(r["leaf"], {})[r["format"]], at[r["leaf"], r["format"]], files[file] = r, file, sha
         need(at, f"the pool has no layer {layer}")
         return rows, at, files
@@ -1404,6 +1439,8 @@ def b2_decision(spec, output):
     decision = read_dsv41_decision(spec["decision"]["path"], spec["decision"]["sha256"])
     g, _ = open_capture(spec["capture"]["root"], spec["capture"]["sha256"], spec["pins"])
     plan, pool = open_pool(spec, g)
+    if "codec_family" in plan:
+        need(pool.mxl1_b2 == _b2_parity_proof(plan)["mxl1_b2"], "pool lacks MXL1 bit parity for this B2 writer")
     check_b2_mounts(spec["runtime"], (pool.root, spec["plan"]["path"], spec["decision"]["path"]))
     layers = list(ordered_thread_map(pool.layer, range(-1, plan["layers"]), max_workers=8))
     roster = dsv41_roster_sha256([rows for rows, *_ in layers], spec["pins"]["source"], allow_v11=pool.allow_v11, plan=plan)

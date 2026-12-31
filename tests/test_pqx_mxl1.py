@@ -311,13 +311,14 @@ def campaign_env(monkeypatch):
     if not hasattr(rc, "MXL1_RUNTIME_CONTRACT"):
         # The standard test wheel has the old URTQ1 contract. Supply a separate, independent CPU reader.
         def price(k, n, rate, *, span, exceptions, routed, wire=False):
-            assert routed and span == 1 and exceptions == 0
+            assert routed and 1 <= span <= 27
             trellis = k*n*RATES[rate]//32
-            return 92 + (trellis if wire else ((trellis+255)//256)*256)
+            plane = 16 + 4*span + 72*((k*n+16383)//16384) + 16*exceptions
+            return plane + (trellis if wire else ((trellis+255)//256)*256)
 
         def table(urtq, mx, total, *, mxl1):
-            assert mx == 0 and urtq + mxl1 == total == 4
-            return 148*urtq + 32 if urtq else 0
+            assert mx == 0 and urtq + mxl1 == total and total in (4, 20, 384)
+            return 148*urtq + 8*total if urtq else 0
 
         runtime = SimpleNamespace(**(vars(pqx_runtime.contract()) | dict(mxl1_leaf_bytes=price, dsv41_moe_table_bytes=table)))
         monkeypatch.setattr(pqx_runtime, "contract_mxl1", lambda: runtime)
@@ -524,3 +525,380 @@ def test_dag_encoder_reads_original_exponents_and_publishes_cells(tmp_path, monk
         n, k = cue.shape_of(leaf)
         assert stored[f"{leaf}|MXL1_K4_10.mxl1_plane"] == ("I16", [46], single(n, k))
         assert stored[f"{leaf}|MXL1_K4_10.mxl1_trellis"] == ("I16", [k//16, n//16, 40], bytes(640))
+
+
+def test_depth_kernel_gate_catches_single_changed_bit(encoder, monkeypatch):
+    fake_triton(monkeypatch)
+    _, planes = encoder(LEAF, "MXL1_K4_10", dict(in_features=32, out_features=16))
+    picks = {LEAF: (2.5, planes, "e8m0")}
+    source = torch.arange(512).view(16, 32).float()
+    assert workers._verify_mxl1_b2(picks, lambda _: source, "cpu") == list(RATES)
+    fused = workers._fused_delta
+
+    def bad(kernel, tr, grid, stretch, rate, *a, **kw):
+        out = fused(kernel, tr, grid, stretch, rate, *a, **kw)
+        if rate == 3.75:
+            out.view(torch.int32)[1, 0] ^= 1
+        return out
+
+    monkeypatch.setattr(workers, "_fused_delta", bad)
+    with pytest.raises(ValueError, match="bit mismatch at 3.75"):
+        workers._verify_mxl1_b2(picks, lambda _: source, "cpu")
+
+
+def test_plane_cache_reads_each_payload_and_decodes_identical_bytes_once(tmp_path, monkeypatch, encoder, campaign_env):
+    from prismaquant.pqx_b2_pool import pool_file_header, read_unit
+
+    menu = dict(routed_moe=[format_mxl1_name(r) for r in RATES], dense=[fx.FOUR], lm_head=[fx.HEAD])
+    _, docs = fx.campaign(tmp_path, candidate_formats=menu, must_understand=["per_expert_mixed_k", MXL1_TOKEN], encoder=encoder)
+    pool = tmp_path / "pool"
+    part, local = fx.pool_unit(LEAF)
+    pin = json.loads((pool / "POOL_MANIFEST.json").read_bytes())["units"][part]
+    decode, calls = mxl1.unpack_plane, []
+
+    def count(raw, k, n):
+        calls.append((k, n))
+        return decode(raw, k, n)
+
+    monkeypatch.setattr(mxl1, "unpack_plane", count)
+    rows = read_unit(pool, docs[0]["evidence"], part, pin, federated=True)
+    assert len(rows) == 30 and sorted(calls) == [(64, 128), (128, 64)]
+    path = pool / part / f"{local}.safetensors"
+    header, start = pool_file_header(path)
+    offset = header[f"{LEAF}|MXL1_K4_15.mxl1_plane"]["data_offsets"][0]
+    with path.open("r+b") as stream:
+        stream.seek(start + offset + 16)
+        stream.write(struct.pack("<f", 16.0))
+    with pytest.raises(ValueError, match="MXL1 plane differs"):
+        read_unit(pool, docs[0]["evidence"], part, pin, federated=True)
+    assert calls.count((128, 64)) == 3  # The changed stretch and the original are decoded independently.
+
+
+def test_b2_prefetch_rechecks_other_rates(tmp_path, encoder, monkeypatch):
+    rows = {}
+    for rate in RATES:
+        fmt = format_mxl1_name(rate)
+        _, planes = encoder(LEAF, fmt, dict(in_features=32, out_features=16))
+        rows[fmt] = {f"{LEAF}|{fmt}.{key}": t for key, t in planes.items()}
+    monkeypatch.setattr(workers, "_drop_page_cache", lambda _: None)
+    fake = SimpleNamespace(pool=SimpleNamespace(root=tmp_path), common=SimpleNamespace(read_tensors=lambda p, _: dict(rows[p.name])),
+                           sources=lambda _: [], copies=None, device="cpu", verifier=mxl1.PlaneVerifier())
+    loaded = [workers.PoolDeltas.read(fake, fmt, "", [LEAF])[0][f"{LEAF}|{fmt}.mxl1_plane"][0] for fmt in rows]
+    assert all(torch.equal(t, torch.full((1, 16), 127, dtype=torch.uint8)) and t.data_ptr() == loaded[0].data_ptr() for t in loaded)
+    rows["MXL1_K4_15"][f"{LEAF}|MXL1_K4_15.mxl1_plane"][0] = 0
+    with pytest.raises(ValueError, match="MXL1"):
+        workers.PoolDeltas.read(fake, "MXL1_K4_15", "", [LEAF])
+
+
+def _mixed_wave():
+    base = cue.plan_for(second=False, native=False, fill=False)
+    wave, = base["waves"]
+    wave["codec_family"]["640"] = "MXL1"
+    return dag.make_sparse_plan(dict(layers=1), dict(experts=6, o_groups=1, menus=base["menus"], depth_layers=[0]),
+                                [wave], source_tensors_sha256=A)
+
+
+def test_pilot_panel_too_small():
+    with pytest.raises(ValueError, match="too few full-menu expert"):
+        dag.pilots(_mixed_wave())
+
+
+def test_federated_urtq_unit_in_lattice_wave(tmp_path):
+    from prismaquant.pqx_b2_pool import read_unit
+    from prismaquant.pqx_dsv41_sparse import expert_file
+
+    plan = _mixed_wave()
+    unit = next(u for u in plan["units"] if u.get("rates") == [1])
+    other = next(u for u in plan["units"] if 2.5 in u.get("rates", []))
+    part = unit["id"]
+    here = tmp_path / part
+    bind = dict(unit=part, claim="pilot")
+    store = cue.Store(here)
+    verified = {}
+    for e in unit["expert_ids"]:
+        tensors, rows = {}, []
+        for p in (1, 2, 3):
+            name = f"layers.0.ffn.experts.{e}.w{p}"
+            n, k = cue.shape_of(name)
+            label = f"{name}|{fx.MENU[0]}"
+            verified[label] = A
+            tensors.update({f"{label}.{s}": t for s, t in {
+                "ext.trellis": torch.zeros((k//16, n//16, 16), dtype=torch.int16),
+                "su": torch.ones(k, dtype=torch.float16), "sv": torch.ones(n, dtype=torch.float16),
+                "urtq1": torch.tensor(urtq_spec.URTQ1_MARKER, dtype=torch.int32)}.items()})
+            layout = urtq_spec.urtq_linear_bytes(k, n, 1)
+            rows.append(dict(leaf=name, format=fx.MENU[0], rate=1, price="unit (routed policy)", unit_price=True,
+                             scale_dtype="fp16", shape=[n, k], guard=dict(rel_frob=0.1, max_row_rel_frob=0.3, reasons=[]),
+                             guard_version=fx.GUARD["version"], proxy_error=0., rejected=[], admitted=True,
+                             wire_bytes=layout.disk_bytes, resident_bytes=layout.resident_bytes))
+        file = expert_file(name, 1)
+        (here / file).parent.mkdir(exist_ok=True, parents=True)
+        store.put(file, tensors)
+        store.mark(file.replace(".safetensors", ".json"), dict(bind=bind, rows=rows, guard=fx.GUARD, digests=cue.DIGESTS), [file])
+    got = dag.check_unit_files(here, unit, plan, fx.GUARD, cue.DIGESTS, bind)
+    doc = dict(got, bind=bind, verified=verified, schema="dsv41.pool_unit.v2", without_rate=[], code_sha256=A)
+    pool = object.__new__(dag.Pool)
+    pool.__dict__.update(root=tmp_path, plan=plan, allow_v11=False, guard=fx.GUARD, digests=cue.DIGESTS, federated=True)
+    pool.check_files(unit, doc, preload=True)
+    evidence = dict(cue.DIGESTS, bound={}, guard=fx.GUARD)
+
+    def price(record):
+        data = fx.codec.encoded(record)
+        (here / "COMPLETE.json").write_bytes(data)
+        return read_unit(tmp_path, evidence, part, fx.sha(data), federated=True)
+
+    assert {r["format"] for r, *_ in price(doc)} == {fx.MENU[0]}
+    bad = dict(doc, verified=verified | {f"{LEAF}|MXL1_K4_10": A})
+    with pytest.raises(ValueError, match="federated"):
+        pool.check_files(unit, bad)
+    with pytest.raises(ValueError, match="federated"):
+        price(bad)
+    with pytest.raises(ValueError, match="unsupported federated"):
+        pool._check_federated_cells(other, doc)
+    with pytest.raises(ValueError, match="federated"):
+        pool.check_files(unit, dict(doc, cells=doc["cells"] + [[LEAF, 2.5, True]]))
+
+
+
+@pytest.mark.parametrize("topology,swapped", [("tp1", "moe_tp_fp32_partial"), ("tp2", "moe_reference_boundaries")])
+def test_single_and_batch_refuse_repinned_boundary(tmp_path, topology, swapped, campaign_env, encoder):
+    from prismaquant.pqx_export import export_pqx_arm, export_pqx_arms
+
+    formats = dict(routed_moe=[fx.MENU[0], "MXL1_K4_13"], dense=[fx.FOUR], lm_head=[fx.HEAD])
+    plan, docs = fx.campaign(tmp_path, topology, candidate_formats=formats, must_understand=["per_expert_mixed_k", MXL1_TOKEN], encoder=encoder)
+    summary = fx.solve(tmp_path, docs, tier_rungs=[256, 832], target_rungs=[], uniform_rungs=[], target_resident_bytes=["cap"])
+    root = tmp_path / "solved"
+    prices = json.loads((root / "prices.json").read_bytes())
+    assert prices["inputs"]["artifact"]["moe_boundary"] != swapped
+    prices["inputs"]["artifact"]["moe_boundary"] = swapped
+
+    def repin(name, doc):
+        raw = fx.codec.encoded(doc)
+        (root / name).write_bytes(raw)
+        return dict(path=name, byte_count=len(raw), sha256=fx.sha(raw))
+
+    def both(reason):
+        ref = repin("tiered_frontier.json", summary)
+        shared = dict(lane="pqx", pool="pool", workers=1, source_sha256=summary["inputs"]["b2_pool"]["source_sha256"])
+        item = dict(solved=dict(path="solved/tiered_frontier.json", sha256=ref["sha256"]),
+                    approved_solve_sha256=ref["sha256"], arm="pact-cap", experiment=True)
+        with pytest.raises(ValueError, match=reason):
+            export_pqx_arm(shared | item, tmp_path, tmp_path / "single")
+        with pytest.raises(ValueError, match=reason):
+            export_pqx_arms(dict(shared, arms=[dict(item, output="arm")]), tmp_path, tmp_path / "batch")
+        assert not (tmp_path / "single/release").exists() and not (tmp_path / "batch/arm").exists()
+
+    summary["prices"] = repin("prices.json", prices)
+    both("decision-approved plan")
+    # Even with a replacement decision the model profile is authoritative.
+    plan["artifact"]["moe_boundary"] = swapped
+    decision = json.loads((root / "decision.json").read_bytes())
+    decision["plans"][topology] = summary["inputs"]["plan_inputs"]["sha256"] = fx.codec.sha256(plan)
+    summary["decision"] = repin("decision.json", decision)
+    summary["inputs"]["b2_pool"]["decision"]["sha256"] = summary["decision"]["sha256"]
+    both("MoE boundary differs")
+
+
+
+def _expand_scale_fixture(root, plan, spec, costs):
+    """Replicate measured fixture spans. Vary each projection's full and TP-local plane sizes."""
+    from prismaquant.pqx_topology import pool_roster_sha256
+
+    topo = json.loads((root / spec["topology"]["path"]).read_bytes())
+    block = next(b for b in topo["blocks"] if b["module"] == "layers.0.ffn.experts")
+    topo["blocks"] = [b for b in topo["blocks"] if not b["module"].endswith(".experts")]
+    evidence = costs["routing_evidence"]
+    moments = evidence["stacks"]["layers.0.ffn.experts"]
+    expand = lambda matrix: [[row * 96 for row in spans] for spans in matrix]
+    stack = dict(moments, experts=list(range(384)), span_exposure=expand(moments["span_exposure"]),
+                 span_cell_b2=expand(moments["span_cell_b2"]))
+    for layer in range(40):
+        prefix = f"layers.{layer}.ffn.experts"
+        evidence["stacks"][prefix] = stack
+        members = []
+        for e in range(384):
+            for projection in (1, 3, 2):
+                template = f"layers.0.ffn.experts.{e%4}.w{projection}"
+                name = f"{prefix}.{e}.w{projection}"
+                members.append(name)
+                k, n = (2048, 4096) if projection == 2 else (4096, 2048)
+                plan["units"][name] = dict(plan["units"][template], in_features=k, out_features=n)
+                plan["expert_units"][name] = dict(plan["expert_units"][template], expert=e, rows=n, cols=k, tensor=f"{name}.weight")
+                evidence["unit_exposure"][name] = costs["sequences_with_gradient"][name] = evidence["unit_exposure"][template]
+                span = 6 + (e+layer+projection) % 14
+                left, right = (17*e + layer) % 113, (e + 13*projection) % 101
+                split = [dict(span=span, exceptions=left), dict(span=span-1, exceptions=right)]
+                info = dict(span=span, exceptions=left+right, row=split, column=split, sha256=fx.sha(name.encode()))
+                costs["per_unit"][name] = {
+                    fmt: dict(row, shape=[n, k], **(dict(mxl1=info) if "mxl1" in row else {}))
+                    for fmt, row in costs["per_unit"][template].items()}
+        topo["blocks"].append(dict(block, module=prefix, members=members, layer=layer))
+    plan["quantizable_params"] = sum(u["out_features"]*u["in_features"] for u in plan["units"].values())
+    plan["roster_sha256"] = pool_roster_sha256(
+        *(plan[k] for k in ("config_sha256", "index_sha256", "units", "source_keys", "source_rows", "expert_units")),
+        {b["module"]: [f for _, f in b["candidate_formats"]] for b in topo["blocks"]})
+    plan["topology_sha256"] = spec["topology"]["sha256"] = fx.codec.sha256(topo)
+    costs["plan_inputs_sha256"] = spec["plan_inputs"]["sha256"] = fx.codec.sha256(plan)
+    for key, doc in (("plan_inputs", plan), ("topology", topo)):
+        (root / spec[key]["path"]).write_bytes(fx.codec.encoded(doc))
+
+
+def _inventory(plan, costs, assignment):
+    """Independent wire and resident inventory for the aligned 4096 x 2048 expert fixture."""
+    degree = plan["tensor_parallel"]
+    ranks, wire, mapped = list(plan["fixed_resident"]), plan["fixed_wire"], set()
+    wire += sum(table["disk_bytes"] for table in plan["tables"])
+    for name, fmt in assignment.items():
+        u = plan["units"][name]
+        k, n = u["in_features"], u["out_features"]
+        routed = ".experts." in name
+        mx = fmt.startswith("MXL1_")
+        if mx:
+            info = costs["per_unit"][name][fmt]["mxl1"]
+            tr = 4096*2048*int(fmt.split("_")[-1])//32
+            wire += tr + 16 + 4*info["span"] + 72*512 + 16*info["exceptions"]
+            for r in range(degree):
+                shard = info if degree == 1 else info[u["tp_axis"]][r]
+                ranks[r] += tr//degree + 16 + 4*shard["span"] + 72*512//degree + 16*shard["exceptions"]
+        else:
+            rate = {fx.MENU[0]: 1, fx.MENU[-2]: 3, fx.FOUR: 4, fx.HEAD: 6}[fmt]
+            wire += k*n*rate//8 + 2*(k+n) + 4
+            if u.get("tp_axis") == "column":
+                n //= degree
+            if u.get("tp_axis") == "row":
+                k //= degree
+            down = routed and name.endswith(".w2")
+            if down:
+                mapped.add(name.split(".")[1])
+            for r in range(degree):
+                if u.get("rank", r) == r:
+                    ranks[r] += k*n*rate//8 + 2*(k+n) + 148*down
+    return wire, [r + 8*384*len(mapped) for r in ranks]
+
+
+@pytest.mark.parametrize("topology", ["tp1", "tp2"])
+def test_15360_expert_budget_planning_solve_and_verified_replay(tmp_path, topology, campaign_env, encoder, monkeypatch):
+    """One solver worker, one CPU thread and an 8 GiB memory budget per invocation."""
+    from fractions import Fraction
+    from prismaquant import pqx_tiered_solve as solve
+
+    formats = dict(routed_moe=[fx.MENU[0], "MXL1_K4_10", "MXL1_K4_13"], dense=[fx.MENU[-2], fx.FOUR], lm_head=[fx.HEAD])
+    plan, docs = fx.campaign(tmp_path, topology, candidate_formats=formats, must_understand=["per_expert_mixed_k", MXL1_TOKEN], encoder=encoder)
+    spec = fx.solve_spec(tmp_path, docs, tier_rungs=[256, 640, 832], target_rungs=[], uniform_rungs=[], target_resident_bytes=["cap"])
+    costs = solve.pool_prices(tmp_path, spec["b2_pool"], plan, spec["plan_inputs"]["sha256"], 1)
+    _expand_scale_fixture(tmp_path, plan, spec, costs)
+    # Substitute the synthetic sensitivity only. Exercise pricing, the routing prior, both solves and replay.
+    monkeypatch.setattr(solve, "pool_prices", lambda *_: costs)
+    cap = 84_000_000_000 // plan["tensor_parallel"]
+    _, outside, _ = solve.rank_budget(spec, plan, solve.release_memory(plan))
+    spec["admission_limit_bytes"] = cap + outside[0]
+    if topology == "tp2":
+        spec["target_resident_bytes"] = [cap]
+    name = "pact-cap" if topology == "tp1" else f"pact-{cap}"
+    root = tmp_path / "solved"
+    root.mkdir()
+    solve.solve_tiers(spec, tmp_path, root, fx.pact_campaign._publish_case)
+    summary = json.loads((root / "tiered_frontier.json").read_bytes())
+    arm, assignment = solve.verify_arm(summary, root, plan, name)
+    assert summary["experts"] == 15360 and summary["resident_caps"] == [cap]*plan["tensor_parallel"]
+    assert arm["status"] == "complete" and 0 < arm["tier_counts"]["256"] < 15360
+    assert max(arm["resident_by_rank"]) <= cap
+    assert _inventory(plan, costs, assignment) == (arm["wire_bytes"], arm["resident_by_rank"])
+    assert Fraction(arm["routed_search"]["loss_gap_upper_bound"]) >= 0
+
+
+
+def test_affine_planes_use_exact_tier_dp_with_variable_intercepts():
+    from prismaquant.pqx_tiered_solve import _owner_rung_bytes
+
+    schedule = dict(must_understand=[MXL1_TOKEN], codec_family={str(int(256*r)): "MXL1" for r in RATES})
+    bases = [(184, 208), (260, 216), (236, 196)]
+    slots = [0, 2, 3, 4, 5]
+    menus = {e: [([str(e)], [dict(assignment={str(e): format_mxl1_name(r)},
+                                   resident_bytes=[a + 512*s, b + 512*s])
+                               for r, s in zip(RATES, slots) if e == 1 or s > 0])]
+             for e, (a, b) in enumerate(bases)}
+    rows = range(3)
+    inputs = ((0, 1), rows, rows, menus, (640, 768, 832, 896, 960), slots, schedule, 2)
+    assert _owner_rung_bytes(*inputs) == ((680, 620), (512, 512))
+    menus[1][0][1][-1]["resident_bytes"][0] += 1
+    assert _owner_rung_bytes(*inputs) is None
+
+
+def test_marginal_packing_charges_first_map_and_recovers_last_map():
+    from prismaquant.pqx_routed_curve import RoutedCurve
+
+    formats = {fx.MENU[0]: 256, "MXL1_K4_10": 640, "MXL1_K4_13": 832}
+    # A non-hull 640 choice is the best feasible residual upgrade. Leaving URTQ1 frees its last map.
+    menus = {("stack", 0): [(["leaf"], [dict(assignment={"leaf": fmt}, loss=loss, resident_bytes=held)
+                for fmt, loss, held in zip(formats, [10, 8, 0], [[10, 10], [20, 22], [28, 29]])])]}
+    curve = RoutedCurve(list(menus), menus, formats, {"stack": 8})
+    tag, loss, res = curve.window([20, 22], [0, 0], [0, 0])[0]
+    assert (loss, res) == (10, (18, 18))
+    picks, cert = curve.pack(tag, [20, 22], [], {})
+    assert picks == (640,) and cert["method"] == "marginal_sweep_v1"
+    assert curve.pack(tag, [20, 21], [], {})[0] == (256,)
+    assert not curve.window([18, 17], [0, 0], [0, 0])
+
+
+
+def test_mixed_curve_is_byte_identical_with_two_solver_workers(tmp_path, campaign_env, encoder):
+    from prismaquant import pqx_tiered_solve as solve
+
+    formats = dict(routed_moe=[fx.MENU[0], "MXL1_K4_10", "MXL1_K4_13"], dense=[fx.FOUR], lm_head=[fx.HEAD])
+    plan, docs = fx.campaign(tmp_path, candidate_formats=formats, text=fx.text_config(n_routed_experts=20),
+                             must_understand=["per_expert_mixed_k", MXL1_TOKEN], encoder=encoder)
+    dense = plan["fixed_resident"][0]
+    for n, u in plan["units"].items():
+        if ".experts." not in n:
+            k, out = u["in_features"], u["out_features"]
+            dense += k*out*(6 if n == "lm_head" else 4)//8 + 2*(k+out)
+    cap = dense + 40*7200
+    spec = fx.solve_spec(tmp_path, docs, tier_rungs=[256, 640, 832], target_rungs=[], uniform_rungs=[], target_resident_bytes=[cap, "cap"])
+    if not hasattr(campaign_env, "MXL1_RUNTIME_CONTRACT"):
+        # Spawned workers in the legacy test environment have no MXL1 runtime.
+        spec.pop("runtime")
+    for count in (1, 2):
+        out = tmp_path / str(count)
+        out.mkdir()
+        solve.solve_tiers(dict(spec, workers=count), tmp_path, out, fx.pact_campaign._publish_case)
+        summary = json.loads((out / "tiered_frontier.json").read_bytes())
+        arm, _ = solve.verify_arm(summary, out, plan, f"pact-{cap}")
+        assert 0 < arm["tier_counts"]["256"] < 40 and arm["resident_by_rank"][0] <= cap
+        assert summary["arms"]["pact-cap"]["tier_counts"] == {"832": 40}
+    def files(folder):
+        return {p.relative_to(folder): p.read_bytes() for p in folder.rglob("*.json")}
+    assert files(tmp_path / "1") == files(tmp_path / "2")
+
+
+
+@pytest.mark.parametrize("topology", ["tp1", "tp2"])
+def test_exact_all_lattice_budget_includes_every_plane(tmp_path, topology, campaign_env, encoder):
+    from prismaquant import pqx_tiered_solve as solve
+
+    formats = dict(routed_moe=[format_mxl1_name(r) for r in RATES], dense=[fx.FOUR], lm_head=[fx.HEAD])
+    plan, docs = fx.campaign(tmp_path, topology, candidate_formats=formats, must_understand=["per_expert_mixed_k", MXL1_TOKEN], encoder=encoder)
+    summary = fx.solve(tmp_path, docs, tier_rungs=[640, 768, 832, 896, 960], uniform_rungs=[], target_rungs=[], target_resident_bytes=["cap"])
+    arm, assignment = solve.verify_arm(summary, tmp_path / "solved", plan, "pact-cap")
+    assert arm["tier_counts"] == {"960": 8} and "routed_search" not in arm
+    dense = plan["fixed_wire"] + sum(table["disk_bytes"] for table in plan["tables"])
+    for n, fmt in assignment.items():
+        if ".experts." in n:
+            assert fmt == "MXL1_K4_15"
+        else:
+            unit = plan["units"][n]
+            k, out = unit["in_features"], unit["out_features"]
+            dense += k*out*(6 if n == "lm_head" else 4)//8 + 2*(k+out) + 4
+    assert arm["wire_bytes"] == dense + 24*(3840+92)
+
+
+
+def test_slope_order_resolves_sub_float_differences_and_exact_ties():
+    from fractions import Fraction
+    from prismaquant.pqx_routed_curve import _sort_marginals
+
+    n = 2**62
+    moves = [(-n+1, n, 9), (-2, 4, 3), (-n, n+1, 7), (-1, 2, 2), (-1, 1, 3)]
+    expected = sorted(moves, key=lambda m: (Fraction(m[0], m[1]), m[2]))
+    _sort_marginals(moves)
+    assert moves == expected

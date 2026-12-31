@@ -105,6 +105,17 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/pqx_routed_curve",
+    srcs = [
+        "prismaquant/pqx_routed_curve.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/pact_exact_v2",
+    ],
+)
+
+pq_py_library(
     name = "prismaquant/lane_spec",
     srcs = [
         "prismaquant/lane_spec.py",
@@ -5869,6 +5880,7 @@ pq_py_library(
         ":prismaquant/pact_v2_binder",
         ":prismaquant/pact_v2_cli",
         ":prismaquant/pqx_b2_pool",
+        ":prismaquant/pqx_routed_curve",
         ":prismaquant/pqx_schedule",
         ":prismaquant/pqx_spec",
         ":prismaquant/pqx_topology",

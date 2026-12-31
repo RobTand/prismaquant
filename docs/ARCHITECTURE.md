@@ -14968,7 +14968,9 @@ Capture acceptance gates the pilots. Depth acceptance gates bulk work. The encod
 so adding a wave keeps the accepted Wave-0 jobs. The depth pilots use full-menu Wave-0 units. For URTQ1, both host families must
 exercise each planned routed rate on each depth layer. A panel that includes MXL1 requires native
 `sm_121a` on a Spark for expert search and depth parity. The URTQ1 head keeps both parity checks. Parity checks the stored guard of each admitted
-projection and sends only complete expert triples to the live MoE plan. Each wave must retain the Wave-0 panel
+projection and sends only complete expert triples to the live MoE plan. For MXL1 the planner requires
+one full-menu expert per routed rate. A federated expert unit can join a mixed wave only when all its
+planned, emitted and verified cells use URTQ1. Each wave must retain the Wave-0 panel
 (`panel[L].expert_ids`, certainty and random strata, and seed), anchor rungs, codec families, probes and price mode.
 Rows of `cell_states[L]` follow the expert IDs. Columns follow `tier_rungs` in units of 1/256 bit per weight.
 The `dsv41.pool_manifest.v2` seal contains the plan, its SHA-256 binding, the unit records and the Wave-0
@@ -16695,6 +16697,19 @@ The stored render rounds to E2M1 with ties to even. The B2 reader expands the ex
 FP32 table in its existing read-ahead window. The B2 Triton kernel reads both and subtracts the source
 in FP32. This keeps the original capture wheel and the original delta strides.
 The marker records the plane digest, exponent span and exception counts for the matrix and its TP2 shards.
+The pool reader and B2 prefetcher hash each plane. Within a bounded window, they share one verification
+of identical bytes and dimensions across rates. A change to any byte requires a new verification.
+
+The Spark pilot runs the Triton B2 render and subtraction for all five rates. The result must match
+`render_mxl1` minus the source bit for bit. If a rate is absent, the pilot uses deterministic trellis words
+on a real pilot plane. The depth gate binds the rates and the writer digest to the sealed pool.
+At M=6 and M=64 the pilot routes at least one token through each selected rate, in more batches if needed.
+It records completed w1, w3 and w2 calls for each rate, shape and down boundary. Mixed plans sort global
+expert IDs with their weights and bind URTQ1 in reference mode with top-k 1 per slot. Each slot applies
+the weight before w2. TP1 rounds each complete result to BF16. TP2 keeps each partial result in FP32.
+The sum is a left fold in FP32 in global expert ID order. The pilot's
+`standalone_unpadded_trellis_plus_plane_v1` scope measures individual MXL1 plans. Serving still requires
+a separate 0 B comparison of live `ops.resident_tensors` against the solver, including slab padding.
 
 For N rows and K columns, N must divide into groups of 16 and K into groups of 32. The two I16 tensors are
 `mxl1_trellis` with `N*K*q/32` bytes for `q = 4*bpw`, and `mxl1_plane` with
@@ -16703,14 +16718,25 @@ share a selector bit. Each other block stores all 16 exponent bytes. TP2 compute
 and exceptions again and keeps the original stretches. Only the routed trellis takes a 256-byte aligned
 slab slot. MXL1 has no device expert table. URTQ1 peers pay 148 bytes per local expert and one global map
 of 8 bytes per expert in the layer. The joint PACT solver prices each option with its actual rank sizes.
+For byte-budget arms, the exact tier DP sums the rate-independent plane sizes per expert and rank
+and checks a common integer byte step. Small non-affine and mixed cases use the full discrete solve.
+Larger cases use `pqx_routed_curve`. It sweeps the marginal slopes of the lower hulls, first for total
+bytes and then for each rank if they differ. Each candidate includes exact bytes for each active map.
+The solver drops dominated points and combines the candidates in the cap window with the dense menus.
+It then packs feasible upgrades against the remaining bytes on every rank. The sweep can miss a discrete
+optimum. The arm reports a dual loss bound and an upper bound on its loss gap in `routed_search`.
+The final solve and replay use the pinned expert choices and the original byte caps.
+
 Both local widths of a routed expert must be multiples of 32, including after the TP2 split.
 Use eager execution with CUDA graphs disabled. The native plan needs 0 B of workspace.
 Budget the temporary routing tensors, activation buffers and outputs separately.
 
 The sidecar uses `quant_format=mxl1`, `bits_per_weight`, the MXL1 token and one MoE boundary token.
+Replay removes only pricing inputs and per-expert plane inventories to check the approved plan digest.
+Both export paths derive the boundary from the pinned model profile and release topology.
 Only an effective URTQ1 quarter rate selects PQX 1.1. The exporter checks stored and per-rank resident
 bytes against the solve and writes `SHA256SUMS`. MXL1 plans require the separate `PIN_MXL1` reader
-at `d2f104197ae9bfc2669d15d79e7ab1256a1afd3f` and explicit experiment export.
+at `fd6aa344135bd2fe9f789541da1ad76fa01fc694` and explicit experiment export.
 Native search and serving parity, live allocation, KL, bpp and work
 per joule on the target hardware remain release gates. No default menu changes.
 

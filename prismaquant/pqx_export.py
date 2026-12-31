@@ -446,6 +446,8 @@ def _prepare_arm(spec, base, *, workers=None, source_meta_cache=None, pool_cache
     read_pin(source, dict(path="model.safetensors.index.json", sha256=plan["index_sha256"]))
     profile = detect_profile(str(source), config=config)
     release = profile.release()
+    boundary = dict(release.moe_boundaries)[plan["release_topology"]]
+    require(plan["artifact"].get("moe_boundary") == boundary, "MoE boundary differs from the model profile and topology")
     sums = read_pin(base, spec["source_sha256"])
     encoder = profile.structure_spec().prompt_encoder
     needed_assets = {"tokenizer.json", *getattr(encoder, "identity_paths", ())}

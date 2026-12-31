@@ -115,7 +115,7 @@ def check_sources(base, files, tensors, evidence):
     check.require(isinstance(sums, dict) and all(is_sha256hex(v) for v in sums.values()) and held and held.items() <= sums.items(), "source_sha256 differs from the approved source shards, or has a value that is no digest")
 
 
-def pool_file_header(path, *, lattice=None):
+def pool_file_header(path, *, lattice=None, verifier=None):
     """``(tensor records, payload start)`` of one pool file. The records tile the file."""
     fd, blob = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC), []
     try:
@@ -124,7 +124,7 @@ def pool_file_header(path, *, lattice=None):
         header.pop("__metadata__", None)
         if lattice is not None:
             from .mxl1 import read_plane
-            lattice.update((key, read_plane(fd, start, record)) for key, record in header.items() if key.endswith(".mxl1_plane"))
+            lattice.update((key, read_plane(fd, start, record, verifier)) for key, record in header.items() if key.endswith(".mxl1_plane"))
     finally:
         os.close(fd)
     return header, start
@@ -260,6 +260,8 @@ def read_unit(root, evidence, part, digest, *, federated=False, allow_v11=False,
                   and bind == evidence["bound"] | dict(unit=part, claim=bind["claim"]), f"{part}: another decision, or no claim")
     check.require({p.relative_to(here).as_posix() for p in held if not p.is_dir()} == {RECORD, *files, *record["markers"]}
                   and {str(Path(m).with_suffix(".safetensors")) for m in record["markers"]} == files.keys(), f"{part}: missing or extra files")
+    from .mxl1 import PlaneVerifier
+    verifier, planes = PlaneVerifier(metadata_only=True), {}
     for name, sha in sorted(record["markers"].items()):
         marker, file = read_pin(here, dict(path=name, sha256=sha)), str(Path(name).with_suffix(".safetensors"))
         where, data = f"{part}/{name}", f"{part}/{file}"
@@ -267,7 +269,7 @@ def read_unit(root, evidence, part, digest, *, federated=False, allow_v11=False,
         check.require(marker["bind"] == bind and marker["guard"] == evidence["guard"], f"{where}: another job or row-collapse guard")
         check.require(marker["digests"] == {k: evidence[k] for k in ("config_sha256", "index_sha256")}, f"{where}: another checkpoint")
         lattice = {}
-        header, _ = pool_file_header(here / file, lattice=lattice)
+        header, _ = pool_file_header(here / file, lattice=lattice, verifier=verifier)
         check.require(sum(h["data_offsets"][1] - h["data_offsets"][0] for h in header.values()) == files[file]["bytes"], f"{where}: payload bytes")
         own = [n for row in marker["rows"] for n in _check_b2_row(row, header, evidence["guard"], f"{where}: {row['leaf']}|{row['format']}", allow_v11=allow_v11)]
         check.require(len(own) == len(header) and set(own) == header.keys(), f"{where}: a tensor without a cell, or a duplicate cell")
@@ -275,12 +277,18 @@ def read_unit(root, evidence, part, digest, *, federated=False, allow_v11=False,
             cell = {k: row[k] for k in ("leaf", "format", "shape", "scale_dtype", "admitted", "guard", "rejected")}
             if "mxl1" in row:
                 plane = lattice[f"{row['leaf']}|{row['format']}.mxl1_plane"]
-                check.require(not federated and list(plane.shape) == row["shape"] and plane.info == row["mxl1"],
+                check.require("verified" not in record and list(plane.shape) == row["shape"] and plane.info == row["mxl1"],
                               f"{where}: MXL1 plane differs from the marker or unsupported federated cell")
+                check.require(planes.setdefault(row["leaf"], plane.info) == plane.info, f"{where}: MXL1 plane differs across rates")
                 cell["mxl1"] = plane.info
             cells.append((cell, data, files[file]["tensors_sha256"]))
         seen += [[row["leaf"], row["rate"], row["admitted"]] for row in marker["rows"]]
     check.require(sorted(seen) == record["cells"], f"{part}: the cells differ from the unit record")
+    if "verified" in record:
+        verified = record["verified"]
+        check.require(isinstance(verified, dict) and all(map(is_sha256hex, verified.values())) and
+                      verified.keys() == {f"{row['leaf']}|{row['format']}" for row, _, _ in cells},
+                      f"{part}: invalid federated unit record")
     return cells
 
 
