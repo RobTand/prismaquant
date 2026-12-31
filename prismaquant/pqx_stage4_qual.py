@@ -15,6 +15,7 @@ from .pqx_tiered_solve import deployment, engine_settings, rank_budget
 from .pqx_topology import native_wkv
 from .spark_mem_probe import GRAPH, PARITY_PROMPTS, WINDOWS
 from .spark_mem_profile import HEADER, PHASES, PYNCCL, profile_json
+from .urtq_names import MXL1_TOKEN
 from .urtq_spec import MOE_BOUNDARY_TOKENS, PQX_V11_TOKENS, URTQ1_QUARTER_RATES_TOKEN
 
 check = Contract(prefix="PQX Stage 4: ")
@@ -22,6 +23,7 @@ _positive = partial(check.integer, where="count", minimum=1)
 PINS = dict(image_digest="sha256:a6b4a510100b2bfbfabce652cafa56e5c6eeeb0f1849510a253cd942db27e44d",
             wheel_sha256="2b001aeec9057aff8044c3f1ae5506f87d1777861f1fdd59e35a91dbc3612779",
             vllm_version="0.36.0rc1.dev564+gfc6955592")
+MXL1_WHEEL_SHA256 = "b3fc593fbe5facf2ef4833dfde8e376a3279a17ed8e83ed4e7ab02d425c847a3"
 
 
 def _equal(got, expected, where):
@@ -37,7 +39,6 @@ def _contract(export):
     raw = (export / "export.json").read_bytes()
     spec = profile_json(raw)
     _equal(spec["schema"], SCHEMA, "export schema")
-    _equal(spec["runtime"], pqx_runtime.PIN_V2, "runtime pin")
     topology, cond, weights = spec["topology"], spec["conditions"], spec["resident_by_rank"]
     check.require(topology in ("tp1", "tp2") and len(weights) == int(topology[-1]), "wrong world")
     _equal(spec["delta_bytes"], [0] * (len(weights) + 1), "export bytes")
@@ -58,6 +59,12 @@ def _contract(export):
     tokens = spec["must_understand"]
     check.require(isinstance(tokens, list) and len(set(tokens)) == len(tokens) and {"urtq1", URTQ1_QUARTER_RATES_TOKEN} <= set(tokens) <= PQX_V11_TOKENS
                   and set(tokens) & MOE_BOUNDARY_TOKENS == {dict(release_spec.moe_boundaries)[topology]}, "unsupported PQX 1.1 must_understand")
+    if exact_json_equals(spec["runtime"], pqx_runtime.PIN_MXL1):
+        pins = PINS | dict(wheel_sha256=MXL1_WHEEL_SHA256)
+    else:
+        check.require(MXL1_TOKEN not in tokens, "MXL1 must_understand requires PIN_MXL1")
+        _equal(spec["runtime"], pqx_runtime.PIN_V2, "runtime pin")
+        pins = PINS
     wkv = (157_440_000 if native_wkv(tokens) else 314_572_800) // len(weights)
     tables = [dict(tensor=k, tier=v) for k, v in spec["tables"].items()]
     modes = serve_modes(tables, "embed.weight")
@@ -68,7 +75,7 @@ def _contract(export):
     start = deployment(cond, topology, memory)
     env = start["env"] | modes | dict(PQX_RELEASE_SHA256=release)
     _equal(spec["serve"], dict(env=env, args=["--load-format", "pqx", "--language-model-only", *start["args"]]), "serve contract")
-    live = PINS | dict(release_sha256=release, max_model_len=cond["max_model_len"], admission_limit_bytes=cond["admission_limit_bytes"],
+    live = pins | dict(release_sha256=release, max_model_len=cond["max_model_len"], admission_limit_bytes=cond["admission_limit_bytes"],
                        sequences=cond["sequences"], tp=len(weights), expert_parallel=False, prefix_caching=False,
                        kv_cache_bytes=cond["kv_cache_bytes"], num_blocks=cond["kv_cache_bytes"] // memory["v1_pages"]["block_bytes"],
                        free_floor_bytes=cond["free_floor_bytes"], embed_mode=cond["embed_mode"], engram_mode=modes["PQX_ENGRAM_MODE"],
@@ -251,6 +258,8 @@ def _qualify_rank(root, rank, eager, spec, digest, live, buffers, wkv, probe, pr
         else:
             _equal([counts["fallback"], counts["plain"]], [0, 0], "non-native routes")
             _positive(counts["native"])
+    if MXL1_TOKEN in spec["must_understand"]:
+        check.require("mxl1" in routes, "MXL1 export lacks native mxl1 routes")
     check.require(load["activations"] and all(type(a) is str and a and a == b and _positive(n) for a, b, n in load["activations"]),
                   "activation census mismatch")
     pqx_runtime.require_census(load["cuda"]["model_bytes"], routes, expected, urtq_selected=True)

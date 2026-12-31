@@ -95,7 +95,12 @@ class ProfileWorker(Worker):
         return result
 
     def load_model(self, **kwargs):
-        runtime = pqx_runtime.identity_v2()
+        try:
+            from vllm_pqx import runtime_contract as rc
+        except ImportError:
+            rc = None
+
+        runtime = pqx_runtime.identity_mxl1() if hasattr(rc, "MXL1_RUNTIME_CONTRACT") else pqx_runtime.identity_v2()
         result = super().load_model(**kwargs)
         model = self.model_runner.get_model()
         activations = Counter(tuple(pair) for pair in ops.urtq1_activation_census(model).values())

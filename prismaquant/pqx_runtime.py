@@ -136,6 +136,11 @@ def identity_v2():
     return dict(PIN_V2)
 
 
+def identity_mxl1():
+    contract_mxl1()
+    return dict(PIN_MXL1)
+
+
 def urtq_leaf_resident_k4(in_features, out_features, k4, bias):
     return contract_v2().urtq1_leaf_bytes_k4(in_features, out_features, k4, bias_itemsize=bias)
 

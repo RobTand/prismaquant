@@ -16,8 +16,8 @@ def edit(path, **change):
     write(path, json.loads(path.read_bytes()) | change)
 
 
-def arm(root, tp=2, sequences=1, *, extra_routes=None):
-    (root / "release").mkdir()
+def arm(root, tp=2, sequences=1, *, extra_routes=None, runtime=None, mxl1_token=False, wheel_sha256=None):
+    (root / "release").mkdir(parents=True)
     sums = b"f" * 64 + b"  config.json\n"
     (root / "release/SHA256SUMS").write_bytes(sums)
     release = bytes_sha256hex(sums)
@@ -40,14 +40,19 @@ def arm(root, tp=2, sequences=1, *, extra_routes=None):
     if tp == 2:
         args += ["--tensor-parallel-size", "2"]
     exp = root / "export.json"
-    write(exp, dict(schema="prismaquant.pqx_export.v2", runtime=pqx_runtime.PIN_V2, topology=f"tp{tp}", use="release",
+    runtime_pin = pqx_runtime.PIN_V2 if runtime is None else runtime
+    must_understand = ["urtq1", "urtq1_quarter_rates_v1", "moe_tp_fp32_partial" if tp == 2 else "moe_reference_boundaries"]
+    if mxl1_token:
+        must_understand.append("dsv41_mxl1_v1")
+    write(exp, dict(schema="prismaquant.pqx_export.v2", runtime=runtime_pin, topology=f"tp{tp}", use="release",
                     tables={"embed.weight": "local_nvme", "layers.1.engram.embed.weight": "local_nvme"},
-                    must_understand=["urtq1", "urtq1_quarter_rates_v1", "moe_tp_fp32_partial" if tp == 2 else "moe_reference_boundaries"],
+                    must_understand=must_understand,
                     conditions=cond, delta_bytes=[0] * (tp + 1), resident_by_rank=[weights] * tp, serve=dict(env=env, args=args)))
-    live = qual.PINS | dict(release_sha256=release, tp=tp, max_model_len=ctx, sequences=sequences, expert_parallel=False, admission_limit_bytes=108 << 30,
-                            prefix_caching=False, max_num_batched_tokens=2048, num_blocks=blocks, kv_cache_bytes=kv,
-                            free_floor_bytes=6 << 30, embed_mode="nvme", engram_mode="nvme", gpu_memory_utilization=utilization,
-                            allocator="expandable_segments:True")
+    pins = qual.PINS | (dict(wheel_sha256=wheel_sha256) if wheel_sha256 is not None else {})
+    live = pins | dict(release_sha256=release, tp=tp, max_model_len=ctx, sequences=sequences, expert_parallel=False, admission_limit_bytes=108 << 30,
+                       prefix_caching=False, max_num_batched_tokens=2048, num_blocks=blocks, kv_cache_bytes=kv,
+                       free_floor_bytes=6 << 30, embed_mode="nvme", engram_mode="nvme", gpu_memory_utilization=utilization,
+                       allocator="expandable_segments:True")
     routes = dict(urtq1=dict(native=1, plain=0, fallback=0)) | (extra_routes or {})
     resident = weights + 537716544
     for mode in ("eager", "graph"):
@@ -74,7 +79,7 @@ def arm(root, tp=2, sequences=1, *, extra_routes=None):
                         rows.append(json.dumps(row | dict(phase=event, start=101.6+j/10, end=101.65+j/10, group=event[:2]+":0",
                                   world_size=2, nccl_version=23000, available=(22 << 30)-j*50, cuda=cuda | dict(free=[900, 530, 500, 200][j]))))
                 if phase == "weight_load":
-                    row.update(runtime=pqx_runtime.PIN_V2, routes=routes, activations=[["bf16", "bf16", 1]])
+                    row.update(runtime=runtime_pin, routes=routes, activations=[["bf16", "bf16", 1]])
                     row["engram_wkv_bytes"] = {f"layers.{k}.engram.wkv": 314572800 // tp for k in (1, 14)}
                 if phase == "kv_init":
                     row["live"] = live | dict(eager=eager)
@@ -306,3 +311,33 @@ def test_observed_communicators_require_exact_warmup_pairs(tmp_path, shared):
         reprofile(root / "graph", 1, lambda rows: rows.pop(2))
         with pytest.raises(ValueError, match="profile phases"):
             qual.qualify(root, root)
+
+
+@pytest.mark.parametrize("mxl1_token,extra_routes", [
+    (True, dict(mxl1=dict(native=12, plain=0, fallback=0))),
+    (False, None),
+])
+def test_pin_mxl1_qualifies_with_pinned_wheel_and_native_mxl1_routes(tmp_path, mxl1_token, extra_routes):
+    root = arm(tmp_path, tp=1, runtime=pqx_runtime.PIN_MXL1, mxl1_token=mxl1_token,
+               wheel_sha256=qual.MXL1_WHEEL_SHA256, extra_routes=extra_routes)
+    report = qual.qualify(root, root)
+    assert report["status"] == "PASS"
+    assert report["runtime"] == pqx_runtime.PIN_MXL1
+    assert report["serve"]["wheel_sha256"] == qual.MXL1_WHEEL_SHA256
+
+
+def test_mxl1_token_requires_pin_mxl1_and_native_mxl1_routes_and_wheel(tmp_path):
+    bad_rt = arm(tmp_path / "bad_rt", tp=1, runtime=pqx_runtime.PIN_V2, mxl1_token=True,
+                 extra_routes=dict(mxl1=dict(native=4, plain=0, fallback=0)))
+    with pytest.raises(ValueError, match="MXL1 must_understand requires PIN_MXL1"):
+        qual.qualify(bad_rt, bad_rt)
+
+    no_routes = arm(tmp_path / "no_routes", tp=1, runtime=pqx_runtime.PIN_MXL1, mxl1_token=True,
+                    wheel_sha256=qual.MXL1_WHEEL_SHA256)
+    with pytest.raises(ValueError, match="lacks native mxl1 routes"):
+        qual.qualify(no_routes, no_routes)
+
+    old_wheel = arm(tmp_path / "old_wheel", tp=1, runtime=pqx_runtime.PIN_MXL1, mxl1_token=True,
+                    wheel_sha256=qual.PINS["wheel_sha256"], extra_routes=dict(mxl1=dict(native=4, plain=0, fallback=0)))
+    with pytest.raises(ValueError, match="live serve contract"):
+        qual.qualify(old_wheel, old_wheel)

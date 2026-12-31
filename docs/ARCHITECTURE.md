@@ -16896,7 +16896,11 @@ Replay removes only pricing inputs and per-expert plane inventories to check the
 Both export paths derive the boundary from the pinned model profile and release topology.
 Only an effective URTQ1 quarter rate selects PQX 1.1. The exporter checks stored and per-rank resident
 bytes against the solve and writes `SHA256SUMS`. MXL1 plans require the separate `PIN_MXL1` reader
-at `24cce3698ff4a2128d663bde0910fd152e5f9390` and explicit experiment export.
+at `24cce3698ff4a2128d663bde0910fd152e5f9390` and explicit experiment export. `pqx_stage4_qual`,
+`spark_mem_worker`, and `dsv41_qm_suite` accept `PIN_MXL1` paired with the pinned SM121 `pqx-ext`
+wheel (`b3fc593fbe5facf2ef4833dfde8e376a3279a17ed8e83ed4e7ab02d425c847a3`), require native `mxl1`
+routes whenever `dsv41_mxl1_v1` is in `must_understand`, and decode stored MXL1 leaves in the
+reference Arm B path via `urtq_spec.render_mxl1`.
 Native search and serving parity, live allocation, KL, bpp and work
 per joule on the target hardware remain release gates. No default menu changes.
 

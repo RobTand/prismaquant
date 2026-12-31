@@ -503,3 +503,64 @@ def test_campaign_builds_deterministic_arms_and_isolated_gpu_requests(tmp_path):
     cfg["groups"] = ["D"]
     with pytest.raises(ValueError, match="unsupported Spark"):
         graph()
+
+
+def test_load_release_and_resident_accept_pin_mxl1_and_reject_mismatches(tmp_path):
+    from prismaquant.pqx_runtime import PIN_MXL1, PIN_V2
+
+    def make_export(root, *, runtime_pin, must_understand):
+        rel = root / "release"
+        rel.mkdir(parents=True)
+        cfg = rel / "config.json"
+        cfg.write_text("{}\n")
+        cfg_sha = hashlib.sha256(cfg.read_bytes()).hexdigest()
+        sums = rel / "SHA256SUMS"
+        sums.write_text(f"{cfg_sha}  config.json\n")
+        sums_sha = hashlib.sha256(sums.read_bytes()).hexdigest()
+        doc = dict(source_sha256=qm.EXPORT_SOURCE, runtime=runtime_pin, must_understand=must_understand,
+                   files={"config.json": dict(sha256=cfg_sha)},
+                   serve=dict(env=dict(PQX_RELEASE_SHA256=sums_sha)))
+        exp = root / "export.json"
+        qm.dag.write_dsv41_json(exp, doc)
+        return root, hashlib.sha256(exp.read_bytes()).hexdigest()
+
+    r1, s1 = make_export(tmp_path / "mxl1", runtime_pin=PIN_MXL1, must_understand=["urtq1", "dsv41_mxl1_v1"])
+    assert qm.load_release(r1, s1)["runtime"] == PIN_MXL1
+    r2, s2 = make_export(tmp_path / "mxl1_zero_leaves", runtime_pin=PIN_MXL1, must_understand=["urtq1"])
+    assert qm.load_release(r2, s2)["runtime"] == PIN_MXL1
+    r3, s3 = make_export(tmp_path / "v2_ok", runtime_pin=PIN_V2, must_understand=["urtq1"])
+    assert qm.load_release(r3, s3)["runtime"] == PIN_V2
+    r4, s4 = make_export(tmp_path / "v2_with_mxl1", runtime_pin=PIN_V2, must_understand=["urtq1", "dsv41_mxl1_v1"])
+    with pytest.raises(ValueError, match="PQX source, release or runtime"):
+        qm.load_release(r4, s4)
+
+    weights, live = 99999997888, 100537714432
+    routes = {"urtq1": {"native": 2, "plain": 0, "fallback": 0}, "mxl1": {"native": 5, "plain": 0, "fallback": 0}}
+    assert qm.check_resident(weights, live, routes, mxl1_selected=True) == 537716544
+    with pytest.raises(ValueError, match="no native mxl1 route"):
+        qm.check_resident(weights, live, {"urtq1": {"native": 2, "plain": 0, "fallback": 0}}, mxl1_selected=True)
+    with pytest.raises(ValueError, match="non-native mxl1 route"):
+        qm.check_resident(weights, live, {"urtq1": {"native": 2, "fallback": 0}, "mxl1": {"native": 5, "plain": 1, "fallback": 0}}, mxl1_selected=True)
+
+
+def test_reference_weight_decodes_mxl1_bit_exact_and_rejects_bad_plane():
+    import struct
+    from prismaquant import urtq_spec
+
+    # Minimal canonical MXL1 plane for n=16, k=32 (1 group, 1 page, single exponent e=127, stretch=4.0).
+    raw_plane = struct.pack("<4s4BIIf", b"MXL1", 127, 1, 127, 127, 16, 32, 4.0) + bytes(72)
+    plane = torch.frombuffer(bytearray(raw_plane), dtype=torch.int16).clone()
+    trellis = torch.arange(2 * 1 * 52, dtype=torch.int32).mul(137).to(torch.int16).reshape(2, 1, 52)
+    expected = urtq_spec.render_mxl1(trellis, plane, 3.25).bfloat16()
+
+    worker = object.__new__(qm.Reference)
+    worker.device, worker.bf16 = "cpu", True
+    actual = worker.weight({"e0.mxl1_trellis": trellis, "e0.mxl1_plane": plane}, "e0")
+    assert actual.dtype == torch.bfloat16 and actual.shape == (16, 32)
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+    bad_plane = struct.pack("<4s4BIIf", b"MXL1", 127, 1, 127, 127, 32, 32, 4.0) + bytes(72)
+    with pytest.raises(ValueError, match="MXL1"):
+        qm.render_mxl1_weight({"e0.mxl1_trellis": trellis, "e0.mxl1_plane": torch.frombuffer(bytearray(bad_plane), dtype=torch.int16).clone()}, "e0", "cpu")
+    with pytest.raises(ValueError, match="MXL1 rate"):
+        qm.render_mxl1_weight({"e0.mxl1_trellis": trellis[..., :32], "e0.mxl1_plane": plane}, "e0", "cpu")

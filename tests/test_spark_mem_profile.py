@@ -273,3 +273,34 @@ def test_probe_uses_exported_cache_and_observed_work(monkeypatch):
         measure_probe(lambda *args: complete(*args[:-1], 1), 131071, "eager", sequences=2)
     with pytest.raises(ValueError, match="token usage drift"):
         measure_probe(lambda *args: complete(42, 128000, 1, 1), 131071, "eager")
+
+
+def test_profile_worker_selects_mxl1_runtime_identity_when_contract_present(monkeypatch):
+    seen = {}
+
+    class Worker:
+        rank = 0
+
+        def load_model(self):
+            self.model_runner = NS(get_model=lambda: NS(named_modules=lambda: ()))
+
+    monkeypatch.setitem(sys.modules, "vllm", NS(__version__="v1"))
+    monkeypatch.setitem(sys.modules, "vllm.v1.worker.gpu_worker", NS(Worker=Worker))
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_pqx",
+        NS(
+            ops=NS(urtq1_route_census=lambda m: {}, urtq1_activation_census=lambda m: {}, resident_tensors=None),
+            runtime_contract=NS(MXL1_RUNTIME_CONTRACT=dict(schema="mxl1")),
+        ),
+    )
+    spec = spec_from_file_location("prismaquant.spark_mem_worker_mxl1_test", Path(profile.__file__).with_name("spark_mem_worker.py"))
+    module = module_from_spec(spec)
+    spec.loader.exec_module(module)
+    expected = dict(commit="24cce3698ff4a2128d663bde0910fd152e5f9390", contract_sha256="c" * 64)
+    monkeypatch.setattr(module.pqx_runtime, "identity_mxl1", lambda: expected)
+    monkeypatch.setattr(module.pqx_runtime, "identity_v2", lambda: pytest.fail("unexpected identity_v2 call"))
+    monkeypatch.setattr(module, "mark", lambda phase, model, caches, **evidence: seen.setdefault(phase, evidence))
+    worker = module.ProfileWorker()
+    worker.load_model()
+    assert seen["weight_load"]["runtime"] == expected
