@@ -13,7 +13,7 @@ import socket
 import sqlite3
 import ssl
 import tempfile
-from threading import BoundedSemaphore, Event, Thread
+from threading import BoundedSemaphore
 import time
 from urllib.parse import parse_qsl, urlsplit
 
@@ -22,6 +22,7 @@ from .dag_federated_r2_meter import (
     R2MeterError, R2SpendCeilingConfig, R2StagingReaper, SQLiteReservationMeter, verify_r2_capability_token,
 )
 from .digests import IncrementalSha256, bytes_sha256hex
+from .io_spans import PeriodicSampler
 from .staged_manifest import sync_directory as _sync_directory, open_regular, read_document
 
 _CHUNK = 256 << 10
@@ -332,24 +333,21 @@ class LocalStagingHTTPServer(ThreadingHTTPServer):
             self.address_family = socket.AF_INET6
         self.slots = BoundedSemaphore(max_connections)
         self.timeout_s, self.context = timeout_s, ssl_context
-        self.stop = Event()
         self.reaper = None
         super().__init__(address, _Handler)
         if reap_interval_s > 0:
-            self.reaper = Thread(target=self._periodic, args=(reap_interval_s,), daemon=True)
-            self.reaper.start()
+            self.reaper = PeriodicSampler(self._reap, interval_s=reap_interval_s, name="staging-reaper",
+                                          tick_first=False).start()
 
-    def _periodic(self, interval):
-        while not self.stop.wait(interval):
-            try:
-                self.store.reap()
-            except (OSError, sqlite3.Error):
-                logging.exception("staging cleanup failed")
+    def _reap(self):
+        try:
+            self.store.reap()
+        except (OSError, sqlite3.Error):
+            logging.exception("staging cleanup failed")
 
     def server_close(self):
-        self.stop.set()
         if self.reaper:
-            self.reaper.join()
+            self.reaper.stop()
         super().server_close()
 
     def process_request(self, request, client_address):

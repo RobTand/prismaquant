@@ -7855,6 +7855,7 @@ pq_py_library(
         ":prismaquant/dag_federated_enrollment",
         ":prismaquant/dag_federated_protocol",
         ":prismaquant/dag_federated_protocol_v2",
+        ":prismaquant/io_engine",
         ":prismaquant/pq_worker_daemon",
         ":prismaquant/pq_worker_sandbox",
         ":prismaquant/staged_manifest",
@@ -13910,6 +13911,7 @@ pq_py_library(
         ":prismaquant/dag_federated_protocol",
         ":prismaquant/dag_federated_r2_meter",
         ":prismaquant/digests",
+        ":prismaquant/io_spans",
         ":prismaquant/staged_manifest",
     ],
 )

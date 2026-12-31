@@ -644,6 +644,15 @@ def _sensitivity(root, ref, sparse):
     return doc
 
 
+def _add_pqx_menus(spec, menus, costs, escapes, **policy):
+    units = spec["units"]
+    for name, menu in menus.items():
+        require(name in units and name not in costs, f"unknown or duplicate B2 unit {name}")
+        costs[name], rejected = _parse_pqx_unit_menu(name, units[name], menu, unified_memory=spec.get("unified_memory"), **policy)
+        if rejected:
+            escapes[name] = rejected
+
+
 def _check_pqx_roster(spec, base, costs, escapes, missing):
     require(isinstance(missing, dict) and (not missing or "topology" in spec and missing.keys() <= costs.keys()),
             "unknown not_encoded units")
@@ -710,15 +719,8 @@ def verify_pqx_routing_prior(schedule, prices_inputs, root, *, sparse=None):
         else:
             require("routing_evidence" not in doc,
                     "non-routed sensitivity document must not carry routing_evidence")
-        for name in doc_routed:
-            require(name not in raw_costs, f"duplicate B2 unit {name}")
-            unit_costs, unit_escapes = _parse_pqx_unit_menu(
-                name, units[name], doc["per_unit"][name],
-                compat_profile=compat_profile, tokens=tokens, v11=v11,
-            )
-            raw_costs[name] = unit_costs
-            if unit_escapes:
-                expected_escapes[name] = unit_escapes
+        _add_pqx_menus(prices_inputs, {n: doc["per_unit"][n] for n in doc_routed}, raw_costs, expected_escapes,
+                       compat_profile=compat_profile, tokens=tokens, v11=v11)
     require(raw_costs.keys() == routed_units, "pinned sensitivity documents do not cover all routed_moe units")
     missing = sparse["not_encoded"] if sparse else {}
     require(schedule.get("not_encoded") == (missing if sparse and "routing_prior" in sparse else None),
@@ -833,16 +835,7 @@ def assemble_pqx_prices(spec, base, output, *, gate_estimator=GATE_ESTIMATOR, sp
             evidence_docs.append(_validate_doc_routing_evidence(doc, doc_routed, units))
         elif doc_routed:
             routed_docs_without_evidence = True
-        for name, menu in doc["per_unit"].items():
-            require(name in units and name not in costs, f"unknown or duplicate B2 unit {name}")
-            unit_costs, unit_escapes = _parse_pqx_unit_menu(
-                name, units[name], menu,
-                compat_profile=compat_profile, tokens=tokens, v11=v11,
-                unified_memory=fixed.get("unified_memory"),
-            )
-            costs[name] = unit_costs
-            if unit_escapes:
-                escapes[name] = unit_escapes
+        _add_pqx_menus(spec, doc["per_unit"], costs, escapes, compat_profile=compat_profile, tokens=tokens, v11=v11)
     require(costs.keys() == units.keys() and costs, "incomplete PQX B2 unit roster")
     missing = sparse["not_encoded"] if sparse else {}
     _check_pqx_roster(spec, base, costs, escapes, missing)

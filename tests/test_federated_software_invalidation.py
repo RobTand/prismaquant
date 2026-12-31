@@ -1,7 +1,6 @@
 """One CPU and less than 256 MiB per test. Use fake time, HTTPS, GPU and container commands."""
 
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -259,7 +258,7 @@ def live_child(job, monkeypatch, publish, grant, *, expected=sandbox.UpgradeRequ
     proc = Process(None)
     polls = []
 
-    class Poller(ThreadPoolExecutor):
+    class Poller(daemon.SerialIOWorker):
         def submit(self, *args, **kwargs):
             future = super().submit(*args, **kwargs)
             polls.append(future)
@@ -288,7 +287,7 @@ def live_child(job, monkeypatch, publish, grant, *, expected=sandbox.UpgradeRequ
         job.launcher.sleep = tick
         return proc
 
-    monkeypatch.setattr(daemon, "ThreadPoolExecutor", Poller)
+    monkeypatch.setattr(daemon, "SerialIOWorker", Poller)
     job.launcher.test_runner = start
     return proc
 

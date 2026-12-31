@@ -1,7 +1,7 @@
 """V2 volunteer supervisor and BOINC offer entrypoint."""
 
 import argparse
-from concurrent.futures import CancelledError, ThreadPoolExecutor
+from concurrent.futures import CancelledError
 from contextlib import suppress
 from dataclasses import asdict, dataclass, field, replace
 import fcntl
@@ -28,6 +28,7 @@ from .dag_federated_capability import R2MeterError, verify_r2_capability_token
 from .dag_federated_protocol import (
     TrustClass, VolunteerCampaignConsent, check, codec, ed25519_public_key, federated_number, loads,
 )
+from .io_engine import SerialIOWorker
 from .pq_worker_daemon import (
     GpuSample, NvidiaSmiProbe, NvmlProbe, RocmSmiProbe, _MAX_POWER_WATTS, _MAX_TEMP_C,
     main as _v1_main,
@@ -397,7 +398,7 @@ class VolunteerSupervisorV2:
                     attempt.grant = attempt.latest_lease = grant
                 launcher.authorize(manifest, consent, attempt.grant, offer, now())
                 attempt.save(self.active_path)
-            with ThreadPoolExecutor(1, thread_name_prefix="lease") as poller:
+            with SerialIOWorker("lease") as poller:
                 result = self._run_attempt(attempt, inputs, numeric_contract, now, poller)
         except (sandbox.UpgradeRequired, sandbox.StaleAttempt):
             self._discard_attempt(attempt)

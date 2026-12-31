@@ -199,12 +199,12 @@ def fleet(request, tmp_path, tls, monkeypatch, public_config, expert, approved_c
                         cancel=None, renew=False, head=None,
                         weights=b"".join(data[role] for role in prep.WEIGHT_ROLES),
                         weight_path=f"/{binding.public_source_hf_repo}/resolve/{binding.source_commit_sha}/model.safetensors")
-    class Poller(daemon.ThreadPoolExecutor):
+    class Poller(daemon.SerialIOWorker):
         def submit(self, *args, **kwargs):
             x.poll = super().submit(*args, **kwargs)
             return x.poll
 
-    monkeypatch.setattr(daemon, "ThreadPoolExecutor", Poller)
+    monkeypatch.setattr(daemon, "SerialIOWorker", Poller)
 
     def now():
         return x.now
