@@ -888,7 +888,17 @@ def apply_guard_fallback(
     return out_masks, out_kinds, added
 
 
-def build_executable_sparse_prices(
+def build_executable_sparse_prices(surface: Wave0Surface, *args, **kwargs):
+    """Every expert needs at least one measured, admitted rate before a solve."""
+    result = estimate_sparse_prices(surface, *args, **kwargs)
+    for layer, mask in result[1].items():
+        stuck = np.flatnonzero(~mask.any(axis=1))
+        experts = surface.experts_by_layer[layer]
+        check.require(not stuck.size, f"layer {layer}: experts {[experts[int(i)] for i in stuck[:5]]} have no acquired admitted rung")
+    return result
+
+
+def estimate_sparse_prices(
     surface: Wave0Surface,
     observed_b2_by_layer: Mapping[int, np.ndarray],
     acquired_mask_by_layer: Mapping[int, np.ndarray],
@@ -898,7 +908,7 @@ def build_executable_sparse_prices(
     price_mode: str = PRICE_MODE_POST_THETA,
     fill_mask_by_layer: Mapping[int, np.ndarray] | None = None,
 ) -> tuple[dict[int, np.ndarray], dict[int, np.ndarray], dict[int, np.ndarray]]:
-    """Build executable sparse-only prices strictly from frozen Wave-0 population + acquired cells.
+    """Fit the sparse surface before guard recovery. A rejected expert can have an empty availability mask.
 
     Returns ``(planned_b2_by_layer, available_mask_by_layer, theta_by_layer)`` where:
     - ``planned_b2_by_layer[L]`` has shape ``(E, K)`` (sum over projections, ``NaN`` where unavailable).
@@ -941,11 +951,6 @@ def build_executable_sparse_prices(
         check.require(v_pe.shape == (n_proj, n_experts), f"layer {layer}: exposure shape mismatch")
 
         avail_e = acq & adm.all(axis=0)
-        stuck = np.flatnonzero(~avail_e.any(axis=1))
-        check.require(
-            not stuck.size,
-            f"layer {layer}: experts {[experts[int(i)] for i in stuck[:5]]} have no acquired admitted rung",
-        )
         avail_out[layer] = avail_e
 
         if fill_mask_by_layer is not None and layer in fill_mask_by_layer:

@@ -11,7 +11,7 @@ import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
-from prismaquant import pact_campaign_reconcile as controller, pact_sparse_select as select, pqx_b2_pool as b2, pqx_dsv41_dag as dag
+from prismaquant import pact_campaign_reconcile as controller, pact_sparse_select as select, pqx_b2_receipts as b2, pqx_dsv41_dag as dag
 from prismaquant import pqx_dsv41_sparse as sparse, pqx_dsv41_workers as worker, urtq_encode_fast as fast, urtq_spec
 from prismaquant.pact_campaign_prices import _validate_doc_routing_evidence, assemble_pqx_prices, verify_pqx_routing_prior
 from prismaquant.pqx_sparse_prices import sparse_pool_prices
@@ -520,6 +520,24 @@ def test_no_admitted_encode_keeps_exposure_and_only_native_is_available(sealed, 
         cost()
 
 
+@pytest.mark.parametrize("sealed,encode", [(dict(second=False, native=False), f"{STACK}.4.w2")], indirect=True)
+def test_guard_recovery_precedes_the_executable_price_gate(scored):
+    from prismaquant.pqx_sparse_wave import sparse_frontier
+
+    doc = scored[1]()
+    solve = dict(tier_rungs=[256, 384, 512, 640], min_rung_q256=256, target_rungs=[640],
+                 admission_limit_bytes=10**6, flip_mu=0)
+    policy = dict(solve=solve, max_pairs=1)
+    selected = sparse_frontier(doc, policy, "tp1", planning=True)
+    unit, = selected["wave"]["units"]
+    assert unit["cells_by_kind"]["guard_fallback"] == [[4, 640]]
+    assert selected["wave"]["cost_summary"]["charged_expert_rungs"] == 1
+    with pytest.raises(ValueError, match="no acquired admitted rung"):
+        sparse_pool_prices(doc)
+    with pytest.raises(ValueError, match="no acquired admitted rung"):
+        sparse_frontier(doc, policy, "tp1", planning=False)
+
+
 def test_later_cells_never_change_wave0_and_fill_never_changes_theta(scored):
     receipts, cost = scored
     first = sparse_pool_prices(cost())
@@ -862,8 +880,6 @@ def test_paired_plan_binds_only_exact_panel_or_complete_plan():
         assert dag.paired_plan_matches(plan, pin(plan), pin(source))
     for source in (plan_for(second=False, source="f" * 64), plan_for(second=False, random=(2,))):
         assert not dag.paired_plan_matches(plan, pin(plan), pin(source))
-    for v11 in (False, True):
-        assert dag.b2_writer_files(allow_v11=v11).count("pqx_dsv41_pool.py") == 1
 
 
 def _dynamic_recipe(world, monkeypatch, target=512):

@@ -10,7 +10,7 @@ from . import pact_sparse_select as select, pact_routed_tiered_dp as dp, pqx_dsv
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
 from .pact_campaign_io import campaign_label
 from .pqx_dsv41_pool import _fmt_name, check, encode_dsv41_json, load_dsv41_json, need, plan_allows_v11
-from .pqx_sparse_prices import sparse_pool_prices
+from .pqx_sparse_fit import fit_sparse_pool
 
 POLICY = "prismaquant.dsv41_sparse_policy.v1"
 WORKSPACE = {"tp1": 930_000_000, "tp2": 590_000_000}  # MX passes of at most 2,048 tokens.
@@ -75,7 +75,7 @@ def _paired_distortion(menu, rates, distortion):
     return adjusted
 
 
-def _prices(doc, prices, policy, planning):
+def _sparse_rate_menu(doc, prices, policy, planning):
     """Return one common rate per expert. A curve without a writer can compete only in acquisition."""
     surface = prices.surface
     plan = doc["sparse_evidence"]["seal"]["plan"]
@@ -215,9 +215,10 @@ def _pack(plan, requested):
 def sparse_frontier(doc, policy, topology, *, planning):
     """Acquisition can interpolate. Final prices require all three admitted projections."""
     solve = policy["solve"]
-    prices = sparse_pool_prices(doc, routing_prior_beta=solve.get("routing_prior_beta", dp.DEFAULT_ROUTING_PRIOR_BETA))
+    price_cells = select.estimate_sparse_prices if planning else select.build_executable_sparse_prices
+    prices = fit_sparse_pool(doc, price_cells, solve.get("routing_prior_beta", dp.DEFAULT_ROUTING_PRIOR_BETA))
     plan = doc["sparse_evidence"]["seal"]["plan"]
-    losses, mask, codecs, exposure = _prices(doc, prices, policy, planning)
+    losses, mask, codecs, exposure = _sparse_rate_menu(doc, prices, policy, planning)
     shapes = {tuple(next(iter(menu.values()))["shape"]) for leaf, menu in doc["per_unit"].items() if ".experts." in leaf}
     sizes = {n * k for n, k in shapes}
     need(len(sizes) == 1, "sparse tiers need equal routed projection sizes")
@@ -234,9 +235,9 @@ def sparse_frontier(doc, policy, topology, *, planning):
     return result
 
 
-def wave_outputs(spec, decision):
+def derive_sparse_frontier(spec, decision):
     """Rebuild the selector or solve from the accepted receipts. No serialized prices authorize an option."""
-    from . import pqx_b2_pool as b2
+    from . import pqx_b2_receipts as b2
 
     policy, receipts = spec["policy"], spec["receipts"]
     plan, plan_sha = load_dsv41_json(**spec["plan"])

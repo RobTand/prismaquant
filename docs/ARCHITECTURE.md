@@ -14999,11 +14999,12 @@ encode work. The planner uses these batches for later URTQ1 waves. The federated
 checks the same pinned v6 work as the native worker before it accepts signed candidate wires. Its v1.0
 rate gate still applies.
 
-`pqx_b2_pool.pool_cost_document` emits `prismaquant.pqx_routing_evidence.v2` with exposure by span and
+The selector and release reader share `pqx_b2_receipts.pool_cost_document`. It emits `prismaquant.pqx_routing_evidence.v2` with exposure by span and
 scores for `C_0`. Once B2 has measured exposure, `sparse_evidence` records the seal and freezes `C_0` for each
 layer from the Wave-0 anchors admitted by all active experts of that projection. Panel draws with zero B2
 exposure stay in the capture record and leave the fitting strata. A nonempty random stratum still needs an
-active draw. `pqx_sparse_prices.sparse_pool_prices` verifies the in-memory cost digest from the seal and receipt checks.
+active draw. `pqx_sparse_prices.sparse_pool_prices` and the DAG use the same fit in `pqx_sparse_fit`.
+It verifies the in-memory cost digest from the seal and receipt checks.
 To reload costs, use `pool_prices` with the pinned inputs. A serialized cost document alone cannot authorize
 a cell. Under `post_theta`, a later observation can change
 the expert estimate. Padding cells marked `fill` cannot change it. Full-grid pricing refuses sparse evidence.
@@ -15032,7 +15033,8 @@ The second wave appends one manifest at the next index.
   curve competes during selection. No MXL1 writer exists in this checkout. Only URTQ1 goes to the encoder.
   Native MXFP4 uses the verified source. A predicted MXL1 cell cannot appear in the final assignment.
 * The derived `dsv41.wave_decision.v1` binds each seal and the policy. The selector fits the verified B2
-  receipts. It gives experts without an admitted rate first priority. It then ranks missing Pareto winners
+  receipts. It uses the fitted surface to request a replacement for each expert with no admitted rate.
+  Only the selector can use an empty admission mask. It then ranks missing Pareto winners
   and uncertain neighbors. Frozen rank-one pricing uses only winners and guard fallbacks. Layers 0 through 6 receive extra
   priority proportional to flip exposure. Refinement disables padding. The controller accepts the
   exact selected manifest and plan before `CampaignGraph.expand` appends their descendants.

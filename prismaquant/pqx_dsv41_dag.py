@@ -1853,8 +1853,8 @@ def drop_state(spec, output):
 
 def wave_outputs(spec):
     if spec["op"] != "wave_decision":
-        from .pqx_sparse_wave import wave_outputs as compute
-        return compute(spec, read_dsv41_decision(**spec["decision"], wave=True))
+        from .pqx_sparse_wave import derive_sparse_frontier
+        return derive_sparse_frontier(spec, read_dsv41_decision(**spec["decision"], wave=True))
     policy = spec["wave_policy"]
     plan, pool = open_pool(spec)
     release, sha = load_dsv41_json(**policy["solve"]["plan_inputs"])
@@ -2157,7 +2157,7 @@ def graph(docs, out, until, fleet, documents, launcher, store):
     worker_sha = tree_sha(Path(__file__).parent, worker_files(allow_v11=plan_allows_v11(plan), plan=plan))
 
     if "sparse_policy" in docs:
-        price_sha = tree_sha(Path(__file__).parent, ("pqx_sparse_wave.py", "pqx_sparse_prices.py", "pqx_b2_pool.py",
+        price_sha = tree_sha(Path(__file__).parent, ("pqx_sparse_wave.py", "pqx_sparse_fit.py", "pqx_b2_receipts.py",
                              "pact_sparse_select.py", "pact_routed_tiered_dp.py", "pact_campaign_prices.py"))
 
     def add(name, after, make, req=base, bind=None, colocate=None, cache_group=None, any_after=()):
