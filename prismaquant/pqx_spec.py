@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from types import MappingProxyType
 
-from .pqx_rates import (URTQ1_QUARTER_RATES_TOKEN, EXTENDED_HALF_RATES, EXTENDED_RATES_Q16, HALF_MASK, MUL1_MARKER_BYTES, STRICT_HALF_RATES,
+from .pqx_rates import (MXL1_TOKEN, URTQ1_QUARTER_RATES_TOKEN, EXTENDED_HALF_RATES, EXTENDED_RATES_Q16, HALF_MASK, MUL1_MARKER_BYTES, STRICT_HALF_RATES,
                          STRICT_INT_RATES, STRICT_RATES, TILE, LinearBytes, ResolvedRate, _wire_ok, format_exl3_name,
                          parse_exl3_format_name, resolve_extended_rate, validate_exl3_rate)
 
@@ -614,7 +614,7 @@ def resolve_moe_expert_role(leaf: str, spec: Mapping | None = None):
 def resolve_cohort_capabilities(compat_profile, must_understand=(), *,
                                 allow_per_expert_mixed=None, allow_split_gate_up=None) -> tuple[bool, bool]:
     _wire_ok(type(compat_profile) is str and compat_profile in VALID_COMPAT_PROFILES, "compat_profile")
-    validate_must_understand(must_understand, (), supported=RESERVED_MUST_UNDERSTAND_TOKENS | {URTQ1_QUARTER_RATES_TOKEN})
+    validate_must_understand(must_understand, (), supported=RESERVED_MUST_UNDERSTAND_TOKENS | {URTQ1_QUARTER_RATES_TOKEN, MXL1_TOKEN})
     _wire_ok(compat_profile != COMPAT_STRICT or not must_understand, "strict profile forbids must_understand")
     for token, flag in (("per_expert_mixed_k", allow_per_expert_mixed), ("split_gate_up_k", allow_split_gate_up)):
         _wire_ok(flag is None or type(flag) is bool and flag == (token in must_understand),

@@ -5,6 +5,7 @@ import json
 import math
 from pathlib import Path
 import subprocess
+import sys
 import threading
 from types import SimpleNamespace
 
@@ -125,6 +126,12 @@ def make_world(tmp_path):
     return SimpleNamespace(root=root, sha=sha, pins=pins, gen=gen, recipe=recipe, tuning=tuning, runtime=runtime, encode=encode, execution=execution, tmp=tmp_path)
 
 
+def single(n=16, k=32):
+    import struct
+    # Every low and high E2M1 nibble is 0xf (-6). All of them have exponent 127.
+    return struct.pack("<4s4BIIf", b"MXL1", 127, 1, 127, 127, n, k, 6.6 / 0.293886130554747) + bytes(72)
+
+
 def shape_of(leaf):
     return [16, 32] if leaf.endswith("w2") else [32, 16]
 
@@ -135,17 +142,31 @@ def unit_files(output, unit, plan, digests, bind, refuse=(), shapes=None, render
     v11 = bool(allow_v11 or D.plan_allows_v11(plan))
     v11_kw = dict(allow_v11=True) if v11 else {}
     groups = {}
+    sparse = "expert_ids" in unit
     for x in D.leaves_of(unit, plan):
-        groups.setdefault((x.endswith("w2"), ".shared_experts." in x), []).append(x)
-    for i, leaves in enumerate(groups.values()):
+        if sparse:
+            for r in unit["rates"]:
+                groups.setdefault((int(x.split(".")[4]), r), []).append(x)
+        else:
+            groups.setdefault((x.endswith("w2"), ".shared_experts." in x), []).append(x)
+    for i, ((expert, rung), leaves) in enumerate(groups.items()):
         rows, tensors = [], {}
         for x in leaves:
-            for rate in D.unit_rates(x, unit, plan["menus"]):
+            for rate in ([rung] if sparse else D.unit_rates(x, unit, plan["menus"])):
                 n, k = shapes[x] if shapes else shape_of(x)
-                lay, name = urtq_linear_bytes(k, n, rate, **v11_kw), format_urtq_name(rate, **v11_kw)
-                if render:
+                name = D.routed_format(plan if ".experts." in x else {}, rate, **v11_kw)
+                lattice = name.startswith("MXL1_")
+                if lattice:
+                    from prismaquant import mxl1
+                    plane = single(n, k)
+                    lay = mxl1.linear_bytes(k, n, rate, span=1, exceptions=0)
+                    tensors[f"{x}|{name}.mxl1_plane"] = ("I16", [46], plane)
+                    tensors[f"{x}|{name}.mxl1_trellis"] = ("I16", list(lay.trellis_shape), bytes(lay.trellis_bytes))
+                elif render:
+                    lay = urtq_linear_bytes(k, n, rate, **v11_kw)
                     tensors |= {f"{x}|{name}.{p}": t for p, t in render.planes(k, n, rate).items()}
                 else:
+                    lay = urtq_linear_bytes(k, n, rate, **v11_kw)
                     tensors |= {f"{x}|{name}.ext.trellis": ("I16", lay.trellis_shape, 2 * math.prod(lay.trellis_shape)), f"{x}|{name}.urtq1": ("I32", [], 4), f"{x}|{name}.su": ("F16", [k], 2 * k), f"{x}|{name}.sv": ("F16", [n], 2 * n)}
                 bad = (x, rate) in refuse
                 guard = dict(rel_frob=0.3, max_row_rel_frob=2.4 if bad else 1.0, reasons=[])
@@ -153,10 +174,19 @@ def unit_files(output, unit, plan, digests, bind, refuse=(), shapes=None, render
                 routed = ".ffn.experts." in x
                 price = "unit (routed policy)" if routed else "exact completion diagonal" if x == "head" else "completion-masked Rademacher estimate"
                 rows.append(dict(leaf=x, format=name, rate=rate, shape=[n, k], scale_dtype="fp16", guard=guard, guard_version=GUARD["version"], admitted=not why, rejected=why, proxy_error=0.5, unit_price=routed, price=price, wire_bytes=lay.disk_bytes, resident_bytes=lay.resident_bytes))
-        file = f"part{i}.safetensors"
+                if routed and "numeric_contract" in plan:
+                    down = x.endswith(".w2")
+                    active = sparse and "codec_family" in plan and expert < 2
+                    rows[-1].update(numeric_contract=plan["numeric_contract"], samples=(k if down else n) if active else 0, beta=0.5 if down else 1.,
+                                    sigma_reg=1.025 - .5 * active if down else .3, near_miss_prior=down and not active, floored_rows=0)
+                    if active and not down:
+                        rows[-1].update(price="swiglu_vjp_w2_norm2", price_sha256=A, unit_price=False)
+                if lattice:
+                    rows[-1].update(mxl1=mxl1.plane_info(plane, k, n), scale_dtype="e8m0")
+        file = f"e{expert:03d}-R{int(rung * 256)}.safetensors" if sparse else f"part{i}.safetensors"
         size = (render.write_shard if render else tensor_file)(output / file, tensors)
         sha = render.tensors_sha256(tensors) if render else hashlib.sha256(json.dumps([bind["unit"], i]).encode()).hexdigest()
-        put(output / f"part{i}.json", dict(rows=rows, digests=digests, inputs=[], guard=GUARD, bind=bind, files={file: dict(bytes=size, tensors_sha256=sha)}))
+        put((output / file).with_suffix(".json"), dict(rows=rows, digests=digests, inputs=[], guard=GUARD, bind=bind, files={file: dict(bytes=size, tensors_sha256=sha)}))
 
 
 def fake_encode(spec, output, env, refuse=(), shapes=None, renderer=None):
@@ -171,8 +201,8 @@ def fake_encode(spec, output, env, refuse=(), shapes=None, renderer=None):
                                    timings=dict(setup_s=20.0, io_read_s=15.0, io_wait_s=2.0, compute_s=70.0, write_s=5.0, cells=len(got["cells"]), units=1, peak_vram_bytes=4 << 30)))
 
 
-def live_result(cell_list):
-    rates, _ = D.picked(cell_list)
+def live_result(cell_list, *, sparse=False, families=None):
+    rates, _ = D.picked(cell_list, sparse=sparse, families=families)
     routed = [x for x in rates if ".experts." in x]
     moe = dict(experts=len({x.rpartition(".")[0] for x in routed}), rates=sorted({rates[x] for x in routed}), resident_delta=0, **{m: dict(rel_post_down=0.002, rel_teacher_pre_down=0.003) for m in ("m6", "m64")}) if routed else None
     return rates, dict(linear={x: dict(rate=r, resident_delta=0, rel_m1=0.001, rel_m32=0.0015) for x, r in rates.items() if ".experts." not in x}, moe=moe)
@@ -181,14 +211,22 @@ def live_result(cell_list):
 def fake_parity(spec, output, env):
     units = D._units(spec["units"])
     listed = sorted(c for u in units.values() for c in u["cells"])
-    rates, live = live_result(listed)
+    families = spec.get("plan_doc", {}).get("codec_family")
+    rates, live = live_result(listed, sparse=any("expert_ids" in u["unit"] for u in units.values()), families=families)
+    proof = {}
+    if families:
+        proof.update(codec_family=families, accounting_scope="standalone_unpadded_trellis_plus_plane_v1")
+        if moe := live["moe"]:
+            proof["mxl1_b2_rates"] = [2.5, 3, 3.25, 3.5, 3.75]
+            moe["completed"] = [[m, b, r, p] for m in (6, 64) for b in ("complete_bf16", "partial_fp32")
+                                for r in moe["rates"] for p in ("w1", "w2", "w3")]
     spark = env["WSC_HOST"] in SPARKS
     budget = spec.get("budget", D.booking(spark, **(bounds(12, 16) if spark else bounds(18, 12))))
-    put(output / "parity.json", dict(budget=budget, **sample(budget["booked_gib"], spark), schema="dsv41.parity.v6", layer=spec["layer"], guard=spec["guard"], units={n: D.digest(u) for n, u in units.items()}, cell_list=listed, stored_guard_checked=sum(ok for *_, ok in listed), native_fallback=[], rates=rates, live=live, env=env,
+    put(output / "parity.json", dict(**proof, budget=budget, **sample(budget["booked_gib"], spark), schema="dsv41.parity.v6", layer=spec["layer"], guard=spec["guard"], units={n: D.digest(u) for n, u in units.items()}, cell_list=listed, stored_guard_checked=sum(ok for *_, ok in listed), native_fallback=[], rates=rates, live=live, env=env,
                                      resident_delta_bytes=[0] * (len(live["linear"]) + bool(live["moe"])), timings=dict(setup_s=20.0, compute_s=60.0, cells=len(listed), units=1)))
 
 
-def fake_b2(spec, output, env):
+def fake_b2(spec, output, env, *, mxl1_loss=0.0625):
     part, e, files = spec["part"], spec["evidence_doc"], {}
     expected = D.read(spec["expected"]["path"])
     tokens = (part["rows"][1] - part["rows"][0]) * e["b2"]["seq_len"]
@@ -202,7 +240,8 @@ def fake_b2(spec, output, env):
             menu, renders = menu | entry[mk], renders | entry[rk]
         # Each token goes to two experts of the 32: the first two.
         visits = {x: tokens if ".experts." not in x or int(x.split(".")[4]) < 2 else 0 for x in menu}
-        doc = dict(layers=layers, b2={x: {f: 0.25 if visits[x] else 0.0 for f in fs} for x, fs in menu.items()}, contributing=visits, visits=visits, renders=renders)
+        loss = lambda f: mxl1_loss if f.startswith("MXL1_") else 0.25
+        doc = dict(layers=layers, b2={x: {f: loss(f) if visits[x] else 0.0 for f in fs} for x, fs in menu.items()}, contributing=visits, visits=visits, renders=renders)
         put(output / f"b2_{l:02d}.json", dict(rows=part["rows"], probes=1, contract=D.CONTRACT, b2=doc | dict(sha256=D.digest(doc))))
     if part["layers"] is None:
         put(output / "head.safetensors", b"x"), put(output / "head.meta.json", {})
@@ -392,3 +431,48 @@ def seal_earlier_pool(world, *, shapes=None, approval=A, renderer=None):
     recipe = Path(world.recipe(tuning, pool=dict(schema="dsv41.pool_input.v1", plan=ref, pool=manifest)))
     put(recipe, dict(D.read(recipe), capture=capture))
     return recipe
+
+
+def fake_triton(monkeypatch):
+    """The render kernel on the CPU. NumPy runs the body of the kernel for many tiles at once, and an offset outside a plane fails."""
+    import numpy as np
+    import torch
+
+    class V(np.ndarray):
+        def to(self, dtype, bitcast=False):
+            return self.view(dtype) if bitcast else self.astype(dtype)
+
+    class Pointer:
+        def __init__(self, plane, at=0):
+            self.plane, self.at = plane, at
+
+        def __add__(self, offset):
+            assert np.asarray(offset).min() >= 0
+            return Pointer(self.plane, self.at + offset)
+
+    def store(pointer, value):
+        pointer.plane[pointer.at] = value
+
+    class Launch:
+        def __init__(self, body):
+            self.body = body
+
+        def __getitem__(self, grid):
+            def launch(*args, num_warps, **constants):
+                assert all(x.is_contiguous() for x in args if isinstance(x, torch.Tensor))
+                for lo in range(0, *grid, 8192):
+                    tl.program_id = lambda axis: np.arange(lo, min(lo + 8192, *grid))[:, None].view(V)
+                    self.body(*(Pointer(x.reshape(-1).numpy()) if isinstance(x, torch.Tensor) else np.full((1, 1), x, np.int32).view(V) for x in args), **constants)
+            return launch
+
+    asm = {"mul.rn.f32 $0, $1, $2;": np.multiply, "sub.rn.f32 $0, $1, $2;": np.subtract}
+    tl = SimpleNamespace(constexpr=int, arange=lambda a, b: np.arange(a, b, dtype=np.int32).view(V), full=lambda shape, x, dtype: np.full(shape, x, dtype), store=store,
+                         load=lambda p: p.plane[p.at].view(V), where=lambda c, a, b: np.where(c, a, b).view(V),
+                         inline_asm_elementwise=lambda text, constraints, args, **_: asm[text](*args),
+                         **{k: getattr(np, k) for k in ("int32", "int64", "uint32", "uint64", "float32")})
+    monkeypatch.setitem(sys.modules, "triton", SimpleNamespace(jit=Launch, language=tl))
+    monkeypatch.setitem(sys.modules, "triton.language", tl)
+    monkeypatch.setattr(K, "_TRITON_RENDER_SUB_KERNEL", None)
+    monkeypatch.setattr(K, "_TRITON_URTQ_BOOKS", {})
+    monkeypatch.setattr(K, "_TRITON_URTQ_SCHEDULES", {})
+    return K._triton_render_sub_kernel()

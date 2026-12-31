@@ -1,0 +1,333 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+fail() { echo "$*" >&2; exit 2; }
+stamp() { printf '%s %ss\n' "$1" "$SECONDS"; }
+root=$(dirname -- "$(realpath -e -- "$0")")
+source "$root/lib/podman-nvidia.sh"
+role=${1:-}
+case $role in worker|relay|boinc) shift;; *) fail 'Use pq-deploy worker|relay|boinc [options]';; esac
+catalog=${PQ_CATALOG:-https://github.com/RobTand/prismaquant/releases/latest/download/deploy-catalog.json}
+if [[ $role == relay && ( -v PQ_CONTROLLER_PUBLIC_KEY_HEX || -v PQ_RELAY_PORT ) ]]; then
+    fail 'Remove legacy PQ_CONTROLLER_PUBLIC_KEY_HEX and PQ_RELAY_PORT'
+fi
+runtime= device=0 campaign= preflight= rollback= flux= foreground=
+while (($#)); do
+    case $1 in
+        --runtime) runtime=${2:?}; shift;;
+        --campaign) campaign=${2:?}; shift;;
+        --device) device=${2:?}; shift;;
+        --catalog) catalog=${2:?}; shift;;
+        --preflight-only) preflight=1;;
+        --flux-job) flux=1;;
+        --foreground) foreground=1;;
+        --rollback) rollback=1;;
+        *) fail "Unknown option $1";;
+    esac
+    shift
+done
+[[ $device =~ ^([0-9]|[1-5][0-9]|6[0-3])$ ]] || fail 'Invalid GPU index'
+if [[ -z $runtime ]]; then
+    for engine in docker podman; do
+        if command -v "$engine" >/dev/null; then runtime=$engine; break; fi
+    done
+fi
+[[ $runtime == docker || $runtime == podman ]] || fail 'Docker or Podman required'
+"$runtime" info >/dev/null
+case $(uname -m) in x86_64) arch=amd64;; aarch64|arm64) arch=arm64;; *) fail 'Unsupported CPU';; esac
+if [[ $flux || $role == boinc ]]; then
+    : "${FLUX_JOB_ID:?Run this command inside the assigned Flux job}"
+fi
+if [[ $role == boinc ]]; then
+    [[ -z $rollback ]] || fail 'BOINC uses offline project recovery'
+    stamp PREPARED
+    exec "$root/boinc-server/init-project.sh" "$runtime" "$preflight"
+fi
+name=pq-$role
+backend=$role
+config=${PQ_RELAY_CONFIG:-/etc/prismaquant/pq-relay.json}
+args=(--read-only --cap-drop=ALL --security-opt=no-new-privileges --tmpfs /tmp:rw,nosuid,nodev,mode=1777)
+command_args=()
+if [[ $role == worker ]]; then
+    name+=-$device
+    config=${PQ_WORKER_CONFIG:-/etc/prismaquant/pq-worker.json}
+    (( $(cat /proc/sys/user/max_user_namespaces) > 0 )) || fail 'User namespaces are disabled'
+    if [[ -f /proc/sys/kernel/unprivileged_userns_clone ]]; then
+        [[ $(cat /proc/sys/kernel/unprivileged_userns_clone) == 1 ]] || fail 'Unprivileged user namespaces are disabled'
+    fi
+    args+=(--pid=host --security-opt "seccomp=$root/worker/bwrap-seccomp.json" --security-opt systempaths=unconfined
+           -v "$name-state:/var/lib/prismaquant/volunteer" -e "GPU_DEVICE_NUM=$device" -e PQ_WORKER_MODE=v2)
+    if [[ -n ${PQ_APPARMOR_PROFILE:-} ]]; then args+=(--security-opt "apparmor=$PQ_APPARMOR_PROFILE"); fi
+    pq_nvidia_devices
+    if [[ -r /proc/driver/nvidia/version ]] && (( ${#nvidia_devs[@]} )); then
+        (( ${#nvidia_devs[@]} > device )) || fail "Missing NVIDIA GPU device $device"
+        backend=cuda
+        args+=(-e CUDA_DEVICE_ORDER=PCI_BUS_ID)
+        head -1 /proc/driver/nvidia/version
+        if [[ $runtime == docker ]]; then
+            args+=(--gpus all)
+        else
+            pq_podman_nvidia_args
+        fi
+    elif [[ -c /dev/kfd && -d /sys/module/amdgpu ]]; then
+        backend=rocm
+        render=(/dev/dri/renderD*)
+        [[ -c ${render[device]:-} ]] || fail 'Missing AMD render device'
+        args+=(--device /dev/kfd --device /dev/dri --group-add "$(stat -c%g /dev/kfd)"
+               --group-add "$(stat -c%g "${render[device]}")")
+        if [[ -r /sys/module/amdgpu/version ]]; then cat /sys/module/amdgpu/version; else uname -r; fi
+    else
+        fail 'No supported GPU device or driver'
+    fi
+    command_args=(--v2-config /run/secrets/pq-worker.json)
+    ready=(test -f /tmp/pq-worker-ready)
+else
+    ready=(python -I -c 'import urllib.request as u; u.urlopen("http://127.0.0.1:8443/healthz", timeout=3).close()')
+    if [[ $preflight ]]; then
+        args+=(--tmpfs /var/lib/prismaquant/relay:uid=65532,gid=65532)
+    else
+        args+=(--network pq-relay-net -e FORWARDED_ALLOW_IPS=172.31.254.1 -p 127.0.0.1:8443:8443
+               -v pq-relay-state:/var/lib/prismaquant/relay)
+    fi
+fi
+ready_timeout=${PQ_DEPLOY_READY_TIMEOUT:-120}
+[[ $ready_timeout =~ ^(0|[1-9][0-9]{0,3})$ ]] || fail 'Invalid readiness timeout'
+state=${PQ_DEPLOY_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/prismaquant}/$name
+mkdir -p "$state"
+state=$(realpath "$state")
+exec 9>"$state/lock"
+flock -n 9 || fail 'Another deployment is in progress'
+tmp=$(mktemp -d "$state/.fetch-XXXXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+if [[ $rollback ]]; then
+    catalog=$state/previous/deploy-catalog.json
+    config=$state/previous/config.json
+    if [[ -z $campaign && -f $state/previous/campaign ]]; then
+        campaign=$(<"$state/previous/campaign")
+    fi
+fi
+if [[ $role == worker && $campaign ]]; then
+    [[ $campaign =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]] || fail 'Invalid campaign'
+    args+=(-e "PQ_WORKER_CAMPAIGN=$campaign")
+    printf '%s\n' "$campaign" > "$tmp/campaign"
+fi
+if [[ -z $preflight || $role == relay ]]; then
+    [[ -f $config ]] || fail "Missing $config"
+    # Only the installer can traverse the 0700 directory. UID 65532 sees just the read-only file.
+    install -m 0444 -- "$config" "$tmp/config.json"
+fi
+stamp PREPARED
+for suffix in '' .sigstore.json; do
+    dest=$tmp/deploy-catalog.json$suffix
+    case $catalog in
+        https://*) curl --proto '=https' --proto-redir '=https' --max-filesize 1048576 -fsSL "$catalog$suffix" -o "$dest";;
+        *) cp -- "$catalog$suffix" "$dest";;
+    esac
+done
+catalog=$tmp/deploy-catalog.json
+issuer=https://token.actions.githubusercontent.com
+workflow=https://github.com/RobTand/prismaquant/.github/workflows/release.yml@refs/tags
+tag=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["tag"])' "$catalog")
+[[ $tag =~ ^v([0-9]+\.[0-9]+\.[0-9]+)[a-zA-Z0-9.]*$ ]] || fail 'Invalid release tag'
+version=${BASH_REMATCH[1]}
+identity=(--certificate-identity "$workflow/$tag" --certificate-oidc-issuer "$issuer")
+cosign verify-blob "${identity[@]}" --bundle "$catalog.sigstore.json" "$catalog"
+ref=$(python3 - "$catalog" "$arch" "$backend" "$workflow/$tag" "$issuer" <<'PY'
+import json, re, sys
+path, arch, backend, identity, issuer = sys.argv[1:]
+doc = json.load(open(path))
+row, = [x for x in doc["images"] if x["backend"] == backend and x["platform"] == "linux/" + arch]
+repo = "pq-relay" if backend == "relay" else "pq-worker-" + backend
+digest = row["digest"]
+if (doc["schema"] != "prismaquant.deploy.v1" or row["oidc_identity"] != identity or row["oidc_issuer"] != issuer
+        or not re.fullmatch("sha256:[0-9a-f]{64}", digest)
+        or row["registry_ref"] != f"ghcr.io/robtand/{repo}@{digest}"):
+    sys.exit("Invalid catalog or mutable image")
+print(row["registry_ref"])
+PY
+)
+digest=${ref##*@sha256:}
+
+write_state() {
+    local file
+    file=$(mktemp "$state/.$1-XXXXXXXX")
+    printf '%s\n' "$2" > "$file"
+    mv -f -- "$file" "$state/$1"
+}
+
+reject_digest() {
+    if [[ ! -f $state/rejected-digest || $(<"$state/rejected-digest") != "$digest" ]]; then
+        write_state rejected-backoff 0
+    fi
+    write_state rejected-digest "$digest"
+    exit 76
+}
+
+clear_rejection() {
+    rm -f "$state/rejected-digest" "$state/rejected-backoff"
+}
+
+backoff() {
+    local step=0 value delays base delay
+    if [[ -f $state/rejected-backoff ]]; then
+        value=$(<"$state/rejected-backoff")
+        if [[ $value =~ ^0*([012])$ ]]; then step=${BASH_REMATCH[1]}
+        elif [[ $value =~ ^[0-9]+$ ]]; then step=3
+        fi
+    fi
+    delays=(15 30 60 300)
+    base=${delays[step]}
+    delay=$((base + RANDOM % (base / 5 + 1)))
+    write_state rejected-backoff "$((step < 3 ? step + 1 : 3))"
+    exec 9>&-
+    echo "Retrying rejected digest $digest in ${delay}s" >&2
+    sleep "$delay"
+    exec 9>"$state/lock"
+    flock 9
+}
+
+if [[ $role == worker && -z $preflight && -z $rollback && -f $state/rejected-digest ]]; then
+    if [[ $(<"$state/rejected-digest") == "$digest" ]]; then backoff; else clear_rejection; fi
+fi
+
+cosign verify "${identity[@]}" "$ref" >/dev/null
+stamp VERIFIED
+"$runtime" pull "$ref"
+if [[ $role == worker ]]; then
+    args+=(-e "PQ_WORKER_IMAGE_DIGEST=$digest" -e "PQ_CLIENT_VERSION=$version")
+fi
+if [[ $preflight ]]; then
+    if [[ $role == worker ]]; then
+        "$runtime" run --rm "${args[@]}" "$ref" --preflight-only
+    else
+        "$runtime" run --rm --network none "${args[@]}" -v "$tmp/config.json:/run/secrets/pq-relay.json:ro" \
+            --entrypoint python "$ref" -I -c \
+            'from prismaquant.dag_federated_relay import create_relay_app; create_relay_app()'
+    fi
+    stamp READY
+    exit
+fi
+if [[ $role == relay ]]; then
+    if ! "$runtime" network inspect pq-relay-net >/dev/null 2>&1; then
+        "$runtime" network create --driver bridge --subnet 172.31.254.0/29 --gateway 172.31.254.1 pq-relay-net
+    fi
+    "$runtime" network inspect pq-relay-net | python3 -c '
+import json, sys
+net, = json.load(sys.stdin)
+if "IPAM" in net:
+    driver, ranges = net["Driver"], [(x["Subnet"], x["Gateway"]) for x in net["IPAM"]["Config"]]
+else:
+    driver, ranges = net["driver"], [(x["subnet"], x["gateway"]) for x in net["subnets"]]
+if driver != "bridge" or ranges != [("172.31.254.0/29", "172.31.254.1")]:
+    sys.exit("Unexpected pq-relay-net configuration")'
+fi
+config_sha=$(sha256sum < "$tmp/config.json")
+spec=$(printf '%s\0' "$ref" "${args[@]}" "${command_args[@]}" "$config_sha" | sha256sum | cut -d' ' -f1)
+snapshot=$state/$spec/config.json
+if [[ -d $state/$spec ]]; then
+    cmp -s "$tmp/config.json" "$snapshot" || fail 'Deployment snapshot changed'
+    rm -rf "$tmp"
+else
+    mv "$tmp" "$state/$spec"
+fi
+args+=(-v "$snapshot:/run/secrets/pq-$role.json:ro")
+if [[ $flux ]]; then
+    stamp STAGED
+    exec "$runtime" run --rm --name "$name" "${args[@]}" "$ref" "${command_args[@]}"
+fi
+supervised= wait_pid= wait_out=
+shutdown() {
+    trap '' TERM INT
+    if [[ $wait_pid ]]; then kill "$wait_pid" 2>/dev/null || true; fi
+    if [[ $wait_out ]]; then rm -f "$wait_out"; fi
+    if [[ $supervised ]]; then "$runtime" stop -t 60 "$supervised"; fi
+    if [[ $role == worker ]]; then clear_rejection; fi
+    exit 0
+}
+supervise() {
+    supervised=$1
+    if [[ $foreground ]]; then trap shutdown TERM INT; fi
+    stamp READY
+    if [[ $foreground ]]; then
+        exec 9>&-
+        wait_out=$(mktemp)
+        "$runtime" wait "$supervised" >"$wait_out" &
+        wait_pid=$!
+        wait "$wait_pid" || true
+        status=$(<"$wait_out")
+        rm -f "$wait_out"
+        wait_pid= wait_out=
+        [[ $status =~ ^[0-9]+$ ]] || fail 'Invalid container exit status'
+        if [[ $role == worker ]]; then
+            exec 9>"$state/lock"
+            flock 9
+            if [[ $status != 76 ]]; then
+                clear_rejection
+            elif [[ $(readlink "$state/current" || true) == "$spec" ]]; then
+                reject_digest
+            fi
+        fi
+        exit "$status"
+    fi
+}
+previous=$(readlink "$state/current" || true)
+current= candidate=
+if "$runtime" container inspect "$name" >/dev/null 2>&1; then
+    existing=$("$runtime" inspect --format '{{.Id}}' "$name")
+    owner=$("$runtime" inspect --format '{{ index .Config.Labels "io.prismaquant.deploy" }}' "$existing")
+    [[ $owner == "$state" ]] || fail "Existing container $name has another owner"
+    current=$("$runtime" inspect --format '{{.State.Running}}:{{ index .Config.Labels "io.prismaquant.spec" }}' "$existing")
+    if [[ $current == "true:$spec" ]] && "$runtime" exec "$existing" "${ready[@]}"; then supervise "$existing"; exit; fi
+fi
+
+wait_ready() {
+    local deadline=$((SECONDS + ready_timeout))
+    until "$runtime" exec "$1" "${ready[@]}" 2>/dev/null; do
+        if [[ $("$runtime" inspect --format '{{.State.Running}}' "$1") != true ]]; then
+            if [[ $role == worker && $1 == "$candidate" &&
+                  $("$runtime" inspect --format '{{.State.ExitCode}}' "$1") == 76 ]]; then
+                reject_digest
+            fi
+            echo 'Container startup failed' >&2
+            return 1
+        fi
+        if (( SECONDS >= deadline )); then
+            echo 'Container readiness timed out' >&2
+            return 1
+        fi
+        sleep 1
+    done
+}
+
+restore() {
+    local status=$?
+    "$runtime" rm -f "$candidate"
+    if [[ $saved ]]; then
+        "$runtime" rename "$existing" "$name"
+        if [[ $current == true:* && $status != 76 ]]; then
+            "$runtime" start "$existing" && wait_ready "$existing" || fail 'Rollback failed. Previous container is not ready'
+            echo 'Rollback verified. Previous container is ready' >&2
+        fi
+    fi
+}
+saved=
+candidate=$("$runtime" create --label "io.prismaquant.deploy=$state" --label "io.prismaquant.spec=$spec" \
+    "${args[@]}" "$ref" "${command_args[@]}")
+[[ $candidate && $("$runtime" inspect --format '{{.Id}}' "$candidate") == "$candidate" ]] || fail 'Invalid container ID'
+trap restore EXIT
+trap 'exit 0' TERM INT
+if [[ $current ]]; then
+    "$runtime" rename "$existing" "$name.prev"
+    saved=1
+    if [[ $current == true:* ]]; then "$runtime" stop -t 60 "$existing"; fi
+fi
+"$runtime" rename "$candidate" "$name"
+"$runtime" start "$candidate"
+wait_ready "$candidate"
+if [[ -n $previous && $previous != "$spec" ]]; then ln -sfn "$previous" "$state/previous"; fi
+ln -sfn "$spec" "$state/current"
+trap - EXIT
+supervised=$candidate
+if [[ $foreground ]]; then trap shutdown TERM INT; fi
+if [[ $saved ]]; then "$runtime" rm "$existing"; fi
+supervise "$candidate"

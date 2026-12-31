@@ -9,8 +9,7 @@
 * ``runtime.src``: the ``prismaquant`` package of the capture, with the encoder and the wire format (``harness.src_tree_sha256``).
 * ``runtime.harness``: the sealed capture harness.
 
-This file adds the Grams and priors of the experts, the prices, the batches and the B2 sums. They equal the WS-C code bit for bit on its
-synthetic model. Repeat that comparison after an edit of ``ExpertBank``, ``Inputs``, ``encode``, ``_b2_sweep``, ``PoolDeltas`` or ``RenderB2``.
+The encoder plan identifies the routed numerical recipe. The capture, dense and head prices and B2 sums retain the pinned sweep rules.
 
 A job checks each digest before it computes. So the container imports ``prismaquant`` from ``runtime.src``, and only the modules in
 ``CHECKOUT_MODULES`` from this checkout. The sweep imports two modules by name, ``dsv41_gate`` and ``dsv41_b2``. ``_attach`` gives it
@@ -32,7 +31,8 @@ import time
 from types import SimpleNamespace
 import zipfile
 
-CHECKOUT_MODULES = ("dag_graph", "dag_identity", "dag_protocol", "dag_telemetry", "dag_worker_telemetry", "io_engine", "pqx_dsv41_contract", "pqx_dsv41_dag", "pqx_dsv41_workers")
+CHECKOUT_MODULES = ("dag_graph", "dag_identity", "dag_protocol", "dag_telemetry", "dag_worker_telemetry", "io_engine", "pqx_dsv41_contract", "pqx_dsv41_dag", "pqx_dsv41_workers",
+                    "pqx_dsv41_pool", "pqx_dsv41_sparse", "pact_selective_manifest")
 V11_B2_MODULES = ("pqx_rates", "pqx_spec", "urtq_names", "urtq_spec")
 V11_CODEC_MODULES = (*V11_B2_MODULES, "urtq_encode_fast")
 
@@ -42,7 +42,7 @@ def _checkout_modules():
     if not extra:
         return CHECKOUT_MODULES
     wanted = tuple(m for m in extra.split(",") if m)
-    if wanted not in (V11_B2_MODULES, V11_CODEC_MODULES):
+    if wanted not in (V11_B2_MODULES, V11_CODEC_MODULES, ("mxl1", *V11_B2_MODULES), ("mxl1", *V11_CODEC_MODULES)):
         raise ValueError(f"unsupported PQ_DSV41_CHECKOUT_EXTRA: {extra!r}")
     return (*CHECKOUT_MODULES, *wanted)
 
@@ -64,6 +64,7 @@ if __name__ == "__main__":  # In the container. The name of this module is then 
     sys.exit(_main(sys.argv[1:]))
 
 from . import pqx_dsv41_dag as D  # noqa: E402
+from .pqx_dsv41_contract import POOL_ROWS, PRICE_ROLES, ROUTED_ENCODER, SWIGLU_PRICE, factor_dsv41_gram  # noqa: E402
 from .dag_protocol import HostYield  # noqa: E402
 from .dag_worker_telemetry import WorkerTelemetry, cgroup_dir  # noqa: E402
 from .digests import IncrementalSha256, bytes_sha256hex  # noqa: E402
@@ -149,6 +150,10 @@ def _container(spec, output, scratch, name, image, state):
     gpu = dict(spark=["--device", "nvidia.com/gpu=all", "--userns=keep-id", "--user=1000:1000"], trixie=["--device", "nvidia.com/gpu=all"],
                celestia=["--device=/dev/kfd", "--device=/dev/dri", "--group-add=keep-groups", "--security-opt=seccomp=unconfined"])[host["kind"]]
     other_ro = {checkout, *(Path(runtime[k]) for k in D.RUNTIME_MOUNTS), model, Path(spec["capture"]["root"])}
+    if spec["op"] == "encode" and "selective_manifest" in spec:
+        other_ro.add(Path(spec["selective_manifest"]["path"]))
+    if spec["op"] == "encode" and "plan_doc" not in spec and "plan" in spec:
+        other_ro.add(Path(spec["plan"]["path"]))
     if spec["op"] == "parity":
         other_ro |= {Path(ref["path"]).parent for ref in spec["units"].values()}
     if spec["op"] == "b2":
@@ -166,12 +171,61 @@ def _container(spec, output, scratch, name, image, state):
     env = dict(HOME="/scratch/home", TMPDIR="/scratch/tmp", OUT="/scratch/out", PYTHONPATH=f"/scratch/site:{runtime['src']}:{runtime['numerics']}", PYTHONDONTWRITEBYTECODE=1, HF_HUB_OFFLINE=1, TRANSFORMERS_OFFLINE=1,
                OMP_NUM_THREADS=1, MKL_NUM_THREADS=1, OPENBLAS_NUM_THREADS=1, PYTORCH_ALLOC_CONF=f"expandable_segments:{host['kind'] != 'celestia'}", WSC_BASE=runtime["harness"], WSC_MODEL_DIR=model,
                WSC_KIND=host["kind"], WSC_HOST=host["name"], WSC_JOB=os.environ["FLUX_JOB_ID"], WSC_IMAGE_ID=image, WSC_WHEEL_SHA=D.file_sha(host["wheel"]), PQ_TELEMETRY_DIR=native)
-    if D.spec_allows_v11(spec):
-        env["PQ_DSV41_CHECKOUT_EXTRA"] = ",".join(V11_B2_MODULES if spec["op"] == "b2" else V11_CODEC_MODULES)
+    if D.spec_allows_v11(spec) or spec.get("mxl1"):
+        modules = V11_B2_MODULES if spec["op"] == "b2" else V11_CODEC_MODULES
+        env["PQ_DSV41_CHECKOUT_EXTRA"] = ",".join(("mxl1", *modules) if spec.get("mxl1") else modules)
     library = Path(runtime["io_rs_root"]) / runtime["io_rs"][host["kind"]]
     env |= dict(PQ_IO_RS=library, PQ_IO_RS_SHA256=D.file_sha(library))
     return ["podman", "run", "--rm", "--name", name, "--pull=never", "--network=none", "--cgroups=disabled", f"--cpuset-cpus={cpus}", *gpu, "--shm-size=2g", "--entrypoint=", "--workdir=/scratch",
             *(x for m in mounts for x in ("-v", m)), *(x for k, v in env.items() for x in ("-e", f"{k}={v}")), image, "python3", "-P", "-B", "-u", str(Path(__file__).resolve()), "/scratch/request.json", str(output)]
+
+
+def _qm_container(spec, output, scratch, name):
+    """Build one gpu-eval invocation inside the host and CPU set selected by Flux."""
+    cfg, case = spec["qm"], spec["case"]
+    runner = Path(cfg["runner_root"])
+    need(D.tree_sha(runner, ("pq-flux-run", "lib/podman-nvidia.sh")) == cfg["runner_sha256"], "QM runner changed")
+    mounts = {"/code": Path(__file__).resolve().parents[1], "/quantmark": cfg["quantmark"],
+              "/pack/full_standard": cfg["pack"], "/pins.json": spec["pins_file"], spec["model"]: spec["model"],
+              "/ref": Path(cfg["deps"]) / "ref", "/pq_io_rs.so": cfg["io_rs"]}
+    env = dict(HOME="/scratch", TMPDIR="/scratch", XDG_CACHE_HOME="/scratch/cache", HF_HOME="/scratch/hf",
+               TRITON_CACHE_DIR="/scratch/triton", PYTHONPATH="/code:/quantmark:/ref:/live", HF_HUB_OFFLINE=1,
+               PYTHONDONTWRITEBYTECODE=1, TOKENIZERS_PARALLELISM="false", PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True",
+               OMP_NUM_THREADS=1, MKL_NUM_THREADS=1, OPENBLAS_NUM_THREADS=1, NUMEXPR_NUM_THREADS=1)
+    args = ["--scope", cfg["scope"], "--model", spec["model"], "--prismaquant-commit", spec["commit"],
+            "--image-digest", cfg["image_digest"], "--out", "/results/measurement.json"]
+    arm = case["arm"]
+    if arm == "ablation":
+        module = "prismaquant.dsv41_route_ablation"
+        pool, _ = D.load_dsv41_json(cfg["pool_input"], D.QM_POOL)
+        plan, root = pool["plan"]["path"], str(Path(pool["pool"]["path"]).parent)
+        mounts.update({"/pool.json": cfg["pool_input"], plan: plan, root: root})
+        args.extend(["--layer", str(case["layer"]), "--rate", str(case["rate"])])
+    else:
+        module = "prismaquant.dsv41_qm_suite"
+        args.extend(["--arm", arm])
+        if arm == "A":
+            args.extend(["--product-precision", case["product_precision"], "--kv", case["kv"]])
+        else:
+            mounts["/export"] = cfg["export"]
+            args.extend(["--export-sha", cfg["export_sha"], "--repo", cfg["repo"], "--revision", cfg["revision"]])
+            if arm == "B":
+                args.extend(["--kv", case["kv"]])
+            else:
+                mounts.update({"/live": Path(cfg["deps"]) / "live", "/pqx_ext.whl": cfg["wheel"]})
+                env["VLLM_PLUGINS"] = "pqx"
+                args.extend(["--max-rank-bytes", str(spec["budget"]["vram_limit_bytes"])])
+        for i, ref in enumerate(spec["against"]):
+            path = f"/arm-{i}.json"
+            need(D.file_sha(ref["path"]) == ref["sha256"], "changed QM parent")
+            mounts[path] = ref["path"]
+            args.extend(["--against", path])
+    return [str(runner / "pq-flux-run"), "--profile", "gpu-eval", "--name", name, "--image", cfg["image"],
+            "--digest", cfg["image_digest"], "--entrypoint", "", "--workdir", "/scratch",
+            *(arg for dst, src in mounts.items() for arg in ("--ro-mount", f"{src}:{dst}")),
+            "--rw-mount", f"{scratch / 'tmp'}:/scratch", "--rw-mount", f"{output}:/results",
+            *(arg for k, v in env.items() for arg in ("--env", f"{k}={v}")),
+            "--", "python3", "-B", "-u", "-m", module, *args]
 
 
 def launch_dsv41(spec, output, telemetry, run=subprocess.run, start=subprocess.Popen):
@@ -180,16 +234,22 @@ def launch_dsv41(spec, output, telemetry, run=subprocess.run, start=subprocess.P
         D.check_b2_inputs(spec)
     host, scratch = spec["host"], Path(os.environ["TMPDIR"])
     if spec["op"] == "encode":
-        D.admits(spec["policy"], host["name"], "encode", spec["unit"]["kind"], spec["unit"]["experts"])
+        D.admits(spec["policy"], host["name"], "encode", spec["unit"]["kind"], D.admission_span(spec["unit"]))
     if host.get("lab") and (why := lab_work(spec["budget"]["booked_gib"], run)):
         raise HostYield(f"{host['name']} has other work: {why}")
-    need(D.file_sha(host["wheel"]) == host["pins"]["wheel_sha256"], f"{host['wheel']}: not the pinned wheel")
-    image = run(["podman", "image", "inspect", "--format", "{{.Id}}", host["image"]], capture_output=True, text=True, check=True).stdout.strip()
-    need(image == host["pins"]["image_id"], f"{host['image']} is {image}, not the pinned image")
-    for d in ("site", "home", "tmp", "out/results"):
+    qm = spec["op"] == D.QM
+    timeout = spec["qm"]["walltime_s"] - 45 if qm else D.SOFT_S
+    if qm:
+        image = spec["qm"]["image_digest"]  # pq-flux-run verifies the cached image before launch.
+    else:
+        need(D.file_sha(host["wheel"]) == host["pins"]["wheel_sha256"], f"{host['wheel']}: not the pinned wheel")
+        image = run(["podman", "image", "inspect", "--format", "{{.Id}}", host["image"]], capture_output=True, text=True, check=True).stdout.strip()
+        need(image == host["pins"]["image_id"], f"{host['image']} is {image}, not the pinned image")
+    for d in (("tmp",) if qm else ("site", "home", "tmp", "out/results")):
         (scratch / d).mkdir(parents=True)
-    with zipfile.ZipFile(host["wheel"]) as wheel:
-        wheel.extractall(scratch / "site")
+    if not qm:
+        with zipfile.ZipFile(host["wheel"]) as wheel:
+            wheel.extractall(scratch / "site")
     output.mkdir(parents=True)
     forward = spec["op"] == "b2" and spec["part"]["layers"] is None
     state = None
@@ -208,9 +268,13 @@ def launch_dsv41(spec, output, telemetry, run=subprocess.run, start=subprocess.P
     handlers = {s: signal.signal(s, lambda number, _frame: sys.exit(128 + number)) for s in (signal.SIGTERM, signal.SIGINT)}
     code = None
     try:
-        code = start(_container(spec, output, scratch, name, image, state)).wait(timeout=D.SOFT_S)
+        if qm:
+            with telemetry.span("compute"):
+                code = start(_qm_container(spec, output, scratch, name)).wait(timeout=timeout)
+        else:
+            code = start(_container(spec, output, scratch, name, image, state)).wait(timeout=timeout)
     except subprocess.TimeoutExpired:
-        raise RuntimeError(f"{name} ran longer than {D.SOFT_S} s") from None
+        raise RuntimeError(f"{name} ran longer than {timeout} s") from None
     finally:
         for s, handler in handlers.items():
             signal.signal(s, handler)
@@ -224,6 +288,12 @@ def launch_dsv41(spec, output, telemetry, run=subprocess.run, start=subprocess.P
         raise HostYield(f"{host['name']}: the container ended with {code} beside other work: {why}")
     if code:
         raise subprocess.CalledProcessError(code, name)
+    if qm:
+        need(gone, "QM container still present")
+        memory = D.read(output / "measurement.memory.json")
+        sample = memory_sample(spec["budget"], memory["rss_bytes"], memory["gpu_envelope_bytes"])
+        telemetry.work(**sample, tokens=71874 if spec["qm"]["scope"] == "fc70" else 208815)
+        return D.check_memory(sample, spec["budget"])
     path = output / dict(encode="unit.json", parity="parity.json", b2="part.json")[spec["op"]]
     doc, budget = D.read(path), spec["budget"]
     D.check_memory(doc, budget)
@@ -270,7 +340,7 @@ class SweepGate:
             staged = D.read(model / "staged.json")
             need(sorted(h for v in staged.values() for h in v["holes"]) == src["holes"] and all((model / n).stat().st_size == v["bytes"] and not (model / n).stat().st_mode & 0o222 for n, v in staged.items()), "a staged shard has another size or is not read-only")
         else:
-            check_shared(self.pins["shared_source"], model)
+            D.check_shared(self.pins["shared_source"], model)
         for name, want in src["retained_spans"].items():
             with open(model / name, "rb") as f:
                 f.seek(want["offset"])
@@ -298,14 +368,6 @@ def _b2_draw_identity(spec):
                     disjoint_provenance=D.b2_draw_disjoint_provenance(spec["capture"]["sha256"], spec["generation_id"]))
 
     return identity
-
-
-def check_shared(shared, model):
-    """No shard of the shared model was written since a job proved its SHA-256. The file server sets the change time at each write."""
-    need(Path(model) == Path(shared["path"]), f"{model}: this host reads the shared model {shared['path']}")
-    for name, want in shared["shards"].items():
-        s = (Path(model) / name).stat()
-        need(f"{s.st_size} {s.st_mtime_ns} {s.st_ctime_ns}" == want, f"{name}: changed after its SHA-256 was proved. Hash it again and pin it")
 
 
 def _attach(spec):
@@ -350,19 +412,25 @@ def _open_source(spec, common, layer):
     if production:
         SweepGate.verify_libraries(spec["harness"], spec["host"]["pins"], Path(spec["runtime"]["src"]) / "prismaquant", common.C.__file__, common.C.SIZING_PIN)
         if spec["host"]["model"] == "shared":
-            check_shared(spec["shared_source"], model)
+            D.check_shared(spec["shared_source"], model)
     return cfg["text_config"], _source_reader(common, model, rows, spec), digests, production
 
 
 # ---- encode --------------------------------------------------------------------------------------------------------------
 
 
+def pooled_rows(total):
+    """Take the midpoint of each equal interval of the layer bank in capture order."""
+    import torch
+    need(total > 0, "empty layer bank")
+    count = min(total, POOL_ROWS)
+    return (2 * torch.arange(count) + 1) * total // (2 * count)
+
+
 class ExpertBank:
-    """The FFN rows of one layer. ``stats(e, w1, w3)`` gives the Grams of expert ``e`` and, if it is cold, of its near-miss rows.
+    """The FFN rows of one layer. Keep the rows on the device with unified memory and on the host otherwise."""
 
-    The rows stay on the device with unified memory and in host memory otherwise. Products and sums are FP64."""
-
-    def __init__(self, common, sweep, banks, limit, experts, device, on_device=True):
+    def __init__(self, common, sweep, banks, limit, experts, device, on_device=True, *, contract=None):
         import torch
         self.common, self.sweep, self.dev, self.limit, place = common, sweep, device, limit, device if on_device else "cpu"
         starts = [0, *torch.tensor([len(b["x"]) for b in banks]).cumsum(0).tolist()]
@@ -370,9 +438,11 @@ class ExpertBank:
         for lo, b in zip(starts, banks):
             x = b.pop("x")  # Free each block after its copy.
             self.x[lo:lo + len(x)] = x
-        self._index(torch, banks, starts, experts)
+        self._index(torch, banks, starts, experts, contract)
 
-    def _index(self, torch, banks, starts, experts):
+    def _index(self, torch, banks, starts, experts, contract):
+        self.pool_rows = pooled_rows(starts[-1]) if contract == ROUTED_ENCODER else None
+        self.pool = None
         self.w = torch.cat([b["w"].to(self.dev) for b in banks])
         self.token, self.slot, self.off = self.sweep.route_index(torch.cat([b["ids"].to(self.dev) for b in banks]), experts)
         self.near = [(lo, b["prior_off"].tolist(), *(b[k].to(self.dev) for k in ("prior_rows", "prior_w", "prior_rank"))) for lo, b in zip(starts, banks)]
@@ -385,31 +455,47 @@ class ExpertBank:
         best = torch.argsort(-rank, stable=True)[:self.common.Q.NEARMISS_TOP_M]
         return rows[best], w[best]
 
-    def stats(self, e, w1, w3):
-        """``({"w1": (H, prior), "w2": (H, prior)}, facts)`` with the teacher BF16 weights ``w1`` and ``w3``."""
+    def stats(self, e, w1, w3, w2):
+        """Accumulate the two input Grams and both output prices in one pass over the routed rows."""
         import torch
         from torch.nn import functional as F
         H, I, gu, tile = w1.shape[1], w1.shape[0], torch.cat((w1, w3)).bfloat16(), self.sweep.TILE
 
-        def grams(tok, w, want):
+        def grams(tok, w, want, prices=None):
             h13, h2 = (torch.zeros((k, k), dtype=torch.float64, device=self.dev) if k else None for k in want)
             for lo in range(0, len(tok), tile):
-                x, a = self.x[tok[lo:lo + tile].to(self.x.device)].to(self.dev), w[lo:lo + tile, None]
-                self.sweep.gram64(h13, a.double() * x.double())
+                x = self.x[tok[lo:lo + tile].to(self.x.device)].to(self.dev)
+                a = w[lo:lo + tile, None] if w is not None else None
+                if h13 is not None:
+                    self.sweep.gram64(h13, x.double() if a is None else a.double() * x.double())
                 if h2 is not None:
-                    self.sweep.gram64(h2, (a * self.sweep.swiglu(*F.linear(x, gu.to(x.dtype)).chunk(2, -1), self.limit)[2]).to(x.dtype).double())
+                    g, u = F.linear(x, gu.to(x.dtype)).chunk(2, -1)
+                    c, d, hidden = self.sweep.swiglu(g, u, self.limit)
+                    self.sweep.gram64(h2, (a * hidden).to(x.dtype).double())
+                    if prices is not None:
+                        for total, grad in zip(prices.values(), self.sweep.swiglu_vjp(g, u, c, d, a, self.limit), strict=True):
+                            total.add_(grad.double().square().sum(0))
             return [None if h is None else self.common.mirror(h.float()) for h in (h13, h2)]
+
         at = slice(self.off[e], self.off[e + 1])
         tok, w = self.token[at], self.w[self.token[at], self.slot[at]]
-        n, seen, prior = len(tok), grams(tok, w, (H, I)), (None, None)
-        facts = dict(n=n, prior_rows=0, w_sum=float(w.sum()), w2_sum=float(w.double().square().sum()), energy=float(seen[1].diagonal().sum()))
-        if n < H:  # A Gram of fewer rows than its width is singular: add the near-miss prior.
+        n, prices = len(tok), {}
+        if self.pool_rows is not None:
+            if self.pool is None:
+                self.pool = grams(self.pool_rows, None, (H, 0))[0]
+            if n:
+                prices = {k: torch.zeros(I, dtype=torch.float64, device=self.dev) for k in PRICE_ROLES}
+        h13, h2 = grams(tok, w, (H, I), prices or None)
+        if prices:
+            norm2 = w2.double().square().sum(0)
+            prices = {k: (v / n * norm2).float() for k, v in prices.items()}
+        p13, p2 = self.pool, None
+        if n == 0 or (self.pool is None and n < H):
             rows, near_w = self.near_miss(e)
-            prior = grams(rows, near_w, (H, I if n < I else 0))
-            trace = [None if h is None else float(h.diagonal().sum(dtype=torch.float64)) for h in prior]
-            need(len(rows) and all(v is None or 0 < v < math.inf for v in trace), f"expert {e}: unusable near-miss prior {trace}")
-            facts |= dict(prior_rows=len(rows), prior_trace=trace)
-        return {"w1": (seen[0], prior[0]), "w2": (seen[1], prior[1])}, facts
+            near13, p2 = grams(rows, near_w, (H if self.pool is None else 0, I if n < I else 0))
+            if self.pool is None:
+                p13 = near13
+        return {"w1": (h13, n, p13), "w2": (h2, n, p2)}, prices
 
 
 PAGE, STEP = 4096, 64 << 20
@@ -469,7 +555,7 @@ class _Rows:
 class StreamBank(ExpertBank):
     """The bank of a host with little memory. One pass hashes every byte and keeps only the rows of this job."""
 
-    def __init__(self, common, sweep, files, limit, total, device, experts):
+    def __init__(self, common, sweep, files, limit, total, device, experts, *, contract=None):
         """``files`` = ``[(path, tensor digest)]`` in row order; ``experts`` are those of this job, ``total`` those of the layer."""
         import torch
         kinds = {v: k for k, v in common._NAMES.items()}
@@ -487,11 +573,13 @@ class StreamBank(ExpertBank):
             small = {k: torch.frombuffer(raw, dtype=torch.uint8, count=v["data_offsets"][1] - v["data_offsets"][0], offset=v["data_offsets"][0]).clone().view(kinds[v["dtype"]]).reshape(v["shape"]) for k, v in spec.items() if k != "x"}
             heads.append((small, spec["x"], 8 + n))
         starts = [0, *torch.tensor([h[1]["shape"][0] for h in heads]).cumsum(0).tolist()]
-        self._index(torch, [s for s, *_ in heads], starts, total)
+        self._index(torch, [s for s, *_ in heads], starts, total, contract)
         width, kind, keep = heads[0][1]["shape"][1], kinds[heads[0][1]["dtype"]], torch.zeros(starts[-1], dtype=torch.bool)
+        if self.pool_rows is not None:
+            keep[self.pool_rows] = True
         for e in experts:
             keep[self.token[self.off[e]:self.off[e + 1]].cpu()] = True
-            if self.off[e + 1] - self.off[e] < width:
+            if self.off[e + 1] - self.off[e] < (width if self.pool_rows is None else 1):
                 keep[self.near_miss(e)[0].cpu()] = True
         where = torch.where(keep, keep.cumsum(0) - 1, -1)
         kept = torch.empty((int(keep.sum()), width), dtype=kind)
@@ -517,9 +605,14 @@ class StreamBank(ExpertBank):
 class Inputs:
     """Weights, Grams, sample counts and output Fishers of one layer, from the approved capture only."""
 
-    def __init__(self, spec, common, sweep, t, reader, digests, production, device, telemetry):
+    def __init__(self, spec, plan, common, sweep, t, reader, digests, production, device, telemetry):
         self.spec, self.common, self.sweep, self.t, self.reader, self.dev, self.telemetry, self.checked = spec, common, sweep, t, reader, device, telemetry, []
         unit = spec["unit"]
+        self.lattice = D.uses_mxl1(plan, unit)
+        self.contract = plan.get("numeric_contract") if unit["kind"] == "experts" else None
+        if unit["kind"] == "experts":
+            expected = ROUTED_ENCODER if (spec.get("allow_v11") or D.plan_allows_v11(plan)) and not unit.get("delta") else None
+            need(self.contract == expected, "wrong routed encoder contract")
         self.unit, self.layer, self.digests, self.production = unit, unit["layer"], digests, production
         stem, self.kind = ("head", "head") if unit["kind"] == "head" else (f"layer_{self.layer:02d}", "bank" if unit["kind"] == "experts" else "dense")
         root = Path(spec["capture"]["root"])
@@ -601,7 +694,7 @@ class Inputs:
         return self.common.unpack_gram(h.float()), sum(m["samples"] if self.kind == "head" else m["dense"][owner] for m in self.meta)
 
     def price(self, leaf):
-        """Keep the verified-zero reason first. Use unit prices for other routed experts and committed Fisher prices elsewhere."""
+        """Use the committed Fisher for dense leaves and the head. Record why a routed leaf has a unit price."""
         facts = [f[leaf] for _, f, _ in self.fishers]
         if not any(f["contributing"] for f in facts):
             return None, f"unit (verified: {sum(f['visits'] for f in facts)} visits, 0 completion cotangents)"
@@ -619,7 +712,7 @@ class Inputs:
         limit, total = self.t["swiglu_limit"], self.t["n_routed_experts"]
         if not host["bank_cache"]:
             banks = [self.verified(p, self.name, m, d) for (p, d), m in zip(self.blocks, self.meta)]
-            return ExpertBank(self.common, self.sweep, banks, limit, total, self.dev, host["unified"])
+            return ExpertBank(self.common, self.sweep, banks, limit, total, self.dev, host["unified"], contract=self.contract)
         cache = Path(os.environ.get("PQ_BANK_CACHE", "/bank"))
         want = {self.committed(p, self.name, m, d): p / self.name for (p, d), m in zip(self.blocks, self.meta)}
         # This job has the whole GPU, so no other job writes here. Files of other layers and the rest of a killed copy leave first.
@@ -629,7 +722,8 @@ class Inputs:
             facts["bytes"] = sum(n for _, n, _ in files)
         try:
             with self.telemetry.span("io_read", tier="nvme", file=self.name, bytes=sum(f.stat().st_size for f, *_ in files)):
-                return StreamBank(self.common, self.sweep, [(f, sha) for f, _, sha in files], limit, total, self.dev, range(*self.unit["experts"]))
+                return StreamBank(self.common, self.sweep, [(f, sha) for f, _, sha in files], limit, total, self.dev,
+                                  D.expert_ids(self.unit), contract=self.contract)
         except ValueError:  # A bad copy must leave too, or the next attempt would find it.
             [f.unlink() for f, *_ in files]
             raise
@@ -637,22 +731,45 @@ class Inputs:
     def batch(self, group):
         """``group`` = ``{leaf: spec}``. Returns the FP32 weights, the output prices and ``{owner: (H, samples, prior)}``."""
         import torch
-        t0, out = time.perf_counter(), dict(w={k: self.reader.fp32(v, self.dev) for k, v in group.items()}, price={k: self.price(k) for k in group}, gram={}, facts={})
+        out = dict(w={}, price={}, gram={}, provenance={}, mxl1={})
+        for leaf, spec in group.items():
+            if self.lattice:
+                stem, first, (n, k), _ = spec
+                w, s = (self.reader.raw(stem + suffix)[first:first+n] for suffix in (".weight", ".scale"))
+                need(w.shape == (n, k // 2), f"{leaf}: MXL1 source shape")
+                out["mxl1"][leaf] = self.common.Q.prepare_mxl1(s, w, self.dev)
+                out["w"][leaf] = self.common.fp32_weight(w.to(self.dev), s.to(self.dev), stem)
+            else:
+                out["w"][leaf] = self.reader.fp32(spec, self.dev)
         for leaf, (_, _, _, owner) in group.items():
             if owner in out["gram"]:
                 continue
             if ".experts." in leaf:
                 stem, e = leaf.rsplit(".", 1)[0], int(leaf.split(".")[4])
-                grams, facts = self.experts.stats(e, out["w"][stem + ".w1"], out["w"][stem + ".w3"])
-                out["facts"][e] = facts
-                out["gram"] |= {f"{stem}.{k}": (h, facts["n"], prior) for k, (h, prior) in grams.items()}
+                grams, prices = self.experts.stats(e, *(out["w"][f"{stem}.{k}"] for k in ("w1", "w3", "w2")))
+                out["gram"].update({f"{stem}.{k}": v for k, v in grams.items()})
+                if self.contract:
+                    for role in ("w1", "w3", "w2"):
+                        name, p = f"{stem}.{role}", prices.get(role)
+                        out["price"][name] = (None, "unit (routed policy)")
+                        out["provenance"][name] = dict(numeric_contract=self.contract)
+                        if p is not None:
+                            out["price"][name] = self.common.Q.shrink_routed_price(p, grams["w1"][1]), SWIGLU_PRICE
+                            out["provenance"][name]["price_sha256"] = bytes_sha256hex(p.cpu().numpy().astype("<f4", copy=False).tobytes())
             else:
                 out["gram"][owner] = *self.gram(owner), None
-        for owner, (h, n, prior) in out["gram"].items():  # ``factor_gram`` takes the identity for a Gram without energy.
+        out["price"].update({k: self.price(k) for k in group if k not in out["price"]})
+        for owner, (h, n, prior) in out["gram"].items():
             energy = [float(x.diagonal().sum(dtype=torch.float64)) for x in (h, prior) if x is not None]
-            need(all(math.isfinite(x) and x >= 0 for x in energy) and max(energy) > 0 and (n > 0 or prior is not None), f"{owner}: no Gram signal, {n} rows, energy {energy}")
-        out["load_s"] = time.perf_counter() - t0
+            need(all(math.isfinite(x) and x >= 0 for x in energy) and energy[-1] > 0 and (n > 0 or prior is not None), f"{owner}: no Gram signal, {n} rows, energy {energy}")
         return out
+
+    def factor(self, owner, gram):
+        Q = self.common.Q
+        if self.contract == ROUTED_ENCODER:
+            return factor_dsv41_gram(Q, *gram, owner.rsplit(".", 1)[1])
+        h, n, prior = gram
+        return Q.factor_gram(h, n, is_moe_expert=self.kind == "bank", prior=prior, max_beta=Q.HEAD_MAX_BETA if self.kind == "head" else 1.0)
 
 
 def shapes(group):
@@ -669,8 +786,9 @@ def _steps(common, unit, t, batch):
         return [{"head": ("head", 0, (t["vocab_size"], t["hidden_size"]), "head")}]
     if unit["kind"] == "dense":
         return shapes(common.leaves(t, unit["layer"], []))
-    first, last = unit["experts"]
-    return [{k: v for k, v in common.leaves(t, unit["layer"], range(lo, min(lo + batch, last))).items() if ".experts." in k} for lo in range(first, last, batch)]
+    ids = D.expert_ids(unit)
+    return [{k: v for k, v in common.leaves(t, unit["layer"], ids[i:i + batch]).items() if ".experts." in k}
+            for i in range(0, len(ids), batch)]
 
 
 def encode(spec, output, telemetry, device="cuda:0"):
@@ -683,12 +801,13 @@ def encode(spec, output, telemetry, device="cuda:0"):
     from .urtq_names import format_urtq_name
     from .urtq_spec import urtq_linear_bytes
 
+    plan = D.encode_plan(spec)
     t_start = time.perf_counter()
     common, sweep = _attach(spec)
-    C, Q, unit, host, guard, plan = common.C, common.Q, spec["unit"], spec["host"], spec["guard"], spec["plan_doc"]
-    allow_v11 = bool(spec.get("allow_v11"))
+    C, Q, unit, host, guard = common.C, common.Q, spec["unit"], spec["host"], spec["guard"]
+    allow_v11 = D.spec_allows_v11(spec)
     need([guard["base"][k] for k in ("rel_frob", "row_rel_frob", "row_min_rel_frob")] == [Q.COLLAPSE_REL_FROB, Q.COLLAPSE_ROW_REL_FROB, Q.COLLAPSE_ROW_MIN_REL_FROB], "the encoder has another base guard")
-    D.admits(spec["policy"], os.environ["WSC_HOST"], "encode", unit["kind"], unit["experts"])
+    D.admits(spec["policy"], os.environ["WSC_HOST"], "encode", unit["kind"], D.admission_span(unit))
     budget, peak = spec["budget"], 0
 
     def memory(label):
@@ -702,9 +821,18 @@ def encode(spec, output, telemetry, device="cuda:0"):
         t, reader, digests, production = _open_source(spec, common, unit["layer"])
         ph, store = common.Phases(device), common.Store(output, workers=2, limit=2 << 30)
         ctx_kwargs = dict(allow_v11=True) if allow_v11 else {}
-        ctx, inputs = Q.DeviceEncoderContext(device, max_tiles=host["max_tiles"], **ctx_kwargs), Inputs(spec, common, sweep, t, reader, digests, production, device, telemetry)
+        ctx, inputs = Q.DeviceEncoderContext(device, max_tiles=host["max_tiles"], **ctx_kwargs), Inputs(spec, plan, common, sweep, t, reader, digests, production, device, telemetry)
         work, bind = _steps(common, unit, t, host["batch"]), dict(unit=unit["id"], claim=f"{output.parent.parent.name}.{output.parent.name}")
-        records, files, cells, waited, col_chunk, turn = [], [], 0, 0.0, 8192 if unit["kind"] == "experts" else 32768, threading.Lock()
+        records, cells, waited, col_chunk, turn = [], 0, 0.0, 8192 if unit["kind"] == "experts" else 32768, threading.Lock()
+        sparse = "expert_ids" in unit
+        if sparse:
+            from .pqx_dsv41_sparse import expert_file
+
+        def publish(file, rows, tensors):
+            store.put(file, tensors)
+            store.mark(file.replace(".safetensors", ".json"), dict(rows=rows, digests=digests, inputs=inputs.checked, guard=guard, bind=bind), [file])
+            memory(file)
+
         if unit["kind"] == "experts":
             inputs.experts = inputs.bank(host)
         setup_s = time.perf_counter() - t_start
@@ -719,37 +847,54 @@ def encode(spec, output, telemetry, device="cuda:0"):
                 t0 = time.perf_counter()
                 b = next(batches)
                 waited += time.perf_counter() - t0
+                pending = {}
                 for group in shapes(step):
                     memory("before a batch")  # The next line clears the CUDA peak, which includes the load of the bank.
                     torch.cuda.reset_peak_memory_stats()
                     names, shape, tensors = list(group), list(group.values())[0][2], {}
                     with ph("factor"):
-                        factor = {o: Q.factor_gram(b["gram"][o][0], b["gram"][o][1], is_moe_expert=unit["kind"] == "experts", prior=b["gram"][o][2],
-                                                   max_beta=Q.HEAD_MAX_BETA if unit["kind"] == "head" else 1.0) for o in {s[3]: 0 for s in group.values()}}
+                        factor = {o: inputs.factor(o, b["gram"][o]) for o in {s[3]: 0 for s in group.values()}}
                     v11_kw = dict(allow_v11=True) if allow_v11 else {}
                     rates = D.unit_rates(names[0], unit, plan["menus"])
                     for rate in rates:
-                        name = format_urtq_name(rate, **v11_kw)
+                        name = D.routed_format(plan, rate, **v11_kw) if unit["kind"] == "experts" else format_urtq_name(rate, **v11_kw)
+                        lattice = name.startswith("MXL1_")
                         with ph("encode"):
-                            enc = Q.encode_urtq_batch(ctx, [b["w"][k] for k in names], [factor[group[k][3]] for k in names], rate, p_outs=[b["price"][k][0] for k in names],
+                            if lattice:
+                                from .mxl1 import layout_for
+                                enc = [Q.encode_mxl1_linear(ctx, b["mxl1"][k], b["w"][k], factor[group[k][3]], rate,
+                                                            p_out=b["price"][k][0]) for k in names]
+                            else:
+                                enc = Q.encode_urtq_batch(ctx, [b["w"][k] for k in names], [factor[group[k][3]] for k in names], rate, p_outs=[b["price"][k][0] for k in names],
                                                       col_chunk=col_chunk, out_device="cpu" if unit["kind"] == "head" else None, **v11_kw)
                         cells += len(enc)
-                        for leaf, r in zip(names, enc):
-                            layout, (_, n, prior), g = urtq_linear_bytes(shape[1], shape[0], rate, **v11_kw), b["gram"][group[leaf][3]], r.guard.record()
+                        for leaf, r in zip(names, enc, strict=True):
+                            (_, n, prior), g = b["gram"][group[leaf][3]], r.guard.record()
+                            info = b["mxl1"][leaf].info if lattice else None
+                            layout = layout_for(shape[1], shape[0], rate, info) if lattice else urtq_linear_bytes(shape[1], shape[0], rate, **v11_kw)
                             held = sum(v.numel() * v.element_size() for v in r.tensors.values())
                             need(held == layout.disk_bytes, f"wire bytes {leaf} {name}: {held} != {layout.disk_bytes}")
                             why = D.rejections(r.proxy_error, g, guard["max_row_rel_frob"])
                             records.append(dict(leaf=leaf, format=name, rate=rate, shape=shape, scale_dtype=r.scale_dtype, guard=g, guard_version=guard["version"], admitted=not why, rejected=why,
                                                 proxy_error=r.proxy_error if math.isfinite(r.proxy_error) else None, beta=r.beta, sigma_reg=r.sigma_reg, floored_rows=r.floored_rows,
-                                                price=b["price"][leaf][1], unit_price=b["price"][leaf][0] is None, samples=n, near_miss_prior=prior is not None, wire_bytes=layout.disk_bytes, resident_bytes=layout.resident_bytes))
+                                                price=b["price"][leaf][1], unit_price=b["price"][leaf][0] is None, samples=n,
+                                                near_miss_prior=prior is not None and (not inputs.contract or leaf.endswith(".w2")),
+                                                wire_bytes=layout.disk_bytes, resident_bytes=layout.resident_bytes, **b["provenance"].get(leaf, {})))
+                            if lattice:
+                                records[-1]["mxl1"] = info
+                            if sparse:
+                                file = expert_file(leaf, rate)
+                                rows, tensors = pending.setdefault(file, ([], {}))
+                                rows.append(records[-1])
                             tensors |= {f"{leaf}|{name}.{k}": v for k, v in r.tensors.items()}
+                            if sparse and len(rows) == 3:
+                                publish(file, *pending.pop(file))
                         del enc
-                    file = "head.safetensors" if unit["kind"] == "head" else common.tagged(unit["layer"], names[0].split(".", 2)[2].replace(".", "_") + f"_x{len(names)}")
-                    store.put(file, tensors)
-                    store.mark(file.replace(".safetensors", ".json"), dict(rows=records[-len(names) * len(rates):], digests=digests, inputs=inputs.checked, guard=guard, bind=bind), [file])
-                    files.append(file)
-                    memory(file)
+                    if not sparse:
+                        file = "head.safetensors" if unit["kind"] == "head" else common.tagged(unit["layer"], names[0].split(".", 2)[2].replace(".", "_") + f"_x{len(names)}")
+                        publish(file, records[-len(names) * len(rates):], tensors)
                     del factor, tensors
+                need(not pending, "incomplete sparse expert")
                 del b
             loop = time.perf_counter() - loop
         with telemetry.span("io_write", tier="shared_fs") as facts:
@@ -770,7 +915,7 @@ def encode(spec, output, telemetry, device="cuda:0"):
     timings = dict(setup_s=setup_s, io_read_s=reader_seconds(telemetry), io_wait_s=waited, compute_s=loop - waited, write_s=tail_s + stats["wait_s"], cells=cells, units=1,
                    peak_vram_bytes=sample["gpu_envelope_bytes"])
     D.write_dsv41_json(output / "unit.json", dict(got, schema="dsv41.encode_unit.v1", unit=unit, bind=bind, host=os.environ["WSC_HOST"], job=dict(exit=0, job=os.environ["WSC_JOB"]), read_back=read_back, capture=spec["capture"], env=_dsv41_environment(),
-                                            code_sha256=D.encode_code_sha256(spec["numerics_sha256"], spec["harness"], allow_v11=allow_v11), peak_bytes=process, wall_s=time.perf_counter() - t_start,
+                                            code_sha256=D.encode_code_sha256(spec["numerics_sha256"], spec["harness"], allow_v11=allow_v11, plan=plan), peak_bytes=process, wall_s=time.perf_counter() - t_start,
                                             phases_s=ph.s, store=stats, timings=timings, **sample))
 
 
@@ -794,10 +939,18 @@ def bundle(common, picks, out, *, allow_v11=False):
     out.mkdir(parents=True, exist_ok=True)
     tensors, override, want, payload, params = {}, {}, 0, 0, 0
     for leaf, (rate, v, scale) in picks.items():
-        leaf, k, n = common.artifact_name(leaf), len(v["su"]), len(v["sv"])
+        leaf = common.artifact_name(leaf)
         tensors |= {f"{leaf}.{key}": x.contiguous().cpu() for key, x in v.items()}
-        override[leaf] = U.leaf_descriptor(rate, scale, **v11_kw) | dict(logical_shape=[k, n], tile_words=v["ext.trellis"].shape[2])
-        layout = U.urtq_linear_bytes(k, n, rate, **v11_kw)
+        if "mxl1_plane" in v:
+            from . import mxl1
+            plane = mxl1.inspect_plane(v["mxl1_plane"].cpu().numpy().tobytes())
+            n, k = plane.shape
+            override[leaf] = mxl1.descriptor(rate)
+            layout = mxl1.layout_for(k, n, rate, plane.info)
+        else:
+            k, n = len(v["su"]), len(v["sv"])
+            override[leaf] = U.leaf_descriptor(rate, scale, **v11_kw) | dict(logical_shape=[k, n], tile_words=v["ext.trellis"].shape[2])
+            layout = U.urtq_linear_bytes(k, n, rate, **v11_kw)
         want += layout.disk_bytes
         payload += layout.resident_bytes
         params += k * n
@@ -806,10 +959,14 @@ def bundle(common, picks, out, *, allow_v11=False):
     head = D.dsv41_header(out / "model.safetensors")
     with safe_open(out / "model.safetensors", "pt") as f:
         markers = {k: f.get_tensor(k).view(1).view(torch.uint8).numpy().tobytes() for k in head if k.endswith(".urtq1")}
+        markers.update({k: f.get_tensor(k).numpy().tobytes() for k in head if k.endswith(".mxl1_plane")})
     shards = {"model.safetensors": dict(tensors=head)}
     tokens, codecs = U.derive_pqx_tokens(dict(tensor_storage=override), shards, markers, **v11_kw)
     v11 = allow_v11 and U.URTQ1_QUARTER_RATES_TOKEN in tokens
     base_summary = U.PQX_V11_SUMMARY | dict(bits=8 * payload / params) if v11 else U.PQX_SUMMARY
+    if any(k.endswith(".mxl1_plane") for k in markers):
+        tokens = sorted([*tokens, "moe_reference_boundaries"])
+        base_summary = base_summary | dict(bits=8 * payload / params)
     summary = base_summary | dict(codebook=U.summary_codebook(codecs), must_understand=tokens)
     D.write_dsv41_json(out / "config.json", dict(quantization_config=summary)), D.write_dsv41_json(out / "quantization_config.json", summary | dict(tensor_storage=override))
     validate = U.validate_pqx_1_1 if v11 else U.validate_pqx_1_0
@@ -856,18 +1013,18 @@ _TRITON_URTQ_BOOKS = {}
 _TRITON_URTQ_SCHEDULES = {}
 
 
-def _triton_rate_schedule(rate, dev, *, allow_v11=False):
-    """Per-`(dev, rate)` 256-entry ring-ordered `(end_by_offs, rep_by_offs)` for all 18 URTQ1 rates (0.5..8 bpw)."""
-    key = (dev, rate)
+def _triton_rate_schedule(rate, dev, *, allow_v11=False, lattice=False):
+    """The ring offsets and repeat flags of one device, rate and codec."""
+    key = (dev, rate, lattice)
     if key in _TRITON_URTQ_SCHEDULES:
         return _TRITON_URTQ_SCHEDULES[key]
     import torch
     from . import urtq_spec as U
 
     v11_kw = dict(allow_v11=True) if allow_v11 else {}
-    tile = U.urtq_rate(rate, **v11_kw)
+    tile = U.mxl1_tile(rate) if lattice else U.urtq_rate(rate, **v11_kw)
     p = torch.arange(256, dtype=torch.int64)
-    if allow_v11 and U.is_v11_quarter_rate(rate):
+    if lattice or allow_v11 and U.is_v11_quarter_rate(rate):
         end_p = (tile.ka + ((tile.mask >> (p % 4)) & 1)).cumsum(0)
     else:
         end_p = (p + 1) * U.k2_of(rate) // 2
@@ -908,6 +1065,7 @@ def _triton_render_sub_kernel():
         N,
         W32: tl.constexpr,
         HAS_REPEAT: tl.constexpr,
+        LATTICE: tl.constexpr,
         HASH_MULT: tl.constexpr,
     ):
         pid = tl.program_id(0).to(tl.int64)
@@ -932,10 +1090,23 @@ def _triton_render_sub_kernel():
         z = (h & 255) + ((h >> 8) & 255) + ((h >> 16) & 255) + (h >> 24)
         code = tl.load(book_ptr + z.to(tl.int32)).to(tl.float32)
         k_idx, n_idx = m * 16 + r, n * 16 + c
-        su = tl.load(su_ptr + k_idx).to(tl.float32)
-        sv = tl.load(sv_ptr + n_idx).to(tl.float32)
-        p1 = tl.inline_asm_elementwise("mul.rn.f32 $0, $1, $2;", "=f,f,f", [code, su], dtype=tl.float32, is_pure=True, pack=1)
-        val = tl.inline_asm_elementwise("mul.rn.f32 $0, $1, $2;", "=f,f,f", [p1, sv], dtype=tl.float32, is_pure=True, pack=1)
+        if LATTICE:
+            # The two inputs are the E8M0 grid [K/32,N] and the stretch table indexed by raw exponent.
+            e = tl.load(su_ptr + (m // 2) * (n64 * 16) + n_idx).to(tl.int32)
+            unit = (e << 23).to(tl.float32, bitcast=True)
+            stretch = tl.load(sv_ptr + e)
+            x = tl.inline_asm_elementwise("mul.rn.f32 $0, $1, $2;", "=f,f,f", [code, stretch], dtype=tl.float32, is_pure=True, pack=1)
+            v = tl.where(x < 0, -x, x)
+            # Compare to the scaled midpoints. Ties select the even E2M1 code. Zero is positive.
+            mag = (tl.where(v > 0.25*unit, 0.5, 0.) + tl.where(v >= 0.75*unit, 0.5, 0.)
+                   + tl.where(v > 1.25*unit, 0.5, 0.) + tl.where(v >= 1.75*unit, 0.5, 0.)
+                   + tl.where(v > 2.5*unit, 1., 0.) + tl.where(v >= 3.5*unit, 1., 0.) + tl.where(v > 5.*unit, 2., 0.))
+            val = tl.where((x < 0) & (mag != 0), -mag, mag).to(tl.float32) * unit
+        else:
+            su = tl.load(su_ptr + k_idx).to(tl.float32)
+            sv = tl.load(sv_ptr + n_idx).to(tl.float32)
+            p1 = tl.inline_asm_elementwise("mul.rn.f32 $0, $1, $2;", "=f,f,f", [code, su], dtype=tl.float32, is_pure=True, pack=1)
+            val = tl.inline_asm_elementwise("mul.rn.f32 $0, $1, $2;", "=f,f,f", [p1, sv], dtype=tl.float32, is_pure=True, pack=1)
         src = tl.load(src_ptr + n_idx * (m64 * 16) + k_idx)  # The source is [N, K] in row order, and the result is [K, N] in row order.
         diff = tl.inline_asm_elementwise("sub.rn.f32 $0, $1, $2;", "=f,f,f", [val, src], dtype=tl.float32, is_pure=True, pack=1)
         tl.store(out_ptr + k_idx * (n64 * 16) + n_idx, diff)
@@ -964,7 +1135,7 @@ def _render_urtq1_delta(trellis, su, sv, rate, source, dev, *, allow_v11=False):
     return _fused_delta(kernel, trellis, su, sv, rate, source, dev, **v11_kw)
 
 
-def _fused_delta(kernel, trellis, su, sv, rate, source, dev, *, allow_v11=False):
+def _fused_delta(kernel, trellis, su, sv, rate, source, dev, *, allow_v11=False, lattice=False):
     """One launch of ``kernel`` for each tile. It writes the ``[K, N]`` matrix, and the result is its transpose."""
     import torch
     from . import urtq_spec as U
@@ -974,11 +1145,11 @@ def _fused_delta(kernel, trellis, su, sv, rate, source, dev, *, allow_v11=False)
     with torch.no_grad():
         if dev not in _TRITON_URTQ_BOOKS:
             _TRITON_URTQ_BOOKS[dev] = torch.from_numpy(U.codeword_table()).to(dev)
-        end_tbl, rep_tbl = _triton_rate_schedule(rate, dev, **v11_kw)
+        end_tbl, rep_tbl = _triton_rate_schedule(rate, dev, lattice=lattice, **v11_kw)
         planes = trellis.to(dev).contiguous().view(torch.int32), su.to(dev).contiguous(), sv.to(dev).contiguous(), source.to(dev).contiguous()
         out = torch.empty((k_tiles * U.TILE, n_tiles * U.TILE), dtype=torch.float32, device=dev)
         kernel[(k_tiles * n_tiles,)](*planes, out, _TRITON_URTQ_BOOKS[dev], end_tbl, rep_tbl, k_tiles, n_tiles,
-                                     W32=w16 // 2, HAS_REPEAT=bool(rate < 1), HASH_MULT=U.HASH_MULTIPLIER, num_warps=4)
+                                     W32=w16 // 2, HAS_REPEAT=bool(rate < 1), LATTICE=lattice, HASH_MULT=U.HASH_MULTIPLIER, num_warps=4)
         return out.T
 
 
@@ -1059,11 +1230,138 @@ def _live_linear_chunked(trellis, su, sv, rate, ref, xs_ys, dev, tile_chunk=PARI
         return row
 
 
+def _expand_mxl1(trellis, plane, verifier):
+    import torch
+    raw = plane.numpy().tobytes()
+    grid, table, facts = verifier.verify(raw, trellis.size(0)*16, trellis.size(1)*16)
+    stretch = torch.zeros(256, dtype=torch.float32)
+    stretch[raw[4]:raw[4]+len(table)] = torch.from_numpy(table.copy())
+    return torch.from_numpy(grid.T), stretch, facts
+
+
+def _verify_mxl1_b2(picks, source, dev):
+    """Exercise all five specializations on the pilot planes, even for a subset menu."""
+    import torch
+    from . import mxl1, urtq_spec
+    from .urtq_names import MXL1_RATES
+
+    kernel, verifier, samples = _triton_render_sub_kernel(), mxl1.PlaneVerifier(), {}
+    for name, (rate, planes, _) in sorted(picks.items()):
+        if "mxl1_plane" in planes:
+            samples.setdefault(rate, (name, planes))
+    need(kernel is not None and samples, "missing MXL1 B2 kernel or pilot")
+    completed = []
+    for rate in MXL1_RATES:
+        name, planes = samples.get(rate, next(iter(samples.values())))
+        tr, cpu = planes["mxl1_trellis"], planes["mxl1_plane"]
+        if rate not in samples:
+            shape = (*tr.shape[:2], int(16 * rate))
+            tr = torch.arange(math.prod(shape), dtype=torch.int32, device=dev).to(torch.int16).view(shape)
+        grid, table, _ = _expand_mxl1(tr, cpu, verifier)
+        original = source(name)
+        actual = _fused_delta(kernel, tr, grid, table, rate, original, dev, lattice=True)
+        expected = urtq_spec.render_mxl1(tr.to(dev), cpu, rate) - original
+        need(torch.equal(actual.view(torch.int32), expected.view(torch.int32)), f"MXL1 B2 bit mismatch at {rate} bpw")
+        completed.append(rate)
+    return completed
+
+
+def _live_mxl1(ext, picks, names, dev):
+    """Observe the actual private device copy that pqx-ext #44 keeps for each plan."""
+    import torch
+    from . import mxl1, urtq_spec
+
+    class PlaneCopy(torch.utils._python_dispatch.TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            result = func(*args, **(kwargs or {}))
+            if func == torch.ops.aten._to_copy.default:
+                copies.append(result)
+            return result
+
+    plans, resident, render, expected = {}, [], {}, 0
+    for name in names:
+        rate, tensors, _ = picks[name]
+        tr = tensors["mxl1_trellis"].to(dev).contiguous()
+        cpu = tensors["mxl1_plane"]
+        copies = []
+        with torch.inference_mode(False), PlaneCopy():
+            plans[name] = ext.Mxfp4LatticePlan(tr, cpu)
+        need(len(copies) == 1 and copies[0].device == tr.device and copies[0].dtype == torch.int16
+             and copies[0].shape == cpu.shape, f"{name}: MXL1 resident plane")
+        resident.extend([tr, copies[0]])
+        render[name] = urtq_spec.render_mxl1(tr, cpu, rate)
+        plane = mxl1.inspect_plane(cpu.numpy().tobytes())
+        expected += mxl1.layout_for(*reversed(plane.shape), rate, plane.info).resident_bytes
+
+    def mm(name, x):
+        out = x.new_empty((len(x), render[name].shape[0]), dtype=torch.float32)
+        plans[name].run_into(x.contiguous(), out)
+        return out
+
+    return mm, render, _unique_bytes(resident) - expected
+
+
+def _pilot_routes(rates, m, topk, dev):
+    """Cycle through one expert per rate first. Each token has distinct experts."""
+    import torch
+
+    first = list(dict.fromkeys(rates))
+    order = [rates.index(r) for r in first]
+    order += sorted(set(range(len(rates))) - set(order))
+    slots = m * topk
+    for start in range(0, len(first), slots):
+        yield torch.tensor([order[(start+i) % len(order)] for i in range(slots)], device=dev).view(m, topk)
+
+
+def _mixed_terms(x, ids, weights, names, mx, mm, plan, workspace, limit, round_expert):
+    """Match vllm-pqx _mx_moe_pass. The pilot roster is in ascending global expert ID order."""
+    from torch.nn import functional as F
+    import torch
+
+    ids, order = ids.sort(dim=1)
+    weights = weights.gather(1, order)
+    rows, topk = ids.shape
+    terms = x.new_zeros((ids.numel(), x.shape[1]), dtype=torch.float32)
+    if plan is not None:
+        plan.run_into(x.repeat_interleave(topk, 0), ids.int().reshape(-1, 1), weights.reshape(-1, 1),
+                      terms, workspace(plan.workspace_bytes(ids.numel())))
+    completed = []
+    for e in ids.unique().tolist():
+        gate, up, down = names[3*e:3*e+3]
+        if gate in mx:
+            tok, slot = (ids == e).nonzero(as_tuple=True)
+            g, u = (mm(n, x[tok]).bfloat16().float() for n in (gate, up))
+            mid = (F.silu(g.clamp_max(limit)) * u.clamp(-limit, limit) * weights[tok, slot, None]).bfloat16()
+            term = mm(down, mid)
+            terms[tok*topk + slot] = term.bfloat16().float() if round_expert else term
+        completed.extend((gate, up, down))
+    terms = terms.view(rows, topk, -1)
+    total, *rest = terms.unbind(1)
+    for term in rest:
+        total = total + term
+    return total.contiguous(), terms, completed
+
+
+def _moe_errors(sweep, names, w, x, ids, wr, y, limit):
+    import torch
+    from torch.nn import functional as F
+
+    post, pre, hit = torch.zeros_like(y), torch.zeros_like(y), 0
+    for e in range(len(names)//3):
+        tok, sl = (ids == e).nonzero(as_tuple=True)
+        gate, up, down = names[3*e:3*e+3]
+        g, u = (F.linear(x[tok].float(), w[r]) for r in (gate, up))
+        s, a = sweep.swiglu(g, u, limit)[2], wr[tok, sl, None]
+        hit += int((g > limit).sum() + (u.abs() > limit).sum())
+        post.index_add_(0, tok, a * F.linear(s, w[down]))
+        pre.index_add_(0, tok, F.linear((a * s).bfloat16().float(), w[down]))
+    return dict(rel_post_down=_rel(y, post), rel_teacher_pre_down=_rel(y, pre), pre_vs_post=_rel(pre, post), clamped=hit)
+
+
 def live(sweep, picks, source, dev, limit, topk, ext=None, *, allow_v11=False):
     """Each dense leaf through ``Urtq1LinearPlan`` (or ``Urtq1LinearPlanV2`` for v1.1) and the experts through ``Urtq1MoePlan`` (or ``Urtq1MoePlanV2``):
     the error against the FP32 render, and the resident delta. ``pqx_dsv41_dag.check_live`` judges the result."""
     import torch
-    from torch.nn import functional as F
     from . import urtq_spec as U
     if ext is None:
         import pqx_ext as ext
@@ -1099,33 +1397,57 @@ def live(sweep, picks, source, dev, limit, topk, ext=None, *, allow_v11=False):
         if experts:
             p = next(x for x in picks if ".experts." in x).split(".experts.")[0] + ".experts."
             names = [f"{p}{e}.{r}" for e in experts for r in ("w1", "w3", "w2")]
-            planes = [[picks[n][1][k].to(dev).contiguous() for n in names] for k in ("ext.trellis", "su", "sv")]
-            H, I, E = len(planes[1][0]), len(planes[2][0]), len(experts)
-            if allow_v11:
-                plan = ext.Urtq1MoePlanV2(*planes, [1] * len(names), [0] * len(names), torch.arange(E, device=dev), H, I, topk, "silu", limit,
-                                          k4=[U.k4_of(picks[n][0]) for n in names])
+            mx = [n for n in names if "mxl1_plane" in picks[n][1]]
+            standard = [n for n in names if "su" in picks[n][1]]
+            need(len(mx) + len(standard) == len(names) and all(len({n in mx for n in names[j:j+3]}) == 1
+                 for j in range(0, len(names), 3)), "mixed family within one expert")
+            E, local = len(experts), len(standard) // 3
+            mm, w, delta = _live_mxl1(ext, picks, mx, dev) if mx else (None, {}, 0)
+            w.update({n: render(n) for n in standard})
+            I, H = w[names[0]].shape
+            if standard:
+                planes = [[picks[n][1][k].to(dev).contiguous() for n in standard] for k in ("ext.trellis", "su", "sv")]
+                slots = {n: j for j, n in enumerate(standard[::3])}
+                g2l = torch.tensor([slots.get(n, -1) for n in names[::3]], device=dev)
+            moe = out["moe"] = dict(experts=E, limit=limit, resident_delta=delta)
+            completed = set()
+            for boundary in D.MIXED_BOUNDARIES if mx else (None,):
+                plan = None
+                if standard:
+                    args = (*planes, [1] * len(standard))
+                    tail = ([0] * len(standard), g2l, H, I, 1 if mx else topk, "silu", limit)
+                    kw = dict(reference=True, round_expert_bf16=boundary == "complete_bf16") if mx else {}
+                    if allow_v11:
+                        plan = ext.Urtq1MoePlanV2(*args, *tail, k4=[U.k4_of(picks[n][0]) for n in standard], **kw)
+                    else:
+                        plan = ext.Urtq1MoePlan(*args, [U.k2_of(picks[n][0]) for n in standard], *tail, **kw)
+                    leaf_bytes = sum(U.urtq_linear_bytes(len(s), len(v), picks[n][0], **v11_kw).resident_bytes for n, s, v in zip(standard, *planes[1:]))
+                    diff = _unique_bytes(plan.resident_tensors()) - leaf_bytes - U.moe_plan_table_bytes(local, 3, E)
+                    if diff or delta:
+                        moe["resident_delta"] = delta or diff
+                for m in (6, 64):
+                    routes = _pilot_routes([picks[n][0] for n in names[::3]], m, topk, dev) if mx else (None,)
+                    for ids in routes:
+                        x = (torch.randn(m, H, device=dev, generator=gen) * 3).bfloat16()
+                        if ids is None:
+                            ids = torch.rand(m, E, device=dev, generator=gen).topk(topk).indices
+                        wr = torch.rand(m, topk, device=dev, generator=gen)
+                        if mx:
+                            wr.add_(0.125)
+                        wr = 1.5 * wr / wr.sum(1, keepdim=True)
+                        if mx:
+                            y, _, ran = _mixed_terms(x, ids, wr, names, mx, mm, plan, workspace, limit, boundary == "complete_bf16")
+                            completed.update((m, boundary, picks[n][0], n.rsplit(".", 1)[1]) for n in ran)
+                        else:
+                            y = torch.zeros_like(x)
+                            plan.run_into(x, ids.int().contiguous(), wr.contiguous(), y, workspace(plan.workspace_bytes(m)))
+                        worst = moe.setdefault(f"m{m}", {})
+                        for key, value in _moe_errors(sweep, names, w, x, ids, wr, y.float(), limit).items():
+                            worst[key] = max(worst.get(key, 0), value) if math.isfinite(value) else math.inf
+            if mx:
+                moe.update(completed=sorted(map(list, completed)), rates=sorted({r for _, _, r, _ in completed}))
             else:
-                k2 = [U.k2_of(picks[n][0]) for n in names]
-                plan = ext.Urtq1MoePlan(*planes, [1] * len(names), k2, [0] * len(names), torch.arange(E, device=dev), H, I, topk, "silu", limit)
-            leaf_bytes = sum(U.urtq_linear_bytes(len(s), len(v), picks[n][0], **v11_kw).resident_bytes for n, s, v in zip(names, *planes[1:]))
-            w = {n: render(n) for n in names}
-            out["moe"] = dict(experts=E, rates=sorted({picks[n][0] for n in names}), limit=limit, resident_delta=_unique_bytes(plan.resident_tensors()) - leaf_bytes - U.moe_plan_table_bytes(E, 3, E))
-            for m in (6, 64):  # Both sides of the staged-decode and matrix-unit boundary of a 16-expert plan.
-                x = (torch.randn(m, H, device=dev, generator=gen) * 3).bfloat16()
-                ids = torch.rand(m, E, device=dev, generator=gen).topk(topk).indices
-                wr = torch.rand(m, topk, device=dev, generator=gen)
-                wr = 1.5 * wr / wr.sum(1, keepdim=True)
-                y = torch.empty(m, H, dtype=torch.bfloat16, device=dev)
-                plan.run_into(x, ids.int().contiguous(), wr.contiguous(), y, workspace(plan.workspace_bytes(m)))
-                post, pre, hit = torch.zeros(m, H, device=dev), torch.zeros(m, H, device=dev), 0
-                for e in range(E):
-                    tok, sl = (ids == e).nonzero(as_tuple=True)
-                    g, u = (F.linear(x[tok].float(), w[f"{p}{experts[e]}.{r}"]) for r in ("w1", "w3"))
-                    s, a = sweep.swiglu(g, u, limit)[2], wr[tok, sl, None]
-                    hit += int((g > limit).sum() + (u.abs() > limit).sum())
-                    post.index_add_(0, tok, a * F.linear(s, w[f"{p}{experts[e]}.w2"]))
-                    pre.index_add_(0, tok, F.linear((a * s).bfloat16().float(), w[f"{p}{experts[e]}.w2"]))  # The teacher weights come before the w2 cast.
-                out["moe"][f"m{m}"] = dict(rel_post_down=_rel(y, post), rel_teacher_pre_down=_rel(y, pre), pre_vs_post=_rel(pre, post), clamped=hit)
+                moe["rates"] = sorted({picks[n][0] for n in names})
     return out
 
 
@@ -1142,7 +1464,9 @@ def parity(spec, output, telemetry, device="cuda:0", ext=None):
     source = lambda leaf: reader.fp32(leaves[leaf], source_device)
     units = D._units(spec["units"])
     listed = sorted(c for u in units.values() for c in u["cells"])
-    (rates, lost), picks, judged = D.picked(listed), {}, 0
+    sparse = any("expert_ids" in u["unit"] for u in units.values())
+    families = spec.get("plan_doc", {}).get("codec_family")
+    (rates, lost), picks, judged = D.picked(listed, sparse=sparse, families=families), {}, 0
     need(not lost, f"leaves without an admitted rate: {lost[:4]}")
     setup_s = time.perf_counter() - start
     with telemetry.span("compute"):
@@ -1154,15 +1478,23 @@ def parity(spec, output, telemetry, device="cuda:0", ext=None):
                 refs = {}
                 for r in m["rows"]:
                     if r["admitted"]:  # Every admitted cell, not only the one of the bundle.
-                        planes = {k: tensors[f"{r['leaf']}|{r['format']}.{k}"] for k in D.PLANES}
+                        planes = {k: tensors[f"{r['leaf']}|{r['format']}.{k}"] for k in D.cell_planes(r["format"])}
                         if r["leaf"] not in refs:
                             refs.clear()
                             refs[r["leaf"]] = source(r["leaf"])
-                        g = _guard_render_chunked(common, refs[r["leaf"]], planes["ext.trellis"], planes["su"], planes["sv"], r["rate"], device).record()
+                        if "mxl1_plane" in planes:
+                            from . import mxl1, urtq_spec
+                            cpu = planes["mxl1_plane"]
+                            need(mxl1.inspect_plane(cpu.numpy().tobytes()).info == r["mxl1"], "MXL1 parity plane")
+                            w = urtq_spec.render_mxl1(planes["mxl1_trellis"].to(device), cpu, r["rate"])
+                            g = common.Q.guard_render(refs[r["leaf"]], w, r["rate"]).record()
+                            del w
+                        else:
+                            g = _guard_render_chunked(common, refs[r["leaf"]], planes["ext.trellis"], planes["su"], planes["sv"], r["rate"], device).record()
                         why, where = D.rejections(r["proxy_error"], g, spec["guard"]["max_row_rel_frob"]), f"stored render {r['leaf']} {r['rate']}"
                         need(not why and all(abs(g[k] - r["guard"][k]) <= 1e-3 * max(1.0, r["guard"][k]) for k in ("rel_frob", "max_row_rel_frob")), f"{where}: {why} {g} against the record {r['guard']}")
                         judged += 1
-                        if r["rate"] == rates[r["leaf"]]:
+                        if r["rate"] == rates.get(r["leaf"]):
                             picks[r["leaf"]] = r["rate"], {k: v.clone() for k, v in planes.items()}, r["scale_dtype"]
                 refs.clear()
                 del tensors
@@ -1171,9 +1503,16 @@ def parity(spec, output, telemetry, device="cuda:0", ext=None):
         experts = {x.split(".")[4] for x in picks if ".experts." in x}
         allow_v11 = bool(spec.get("allow_v11"))
         v11_kw = dict(allow_v11=True) if allow_v11 else {}
+        if families and spec["layer"] >= 0:
+            b2_rates = _verify_mxl1_b2(picks, source, device)
         result = live(sweep, picks, source, device, t["swiglu_limit"], min(t["num_experts_per_tok"], len(experts) or 1), ext, **v11_kw)
     doc = dict(schema="dsv41.parity.v6", layer=spec["layer"], guard=spec["guard"], units={n: D.digest(u) for n, u in units.items()}, cell_list=listed, stored_guard_checked=judged, native_fallback=[], rates={k: v[0] for k, v in picks.items()},
                bundle=bundle(common, picks, Path(os.environ["TMPDIR"]) / "bundle", **v11_kw), live=result, env=_dsv41_environment(), timings=dict(setup_s=setup_s, compute_s=time.perf_counter() - start - setup_s, cells=judged, units=1))
+    if families:
+        doc["codec_family"] = families
+        doc["accounting_scope"] = D.PILOT_SCOPE
+        if spec["layer"] >= 0:
+            doc["mxl1_b2_rates"] = b2_rates
     doc["resident_delta_bytes"] = [v["resident_delta"] for v in (*result["linear"].values(), *filter(None, [result["moe"]]))]
     doc.update(gpu_memory(spec, common))
     doc["timings"]["peak_vram_bytes"] = doc["gpu_envelope_bytes"]
@@ -1324,8 +1663,12 @@ class PoolDeltas:
         spec = D.read(request)
         self.common, self.t, self.device, self.span, self.experts, self.upload = sys.modules["dsv41_common"], t, device, span, experts, _b2_upload_bytes(spec)
         self.plan, self.pool = D.open_pool(spec)
+        if self.plan and "codec_family" in self.plan:
+            from .mxl1 import PlaneVerifier
+            self.verifier = PlaneVerifier()
         self.allow_v11 = bool(self.plan and self.plan.get("allow_v11")) or bool(getattr(self.pool, "allow_v11", False))
         b2_cfg = spec.get("b2", {})
+        self.refinement = D.refinement_units(self.plan) if "refinement" in spec else None
         routed_filter = b2_cfg.get("routed_formats_filter")
         if routed_filter is not None:
             allowed = set(routed_filter)
@@ -1352,15 +1695,21 @@ class PoolDeltas:
 
     def sized(self, rows, at, sha):
         """The index of one layer with the bytes that each file takes on the device: its pool tensors and its source tensors."""
-        if self.routed_formats_filter is not None:
-            rows = {leaf: {fmt: row for fmt, row in by.items() if self._keep_cell(leaf, fmt)} for leaf, by in rows.items()}
-            at = {(leaf, fmt): f for (leaf, fmt), f in at.items() if self._keep_cell(leaf, fmt)}
+        if self.routed_formats_filter is not None or self.refinement is not None:
+            at = {cell: f for cell, f in at.items() if self._keep_cell(*cell)
+                  and (self.refinement is None or f.partition("/")[0] in self.refinement)}
+            rows = {leaf: {fmt: row for fmt, row in by.items() if (leaf, fmt) in at} for leaf, by in rows.items()}
             used = set(at.values())
             sha = {f: d for f, d in sha.items() if f in used}
-        names = {}
-        for (leaf, _), f in at.items():
+        names, extra = {}, {}
+        for (leaf, fmt), f in at.items():
             names.setdefault(f, set()).add(leaf)
-        return rows, at, sha, {f: (self.pool.root / f).stat().st_size + sum(b - a for a, b in (self.source.rows[k]["data_offsets"] for k in self.sources(x))) for f, x in names.items()}
+            if fmt.startswith("MXL1_"):
+                n, k = rows[leaf][fmt]["shape"]
+                # Reserve the expanded grid and FP32 table as well as the file during read-ahead.
+                extra[f] = extra.get(f, 0) + n*k//32 + 1024
+        return rows, at, sha, {f: (self.pool.root / f).stat().st_size + extra.get(f, 0) +
+                              sum(b - a for a, b in (self.source.rows[k]["data_offsets"] for k in self.sources(x))) for f, x in names.items()}
 
     def index(self, layer):
         """The checked cells of one layer. The next layer is read ahead."""
@@ -1389,11 +1738,22 @@ class PoolDeltas:
         return out
 
     def read(self, file, sha, names):
-        """``(pool tensors, source tensors)`` of one file on the device. Both have their committed digests."""
+        """Verify each file and expand its exponent grids before the existing asynchronous upload."""
         path = self.pool.root / file
         got = self.common.read_tensors(path, sha)
         _drop_page_cache(path)
-        return tuple(_upload(x, self.device, self.copies) for x in (got, {k: self.stored(k) for k in self.sources(names)}))
+        facts = {}
+        verifier = getattr(self, "verifier", None)
+        for key in tuple(got):
+            if key.endswith(".mxl1_plane"):
+                from .mxl1 import PlaneVerifier
+                verifier = verifier or PlaneVerifier()
+                tr = got[key.removesuffix("plane") + "trellis"]
+                got[key], got[key + ".stretch"], facts[key] = _expand_mxl1(tr, got[key], verifier)
+        got = _upload(got, self.device, self.copies)
+        for key, info in facts.items():
+            got[key] = got[key], got.pop(key + ".stretch"), info
+        return got, _upload({k: self.stored(k) for k in self.sources(names)}, self.device, self.copies)
 
     def open(self, layer):
         """The files of one layer. The first call starts their reads.
@@ -1436,6 +1796,14 @@ class PoolDeltas:
                 got, raw = self.files.take(self.files.file[leaf, name], leaf)
                 if not out:
                     source = self.original(leaf, raw)
+                if name.startswith("MXL1_"):
+                    grid, stretch, info = got[f"{leaf}|{name}.mxl1_plane"]
+                    tr = got[f"{leaf}|{name}.mxl1_trellis"]
+                    kernel = _triton_render_sub_kernel()
+                    need(kernel and info == row["mxl1"] and source.shape == (16*tr.size(1), 16*tr.size(0)),
+                         f"{leaf}: MXL1 B2 plane, shape or kernel")
+                    out[name] = _fused_delta(kernel, tr, grid, stretch, row["rate"], source, self.device, lattice=True)
+                    continue
                 out[name] = _render_urtq1_delta(*(got[f"{leaf}|{name}.{k}"] for k in ("ext.trellis", "su", "sv")), row["rate"], source, self.device, **v11_kw)
         return out
 
@@ -1569,9 +1937,9 @@ def b2(spec, output, telemetry, device="cuda:0", request=Path("/scratch/request.
     common, sweep = _attach(spec)
     part, runtime, method, model = spec["part"], spec["runtime"], spec["pins"]["method"], _model(spec)
     # The facts of the release decision, from the bytes that this job opens, before any forward work.
-    decision = D.read_dsv41_decision(spec["decision"]["path"], spec["decision"]["sha256"])
-    _, pool = D.open_pool(spec)
-    facts = D.b2_facts(spec, None, pool, D.generation(Path(spec["capture"]["root"]) / "GENERATION.json")["identity_sha256"], spec["b2"]["roster_sha256"])
+    decision = D.read_dsv41_decision(**spec["decision"], wave="wave_inputs" in spec)
+    plan, pool = D.open_pool(spec)
+    facts = D.b2_facts(spec, plan, pool, D.generation(Path(spec["capture"]["root"]) / "GENERATION.json")["identity_sha256"], spec["b2"]["roster_sha256"])
     D.decided(decision["evidence"], facts)
     need([D.file_sha(model / n) for n in ("config.json", "model.safetensors.index.json")] == [facts[k] for k in ("config_sha256", "index_sha256")], "the model is not that of the decision")
     ram, ahead, pending = _b2_store_budgets(spec)
@@ -1605,7 +1973,7 @@ def b2(spec, output, telemetry, device="cuda:0", request=Path("/scratch/request.
     doc, last = D.read(output / name), part["layers"] is not None and part["layers"][0] == 0
     need(last or doc.get("handoff"), "no state for the next part")
     if spec["host"]["model"] == "shared":
-        check_shared(spec["pins"]["shared_source"], model)  # No shard was written while the job read it.
+        D.check_shared(spec["pins"]["shared_source"], model)  # No shard was written while the job read it.
     sample = gpu_memory(spec, common, doc["peaks"]["cuda_reserved"], doc["peaks"]["rss"])
     D.write_dsv41_json(output / "part.json", dict(schema="dsv41.b2_part.v2", part=part, files=files, sweep=name, env=_dsv41_environment(), state=dict(sha256=None if last else doc["handoff"]["sha256"], dir=spec["state_dir"]),
                                             draw_disjoint_provenance=doc["identity"]["draw"]["disjoint_provenance"],

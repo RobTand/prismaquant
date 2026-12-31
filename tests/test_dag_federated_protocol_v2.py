@@ -6,8 +6,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from prismaquant import dag_federated_protocol as wire
-from prismaquant.urtq_names import RATES, format_urtq_name
+from prismaquant import dag_federated_contracts as contracts, dag_federated_protocol as wire
+from prismaquant.urtq_names import QUARTER_RATES, RATES, RATES_V11, format_urtq_name
 
 
 GOLDEN = Path(__file__).parent / "dag_fixtures" / "dag_federated_v2_golden.json"
@@ -129,6 +129,26 @@ def test_exact_six_rate_expert_and_all_fourteen_rates(golden):
     for k in (0, 17, True, 16.0):
         with pytest.raises(ValueError):
             replace(golden.manifest, k=k)
+
+
+def test_v11_menu_roundtrips_without_changing_the_v10_roster(golden):
+    assert contracts.FEDERATED_URTQ_RATES == RATES
+    assert contracts.FEDERATED_URTQ_QUARTER_RATES == QUARTER_RATES == (0.5, 0.75, 1.25, 1.75)
+    assert contracts.FEDERATED_URTQ_RATES_V11 == RATES_V11 and len(RATES_V11) == 18
+    names = [format_urtq_name(r, allow_v11=True) for r in RATES_V11]
+    assert wire.validate_rate_menu(names) == RATES_V11
+    for rate, label in zip(RATES_V11, names, strict=True):
+        assert contracts.fed_is_v11_quarter_rate(rate) == (rate in QUARTER_RATES)
+        assert contracts.fed_urtq_rate(rate) == contracts.fed_parse_urtq_name(label) == rate
+        assert contracts.fed_format_urtq_name(rate) == label
+    with pytest.raises(ValueError, match="invalid rate menu"):
+        wire.validate_rate_menu([*RATES_V11, 1])
+    with pytest.raises(ValueError, match="duplicate rate"):
+        wire.validate_rate_menu([0.5, "URTQ1_KA0_M5555"])
+    comp = replace(golden.manifest.computation, candidate_rate_menu=RATES_V11)
+    manifest = roundtrip(replace(golden.manifest, computation=comp).signed(SEEDS["controller"]))
+    assert manifest.authentic(golden.controller) and list(manifest.expected_rate_bytes_map) == names
+    assert roundtrip(replace(golden.capability, rate_menu=names)).rate_menu == RATES_V11
 
 
 def test_indexless_weights_readme_commits_and_budgets(golden):
@@ -560,6 +580,7 @@ def test_file_only_child_and_cancellation(golden):
     request = roundtrip(wire.SandboxChildRequest("routed_moe_encode", files, "/out", 0, 100.5, 2048, 512, (2.5,),
                                                 computation.numeric_contract_sha256,
                                                 computation.encoder_contract_version, policy))
+    assert roundtrip(replace(request, rate_menu=RATES_V11)).rate_menu == RATES_V11
     result = roundtrip(wire.SandboxChildResult(golden.worker_claim.upload))
     assert result.output_path(request) == "/out/URTQ1_KA2_MAAAA.bin"
     with pytest.raises(ValueError):

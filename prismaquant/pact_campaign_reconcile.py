@@ -33,7 +33,7 @@ from .dag_federated_contracts import (
     VolunteerEventKind as Event, VolunteerRoute, validate_dag_stage_order,
 )
 from .dag_federated_protocol import (
-    ComputeInputManifestV2, EXPERT_ROLE_ORDER, ServerVerifiedReceipt, TrustClass, WorkManifestV2, WorkerClaimEnvelope,
+    EXPERT_ROLE_ORDER, MAX_SAFE_INTEGER, ServerVerifiedReceipt, TrustClass, WorkManifestV2, WorkerClaimEnvelope,
 )
 from .dag_graph import CAPTURES, CampaignGraph, Node, TARGETS, stage3_joins, stage_of, tier_node
 from .dag_protocol import RETRYABLE, FailureClass, HostYield, JobState, ResourceReq, SubmissionRecord, check, placement_limits
@@ -79,6 +79,7 @@ CONTROLLER_KEYS = {"roster_kind", "tiers", "tier_sources", "default_tier", "arm_
 FAMILIES = {family.SCHEMA: family for family in (pqx_dsv41_dag, g3_dag)}
 ALL_TARGETS = (*TARGETS, *(target for family in FAMILIES.values() for target in family.TARGETS))
 PRIVATE = (GPU - {"measure"}) | EXPORT | pqx_dsv41_dag.STAGES | g3_dag.STAGES | {"federated_collect"}
+PILOT_SOLVE = "trusted_dsv41_solve"
 FALLBACK = VolunteerRoute.ROUTE_TRUSTED_FLUX_FALLBACK
 
 
@@ -1011,7 +1012,8 @@ class FederatedPilot:
 
     experts maps the native wire or expert node to its signed manifest. The trusted workers supply
     the preparation, assembly or fallback, and release jobs through the same Node and pin interfaces.
-    Prep publishes input_manifest and reference (w1, w3, w2, h13 and h2 tensors). Supply leaf_ids and
+    Prep publishes input_manifest and reference (w1, w3, w2, h13 and h2 tensors). Relay jobs
+    also pin numeric_contract and either each Gram/prior by role or the RollingGramWindow tree. Supply leaf_ids and
     runtime to verify_queue. Mode A publishes seal and pool (DSV) or seal, catalog and selected (Qwen).
     DSV units carry candidate_receipts. The trusted manifest maps leaf|format to each receipt in mode_a.trusted_receipts.
     """
@@ -1024,6 +1026,9 @@ class FederatedPilot:
     verifier_public_key: bytes
     queue: TrustClass = TrustClass.PUBLIC_VOLUNTEER
     depth_pilots: tuple = ()
+    staging_store: object = field(default=None, repr=False)
+    relay_client: object = field(default=None, repr=False)
+    boinc_submitter: object = field(default=None, repr=False)
 
 
 def verify_collected_expert(verifier, collection, queue):
@@ -1172,13 +1177,16 @@ def _accept_assembly(pins, request, public, dsv):
         require(catalog[r.rate_label][r.leaf_id] == entry, "wrong federated wire receipts")
 
 
-def federated_pilot_graph(base, pilot, *, controller=None, max_failures=3, max_row_rel_frob=None):
+def federated_pilot_graph(base, pilot, *, controller=None, staging_store=None, max_failures=3, max_row_rel_frob=None):
     """Splice collection into the native producer rows. A failed verification advances to the next DAG round."""
     from . import pact_campaign_wire
     from .dag_federated_backend import CAMPAIGNS, collection_node
+    from .dag_federated_sidecars import prepared_inputs, public_metadata
     from .dag_federated_protocol import ed25519_public_key
 
     dsv = pilot.family == DagModelFamily.DSV41_UNIT_JSON
+    store = controller.staging_store if controller else (staging_store or pilot.staging_store)
+    maximum = store.config.max_single_upload_bytes if store is not None else MAX_SAFE_INTEGER
     family = pqx_dsv41_dag if dsv else pact_campaign_wire
     capture, depth, seal, score, solve = (("dsv41_capture", "dsv41_depth_gate", "dsv41_encode", "dsv41_b2", "dsv41_solve")
                                         if dsv else ("capture", "qwen_depth_gate", "wire", "stage1", "solve"))
@@ -1214,8 +1222,15 @@ def federated_pilot_graph(base, pilot, *, controller=None, max_failures=3, max_r
 
     manifests = set()
     for target, manifest in pilot.experts.items():
+        if dsv and target in nodes:
+            require(depth not in nodes[target].any_after, "sparse v6 units are assembly-only")
         require(target.startswith(seal + "[") and target in nodes and depth in nodes[target].after
                 and manifest.sha256 not in manifests, "duplicate, pilot or unknown expert")
+        if dsv:
+            # Native encode descriptors have no parent inputs. A v6 depth gate is only a scheduling dependency.
+            spec = base.prepare(target, {})
+            if spec.get("op") == "encode":
+                family.require_volunteer_unit(spec["plan_doc"], spec["unit"])
         manifests.add(manifest.sha256)
         suffix = manifest.sha256
         prep, prior = f"expert_prep[{suffix}]", None
@@ -1238,6 +1253,7 @@ def federated_pilot_graph(base, pilot, *, controller=None, max_failures=3, max_r
     if dsv:
         depend(score, seal)
         add(solve, 6, (score, seal))
+        nodes[solve] = replace(nodes[solve], operation=PILOT_SOLVE)
     add("mode_a", 7, (seal, score, solve))
     if dsv:
         add("dsv41_export", 8, ("mode_a", solve))
@@ -1259,7 +1275,13 @@ def federated_pilot_graph(base, pilot, *, controller=None, max_failures=3, max_r
         stage = stage_of(name)
         manifest = work.get(name)
         if stage == "federated_collect":
-            return dict(queue=pilot.queue, manifest=asdict(manifest))
+            request = dict(queue=pilot.queue, manifest=asdict(manifest))
+            if store is not None:
+                pins = _one(parents, "expert_prep")
+                _, keys, _ = public_metadata(manifest, pins, maximum)
+                publication = {k: pins[k] for k in ("input_manifest", "numeric_contract", *keys) if k in pins}
+                request.update(sidecar_keys=keys, publication=publication)
+            return request
         if "mode_a" in parents:
             trusted = parents["mode_a"]
             seal_doc = TrustedPoolSealContract(**_doc(trusted["seal"]))
@@ -1317,9 +1339,10 @@ def federated_pilot_graph(base, pilot, *, controller=None, max_failures=3, max_r
             _accept_verdict(WorkManifestV2.parse(request["manifest"]), _doc(request["collection"]),
                             _doc(pins["verdict"]), pilot.verifier_public_key, controller)
             return pins
-        pins = pilot.accept(stage, request, output)
+        pins = pilot.accept(solve if stage == PILOT_SOLVE else stage, request, output)
         if stage == "expert_prep":
-            ComputeInputManifestV2.parse(_doc(pins["input_manifest"])).require_for(WorkManifestV2.parse(request["manifest"]))
+            validate = public_metadata if store is not None else prepared_inputs
+            validate(WorkManifestV2.parse(request["manifest"]), pins, maximum)
         if stage == "trusted_fallback":
             _accept_assembly(pins, request, pilot.verifier_public_key, dsv)
             if request["route"] == FALLBACK and controller:
@@ -1341,7 +1364,7 @@ def federated_pilot_graph(base, pilot, *, controller=None, max_failures=3, max_r
                     verifier_key=pilot.verifier_public_key)
         return pins
 
-    extra = {stage_of(name) for name in work}
+    extra = {nodes[name].operation or stage_of(name) for name in work}
     return CampaignGraph(nodes, root=base.root, prepare=prepare, accept=accept, store=base.store)
 
 
@@ -1916,21 +1939,23 @@ def run_worker(run_stage, stage, request_path, digest, attempt):
         if rank:
             directory = directory.with_name(f"{attempt}-rank-{rank}")
         directory.mkdir()
-        output = directory / ("result" if stage in PRIVATE else "stage")
+        operation = request.get("operation", stage)
+        require(operation == stage or (stage, operation) == ("dsv41_solve", PILOT_SOLVE), "wrong worker operation")
+        output = directory / ("result" if operation in PRIVATE else "stage")
         evidence = {}
         telemetry = WorkerTelemetry(native if not rank else directory)
         with telemetry.hardware() if os.environ.get("CUDA_VISIBLE_DEVICES", "-1") not in ("", "-1") else nullcontext():
-            if stage in pqx_dsv41_dag.STAGES:  # These workers time their own reads, encoding and writes.
+            if operation in pqx_dsv41_dag.STAGES:  # These workers time their own reads, encoding and writes.
                 from .pqx_dsv41_workers import execute_dsv41
                 evidence["memory"] = execute_dsv41(pqx_dsv41_dag.attempt_spec(request), output, telemetry)
-            elif stage in g3_dag.STAGES:
+            elif operation in g3_dag.STAGES:
                 run_stage(stage, request["spec"], output, telemetry)
             else:
                 with telemetry.span("compute"):
                     _execute(run_stage, stage, request["spec"], output)
         if not rank:
             with telemetry.span("verify"):
-                tree = _campaign_tree(output, stage, sync=True)
+                tree = _campaign_tree(output, operation, sync=True)
             publish_staged_json(directory / "completion.json", dict(key=path.parent.name, request=digest,
                                 attempt=int(attempt), tree=tree, **evidence))
         return 0
@@ -1956,8 +1981,7 @@ def run_worker(run_stage, stage, request_path, digest, attempt):
         return code
 
 
-def campaign_status(out):
-    """Read the last observation without opening SQLite or querying the scheduler."""
+def _observation(out):
     saved = campaign_json(read_document(Path(out).resolve() / "status.json", 16 << 20)[0])
     require(saved["schema"] == "prismaquant.pact_status.v1" and saved["target"] in ALL_TARGETS
             and saved["exit_code"] in (0, 2, 3, 4, 5), "unknown status")
@@ -1965,6 +1989,17 @@ def campaign_status(out):
         require(saved["target"] in saved["nodes"] and saved["nodes"].keys() == saved["attempts"].keys()
                 and all(a["state"] == JobState.SUCCEEDED and a["pin"] for a in saved["attempts"].values()),
                 "incomplete status")
+    return saved
+
+
+def campaign_status(out):
+    """Check the published expansion against its terminal pin without querying the scheduler."""
+    saved = _observation(out)
+    attempt = saved["attempts"].get("dsv41_select")
+    if "expanded_from" in saved and attempt and attempt["pin"]:
+        receipt = _doc(attempt["pin"])
+        require(receipt["node_key"] == attempt["key"] and saved["expanded_from"] == codec.sha256(
+            receipt["outputs"] | {"@result": dict(sha256=attempt["key"])}), "invalid status expanded_from")
     return saved
 
 
@@ -1995,9 +2030,13 @@ def campaign_snapshot(plan, result, records):
                        waiting=result.waiting, coverage=result.coverage, reason=reason, exit_code=code)
 
 
+def _status_nodes(graph):
+    return {n: dict(after=node.after, any_after=node.any_after, resources=asdict(node.resource_req)) for n, node in graph.nodes.items()}
+
+
 def _preview_campaign(graph, plan, saved, gate):
     bound, accepted, missing = {}, {}, []
-    for name, node in graph.nodes.items():
+    for name, node in graph.walk(accepted, lambda g: plan.update(nodes=_status_nodes(g), expanded_from=g.expanded_from)):
         if all(p in accepted for p in node.after):
             job = bound[name] = graph.bind(name, bound, accepted)
             attempt = saved.get(name, {})
@@ -2031,8 +2070,12 @@ def _preview_campaign(graph, plan, saved, gate):
             if size > capacity[fs]:
                 return plan | dict(exit_code=3, reason="RESOURCE_REFUSAL", first_unmet=name, device=fs,
                                    requested=size, available=capacity[fs])
-    return plan | dict(exit_code=0, reason="PREVIEW", missing=missing, first_unmet=next(iter(missing), None),
-                       deferred={n: [p for p in graph.parents[n] if p not in accepted] for n in missing if n not in bound})
+    deferred = {n: [p for p in graph.parents[n] if p not in accepted] for n in missing if n not in bound}
+    if graph.expansion and not graph.expanded_from:
+        plan["expansion_pending"] = graph.expansion[0]
+        missing.append(plan["target"])
+        deferred[plan["target"]] = [graph.expansion[0]]
+    return plan | dict(exit_code=0, reason="PREVIEW", missing=missing, first_unmet=next(iter(missing), None), deferred=deferred)
 
 
 def _limits(profile, live):
@@ -2055,6 +2098,10 @@ def _family(spec, until):
     schema = doc.get("schema")
     family = FAMILIES.get(schema)
     targets = family.TARGETS if family else TARGETS
+    if family is pqx_dsv41_dag:
+        targets = tuple(t for t in targets if (t == family.QM) == ("qm" in doc))
+        if not until and not {"qm", "sparse_policy"} & doc.keys():
+            until = "dsv41_b2"
     until = until or ("g3_measure" if family is g3_dag and not doc.get("comparisons") else targets[-1])
     require(until in targets, f"{until} is not a target of {schema}")
     raw, docs = (g3_dag.g3_recipe if family is g3_dag else family.recipe if family else _recipe)(spec, until)
@@ -2114,9 +2161,59 @@ def _start_relay(stack, backend, address, **options):
     stack.callback(sampler.request_stop)
 
 
+def _public_relay(pilot, settings):
+    """Validate the queue, campaign and destinations before issuing staging tokens."""
+    from .dag_federated_local_staging import LOCAL_MAX_OBJECT_BYTES
+    from .dag_federated_protocol import ed25519_public_key
+    from .dag_federated_r2_meter import R2SpendCeilingConfig
+    from .federated_relay_client import RelayClient, StagingClient
+
+    require(pilot is not None and pilot.experts
+            and pilot.queue in (TrustClass.PUBLIC_VOLUNTEER, TrustClass.TRUSTED_REMOTE_FLEET),
+            "v2 relay requires a public or trusted remote pilot")
+    settings = dict(check.mapping(settings, where="relay_v2"))
+    require(settings.keys() <= {"origin", "staging_origin", "staging_kind", "max_single_upload_bytes"},
+            "unknown v2 relay setting")
+    config = pilot.controller
+    public = pilot.queue == TrustClass.PUBLIC_VOLUNTEER
+    registry = config.get("campaign_registry")
+    keys = config.get("keys", {})
+    if public:
+        require(registry is not None, "public queue needs a registry")
+    else:
+        require(pilot.boinc_submitter is None, "BOINC requires the public volunteer queue")
+        require(config.get("workers") and not config.get("allow_public_enrollment")
+                and TrustClass.PUBLIC_VOLUNTEER not in keys, "trusted remote fleet requires only static worker keys")
+    require(not config.get("send") and len({m.binding.campaign_id for m in pilot.experts.values()}) == 1,
+            "expected one approved campaign and one relay sender")
+    seed = keys.get(pilot.queue)
+    key = ed25519_public_key(seed)
+    for manifest in pilot.experts.values():
+        require(manifest.authentic(key), "wrong campaign signing key")
+        if public:
+            registry.authorize_work(manifest)
+    client, store = pilot.relay_client, pilot.staging_store
+    require((client is None) == ("origin" in settings) and (store is None) == ("staging_origin" in settings),
+            "supply one relay and one staging store")
+    if client is None:
+        client = RelayClient(settings["origin"], seed, queue=pilot.queue)
+    if store is None:
+        kind = settings.get("staging_kind", "local")
+        require(kind in ("local", "r2"), "unknown staging kind")
+        maximum = LOCAL_MAX_OBJECT_BYTES if kind == "local" else R2SpendCeilingConfig.max_single_upload_bytes
+        limits = R2SpendCeilingConfig(max_single_upload_bytes=settings.get("max_single_upload_bytes", maximum))
+        store = StagingClient(settings["staging_origin"], key, config=limits)
+    else:
+        require(not {"max_single_upload_bytes", "staging_kind"} & settings.keys(), "use the configured store limit")
+    require(client.queue == pilot.queue and key == client.mint.public_key == store.public_key
+            and client.origin != getattr(store, "origin", None), "wrong relay or staging binding")
+    return client, dict(config, staging_store=store, allow_public_enrollment=public, mint_upload_tokens=True)
+
+
 def _fleet_backend(stack, local, profile, state_dir, *, dry_run=False, pilot=None):
-    if state_dir is None and "federated" not in profile:
-        return local
+    """Return the fleet backend and the validated staging store for graph construction."""
+    if state_dir is None and "federated" not in profile and pilot is None:
+        return local, None
     from .dag_federated_backend import CompositeFleetBackend, FederatedPullBackend, local_state_dir
     from .dag_federated_protocol import federated_number
     from .dag_federated_verify import AsymmetricVerifier
@@ -2124,12 +2221,19 @@ def _fleet_backend(stack, local, profile, state_dir, *, dry_run=False, pilot=Non
     options = dict(check.mapping(profile.get("federated", {}), where="execution.federated"))
     times = {"lease_s", "yield_pause_s", "affinity_hold_s"}
     require(options.keys() <= times | {"state_dir", "blob_root", "max_body_bytes", "max_unit_failures",
-                                      "fail_pinned_on_yield", "relay"}, "unknown execution.federated setting")
+                                      "fail_pinned_on_yield", "relay", "relay_v2"}, "unknown execution.federated setting")
     for name in times & options.keys():
         federated_number(options[name], positive=name == "lease_s")
     require(type(options.get("fail_pinned_on_yield", False)) is bool, "fail_pinned_on_yield must be a boolean")
     check.integer(options.get("max_unit_failures", 3), where="max_unit_failures", minimum=1)
     cap = check.integer(options.setdefault("max_body_bytes", 16 << 20), where="max_body_bytes", minimum=1)
+    client, config = None, pilot.controller if pilot else None
+    if "relay_v2" in options or pilot and (pilot.relay_client is not None or pilot.staging_store is not None):
+        require("relay" not in options, "select one relay version")
+        client, config = _public_relay(pilot, options.pop("relay_v2", {}))
+    elif config:
+        require(not (config.get("allow_public_enrollment") or config.get("mint_upload_tokens")),
+                "public enrollment and token minting require a validated v2 relay and staging store")
     relay = _relay_settings(options.pop("relay")) if "relay" in options else None
     blob_root = None
     if "blob_root" in options:
@@ -2140,23 +2244,28 @@ def _fleet_backend(stack, local, profile, state_dir, *, dry_run=False, pilot=Non
         if state_dir is None:
             state_dir = configured
     if state_dir is None:
-        return local
+        require(client is None, "v2 relay requires local controller state")
+        return local, None
     root = local_state_dir(check.absolute_posix_path(str(state_dir), where="federated state directory"))
     blobs = blob_root or root / "blobs"
     if blob_root is None:
         require(not blobs.is_symlink() and (not blobs.exists() or blobs.is_dir()), "invalid default blob_root")
     if dry_run:
-        return local
+        return local, config["staging_store"] if client is not None else None
     if blob_root is None:
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         blobs.mkdir(mode=0o700, exist_ok=True)
     fed = stack.enter_context(closing(FederatedPullBackend(
         root, verifier=AsymmetricVerifier(blob_root=blobs), blob_root=blobs,
-        v2=pilot.controller if pilot else None, **options)))
+        v2=config, **options)))
+    if client is not None:
+        from .federated_relay_client import RelayPump
+
+        fed.relay_pump = RelayPump(fed.v2, client, pilot.experts.values(), boinc_submitter=pilot.boinc_submitter)
     if relay:
         address, settings = relay
         _start_relay(stack, fed, address, blob_root=blobs, max_body_bytes=cap, **settings)
-    return CompositeFleetBackend(local, fed)
+    return CompositeFleetBackend(local, fed), fed.v2.staging_store if fed.v2 else None
 
 
 def run_campaign(spec, out, *, until=None, dry_run=False, backend=None, ledger=LEDGER, records=RECORDS,
@@ -2171,7 +2280,6 @@ def _run_campaign(stack, spec, out, until, dry_run, backend, ledger, records, fe
     if federated_state_dir is not None and "federated" not in docs["execution"]:
         docs = docs | dict(execution=docs["execution"] | dict(federated={}))
     profile = docs["execution"]
-    saved = campaign_status(out) if dry_run and (out / "status.json").exists() else {}
     checkout = Path(__file__).resolve().parents[1]
     native = not dry_run and backend is None
     if native:
@@ -2186,7 +2294,7 @@ def _run_campaign(stack, spec, out, until, dry_run, backend, ledger, records, fe
             from copy import copy
             backend = copy(backend)  # An injected backend can serve another recipe later.
         backend.admission = admission
-    backend = _fleet_backend(stack, backend, profile, federated_state_dir, dry_run=dry_run, pilot=pilot)
+    backend, staging_store = _fleet_backend(stack, backend, profile, federated_state_dir, dry_run=dry_run, pilot=pilot)
     capacities = getattr(backend, "host_capacity", dict)() or None
     limits = _limits(profile, capacities is not None)
     if "host_yield_threshold" in profile:
@@ -2195,12 +2303,13 @@ def _run_campaign(stack, spec, out, until, dry_run, backend, ledger, records, fe
     graph = build(docs, out, until, capacities)
     if pilot:
         require(dry_run or getattr(getattr(backend, "federated", None), "v2", None), "missing v2 pull backend")
-        graph = federated_pilot_graph(graph, pilot, controller=None if dry_run else backend.federated.v2,
+        graph = federated_pilot_graph(graph, pilot, staging_store=staging_store,
+            controller=None if dry_run else backend.federated.v2,
             max_row_rel_frob=docs["pins"]["guard"]["max_row_rel_frob"] if pilot.family == DagModelFamily.DSV41_UNIT_JSON else None,
             max_failures=profile.get("federated", {}).get("max_unit_failures", 3))
     if native and any(node.resource_req.gpus for node in graph.nodes.values()):
         require(admission is not None, "live GPU campaigns require io_gate_path and admission_path in execution.json")
-    nodes = {n: dict(after=node.after, resources=asdict(node.resource_req)) for n, node in graph.nodes.items()}
+    nodes = _status_nodes(graph)
     plan = dict(schema="prismaquant.pact_status.v1", recipe=bytes_sha256hex(raw), target=until, source=source,
                 targets=list(targets[:targets.index(until) + 1]), nodes=nodes, limits=limits)
     if "host_eligibility" in profile:
@@ -2217,6 +2326,10 @@ def _run_campaign(stack, spec, out, until, dry_run, backend, ledger, records, fe
         if name in nodes and world > (available := graph.nodes[name].resource_req.nodes):
             return plan | dict(exit_code=3, reason="RESOURCE_REFUSAL", first_unmet=name,
                                requested_ranks=world, available_ranks=available)
+    saved = _observation(out) if (dry_run or graph.expansion) and (out / "status.json").exists() else {}
+    if graph.expansion and saved.get("recipe") == plan["recipe"] and saved["target"] == until and "expanded_from" in saved:
+        if attempt := saved["attempts"].get(graph.expansion[0]):
+            graph.published_expansion[attempt["key"]] = saved["expanded_from"]
     if dry_run:
         return _preview_campaign(graph, plan, saved.get("attempts", {}), gate)
     require_share(out)
@@ -2226,7 +2339,7 @@ def _run_campaign(stack, spec, out, until, dry_run, backend, ledger, records, fe
         if native:
             from .pqx_runtime import PIN
 
-            plan_doc = docs["plan"] if "plan" in docs else None
+            plan_doc = docs.get("plan")
             if "plan" in docs:
                 require(isinstance(plan_doc, dict) and plan_doc.get("lane", "pqx") == "pqx",
                         "native preflight requires a PQX plan")
@@ -2236,17 +2349,25 @@ def _run_campaign(stack, spec, out, until, dry_run, backend, ledger, records, fe
                 stages=sorted({stage_of(n) for n in graph.nodes}),
                 draw=docs.get("draw"), measurement=docs.get("measurement"),
                 runtime=docs.get("runtime"), execution=docs["execution"],
+                pins=docs.get("pins"), recipe=plan["recipe"] if "plan" not in docs and "runtime" not in docs else None,
             ))
             verified = _worker_checks(checkout, source, runtime)
         _preflight(graph, docs, backend, verified)
     publish_atomic(out / "revisions", raw, name=plan["recipe"])
 
-    with closing(ControllerLedger(ledger)) as db:
+    with closing(ControllerLedger(ledger)) as db, ExitStack() as services:
         controller = Reconciler(graph, backend, db, records / "pins", gate=gate, out=out, **limits)
+        pump = getattr(getattr(backend, "federated", None), "relay_pump", None)
+        if pump:
+            pump.start(services)
         previous, seen = set(), None
         try:
             while True:
+                if pump and pump.failure:
+                    raise pump.failure
                 result = controller.reconcile()
+                if len(graph.nodes) != len(plan["nodes"]):
+                    plan.update(nodes=_status_nodes(graph), expanded_from=graph.expanded_from)
                 snapshot = campaign_snapshot(plan, result, records)
                 atomic_write_bytes(out / "status.json", codec.encoded(snapshot))
                 if snapshot["exit_code"] != 4:
@@ -2281,7 +2402,7 @@ def resolve_campaign(out, node, *, backend=None, ledger=LEDGER, records=RECORDS,
     if backend is None:
         backend = dag_flux_backend.FluxBackend(Path(__file__).resolve().parents[1], records, ordered_map=ordered_map)
     with ExitStack() as stack, closing(ControllerLedger(ledger)) as db:
-        backend = _fleet_backend(stack, backend, {}, federated_state_dir)
+        backend, _ = _fleet_backend(stack, backend, {}, federated_state_dir)
         saved = campaign_status(out)
         attempt = saved["attempts"][node]
         job = Reconciler(None, backend, db, records / "pins", out=out).abandon(node, attempt, out / "objects")

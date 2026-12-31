@@ -541,11 +541,11 @@ def test_the_repaired_control_lifts_only_the_escaped_experts(tmp_path):
 
 
 def test_an_arm_above_the_cap_is_infeasible(tmp_path):
-    plan, docs = campaign(tmp_path, "tp2")
-    kv = 8192 * plan["kv"]["bytes_per_context_token"][0] + plan["kv"]["window_bytes_per_sequence"][0]
+    _, docs = campaign(tmp_path, "tp2")
+    kv = 124_060_608
     low = solve(tmp_path, docs)["arms"]["tier-384"]["resident_by_rank"][0]
     (tmp_path / "solved").rename(tmp_path / "first")
-    tight = solve(tmp_path, docs, kv_cache_bytes=kv, mem_available_bytes=FLOOR + low + kv + RESERVE, target_rungs=[384, 896])
+    tight = solve(tmp_path, docs, kv_cache_bytes=kv, mem_available_bytes=FLOOR + low + kv + (18 << 30), target_rungs=[384, 896])
     assert tight["resident_caps"] == [low] * 2 and tight["arms"]["tier-384"]["resident_by_rank"] == [low] * 2
     assert tight["arms"]["tier-896"]["status"] == "infeasible" and "points" not in tight["arms"]["tier-896"]
 
@@ -559,11 +559,11 @@ def memory(tmp_path_factory):
 PLANS = {t: dict(release_topology=t, kv=dict(bytes_per_context_token=[1790] * n, window_bytes_per_sequence=[2990080] * n)) for t, n in (("tp1", 1), ("tp2", 2))}
 
 
-@pytest.mark.parametrize("context,cap,top", [(8192, 107_394_538_816, 371), (131072, 105_208_506_176, 371), (1048576, 101_427_000_213, 346)])
+@pytest.mark.parametrize("context,cap,top", [(8192, 107_394_538_816, 371), (131072, 104_645_574_592, 371), (1048576, 101_427_000_213, 346)])
 def test_the_one_spark_budget_takes_each_measured_term_once(memory, context, cap, top):
-    """The caps are those of the R1 audit adjusted for vLLM V1's mandatory 1-null-block KV reservation (+116,928 B; #6612). The two measured mixes give weights below them only where the receipt says that they fit."""
+    """Include the V1 null block and the measured Stage 4 residual at 128K."""
     kv = {8192: 124_060_608, 131072: 348_562_368, 1048576: 2_024_842_176}[context]  # Exact vLLM V1 minimum: 116,928 * (933 + ceil(tokens / 64)), including 1 null block (#6612).
-    budget = dict(mem_available_bytes=IDLE, context_tokens=context, sequences=1, kv_cache_bytes=kv)
+    budget = dict(mem_available_bytes=IDLE, admission_limit_bytes=IDLE, context_tokens=context, sequences=1, kv_cache_bytes=kv)
     (got,), (outside,), row = rank_budget(budget, PLANS["tp1"], memory)
     assert (got, row["max_routed_q256"]) == (cap, top) and got + outside + FLOOR == IDLE
     # Planned weights of the mixes 1.35 and 1.45 (R1 audit, P1-7). The buffers of vLLM are in the budget, not in the plan.
@@ -586,7 +586,7 @@ def test_dsv41_one_spark_kv_bytes_includes_vllm_v1_null_block(memory):
         need_blocks = base_blocks_incl_null + ((tokens + 63) // 64)
         assert rows[tokens]["kv_bytes"] == block_bytes * need_blocks, (tokens, rows[tokens]["kv_bytes"])
         with pytest.raises(ValueError, match="does not hold 1 sequences"):
-            rank_budget(dict(mem_available_bytes=IDLE, context_tokens=tokens, sequences=1, kv_cache_bytes=rows[tokens]["kv_bytes"] - 1), PLANS["tp1"], memory)
+            rank_budget(dict(mem_available_bytes=IDLE, admission_limit_bytes=IDLE, context_tokens=tokens, sequences=1, kv_cache_bytes=rows[tokens]["kv_bytes"] - 1), PLANS["tp1"], memory)
 
 
 @pytest.mark.parametrize("topology,change,pattern", [
@@ -598,7 +598,7 @@ def test_dsv41_one_spark_kv_bytes_includes_vllm_v1_null_block(memory):
 ])
 def test_an_unconfigured_budget_is_refused(memory, topology, change, pattern):
     with pytest.raises(ValueError, match=pattern):
-        rank_budget(dict(mem_available_bytes=IDLE, context_tokens=8192, sequences=1, kv_cache_bytes=KV) | change, PLANS[topology], memory)
+        rank_budget(dict(mem_available_bytes=IDLE, admission_limit_bytes=IDLE, context_tokens=8192, sequences=1, kv_cache_bytes=KV) | change, PLANS[topology], memory)
 
 
 def test_the_envelope_limits_the_routed_rates(memory, tmp_path, capsys):
@@ -742,11 +742,13 @@ def test_routing_prior_beta_is_validated_forwarded_and_verified(tmp_path, capsys
                 doc["b2"][ue] = {fmt: scale / (2 ** idx) for idx, fmt in enumerate(MENU)}
     base = solve(tmp_path, docs)
     base_sched = json.loads((tmp_path / "solved/schedule.json").read_bytes())
-    assert base_sched["routing_prior"]["schema"] == "prismaquant.pqx_routing_prior.v1"
-    assert base_sched["routing_prior"]["source"] == "buhlmann_straub_pooled"
+    assert base_sched["routing_prior"]["schema"] == "prismaquant.pqx_routing_prior.v2"
+    assert base_sched["routing_prior"]["source"] == "buhlmann_straub_rate_shape"
     assert base_sched["routing_prior"]["evidence_kind"] == "contributing_row_probe"
     assert set(base_sched["routing_prior"]["stacks"]) == {"layers.0.ffn.experts", "layers.1.ffn.experts"}
     assert base_sched["routing_prior"]["stacks"]["layers.0.ffn.experts"]["zero_exposure_experts"] == 1
+    assert base_sched["routing_prior"]["stacks"]["layers.0.ffn.experts"]["monotonicity_inversions"] == 0
+    assert len(base_sched["routing_prior"]["stacks"]["layers.0.ffn.experts"]["cells"]) == 3 * len(MENU)
     assert base_sched["routing_prior"]["stacks"]["layers.1.ffn.experts"]["zero_exposure_experts"] == 0
 
     tight_cap = base["arms"]["tier-336"]["resident_by_rank"][0]
@@ -1026,28 +1028,29 @@ def test_owner_tier_tables_curve_matches_brute_enumeration():
 
 
 def test_the_configured_kv_cache_is_charged_once_and_reaches_the_engine(memory, tmp_path, capsys):
-    """The two full runs allocated more KV than one request needs. The caps are those of the R2 audit of Astra, with the allocated bytes."""
-    budget = dict(mem_available_bytes=IDLE, sequences=1)
-    for context, kv, cap in ((8192, 268_349_760, 107_250_249_664), (131072, 536_816_448, 105_020_252_096)):
+    """The two full runs allocated more KV than one request needs. Charge all allocated bytes."""
+    budget = dict(mem_available_bytes=IDLE, admission_limit_bytes=IDLE, sequences=1)
+    for context, kv, cap in ((8192, 268_349_760, 107_250_249_664), (131072, 536_816_448, 104_457_320_512)):
         ((got,), (outside,), row) = rank_budget(budget | dict(context_tokens=context, kv_cache_bytes=kv), PLANS["tp1"], memory)
         assert got == cap and outside == kv + row["reserve_bytes"] + 537_716_544  # The buffers once, and no workspace beside the reserve.
         with pytest.raises(ValueError, match="does not hold 1 sequences"):
             rank_budget(budget | dict(context_tokens=context, kv_cache_bytes=row["kv_bytes"] - 1), PLANS["tp1"], memory)
         with pytest.raises(ValueError, match="positive integers"):
             rank_budget(budget | dict(context_tokens=context), PLANS["tp1"], memory)
-    # The measured peaks of the receipt: 1.45 at 8K and 1.35 at 128K. Weights, KV and reserve give each one to the byte.
-    for weights, kv, context, peak in ((104_510_711_552, 268_349_760, 8192, 112_732_831_744),):
-        (_, (outside,), _) = rank_budget(budget | dict(context_tokens=context, kv_cache_bytes=kv), PLANS["tp1"], memory)
-        assert weights - 537_716_544 + outside == peak
+    # The archived 128K launcher added 8 MiB. Reconcile that peak without charging the new arm for it.
+    assert 99_999_997_888 + 356_950_976 + outside - kv == 111_372_898_304
+    (_, (outside,), _) = rank_budget(budget | dict(context_tokens=8192, kv_cache_bytes=268_349_760), PLANS["tp1"], memory)
+    assert 104_510_711_552 - 537_716_544 + outside == 112_732_831_744
     two = rank_budget(budget | dict(context_tokens=8192, kv_cache_bytes=KV, reserve_bytes=7), PLANS["tp2"], memory)
     assert two[1] == [KV + 7] * 2
-    need = 8192 * 1790 + 2990080
+    need = 124_060_608
     with pytest.raises(ValueError, match=f"need {need} B"):
         rank_budget(budget | dict(context_tokens=8192, kv_cache_bytes=need - 1, reserve_bytes=7), PLANS["tp2"], memory)
     flags = {t: deployment(budget | dict(context_tokens=8192, kv_cache_bytes=KV), t, memory) for t in ("tp1", "tp2", "ep2", "pp2")}
+    assert flags["tp2"]["args"][10:12] == ["--gpu-memory-utilization", "0.86"]
     assert flags["tp1"] == dict(env=dict(PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"), args=[
-        "--enforce-eager", "--max-model-len", "8192", "--max-num-seqs", "1", "--max-num-batched-tokens", "2048", "--kv-cache-memory-bytes", str(KV), "--gpu-memory-utilization", "0.9"])
-    assert {t: f["args"][11:] for t, f in flags.items()} == dict(tp1=[], tp2=["--tensor-parallel-size", "2"], ep2=["--tensor-parallel-size", "2", "--enable-expert-parallel"], pp2=["--pipeline-parallel-size", "2"])
+        "--enforce-eager", "--no-enable-prefix-caching", "--max-model-len", "8192", "--max-num-seqs", "1", "--max-num-batched-tokens", "2048", "--kv-cache-memory-bytes", str(KV), "--gpu-memory-utilization", "0.9"])
+    assert {t: f["args"][12:] for t, f in flags.items()} == dict(tp1=[], tp2=["--tensor-parallel-size", "2"], ep2=["--tensor-parallel-size", "2", "--enable-expert-parallel"], pp2=["--pipeline-parallel-size", "2"])
     _, docs = campaign(tmp_path)
     out = solve(tmp_path, docs)
     assert out["deployment"] == flags["tp1"] and out["bytes_outside_weights"] == [FLOOR + KV + 7_953_770_432 + 537_716_544]
@@ -1160,5 +1163,87 @@ def test_two_spark_release_refuses_insufficient_reserve(tmp_path, capsys, topolo
     _, docs = campaign(tmp_path, topology)
     with pytest.raises(SystemExit):
         solve(tmp_path, docs, reserve_bytes=reserve)
-    assert f"reserve_bytes must be at least {RESERVE} per rank" in capsys.readouterr().err
+    assert f"reserve_bytes must be at least {18 << 30 if topology == 'tp2' else RESERVE} per rank" in capsys.readouterr().err
     assert not (tmp_path / "solved").exists()
+
+
+@pytest.mark.parametrize("tokens,sequences,need", [
+    (64, 1, 2_806_272), (1024, 1, 29_115_072),
+    (8192, 1, 124_060_608), (8193, 1, 124_177_536), (131072, 1, 348_562_368),
+    (1048576, 1, 2_024_842_176), (8192, 2, 248_004_288),
+])
+def test_tp2_v1_pages_per_rank(memory, tokens, sequences, need):
+    spec = dict(mem_available_bytes=IDLE, admission_limit_bytes=IDLE, sequences=sequences, context_tokens=tokens, reserve_bytes=18 << 30, runtime="vllm-pqx")
+    caps, outside, row = rank_budget(spec | dict(kv_cache_bytes=need), PLANS["tp2"], memory)
+    assert row is None and outside == [need + (18 << 30)] * 2
+    assert caps == (IDLE - FLOOR - outside[0],) * 2
+    for kv in (need - 1, need + 1):
+        with pytest.raises(ValueError, match="does not hold|whole V1 blocks"):
+            rank_budget(spec | dict(kv_cache_bytes=kv), PLANS["tp2"], memory)
+
+
+def test_tp2_refuses_old_logical_cache_and_tp1_reserve(memory):
+    spec = dict(mem_available_bytes=IDLE, admission_limit_bytes=IDLE, sequences=1, context_tokens=1048576, runtime="vllm-pqx", reserve_bytes=18 << 30)
+    with pytest.raises(ValueError, match="need 2024842176 B"):
+        rank_budget(spec | dict(kv_cache_bytes=1_879_941_120), PLANS["tp2"], memory)
+    with pytest.raises(ValueError, match="19327352832 per rank"):
+        rank_budget(spec | dict(kv_cache_bytes=2_024_842_176, reserve_bytes=12_558_244_011), PLANS["tp2"], memory)
+
+
+def test_tp1_lower_floor_is_only_for_the_109gb_experiment(tmp_path, memory):
+    plan, docs = campaign(tmp_path)
+    spec = dict(mem_available_bytes=124_000_000_000, admission_limit_bytes=121_000_000_000,
+                context_tokens=131071, max_model_len=131072, sequences=1, kv_cache_bytes=348_562_368,
+                target_resident_bytes=[109_000_000_000], free_floor_bytes=3 << 30, uniform_rungs=[], target_rungs=[])
+    summary = solve(tmp_path, docs, **spec)
+    arm = summary["arms"]["pact-109000000000"]
+    assert (summary["free_floor_bytes"], arm["use"], arm["memory_basis"]) == (3 << 30, "experiment", "PROJECTED")
+    assert summary["bytes_outside_weights"] == [14_585_737_280]
+    assert summary["envelope"]["contexts"][0]["tokens"] == 131072
+    assert rank_budget(spec | dict(admission_limit_bytes=108 << 30), plan, memory)[0] == (104_599_605_184,)
+    for override in (dict(free_floor_bytes=1 << 30), dict(target_rungs=[336]), dict(context_tokens=8192),
+                     dict(context_tokens=131072), dict(max_model_len=131073), dict(target_resident_bytes=["cap"])):
+        with pytest.raises(ValueError, match="109 GB experiment"):
+            rank_budget(spec | override, plan, memory)
+    with pytest.raises(ValueError, match="109 GB experiment"):
+        rank_budget(spec, PLANS["tp2"], memory)
+
+
+def test_engine_generation_slot_is_budgeted_before_export(memory):
+    spec = dict(mem_available_bytes=IDLE, admission_limit_bytes=IDLE, context_tokens=8192, max_model_len=8193, sequences=1, kv_cache_bytes=124_060_608)
+    with pytest.raises(ValueError, match="need 124177536 B"):
+        rank_budget(spec, PLANS["tp1"], memory)
+    with pytest.raises(ValueError, match="shorter"):
+        rank_budget(spec | dict(max_model_len=8191), PLANS["tp1"], memory)
+    spec["kv_cache_bytes"] = 124_177_536
+    assert rank_budget(spec, PLANS["tp1"], memory)[2]["tokens"] == 131072
+    args = deployment(spec, "tp1", memory)["args"]
+    assert args[args.index("--max-model-len") + 1] == "8193"
+    del spec["admission_limit_bytes"]
+    with pytest.raises(ValueError, match="admission_limit_bytes"):
+        rank_budget(spec, PLANS["tp1"], memory)
+
+
+@pytest.mark.parametrize("mu", [True, -0.1, None, "0", 10**400, float("inf"), float("-inf"), float("nan")])
+def test_invalid_flip_weight_fails_before_pricing(mu):
+    from prismaquant.pqx_tiered_solve import check_inputs
+
+    with pytest.raises(ValueError, match="flip_mu"):
+        check_inputs(dict(flip_mu=mu), {}, {})
+
+
+@pytest.mark.parametrize("mu", [0, .97])
+def test_flip_arm_pins_the_weight_and_replays_as_an_experiment(tmp_path, mu):
+    from prismaquant.pqx_tiered_solve import verify_arm
+
+    plan, docs = campaign(tmp_path, escaped=[(UNIT, MENU[2])])
+    summary = solve(tmp_path, docs, flip_mu=mu, target_rungs=[], uniform_rungs=[], target_resident_bytes=["cap"])
+    root = tmp_path / "solved"
+    row, assignment = verify_arm(summary, root, plan, "pact-cap")
+    assert row["use"] == "experiment" and assignment[UNIT] == MENU[-1]
+    prior = read_pin(root, row["schedule"])["routing_prior"]
+    assert prior["objective"]["schema"] == "prismaquant.pqx_pooled_objective.v2" and prior["objective"]["mu"] == mu
+    for change in ({"flip_mu": 3}, {}):
+        inputs = {k: v for k, v in summary["inputs"].items() if k != "flip_mu"}
+        with pytest.raises(ValueError, match="flip_mu"):
+            verify_arm(dict(summary, inputs=inputs | change), root, plan, "pact-cap")

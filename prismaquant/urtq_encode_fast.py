@@ -241,7 +241,26 @@ def factor_gram(hess, n_samples, *, is_moe_expert=False, prior=None, max_beta=1.
     if prior is not None:
         _check_encode(is_moe_expert, "a near-miss prior belongs to a routed expert")
         hess, sigma = shrink_cold_expert_gram(hess, prior, n_samples), SIGMA_REG
-    beta, hess = min(beta, float(max_beta)), hess.detach().float()
+    return _factor_metric(hess, min(beta, float(max_beta)), sigma)
+
+
+def factor_routed_gram(hess, n_samples, prior, beta, sigma_reg) -> GramFactor:
+    """Factor a routed metric with the caller's feedback and damping schedule."""
+    _check_encode(0 <= beta <= 1 and math.isfinite(sigma_reg) and sigma_reg > 0, "routed Gram schedule")
+    if prior is not None:
+        blended = shrink_cold_expert_gram(hess, prior, n_samples)
+        _check_encode((prior.diagonal() > 0).any() and (n_samples or not hess.any()), "routed Gram signal")
+        hess = blended
+    else:
+        _check_gram(hess, "routed Gram")
+        _check_encode((hess.diagonal() > 0).any(), "routed Gram signal")
+    _check_encode(len(hess) % 16 == 0, "routed Gram width")
+    return _factor_metric(hess, beta, sigma_reg)
+
+
+def _factor_metric(hess, beta, sigma):
+    """Factor the selected input metric once, in stable block energy order."""
+    m, hess = len(hess), hess.detach().float()
     with ieee_matmul_ctx():
         d = hess.diagonal()
         if bool((d > 0).any()):
@@ -250,9 +269,9 @@ def factor_gram(hess, n_samples, *, is_moe_expert=False, prior=None, max_beta=1.
             h, sigma = torch.eye(m, device=hess.device), 0.0
         order = torch.argsort(d.reshape(-1, 16).sum(1), stable=True)
         rows = _block_rows(order)
-        chol, lower, _ = _factors(h[rows][:, rows])
+        chol, lower, piv = _factors(h[rows][:, rows])
         omega = torch.empty((m, 1), device=hess.device)
-        omega[rows] = exact_omega(chol, lower, beta)
+        omega[rows] = piv if beta == 1 else exact_omega(chol, lower, beta)
     return GramFactor(h, lower, omega, order, beta, sigma)
 
 
@@ -352,7 +371,9 @@ class DeviceEncoderContext:
         return int(self.backend.urtq_trellis_search_workspace_bytes(tiles, k2))
 
     def _workspace(self, tiles, k2=None, *, k4=None):
-        need = self.workspace_bytes(tiles, k2, k4=k4)
+        return self._reserve(self.workspace_bytes(tiles, k2, k4=k4))
+
+    def _reserve(self, need):
         stream = torch.cuda.current_stream(self.device).cuda_stream if self.device.type == "cuda" else 0
         streams = self._work.__dict__  # Threads can share a stream (all CPU threads do), but never a workspace.
         if stream not in streams or streams[stream].numel() < need:
@@ -422,6 +443,16 @@ def store_scales(u, v, live_in=None, live_out=None):
     _check_encode(_check_stored(su, u, live_in, "bf16") and _check_stored(sv, v, live_out, "bf16"),
              "a live scale leaves the BF16 range")
     return su, sv, "bf16"
+
+
+def shrink_routed_price(raw, samples):
+    """Shrink the mean-one SwiGLU price toward one. Reserve one visit per calibration sequence for noise."""
+    _check_encode(type(samples) is int and samples > 0 and raw.ndim == 1 and raw.numel()
+                  and torch.isfinite(raw).all() and (raw >= 0).all(), "routed output price")
+    p = raw.double()
+    mean = p.mean()
+    alpha = max(0., 1. - 256 / samples)
+    return torch.where(mean == 0, 1., 1. + alpha * (p / mean - 1.)).float()
 
 
 def output_price(p_out, n, device, floor_ratio=FISHER_FLOOR_RATIO):
@@ -529,6 +560,77 @@ class UrtqEncoded:
     beta: float
     sigma_reg: float
     floored_rows: int  # output rows that the Fisher floor lifted
+
+
+@dataclass(frozen=True)
+class Mxl1Source:
+    exponents: torch.Tensor
+    plane: torch.Tensor
+    device_plane: torch.Tensor
+    info: dict
+
+
+def prepare_mxl1(scales, packed, device, *, ext=None):
+    """Build the full-matrix S_e table once from source bytes in the read-ahead step."""
+    from .mxl1 import plane_info
+    if ext is None:
+        import pqx_ext as ext
+
+    n, half_k = packed.shape
+    _check_encode(packed.dtype in (torch.int8, torch.uint8) and packed.device.type == scales.device.type == "cpu"
+                  and scales.dtype in (torch.uint8, torch.float8_e8m0fnu) and scales.shape == (n, half_k // 16),
+                  "MXL1 requires packed MXFP4 and source E8M0")
+    exps = scales.contiguous().view(torch.uint8)
+    plane = ext.mxfp4_plane(exps, packed.contiguous())
+    _check_encode(plane.device.type == "cpu" and plane.dtype == torch.int16 and plane.ndim == 1 and plane.is_contiguous(), "MXL1 plane")
+    info = plane_info(plane.numpy().tobytes(), half_k * 2, n, exponents=exps.numpy())
+    tiles = exps.T.repeat_interleave(2, dim=0).reshape(-1, 16)
+    return Mxl1Source(tiles.to(device), plane, plane.to(device), info)
+
+
+@torch.no_grad()
+def encode_mxl1_linear(ctx, source, weight, factor, rate, *, p_out=None):
+    """Search the original coordinates with the reverse-block LDL feedback of ``encode_urtq_batch``.
+
+    Score the decoded E2M1 values under the full damped Gram. The result does not depend on ``ctx.max_tiles``."""
+    from .mxl1 import linear_bytes
+
+    n, k = weight.shape
+    info = source.info
+    layout = linear_bytes(k, n, rate, span=info["span"], exceptions=info["exceptions"])
+    ctx._require_abi(("mxfp4_workspace_bytes", "mxfp4_search"))
+    q, status = int(4 * rate), ctx.new_status()
+    nb_m, nb_n, _ = layout.trellis_shape
+    p, floored = output_price(p_out, n, ctx.device)
+    h, lower, omega, order = (t.to(ctx.device) for t in (factor.h, factor.lower, factor.omega, factor.order))
+    w, gains = weight.T[_block_rows(order)].contiguous(), pack_tiles((omega * p).sqrt()).contiguous()
+    _check_encode(w.dtype == gains.dtype == torch.float32 and source.exponents.shape == (nb_m * nb_n, 16),
+                  "MXL1 targets, gains or exponent grid")
+    exps = source.exponents.view(nb_m, nb_n, 16)
+    words = torch.empty(layout.trellis_shape, device=ctx.device, dtype=torch.int16)
+    err, render = torch.zeros_like(w), torch.empty_like(w)  # Encode order and source order of the inputs.
+    with ieee_matmul_ctx():
+        for at, b in reversed(list(enumerate(order.tolist()))):
+            s, done = slice(16 * at, 16 * at + 16), slice(16 * at + 16, k)
+            x = pack_tiles(w[s] + factor.beta * (lower[done, s].T @ err[done]))[0].contiguous()
+            values = torch.empty_like(x)
+            for first in range(0, nb_n, ctx.max_tiles):
+                part = slice(first, first + ctx.max_tiles)
+                work = ctx._reserve(ctx.backend.mxfp4_workspace_bytes(len(x[part]), q))
+                packed, decoded = ctx.backend.mxfp4_search(
+                    x[part], gains[b, part], exps[b, part], source.device_plane, q, work, status=status)
+                _check_encode(packed.shape == words[b, part].shape and packed.dtype == torch.int16 and decoded.shape == x[part].shape
+                              and decoded.dtype == torch.float32 and packed.device == decoded.device == ctx.device, "MXL1 search output")
+                words[b, part], values[part] = packed, decoded
+            render[16 * b:16 * b + 16] = unpack_tiles(values[None])
+            err[s] = w[s] - render[16 * b:16 * b + 16]
+        ctx.check(status)
+        render = render.T
+        delta = render - weight
+        loss = float(((delta @ h) * delta * p.T).sum(dtype=torch.float64))
+    _check_encode(math.isfinite(loss) and loss >= 0, "MXL1 loss")
+    tensors = dict(mxl1_trellis=words, mxl1_plane=source.plane.clone())
+    return UrtqEncoded(rate, tensors, "e8m0", loss, guard_render(weight, render, rate), factor.beta, factor.sigma_reg, floored)
 
 
 @torch.no_grad()

@@ -26,6 +26,9 @@ PIN_V2 = dict(package="vllm_pqx", commit="39edcd79de9c6373bccb65e5df397e74da799c
               schema="vllm_pqx.urtq1_runtime_contract.v2",
               contract_sha256="0bf23998b4fc32adcb8609b4a31d81b01c2eba523241a9371b4a5d8b0aa9ae55",
               source_sha256="1b64214ba74be81b398e50a9db10bbd1850dbfb39bfce8ac9f52f585c601bd3c")
+PIN_MXL1 = dict(package="vllm_pqx", commit="24cce3698ff4a2128d663bde0910fd152e5f9390", schema="vllm_pqx.mxl1.v1",
+                contract_sha256="7bc917e4891d2c1f2533702fd8be7fd59904956ad0e90a7df045762cf0edc776",
+                source_sha256="15853ff20792c0757f74c2f92e6758c8627463eda36c1f91be4a66096e5956c3")
 GATE_SCOPE, ROUTE_CENSUS_API = "bind_time_static_route_census", "vllm_pqx.ops.urtq1_route_census"
 ACTIVATION_CONTRACT = "per_leaf_prefill_activation_v2"
 ACTIVATION_CAPABILITY_TOKEN = "per_leaf_activation_precision_v2"
@@ -55,9 +58,11 @@ _v2_source = ContextVar("pqx_v2_source", default=_hash_package_sources)
 def pricing_scope():
     """Read the pinned package once for a complete menu. Recheck it at the next bind."""
     token = _v2_source.set(cache(_hash_package_sources))
+    reader = _mxl1_reader.set(cache(_check_mxl1_reader))
     try:
         yield
     finally:
+        _mxl1_reader.reset(reader)
         _v2_source.reset(token)
 
 
@@ -105,6 +110,27 @@ def contract_v2():
     return rc
 
 
+def _check_mxl1_reader():
+    """Verify the MXL1 capability, both URTQ1 tables and the entire reader package."""
+    from vllm_pqx import runtime_contract as rc
+
+    table = getattr(rc, "MXL1_RUNTIME_CONTRACT", {})
+    _check_contract(contract_digest(table) == PIN_MXL1["contract_sha256"] and table.get("schema") == PIN_MXL1["schema"]
+                    and table.get("rotation") == "none"
+                    and contract_digest(rc.URTQ1_RUNTIME_CONTRACT) == PIN["contract_sha256"]
+                    and contract_digest(rc.URTQ1_RUNTIME_CONTRACT_V2) == PIN_V2["contract_sha256"]
+                    and _v2_source.get()(Path(rc.__file__).parent) == PIN_MXL1["source_sha256"],
+                    "MXL1 reader differs from the pin")
+    return rc
+
+
+_mxl1_reader = ContextVar("pqx_mxl1_reader", default=_check_mxl1_reader)
+
+
+def contract_mxl1():
+    return _mxl1_reader.get()()
+
+
 def identity_v2():
     contract_v2()
     return dict(PIN_V2)
@@ -119,6 +145,8 @@ def _census_contract(rc):
     from vllm_pqx import runtime_contract
 
     _check_contract(rc is None or rc is runtime_contract, "census contract differs from the loaded reader")
+    if hasattr(rc, "MXL1_RUNTIME_CONTRACT"):
+        return contract_mxl1()
     return contract_v2() if hasattr(rc, "URTQ1_RUNTIME_CONTRACT_V2") else contract()
 
 

@@ -4,7 +4,7 @@ import { DurableObject } from "cloudflare:workers";
 
 const DOMAIN = "application/vnd.prismaquant.r2-capability.v2+json";
 const ID = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/;
-const RATE = /^URTQ1_KA(?:[1-8]_M0000|[1-6]_MAAAA)$/;
+const RATE = /^URTQ1_KA(?:0_M(?:5555|7777)|1_M(?:1111|7777)|[1-8]_M0000|[1-6]_MAAAA)$/;
 const now = () => Math.floor(Date.now() / 1000);
 const hexBytes = hex => Uint8Array.from(hex.match(/../g), pair => parseInt(pair, 16));
 const hex = buffer => Array.from(new Uint8Array(buffer), b => b.toString(16).padStart(2, "0")).join("");
@@ -257,10 +257,15 @@ export class R2SpendMeterDO extends DurableObject {
         return new Response(null, { status: 204 });
       }
       if (op === "LIST") {
-        const url = new URL(request.url);
+        const params = new URL(request.url).searchParams;
+        const limit = params.get("limit") ?? "1000";
+        const cursor = params.get("cursor") || undefined;
+        requireThat([...params.keys()].every(k => ["cursor", "limit"].includes(k) && params.getAll(k).length === 1)
+                    && /^[0-9]{1,4}$/.test(limit) && +limit >= 1 && +limit <= 1000
+                    && (!cursor || /^[\x00-\x7f]{1,512}$/.test(cursor)));
         this.reserve("LIST");
-        const page = await this.env.R2_STAGING.list({ cursor: url.searchParams.get("cursor") || undefined });
-        return json({ keys: page.objects.map(o => o.key), cursor: page.cursor });
+        const page = await this.env.R2_STAGING.list({ cursor, limit: Number(limit) });
+        return json({ keys: page.objects.map(o => o.key), cursor: page.truncated ? page.cursor : null });
       }
       return await this.read(op, doc.object_key, options);
     } catch (error) {

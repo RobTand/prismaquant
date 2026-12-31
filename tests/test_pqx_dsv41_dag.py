@@ -47,6 +47,7 @@ from tests.dag_fixtures.pqx_dsv41_dag import (
     fake_b2,
     fake_encode,
     fake_parity,
+    fake_triton,
     live_result,
     make_broker,
     make_world,
@@ -682,6 +683,68 @@ def test_l2_default_and_explicit_depths_select_dense_experts_and_head(world):
     for invalid in ([True], [2, 2], [], [2.0], [-1], [3]):
         with pytest.raises(ValueError, match="depth_layers"):
             D.make_plan(dict(layers=3), dict(settings, depth_layers=invalid))
+
+
+@pytest.mark.parametrize("delta,omit", [(False, None), (False, 4.5), (True, None)])
+def test_depth_pilots_cover_the_routed_menu_on_both_families(world, delta, omit):
+    root = world.tmp / "depth"
+    capture = dict(root=str(world.root), sha256=world.sha, kept={})
+    shape = dict(layers=40)
+    settings = dict(experts=384, experts_per_unit=16, o_groups=2)
+    rates = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3, 3.5, 4, 4.5]
+    menus = {k: v for k, v in MENUS.items() if k != "routed"}
+    spec = dict(capture=capture, parity={}, producers={}, limits=LIMITS, routed_only=delta)
+    base = {}
+    if delta:
+        original = D.make_plan(shape, dict(settings, menus=MENUS))
+        ref = put(root / "base.json", original)
+        depth = put(root / "depth.json", dict(schema="dsv41.depth.v4", verdict="PASS", plan_sha256=ref["sha256"],
+                                              capture_manifest_sha256=world.sha))
+        pool = put(root / "pool.json", dict(bound=dict(plan_sha256=ref["sha256"], depth_receipt_sha256=depth["sha256"])))
+        spec.update(base_depth=depth, base_pool=dict(plan=ref, pool=pool))
+        base = dict(base_plan=original, base_plan_sha256=ref["sha256"], base_pool_manifest_sha256=pool["sha256"])
+        rates = menus["routed"] = [r for r in rates if r not in (1, 1.5)]
+    plan = D.make_plan(shape, dict(settings, allow_v11=True, menus=menus), **base)
+    spec.update(plan=put(root / "plan.json", plan), depth_layers=plan["depth_layers"])
+    if not delta:
+        pairs = D.read(world.encode["paired_l2"]["path"])
+        spec["paired_l2"] = put(root / "paired.json", dict(pairs, plan_sha256=spec["plan"]["sha256"], code_sha256=A))
+
+    units = {u["id"]: u for u in D.delta_units(plan)}
+    pilots = D.pilots(plan, routed_only=delta, units=units.values())
+    seen = {"spark": set(), "celestia": set()}
+    budget = D.booking(True, **bounds(16, 20))
+    for layer in [2, 10, 20, 30, 39] + ([] if delta else [-1]):
+        refs = {}
+        for (l, kind), name in pilots.items():
+            if l != layer:
+                continue
+            unit = units[name]
+            if kind == "experts":
+                assert unit["experts"] == [0, 9 if delta else 8]
+                cells = [[leaf, r, r != omit] for leaf, r in sorted(D.cells(unit, plan))]
+                refs[name] = put(root / name / "unit.json", dict(unit=unit, cells=cells, capture=capture, code_sha256=A,
+                    budget=budget, **sample(budget["booked_gib"]), peak_bytes=5 * GIB, wall_s=1.))
+            else:
+                fake_encode(dict(unit=unit, plan_doc=plan, digests=world.pins["source"], capture=capture),
+                            root / name, dict(WSC_HOST="sparky", WSC_JOB="f1"))
+                refs[name] = pin(root / name / "unit.json")
+        by = spec["parity"][str(layer)] = {}
+        for family, host in (("spark", "sparky"), ("celestia", "celestia")):
+            request = dict(layer=layer, family=family, units=refs, guard=GUARD, limits=LIMITS,
+                           policy=world.pins["fleet"], hosts=world.pins["hosts"], routed_only=delta)
+            pins = request["hosts"][family]
+            path = root / family / str(layer)
+            fake_parity(request, path, dict(WSC_HOST=host, WSC_IMAGE_ID=pins["image_id"], WSC_WHEEL_SHA=pins["wheel_sha256"]))
+            by[family] = dict(spec=request, parity=pin(path / "parity.json"))
+            if layer >= 0:
+                seen[family].update(D.read(path / "parity.json")["live"]["moe"]["rates"])
+    assert seen == {family: set(rates) - {omit} for family in ("spark", "celestia")}
+    if omit is None:
+        assert D.check_depth(spec)["verdict"] == "PASS"
+    else:
+        with pytest.raises(ValueError, match=r"did not exercise planned rates \[4\.5\]"):
+            D.check_depth(spec)
 
 
 @pytest.fixture
@@ -2383,51 +2446,6 @@ def test_pool_deltas_uses_chunked_render_bit_exact_on_head(monkeypatch):
     assert deltas("head") is out
 
 
-def fake_triton(monkeypatch):
-    """The render kernel on the CPU. NumPy runs the body of the kernel for many tiles at once, and an offset outside a plane fails."""
-    import numpy as np
-    import torch
-
-    class V(np.ndarray):
-        def to(self, dtype, bitcast=False):
-            return self.view(dtype) if bitcast else self.astype(dtype)
-
-    class Pointer:
-        def __init__(self, plane, at=0):
-            self.plane, self.at = plane, at
-
-        def __add__(self, offset):
-            assert np.asarray(offset).min() >= 0
-            return Pointer(self.plane, self.at + offset)
-
-    def store(pointer, value):
-        pointer.plane[pointer.at] = value
-
-    class Launch:
-        def __init__(self, body):
-            self.body = body
-
-        def __getitem__(self, grid):
-            def launch(*args, num_warps, **constants):
-                assert all(x.is_contiguous() for x in args if isinstance(x, torch.Tensor))
-                for lo in range(0, *grid, 8192):
-                    tl.program_id = lambda axis: np.arange(lo, min(lo + 8192, *grid))[:, None].view(V)
-                    self.body(*(Pointer(x.reshape(-1).numpy()) if isinstance(x, torch.Tensor) else np.full((1, 1), x, np.int32).view(V) for x in args), **constants)
-            return launch
-
-    asm = {"mul.rn.f32 $0, $1, $2;": np.multiply, "sub.rn.f32 $0, $1, $2;": np.subtract}
-    tl = SimpleNamespace(constexpr=int, arange=lambda a, b: np.arange(a, b, dtype=np.int32).view(V), full=lambda shape, x, dtype: np.full(shape, x, dtype), store=store,
-                         load=lambda p: p.plane[p.at].view(V), where=lambda c, a, b: np.where(c, a, b).view(V),
-                         inline_asm_elementwise=lambda text, constraints, args, **_: asm[text](*args),
-                         **{k: getattr(np, k) for k in ("int32", "int64", "uint32", "uint64", "float32")})
-    monkeypatch.setitem(sys.modules, "triton", SimpleNamespace(jit=Launch, language=tl))
-    monkeypatch.setitem(sys.modules, "triton.language", tl)
-    monkeypatch.setattr(K, "_TRITON_RENDER_SUB_KERNEL", None)
-    monkeypatch.setattr(K, "_TRITON_URTQ_BOOKS", {})
-    monkeypatch.setattr(K, "_TRITON_URTQ_SCHEDULES", {})
-    return K._triton_render_sub_kernel()
-
-
 def random_planes(k, n, rate, gen):
     """``(trellis, su, sv)`` of a leaf of ``n`` outputs and ``k`` inputs."""
     import torch
@@ -3076,11 +3094,13 @@ def test_v11_triton_delta_render_matches_all_18_rates_and_fixes_quarter_rate_k2(
 
 
 def test_v10_invariance_and_v11_checkout_extra_boundary(job, monkeypatch, tmp_path):
-    """v1.0 worker/writer module lists and container env stay unchanged; v1.1 adds only the allowlisted checkout extra modules."""
-    assert D.worker_files(allow_v11=False) == ("pqx_dsv41_workers.py", "pqx_dsv41_contract.py")
-    assert D.b2_writer_files(allow_v11=False) == ("pqx_dsv41_dag.py", "pqx_dsv41_workers.py", "pqx_dsv41_contract.py")
-    assert D.worker_files(allow_v11=True) == ("pqx_dsv41_workers.py", "pqx_dsv41_contract.py", *D.V11_CODEC_FILES)
-    assert D.b2_writer_files(allow_v11=True) == ("pqx_dsv41_dag.py", "pqx_dsv41_workers.py", "pqx_dsv41_contract.py", *D.V11_B2_FILES)
+    """Both writers pin the pool reader. Only v1.1 adds the approved checkout modules."""
+    worker = ("pqx_dsv41_workers.py", "pqx_dsv41_contract.py")
+    writer = ("pqx_dsv41_dag.py", *worker, "pqx_dsv41_pool.py")
+    assert D.worker_files(allow_v11=False) == worker
+    assert D.b2_writer_files(allow_v11=False) == writer
+    assert D.worker_files(allow_v11=True) == (*worker, *D.V11_CODEC_FILES)
+    assert D.b2_writer_files(allow_v11=True) == (*writer, *D.V11_B2_FILES)
     assert D.writer_sha256(allow_v11=False) != D.writer_sha256(allow_v11=True)
 
     cmd_v10 = K._container(job.spec, tmp_path / "o1", tmp_path / "s1", "c1", "img", None)
@@ -3217,6 +3237,53 @@ def _synth_release_plan_inputs(merged_plan, merged_pool, pins_source):
     return plan_inputs, roster
 
 
+def test_federated_unit_uses_the_plan_menu(world, sealed_tensors):
+    from prismaquant import dag_federated_protocol as wire, pqx_dsv41_federated_unit as fed
+
+    rates = [0.5, 0.75, 1, 1.25, 1.5, 1.75]
+    encode = dict(world.encode, experts=1, experts_per_unit=1, menus=dict(MENUS, routed=rates))
+    legacy = D.make_plan(world.pins["capture"], dict(encode, menus=MENUS))
+    # The original v5 volunteer menu predates the native encoder contract.
+    plan = dict(legacy, schema="dsv41.dag.v5", allow_v11=True, menus=encode["menus"])
+    native = D.make_plan(world.pins["capture"], dict(encode, allow_v11=True))
+    assert native == dict(plan, numeric_contract="urtq1-2")
+    unit = next(u for u in plan["units"] if u["kind"] == "experts")
+    out, bind = world.tmp / "federated", dict(unit=unit["id"])
+    fixtures.unit_files(out, unit, plan, {}, bind)
+    spec = dict(unit=unit, plan_doc=plan, guard=GUARD, digests={}, bind=bind, capture={}, code_sha256=A,
+                manifests=dict.fromkeys(D.leaves_of(unit, plan), A))
+    seed = bytes(range(64, 96))
+    public = wire.ed25519_public_key(seed)
+    runtime = wire.SoftwareProvenanceRef(A, "https://issuer.example.org", "worker", A, 1, "2.1.0")
+    checked = D.check_unit_files(out, unit, plan, GUARD, {}, bind, preload=True)
+    receipts = []
+    for key, digest in fed.unit_wire_digests(out, checked).items():
+        leaf, label = key.split("|")
+        receipts.append(wire.ServerVerifiedReceipt("2" * 64, A, unit["id"], leaf, leaf.rsplit(".", 1)[1],
+            1, label, digest, 0.5, True, "CANDIDATE", runtime).signed(seed))
+    with pytest.raises(ValueError, match="numeric_contract"):
+        fed.write_federated_unit(out, dict(spec, plan_doc=native), receipts, verifier_key=public)
+    for doc, flag in ((plan, False), (legacy, True), (plan, 1)):
+        with pytest.raises(ValueError, match="allow_v11 differs"):
+            fed.write_federated_unit(out, dict(spec, plan_doc=doc, allow_v11=flag), receipts, verifier_key=public)
+    with pytest.raises(ValueError, match="invalid URTQ1 rate"):
+        fed.write_federated_unit(out, dict(spec, plan_doc=legacy, allow_v11=False), receipts, verifier_key=public)
+    legacy_out = world.tmp / "legacy"
+    fixtures.unit_files(legacy_out, unit, legacy, {}, bind)
+    with pytest.raises(ValueError, match="unexpected federated cells"):
+        fed.write_federated_unit(legacy_out, dict(spec, plan_doc=legacy), receipts, verifier_key=public)
+    with pytest.raises(ValueError, match="unexpected federated cells"):
+        fed.write_federated_unit(out, spec, receipts[1:], verifier_key=public)
+    with pytest.raises(ValueError, match="do not support delta units"):
+        fed.write_federated_unit(out, dict(spec, unit=dict(unit, delta=True)), receipts, verifier_key=public)
+    assert not (out / "unit.json").exists()
+    fed.write_federated_unit(out, spec, receipts, verifier_key=public)
+    result = D.read(out / "unit.json")
+    assert result["schema"] == "dsv41.federated_unit.v2"
+    assert result["cells"] == sorted([leaf, rate, True] for leaf in spec["manifests"] for rate in rates)
+    assert result["verified"] == {f"{r.leaf_id}|{r.rate_label}": r.sha256 for r in receipts}
+
+
 def test_v11_delta_encode_depth_v5_and_merged_seal_preserves_base_pool(world, broker, sealed_tensors):
     """End-to-end single-DAG v1.1 delta encode: routed-only encode/depth_v5, immutable base pool, payload-hashed merged seal."""
     from prismaquant import pqx_b2_pool, pqx_dsv41_federated_unit as dsv_fed
@@ -3284,10 +3351,15 @@ def test_v11_delta_encode_depth_v5_and_merged_seal_preserves_base_pool(world, br
     shutil.copytree(base_pool_dir, corrupt_base)
     base_m_doc = D.read(corrupt_base / "POOL_MANIFEST.json")
     base_m_doc["bound"]["pool"] = str(corrupt_base)
+    fallback = next(uid for uid in base_m_doc["units"] if "-e" in uid)
+    receipts = {"expert.w1|URTQ1_KA1_M0000": {"wire_sha256": "3" * 64}}
+    base_m_doc["federated_candidate"] = True
     for uid, _ in list(base_m_doc["units"].items()):
         c_path = corrupt_base / uid / "COMPLETE.json"
         c_doc = D.read(c_path)
         c_doc["bind"]["pool"] = str(corrupt_base)
+        if uid == fallback:
+            c_doc["candidate_receipts"] = receipts
         for mname in list(c_doc["markers"]):
             m_path = corrupt_base / uid / mname
             m_doc = D.read(m_path)
@@ -3295,10 +3367,6 @@ def test_v11_delta_encode_depth_v5_and_merged_seal_preserves_base_pool(world, br
             c_doc["markers"][mname] = put(m_path, m_doc)["sha256"]
         base_m_doc["units"][uid] = put(c_path, c_doc)["sha256"]
     corrupt_base_pin = put(corrupt_base / "POOL_MANIFEST.json", base_m_doc)
-    # Flip 1 byte in the payload of head/part0.safetensors without changing file size or header.
-    p_bytes = bytearray((corrupt_base / "head/part0.safetensors").read_bytes())
-    p_bytes[-1] ^= 0x01
-    (corrupt_base / "head/part0.safetensors").write_bytes(bytes(p_bytes))
     corrupt_plan = D.make_plan(world.pins["capture"], env.encode_v11,
                                base_plan=D.read(env.base_cap["plan"]["path"]),
                                base_plan_sha256=env.base_cap["plan"]["sha256"],
@@ -3313,6 +3381,15 @@ def test_v11_delta_encode_depth_v5_and_merged_seal_preserves_base_pool(world, br
         base_pool=dict(plan=env.base_cap["plan"], pool=corrupt_base_pin),
         pins=dict(capture=world.pins["capture"], guard=GUARD, source=D.checkpoint(world.pins["source"])),
     )
+    fallback_out = world.tmp / "fallback_seal"
+    D.seal_pool(seal_spec, fallback_out)
+    native = D.read(fallback_out / "pool" / fallback / "COMPLETE.json")
+    assert "verified" not in native and native["job"]["exit"] == 0 and native["candidate_receipts"] == receipts
+
+    payload = corrupt_base / "head/part0.safetensors"
+    p_bytes = bytearray(payload.read_bytes())
+    p_bytes[-1] ^= 0x01
+    payload.write_bytes(bytes(p_bytes))
     with pytest.raises(ValueError, match="tensor digest"):
         D.seal_pool(seal_spec, world.tmp / "corrupt_seal_out")
 
@@ -3320,10 +3397,11 @@ def test_v11_delta_encode_depth_v5_and_merged_seal_preserves_base_pool(world, br
     with pytest.raises(ValueError, match="federated delta units"):
         D.seal_pool(dict(seal_spec, plan=merged_plan_ref, base_pool=dict(plan=env.base_cap["plan"], pool=env.base_pool_ref),
                          fallback_receipts={"x": "y"}), world.tmp / "fed_seal_out")
-    with pytest.raises(ValueError, match="do not support v1.1 or delta units"):
-        dsv_fed.write_federated_unit(world.tmp / "fed_unit_out", dict(
-            unit=dict(id="L00-e000-016-v11", kind="experts", layer=0, experts=[0, 16], rates=[0.5], delta=True),
-            plan_doc=merged_plan, allow_v11=True), [], verifier_key=None)
+    for delta in (True, False):
+        unit = next(u for u in merged_plan["units"] if u["kind"] == "experts" and bool(u.get("delta")) is delta)
+        with pytest.raises(ValueError, match="do not support delta units"):
+            dsv_fed.write_federated_unit(world.tmp / "fed_unit_out", dict(
+                unit=unit, plan_doc=merged_plan, allow_v11=True), [], verifier_key=None)
 
     # Refusal: depth gate rejects parity receipts that fail to exercise a planned delta rate (e.g. wiped out by guard refusals).
     depth_req = D.read(Path(depth_ref["path"]).parents[2] / "request.json")["spec"]

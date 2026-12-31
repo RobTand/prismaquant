@@ -9,16 +9,60 @@
 # Use --security-opt systempaths=unconfined to unmask /proc. This exposes host paths with --pid=host.
 # Mount /cache and /tmp writable by 65532.
 FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
+ENV PQ_WORKER_MODE=v2
 ENV PQ_REQUIRE_HOST_PID=1 PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/tmp \
     HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 PATH=/opt/prismaquant/bin:$PATH \
     NVIDIA_DRIVER_CAPABILITIES=compute,utility
 RUN apt-get update && apt-get install -y --no-install-recommends \
     bubblewrap ca-certificates python3-venv libgomp1 && rm -rf /var/lib/apt/lists/* && \
-    python3 -m venv /opt/prismaquant && install -d -o 65532 -g 65532 /cache
+    python3 -m venv /opt/prismaquant && install -d -o 65532 -g 65532 /cache /var/lib/prismaquant/volunteer
 # The NVIDIA container runtime supplies libnvidia-ml and nvidia-smi.
-RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cu130 torch==2.14.1+cu130 && \
-    pip install --no-cache-dir numpy==2.3.5 urllib3==2.6.3 packaging==25.0 cryptography==46.0.5 \
-    nvidia-ml-py==13.580.82 pqx-ext==0.4.1
+ARG TARGETARCH
+ARG PQX_EXT_VERSION=0.4.1
+ARG PQX_EXT_SHA256_AMD64=e3ec9b662234fdd4b147414ad53ac78ff5aa17cd9286762d8257b92418f5d4e9
+ARG PQX_EXT_SHA256_ARM64=3b14005dace6178e6481e7930bcbf38890889d87e53a4f9afe137c75c19fff63
+ARG PQX_EXT_WHEEL_URL=
+ARG PQX_EXT_WHEEL_FILE=
+ARG PQX_EXT_WHEEL_SHA256=
+RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
+    --mount=type=bind,source=.,target=/src,readonly \
+    set -eu; \
+    case "$TARGETARCH" in \
+      amd64) default_sha="$PQX_EXT_SHA256_AMD64" ;; \
+      arm64) default_sha="$PQX_EXT_SHA256_ARM64" ;; \
+      *) exit 1 ;; \
+    esac; \
+    [ -z "$PQX_EXT_WHEEL_URL" ] || [ -z "$PQX_EXT_WHEEL_FILE" ] || exit 1; \
+    if [ -n "$PQX_EXT_WHEEL_URL$PQX_EXT_WHEEL_FILE" ]; then \
+        : "${PQX_EXT_WHEEL_SHA256:?custom wheel requires SHA-256}"; \
+        sha="$PQX_EXT_WHEEL_SHA256"; \
+    else \
+        sha="${PQX_EXT_WHEEL_SHA256:-$default_sha}"; \
+    fi; \
+    printf '%s' "$sha" | LC_ALL=C grep -zEq '^[0-9a-f]{64}$'; \
+    pip install --only-binary=:all: --index-url https://download.pytorch.org/whl/cu130 torch==2.14.1+cu130; \
+    pip install --only-binary=:all: numpy==2.3.5 urllib3==2.6.3 packaging==25.0 cryptography==46.0.5 \
+        nvidia-ml-py==13.580.82; \
+    if [ -n "$PQX_EXT_WHEEL_FILE" ]; then \
+        printf '%s' "$PQX_EXT_WHEEL_FILE" | LC_ALL=C grep -zEq '^[A-Za-z0-9._+][A-Za-z0-9._/+-]*\.whl$'; \
+        case "/$PQX_EXT_WHEEL_FILE" in */../*|*/./*) exit 1 ;; esac; \
+        real=$(realpath -e "/src/$PQX_EXT_WHEEL_FILE"); \
+        case "$real" in /src/*) [ -f "$real" ] ;; *) exit 1 ;; esac; \
+        printf '%s' "$real" | LC_ALL=C grep -zEq '^/[A-Za-z0-9._/+-]+\.whl$'; \
+        case "${real##*/}" in pqx_ext-*.whl) ;; *) exit 1 ;; esac; \
+        printf '%s  %s\n' "$sha" "$real" | sha256sum --check; \
+        pip install --only-binary=:all: --no-deps --no-index "$real"; \
+    elif [ -n "$PQX_EXT_WHEEL_URL" ]; then \
+        printf '%s' "$PQX_EXT_WHEEL_URL" | LC_ALL=C grep -zEq '^https://[A-Za-z0-9._~:/@!$&()*+,;=%-]+\.whl$'; \
+        case "${PQX_EXT_WHEEL_URL##*/}" in pqx_ext-*.whl) ;; *) exit 1 ;; esac; \
+        pip install --only-binary=:all: --no-deps "${PQX_EXT_WHEEL_URL}#sha256=${sha}"; \
+    else \
+        printf '%s' "$PQX_EXT_VERSION" | LC_ALL=C grep -zEq '^[0-9][0-9A-Za-z.+!-]*$'; \
+        printf 'pqx-ext==%s --hash=sha256:%s\n' "$PQX_EXT_VERSION" "$sha" | \
+        pip install --only-binary=:all: --no-deps --require-hashes -r /dev/stdin; \
+    fi; \
+    printf '%s\n' "$sha" > /opt/prismaquant/pqx-ext-wheel.sha256 && \
+    chmod 0444 /opt/prismaquant/pqx-ext-wheel.sha256
 WORKDIR /opt/prismaquant
 COPY prismaquant/__init__.py prismaquant/contract_checks.py prismaquant/digests.py \
      prismaquant/file_identity.py prismaquant/io_buffers.py prismaquant/io_rs.py prismaquant/io_engine.py \
@@ -27,10 +71,10 @@ COPY prismaquant/__init__.py prismaquant/contract_checks.py prismaquant/digests.
      prismaquant/staged_whole_file.py prismaquant/mount_facts.py \
      prismaquant/checkpoint_read_scope.py prismaquant/artifact_store.py prismaquant/safetensors_header.py \
      prismaquant/dag_federated_protocol.py prismaquant/dag_federated_protocol_v2.py \
-     prismaquant/dag_federated_enrollment.py \
-     prismaquant/dag_federated_verify.py prismaquant/dag_federated_prep.py \
+     prismaquant/dag_federated_enrollment.py prismaquant/dag_federated_r2_meter.py prismaquant/dag_federated_capability.py \
+     prismaquant/dag_federated_verify.py prismaquant/dag_federated_prep.py prismaquant/dag_federated_sidecars.py \
      prismaquant/dag_federated_contracts.py prismaquant/federated_release_contracts.py \
-     prismaquant/dag_federated_compute_entry.py prismaquant/dag_boinc_adapter.py \
+     prismaquant/dag_federated_compute_entry.py prismaquant/dag_boinc_adapter.py prismaquant/dag_boinc_offers.py \
      prismaquant/trust_policy.py prismaquant/trust_policy_env.py prismaquant/vendored_pin_contract.py \
      prismaquant/model_structure_metadata.py prismaquant/wire_producer_contract.py \
      prismaquant/boinc_app_signing.py prismaquant/pq_worker_sandbox.py \
@@ -38,9 +82,10 @@ COPY prismaquant/__init__.py prismaquant/contract_checks.py prismaquant/digests.
      prismaquant/urtq_names.py prismaquant/urtq_spec.py prismaquant/urtq_encode_fast.py \
      prismaquant/ieee_matmul.py prismaquant/trace_disjointness.py prismaquant/tensor_digests.py \
      prismaquant/pqx_backend.py prismaquant/pqx_header.py prismaquant/pqx_pool.py \
-     prismaquant/pqx_spec.py prismaquant/pqx_rates.py prismaquant/pqx_dsv41_contract.py \
+     prismaquant/pqx_spec.py prismaquant/pqx_rates.py prismaquant/mxl1.py prismaquant/pqx_dsv41_contract.py \
      ./lib/python3.12/site-packages/prismaquant/
+RUN chmod -R a-w ./lib/python3.12/site-packages/prismaquant
 USER 65532:65532
-VOLUME ["/cache", "/tmp"]
+VOLUME ["/cache", "/tmp", "/var/lib/prismaquant/volunteer"]
 ENTRYPOINT ["python", "-I", "-B", "-u", "-m", "prismaquant.pq_worker_daemon_v2"]
-CMD ["--config", "/run/secrets/pq-worker.json"]
+CMD ["--v2-config", "/run/secrets/pq-worker.json"]

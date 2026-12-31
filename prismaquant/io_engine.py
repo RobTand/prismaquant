@@ -1194,6 +1194,13 @@ class IOEngine:
 ENGINE = IOEngine()
 
 
+class SerialIOWorker(ThreadPoolExecutor):
+    """Run calls in order on one worker. Context exit waits for the last call."""
+
+    def __init__(self, name: str):
+        super().__init__(1, thread_name_prefix=name)
+
+
 def ordered_map(fn, items, *, workers=8):
     """Apply ``fn`` on at most ``workers`` threads. Yield the results, or raise the first error, in input order."""
     items = list(items)

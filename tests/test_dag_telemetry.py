@@ -463,3 +463,21 @@ def test_cli_replays_dependencies_and_yield_threshold_and_marks_legacy_logs(tmp_
     (tmp_path / tel.EVENTS_FILE).write_text("".join(json.dumps(row) + "\n" for row in e.list))
     assert tel.main([str(tmp_path)]) == 0
     assert json.loads(capsys.readouterr().out)["run_meta_present"] is False
+
+
+def test_only_the_first_accepted_gate_contributes_to_critical_path(tmp_path):
+    graph = CampaignGraph(dict(capture=Node(), depth=Node(any_after=("capture",)), other=Node(),
+                               encode=Node(any_after=("other", "depth"))))
+    run = tel.DagTelemetryCollector(tmp_path, graph=graph)
+    e = Events()
+    for start, end, name, gate in [(0, 3, "capture", None), (3, 7, "depth", "capture"),
+                                   (0, 8, "other", None), (8, 13, "encode", "depth")]:
+        at = len(e.list)
+        e.job(name, name, ready=start, sent=start, start=start, end=end)
+        if gate:
+            e.list[at]["gate"] = gate
+    run.pending.extend(e.list)
+    summary = run.summarize()
+    assert summary["any_after"] == dict(depth=["capture"], encode=["other", "depth"])
+    assert summary["critical_path"]["nodes"] == ["capture", "depth", "encode"]
+    assert summary["critical_path"]["critical_path_s"] == 12

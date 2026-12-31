@@ -10,7 +10,9 @@ import pytest
 import torch
 
 from prismaquant import dag_federated_protocol as p, dag_federated_verify_v2 as verification, urtq_spec as spec
-from prismaquant.dag_federated_contracts import Dsv41CellPlane, ModeACellState as State, compute_dsv41_cell_wire_sha256
+from prismaquant.dag_federated_contracts import (
+    Dsv41CellPlane, ModeACellState as State, compute_dsv41_cell_wire_sha256, fed_urtq_linear_disk_bytes,
+)
 from prismaquant.dag_federated_verify_v2 import (
     B2CachePin, BlindCanaryEvaluator, BlindCanarySpec, ExpertVerifier, ModeAReencodeOrchestrator, ModeASelection,
     ScheduledVerifyQueue, WireRejected, full_gram_distortion, verify_expert_wire_v2,
@@ -373,6 +375,26 @@ def _cache(tmp_path, wire):
     path = tmp_path / f"{digest(data)}.safetensors"
     path.write_bytes(data)
     return B2CachePin(path, digest(data))
+
+
+@pytest.mark.parametrize("rate, label, words", [
+    (0.5, "URTQ1_KA0_M5555", 8), (0.75, "URTQ1_KA0_M7777", 12),
+    (1.25, "URTQ1_KA1_M1111", 20), (1.75, "URTQ1_KA1_M7777", 28),
+])
+def test_quarter_rate_layout_and_b2_pin(tmp_path, rate, label, words):
+    for k, n in ((32, 16), (8192, 4096)):
+        layout = spec.urtq_linear_bytes(k, n, rate, allow_v11=True)
+        assert layout.trellis_shape[-1] == words
+        assert fed_urtq_linear_disk_bytes(k, n, rate) == layout.disk_bytes == p.output_bytes(k, n, label)
+    for k, n in ((2**31, 16), (16, 2**31), (2**19, 2**19)):
+        with pytest.raises(ValueError, match="int32"):
+            spec.urtq_linear_bytes(k, n, rate, allow_v11=True)
+        with pytest.raises(ValueError, match="int32"):
+            fed_urtq_linear_disk_bytes(k, n, rate)
+    x = _expert(rates=(rate,), patterned=True)
+    assert _cache(tmp_path, x.wires["w1"]).wire_sha256(label, [16, 32]) == digest(x.wires["w1"])
+    with pytest.raises(ValueError, match="outside signed menu"):
+        _expert().verifier._measure(label, ())
 
 
 def _selection(x, tmp_path=None):

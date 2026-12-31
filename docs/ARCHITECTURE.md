@@ -14875,7 +14875,8 @@ g3_preflight[arm] --> g3_preflight --------------------------------+
   in `comparisons` names a `pick` and a `baseline` on the same 25 teacher windows.
 - The ship gate maps `offline.g3` to `prismaquant.g3_v2`. This is the offline screen
   for PACT, URTQ1 and PQX candidates with a supported G3 input binding. The DeepSeek
-  graph ends at B2. It does not start G3 or establish a binding to exported PQX bytes.
+  graph ends at B2 unless a sparse policy adds selection and a research solve. Neither path starts G3
+  or establishes a binding to exported PQX bytes.
   Offline measurements do not qualify served KL or bypass the aggregate artifact gate.
 - `execution` accepts an object or a file pin. Use `cpu_resources` for CPU checks and manifest joins.
   Set `cores`, `memory_gib` and `walltime_s` in `execution.resources` or in each arm's `resources`.
@@ -14890,7 +14891,8 @@ g3_preflight[arm] --> g3_preflight --------------------------------+
 
 **DeepSeek-V4.1.** A recipe with the schema `prismaquant.dsv41_campaign.v1` builds the graph of
 `prismaquant/pqx_dsv41_dag.py` on the same controller. Its targets are `dsv41_capture`, `dsv41_depth_gate`,
-`dsv41_encode`, `dsv41_b2_pilot` and `dsv41_b2`.
+`dsv41_encode`, `dsv41_b2_pilot` and `dsv41_b2`. A recipe with `sparse_policy` adds `dsv41_select` and
+`dsv41_solve`. The independent QuantMark recipe has only the validation target `dsv41_qm`.
 
 ```mermaid
 flowchart TD
@@ -14922,7 +14924,46 @@ flowchart TD
     R --> X[Drop local state per shard]
     R --> T[dsv41_b2 joins reverse receipts]
     X --> T
+    S -->|Sparse policy| V[dsv41_wave_decision]
+    V --> B
+    T -->|Sparse policy| Y[dsv41_select]
+    Y -->|Selected pairs| Z[Refined depth gate and encode units]
+    Z --> M[Reseal union and derive wave decision]
+    M --> N[Selective B2 and receipt union]
+    N --> O[dsv41_solve]
+    Y -->|No missing pairs| O
+
+    QQ[Pinned source and public teacher pack] --> AQ[Six product and KV controls]
+    AQ --> JQ[Paired floor on the last source arm]
+    JQ --> BQ[BF16 PQX reference]
+    BQ --> EQ[Native Spark PQX]
+    QQ --> RQ[One route intervention per layer and rate]
+    I --> RQ
 ```
+
+Use `python -m prismaquant.pact_campaign run RECIPE OUT --until dsv41_qm` for a validation draw.
+The recipe pins three files with `path` and `sha256`. Use the original `pins`, an `execution`
+with the checkout `commit`, I/O admission files and per-host memory bounds for each `qm_<group>`,
+and a `qm` file. Set `hosts`, `walltime_s`, `scope` (`fc70` or `full_standard`) and `groups`.
+Give absolute paths for `runner_root` (the deploy directory), `pack`, `quantmark`, `deps` and
+`io_rs`. Set `runner_sha256` to the tree digest of `pq-flux-run` and `lib/podman-nvidia.sh`.
+Set `image` and `image_digest` for the cached Spark image. The DAG uses the `gpu-eval` profile,
+exclusive Spark reservations, the normal worker telemetry and the final cgroup check.
+
+Each selected group adds nodes. A score depends only on the preceding groups selected for this draw.
+Group `A` compares native FP8/FP4 and dequantized BF16 products at FP4, FP8 and BF16 KV precision.
+Each reference arm measures full-vocabulary KL and top-512 index overlap against the official FP4
+prefill at the same product precision. Groups `B` and `E` use the same TP1 `export`, `export_sha`,
+`repo` and `revision`. B uses BF16 products and KV. E also needs the extension `wheel` and runs the
+native FP8 cache and indexer. Each score must pass QuantMark's six-row strict replay. The public
+population is 70 rows with 71,874 scored tokens or 210 rows with 208,815 scored tokens.
+Each of ten domains has equal weight. The EXLR8 comparisons use the common first 70 rows.
+
+Group `ablation` uses the sealed `pool_input` and creates 18 independent nodes for layers 0 to 5
+at 1, 2 and 3 routed bits per weight. Each node replays fixed decisions, live routes, both live
+decisions and a clean control with changed route IDs and teacher weights by rank. The receipt
+includes per-layer effects, intermediate and final KL and the paired router interval.
+These diagnostics cannot promote an artifact or certify a public score.
 
 For a B2-only run, use a fresh output directory. Add the optional `pool` file pin to the recipe.
 It names `pool.json`. Each file pin has only `path` and `sha256`. The digest has 64 lowercase hex digits.
@@ -14936,6 +14977,28 @@ The recipe still needs `b2` and the original capture. If supplied, `encode` must
 This path needs no `paired_l2`. The decision checks the capture digest, generation, plan digest and complete pool binding.
 `evidence.bound.manifest_sha256` identifies the earlier encoder. `evidence.b2.writer_sha256` must identify the current B2 code.
 Without the pin, the graph uses the plan and pool from its own capture and encode nodes.
+
+**Fresh DSV4.1 PQX 1.1 encode (#6654).** Set `encode.allow_v11` to true and omit the base pins.
+The plan, the sealed `POOL_MANIFEST.json` and each routed marker row bind `numeric_contract="urtq1-2"`.
+If `encode.menus.routed` is absent, the menu is `[0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3, 3.5, 4, 4.5]` bpw.
+An explicit list selects exactly those rates. The other menu keys are `head`, `attn` and `shared`.
+B2 checks the recipe from the pinned pool manifest independently of the serving plan's quarter-rate token.
+For example, a pool with only 1, 1.5 and 2 bpw routed cells can use the new recipe without that token.
+Each expert has one visit count. Each leaf has one raw price digest and floor count across all rates.
+The 1.0 and incremental recipes retain their original numerical rules. The wire layout is unchanged.
+
+**Federated input contract (#6646, #6647).** The federated adapter refuses the new recipe until preparation,
+compute and trusted verification use the same signed inputs and image pins. For each expert use
+`key = codec.sha256({e.role: e.sha256 for e in manifest.entries})` and
+`experts[key] = dict(samples=n, leaves={"w1": w1_name, "w3": w3_name, "w2": w2_name})`.
+Use `DIRECT_ASCII_STRICT` as `codec`. Bind `numeric_contract_sha256` to the SHA-256 of
+`codec.encoded(dict(encoder="urtq1-2", price="swiglu_vjp_w2_norm2", scale="bfloat16", experts=experts))`.
+This replaces `urtq1-1` and `routed_unit` for the new recipe only. Keep the weights and the two observed Grams.
+Include the layer's `PRIOR_H13` for every expert. Include `PRIOR_H2` only for zero visits. Pack the Grams as
+FP32 upper triangles. For positive visits include `PRICE_W1` and `PRICE_W3`, each 2,304 contiguous little-endian
+FP32 values (9,216 bytes). Hash the raw vector before normalization. Accept finite nonnegative values, including
+an all-zero vector. Verify the exact role set, lengths, price hashes, schedule and rate layouts before admission.
+Rebuild and pin the producer, compute and verifier together before enabling this route.
 
 **Incremental PQX 1.1 extension (`#6621`).** On the same single-DAG controller, `encode.allow_v11: true` with pinned
 `encode.base_pool` and `encode.base_depth` emits a `dsv41.dag.v5` delta plan that appends disjoint routed-only delta units
@@ -14957,6 +15020,143 @@ dtype-derived replay parity (`rtol = 2^-24`, zero matching only `+0.0`) inside `
 cuts and shards, and joins within each shard into standard `prismaquant.pqx_b2_pool.v2` receipts and `B2_MANIFEST.json`
 (`base_decision_sha256`) that `pqx_b2_pool` and downstream solve/export stages consume unchanged.
 
+**Sparse routed pools (#6635).** `pqx_dsv41_sparse.make_sparse_plan` builds a static `dsv41.dag.v6` plan from
+ordered `prismaquant.selective_encode_manifest.v1` documents. The planner and workers share the validator in
+`pact_selective_manifest`. The DAG and B2 reader share the pool layout in `pqx_dsv41_pool`. Supply file and SHA-256 pins in
+`encode.selective_manifests`. This list replaces `experts_per_unit` and cannot be combined with a delta pool.
+The capture node publishes the full plan. A routed encode node pins its own selective manifest and unit.
+Capture acceptance gates the pilots. Depth acceptance gates bulk work. The encode keys exclude both receipts,
+so adding a wave keeps the accepted Wave-0 jobs. The depth pilots use full-menu Wave-0 units. For URTQ1, both host families must
+exercise each planned routed rate on each depth layer. A panel that includes MXL1 requires native
+`sm_121a` on a Spark for expert search and depth parity. The URTQ1 head keeps both parity checks. Parity checks the stored guard of each admitted
+projection and sends only complete expert triples to the live MoE plan. For MXL1 the planner requires
+one full-menu expert per routed rate. A federated expert unit can join a mixed wave only when all its
+planned, emitted and verified cells use URTQ1. Paired L2 evidence can name the full plan or an exact prefix.
+The depth verdict binds the full plan. Each B2 writer identity includes the shared pool reader, also for v4 and v5.
+Each wave must retain the Wave-0 panel
+(`panel[L].expert_ids`, certainty and random strata, and seed), anchor rungs, codec families, probes and price mode.
+Rows of `cell_states[L]` follow the expert IDs. Columns follow `tier_rungs` in units of 1/256 bit per weight.
+The `dsv41.pool_manifest.v2` seal contains the plan, its SHA-256 binding, the unit records and the Wave-0
+`anchor_candidates`. The seal hashes each linked payload. If its size or timestamps change before acceptance,
+the controller verifies the bytes again.
+
+* An `encoded` cell has one file per expert and rate. Its marker binds the three projections of one codec family to the tensor
+  SHA-256. Each projection must pass its guard before B2 scores it.
+* A `not_encoded` cell has no file or score. The sparse price reader returns `available_mask=False` and `NaN`.
+* A `zero_encode_native` cell uses the pinned MXFP4 source at 4.25 bits per weight. The seal and the cost reader
+  verify the pinned tensor record, index and shard headers. A matrix with width K requires K divisible by 32,
+  K/2 packed I8 bytes and K/32 F8_E8M0 scale bytes per row. This anchor has zero loss and requires no encode work.
+  Rate-shape fitting also needs a positive-loss encoded anchor for normalization.
+
+The existing encode worker takes a sorted expert list and a rate menu. Each packed unit has at most 16 experts
+and a predicted duration of at most 555 seconds. `pqx_dsv41_sparse.expert_rate_batch` maps one unit to one
+`EXPERT_RATE_ENCODE` batch with a descriptor for each expert and rate. The inverse checks the entire batch
+against the pinned manifest. The `codec_family` metadata describes each rung. The federated adapter
+accepts signed URTQ1 wires for assembly only on v6. The unit writer checks the pinned unit and rate capability.
+The pilot dispatcher requires the depth gate in `after`. It refuses v6 bulk units with a gate in `any_after`.
+It issues no leases for depth pilots, delta work or MXL1 cells. A plan with `numeric_contract` requires
+native encoding and sealing. The adapter refuses even a URTQ1 anchor in such a plan.
+The trusted pilot solver uses the internal operation `trusted_dsv41_solve` with staged publication.
+Its callbacks retain `dsv41_solve`. The native sparse solver checks memory evidence on every attempt.
+
+The selector and release reader share `pqx_b2_receipts.pool_cost_document`. It emits `prismaquant.pqx_routing_evidence.v2` with exposure by span and
+scores for `C_0`. Once B2 has measured exposure, `sparse_evidence` records the seal and freezes `C_0` for each
+layer from the Wave-0 anchors admitted by all active experts of that projection. Panel draws with zero B2
+exposure stay in the capture record and leave the fitting strata. A nonempty random stratum still needs an
+active draw. `pqx_sparse_prices.sparse_pool_prices` and the DAG use the same fit in `pqx_sparse_costs`.
+It verifies the in-memory cost digest from the seal and receipt checks.
+To reload costs, use `pool_prices` with the pinned inputs. A serialized cost document alone cannot authorize
+a cell. Under `post_theta`, a later observation can change
+the expert estimate. Padding cells marked `fill` cannot change it. Full-grid pricing refuses sparse evidence.
+
+**Dynamic sparse refinement (#6635).** The optional `sparse_policy` file pin selects `dsv41_solve` as the
+default target. Without it the default remains `dsv41_b2`. Use `dsv41_select` to stop at the selection receipt.
+Use selective manifests and omit `b2.decision` in this mode. The policy authorizes research only.
+The first wave contains the frozen panel (manifest index zero), coarse anchors and any pinned acquisitions.
+The second wave appends one manifest at the next index.
+
+* Set `schema` to `prismaquant.dsv41_sparse_policy.v1`. Pin the exact initial pool plan in `plan_sha256`.
+  Set a positive integer `max_pairs` and supply the `replay` file pin. The `prismaquant.pqx_replay.v1` document
+  has one named `solve` file pin. Its `execution.resources` and any other execution settings must match
+  the fleet recipe.
+* Use the routed subset of the PQX solve inputs. Set `lane` to `pqx`. Supply the `plan_inputs` pin,
+  `tier_rungs`, `min_rung_q256`, `target_rungs` and `admission_limit_bytes`. Each target caps the mean
+  rate in units of 1/256 bit per weight. Give the per-rank budget left for routed payloads and MX workspace
+  after all other costs, including fixed weights, tables, scale overhead for URTQ1, buffers and KV.
+  Use TP1 or TP2 with EP=1 and PP=1. The controller checks this before dispatch.
+  MXFP4 includes its scale bytes at 4.25 bits per weight. For MXL1, charge each local trellis in a
+  256-byte aligned slot and add its verified exponent plane. TP2 splits gate and up by output and
+  down by input. For missing cells, use the maximum span of 27 and allow an exception in every group.
+  The exact tier DP first minimizes loss under the mean rate and the nominal payload bound. If the
+  result exceeds either rank cap, exact PACT checks the full menu against both rate and local bytes.
+  A mixed arm reports `payload_bytes_by_rank` and its maximum in `payload_bytes`.
+* With a native MX rung, reserve projection workspace once per rank. The bound follows
+  `vllm-pqx` commit `e0754af82`, `runtime_contract.MX_MOE_PASS_ROWS` and `ops._mx_moe_pass`.
+  Use `S = 2048 × experts_per_token`, hidden size `H`, and local intermediate width
+  `I = moe_intermediate_size / tp_size`. Read the dimensions from the verified projection shapes.
+  FP32 terms take `4SH` bytes. Add the largest of the following live allocations.
+  - Repeated BF16 inputs take `2SH` bytes.
+  - BF16 gate and up, their FP32 copies and three FP32 activation temporaries take `24SI` bytes.
+  - Gate and up, the activation, BF16 intermediate and two FP32 reduction buffers take
+    `18SI + 8 × 2048 × H` bytes.
+  For H=5120, width 2304 and six routes, this gives 931,135,488 bytes for TP1 or 591,396,864 for TP2.
+  Charge the caller's output, routing metadata, allocator and other kernel costs separately.
+  This research bound does not certify serving residency or change the pinned runtime.
+* Optional `routing_prior_beta` controls the exposure prior. Omit `flip_mu` to use the same empirical
+  sensitivity for measured and missing rungs. Explicit zero selects pooled distortion. A positive value
+  adds the stack exposure share times the distortion and `flip_mu` (#6650). The common curve describes URTQ1
+  only. An MXL1 rung uses its fitted cost divided by the URTQ1 sensitivity as its distortion.
+  A paired discount requires a strict win in every span. The optional `mxl1` map gives positive relative
+  distortion by non-native rung string. The selector reports this alternative in `research_arms`.
+  It cannot change acquisitions, feasibility or the final solve. A pinned MXL1 family requests a real encode. The worker checks each rate against the pinned manifest.
+  Native MXFP4 uses the verified source.
+* Each `dsv41.wave_decision.v1` binds its seal and release input. The controller checks the actual
+  source names, shapes, group slices and menus against the physical pool and the claimed roster.
+  The frontier reader repeats the release check. A change to targets, `max_pairs` or flip weight
+  invalidates selection and solve. It preserves all initial B2 results.
+* The selector requests new rates only above the highest refusal in the same codec family, even if a higher anchor passed.
+  It first reserves a rate for each expert with no admission.
+  It then takes the largest remaining savings in Q256 until the cheapest available or requested
+  assignment fits every target and byte cap. Equal savings favor the smaller predicted loss increase.
+  If the MXL1 plane or slot costs exceed a rank cap, the selector minimizes the number of acquisitions
+  under all caps before it minimizes loss.
+  Each expert can save at most the difference between
+  its cheapest admitted and cheapest possible rate. Thus the reservation uses the fewest pairs.
+  An insufficient pair budget stops selection before dispatch. New cells still have to pass the guard.
+  The remaining slots go to missing Pareto winners and uncertain neighbors. An unsampled panel
+  cannot establish certainty. Frozen rank-one pricing omits optional neighbors. The #6635 DSV4.1
+  policy gives extra priority to flip exposure in layers 0 through 6. Early route changes can affect
+  more downstream layers. This cutoff affects acquisition only. The selection receipt gives wanted,
+  selected and dropped counts for each category in `acquisitions`. Each pair has one category.
+  The manifest lists rates required for feasibility as winners. Refinement disables padding.
+* The controller checks the selected manifest and plan before `CampaignGraph.expand` appends
+  descendants. It checks revision names against the complete graph before dispatching the extension.
+  A preview lists the pending barrier and final target. A restart derives the same expansion from
+  accepted pins and checks any published `expanded_from` for this recipe, target and selector key.
+  Each unit reads its manifest. Identical bytes with the same SHA-256 pin reuse a bounded index of validated units.
+  The controller checks cold wave results outside the ledger lock. It then recovers the attempt
+  under lock and checks the request, completion and file pins again before publication.
+  Status and telemetry show content parents in `after` (telemetry `parents`) and dispatch gates in
+  `any_after`. Only the first accepted gate member enters critical path timing. Gates supply no
+  cache keys, so a later plan can reuse the selected encodes. Preloads and reverse cuts score
+  only new cells. The join requires identical contributions and disjoint scores.
+* `dsv41_solve` uses only admitted triples. It emits a `prismaquant.dsv41_sparse_solve.v1` research
+  proposal in layer and expert order. Each pair records the family and rate.
+* The release solver reads the approved pool and B2 receipts directly. It writes `tiered_frontier.json`.
+  A complete URTQ1 grid uses the dense estimator over all common span cells.
+  A complete mixed grid also uses it when the solve omits `flip_mu`.
+  A partial grid or a mixed grid with explicit `flip_mu` (including zero) uses the sparse estimator and the requested `routing_prior_beta`.
+  The depth fit uses exact rational weighted least squares so the choice of BLAS kernel cannot change the replay digest.
+  It uses the same fitted triple losses and `flip_mu` rule as the sparse solve. The down projection carries the joint loss once.
+  The other projections contribute bytes. A missing or rejected projection makes the whole triple unavailable.
+  Prices, guard refusals and `not_encoded` entries must partition each planned menu exactly.
+  The schedule keeps `not_encoded` separate from guard refusals. The tier table receives no loss for either case.
+  The release solver rejects `MXFP4_NATIVE`. On a sparse menu, the fitted panel and anchors set the rate curve.
+  A lower URTQ1 rate gets a discount only if it beats the higher rate in every paired span.
+  A sparse MXL1 flip uses only URTQ1 rates to estimate sensitivity and scales the fitted MXL1 cost by the flip penalty.
+  The price inputs bind the pool pins and their base directory. Keep these inputs available for `verify_arm`.
+  It reopens the pool, checks the receipts and repeats the fit before replay. It checks dense and routed losses against the pinned B2 data.
+  Export still requires human `approved_solve_sha256`. This path changes no serving default.
 
 Each encode unit uses `cache_group=dsv41_source:L<layer>` with a two-digit layer number, or `dsv41_source:head`.
 The scheduler can send ready units of the same layer to several eligible GPUs in one tick.
@@ -15007,8 +15207,10 @@ If a host stops before cleanup, check its local `/var/tmp/pq-dsv41-state` agains
 - Each eligible encoder must complete an attempt on that host for each applicable kind of work.
   The controller selects the largest eligible expert span and reuses depth pilots where possible.
   Additional copies do not enter the pool. The depth gate needs all producer pins before bulk work.
-  An added host needs `host_evidence.v1` for its exact image and wheel. trixie encodes only routed
-  spans of up to 16 experts. Larger spans use other eligible hosts.
+  An added host needs `host_evidence.v1` for its exact image and wheel. trixie encodes only routed spans
+  of up to 16 experts. Each new routed unit has at most 96 expert-rate pairs. Thus 12 rates allow eight experts.
+  The time estimate is 30 seconds plus four seconds per pair. The storage request includes the exact disk
+  bytes of all three projections at the unit rates, 4 KiB per cell and 1 MiB per unit for metadata.
 - The pool holds hard links to the accepted files. Its form is that of `pqx_b2_pool.read_pool`.
   Each unit requires a digest before the reader opens its record. It uses the rows from the verified marker read.
 - The release decision requires exactly a path and a SHA-256 pin before the first read.
@@ -15025,7 +15227,8 @@ If a host stops before cleanup, check its local `/var/tmp/pq-dsv41-state` agains
   The shard receipts and the decision evidence keep their original fields.
 - `prismaquant/pqx_dsv41_workers.py` runs in the pinned container. The sweep numerics and the encoder package of the
   capture are pinned files outside this checkout. The worker holds the expert Grams, the prices and the B2 sums. An edit
-  of these needs a new bit comparison with the capture tree.
+  of these needs a new bit comparison with the capture tree for unchanged recipes. Check new numerical
+  recipes against independent formulas and held-out rows before the GPU parity and B2 gates.
 
 **The B2 worker (#6597).** `b2()` wraps the pinned sweep for each forward and each reverse part. `PoolDeltas` supplies
 the deltas, and `RenderB2` makes the scores.
@@ -16592,7 +16795,7 @@ by none.
 
 ### 5.7 PQX format families
 
-`prismaquant/lane_specs/pqx.json` declares the URTQ1 rate family.
+`prismaquant/lane_specs/pqx.json` declares the URTQ1 and MXL1 families.
 `prismaquant/urtq_spec.py` defines the codec and validates its layout.
 The 14 PQX 1.0 rates cover 1.0 through 7.0 bits per weight in half-bit steps and
 8.0 bits per weight. The encoder applies diagonal scales without channel
@@ -16601,11 +16804,9 @@ BF16 leaves. Legacy EXL3 formats serve as comparison controls.
 
 **Opt-in PQX 1.1 (#6593).** This research format keeps the original coordinates and the frozen `urtq1_cubic` codebook.
 A PACT plan must list `urtq1_quarter_rates_v1` in `must_understand` and select each candidate explicitly.
-No profile or default menu adds these rates. Use them for selected cold experts or dense projections.
+The fresh DSV4.1 1.1 routed menu includes all four rates by default. Other plans must select them explicitly.
 Output heads, MTP and token embeddings cannot use them.
-Wire checks (`pact_campaign_wire.py`), rendering (`urtq_lane.py`), DSV4.1 encoding and serving checks
-(`pqx_dsv41_workers.py`), promotion (`pact_v2_promotion.py`) and gold validation (`pact_campaign_gold.py`)
-still require `pqx-1.0` and reject quarter rates.
+The DSV4.1 encode and parity workers use the pinned ABI 2 modules with the 1.1 runtime for these rates. A 1.0 reader rejects them.
 
 | bpw | k4 | q256 | PACT name | Shift widths |
 | --- | --- | --- | --- | --- |
@@ -16629,6 +16830,75 @@ Only opt-in runtime schedules add the v2 contract digest to the scope.
 For a 1.1 release, pass `rc=contract_v2()` to `census`, `resident_bytes_by_device` and `require_activation_precision_contract`.
 The default `contract()` rejects the 1.1 reader.
 Native parity, live residency, served KL, bpp and work per joule still require target measurements.
+
+**Experimental MXL1 for DSV4.1 routed MXFP4.** Use the extended PACT profile, `per_expert_mixed_k`
+and `dsv41_mxl1_v1`. The encoder uses the existing fleet DAG. In a full plan, `encode.codec_family`
+maps each routed q256 string to `MXL1` or `URTQ1`. A sparse plan takes this map from the frozen waves.
+Each rung has one family. A selected expert uses the same rung for w1, w3 and w2. Each layer can also
+have complete URTQ1 experts. The encoder keeps the original input basis and the source E8M0 exponents.
+MXL1 has no rotation, runtime de-rotation, diagonal scales, marker or codebook field.
+
+| PACT name | bpw | q256 | Shift widths |
+| --- | --- | --- | --- |
+| `MXL1_K4_10` | 2.5 | 640 | 2, 3, 2, 3 |
+| `MXL1_K4_12` | 3 | 768 | 3, 3, 3, 3 |
+| `MXL1_K4_13` | 3.25 | 832 | 4, 3, 3, 3 |
+| `MXL1_K4_14` | 3.5 | 896 | 3, 4, 3, 4 |
+| `MXL1_K4_15` | 3.75 | 960 | 4, 4, 4, 3 |
+
+For each matrix, `pqx_ext.mxfp4_plane` uses all weights with exponent e to compute
+`S_e = max(1.1 * RMS(W_e) / RMS(book), 3.53125 * 2^(e-127))` in FP64. It stores each result in FP32.
+The worker reuses this plane at each rate. Both `encode_mxl1_linear` and `encode_urtq_batch` search the
+16-input blocks from last to first with the same LDL error feedback. The marker records its `beta`. Under
+`urtq1-2` both codecs use `routed_schedule`: `beta=1` for w1 and w3 and `beta=0.5` for w2. The reader
+refuses a cell with another `beta`. The search gets FP32 targets and gains in ring order. The gains use
+the search weights of that feedback.
+The stored render rounds to E2M1 with ties to even. The B2 reader expands the exponent grid and the
+FP32 table in its existing read-ahead window. The B2 Triton kernel reads both and subtracts the source
+in FP32. This keeps the original capture wheel and the original delta strides.
+The marker records the plane digest, exponent span and exception counts for the matrix and its TP2 shards.
+The pool reader and B2 prefetcher hash each plane. Within a bounded window, they share one verification
+of identical bytes and dimensions across rates. A change to any byte requires a new verification.
+
+The Spark pilot runs the Triton B2 render and subtraction for all five rates. The result must match
+`render_mxl1` minus the source bit for bit. If a rate is absent, the pilot uses deterministic trellis words
+on a real pilot plane. The depth gate binds the rates and the writer digest to the sealed pool.
+At M=6 and M=64 the pilot routes at least one token through each selected rate, in more batches if needed.
+It records completed w1, w3 and w2 calls for each rate, shape and down boundary. Mixed plans sort global
+expert IDs with their weights and bind URTQ1 in reference mode with top-k 1 per slot. Each slot applies
+the weight before w2. TP1 rounds each complete result to BF16. TP2 keeps each partial result in FP32.
+The sum is a left fold in FP32 in global expert ID order. The pilot's
+`standalone_unpadded_trellis_plus_plane_v1` scope measures individual MXL1 plans. Serving still requires
+a separate 0 B comparison of live `ops.resident_tensors` against the solver, including slab padding.
+
+For N rows and K columns, N must divide into groups of 16 and K into groups of 32. The two I16 tensors are
+`mxl1_trellis` with `N*K*q/32` bytes for `q = 4*bpw`, and `mxl1_plane` with
+`16 + 4*span + 72*ceil(N*K/16384) + 16*exceptions` bytes. The two most frequent exponent bytes
+share a selector bit. Each other block stores all 16 exponent bytes. TP2 computes the local pair, span
+and exceptions again and keeps the original stretches. Only the routed trellis takes a 256-byte aligned
+slab slot. MXL1 has no device expert table. URTQ1 peers pay 148 bytes per local expert and one global map
+of 8 bytes per expert in the layer. The joint PACT solver prices each option with its actual rank sizes.
+For byte-budget arms, the exact tier DP sums the rate-independent plane sizes per expert and rank
+and checks a common integer byte step. Small non-affine and mixed cases use the full discrete solve.
+Larger cases use `pqx_routed_curve`. It sweeps the marginal slopes of the lower hulls, first for total
+bytes and then for each rank if they differ. Each candidate includes exact bytes for each active map.
+The solver drops dominated points and combines the candidates in the cap window with the dense menus.
+It then packs feasible upgrades against the remaining bytes on every rank. The sweep can miss a discrete
+optimum. The arm reports a dual loss bound and an upper bound on its loss gap in `routed_search`.
+The final solve and replay use the pinned expert choices and the original byte caps.
+
+Both local widths of a routed expert must be multiples of 32, including after the TP2 split.
+Use eager execution with CUDA graphs disabled. The native plan needs 0 B of workspace.
+Budget the temporary routing tensors, activation buffers and outputs separately.
+
+The sidecar uses `quant_format=mxl1`, `bits_per_weight`, the MXL1 token and one MoE boundary token.
+Replay removes only pricing inputs and per-expert plane inventories to check the approved plan digest.
+Both export paths derive the boundary from the pinned model profile and release topology.
+Only an effective URTQ1 quarter rate selects PQX 1.1. The exporter checks stored and per-rank resident
+bytes against the solve and writes `SHA256SUMS`. MXL1 plans require the separate `PIN_MXL1` reader
+at `24cce3698ff4a2128d663bde0910fd152e5f9390` and explicit experiment export.
+Native search and serving parity, live allocation, KL, bpp and work
+per joule on the target hardware remain release gates. No default menu changes.
 
 `prismaquant/mul1_ring_encode.py` encodes untied input embeddings
 (`EMBEDDING_LOOKUP_OWNERS` in `prismaquant/pqx_spec.py`) on the CPU.
@@ -19411,16 +19681,30 @@ in lockstep, in chunks of output columns, over the `pqx_ext.encode` search and
 packer. A dense Linear is a batch of one. `encode_urtq_lm_head` streams the head
 through the same loop with at most half feedback. The result does not depend on
 the batch or on the chunk width, and the refit and the loss use the decoded wire.
-There is one recipe and no arm selection. `factor_gram` binds the
-`nk_schedule` pair `(beta, sigma_reg)` (dense `beta=0.75`, routed experts
-`beta=0.5`), the damped Gram, the block order and the `exact_omega` search
-weights (`||row_i((I + beta (L - I))^{-1} C)||_2^2`); one factor serves all rates
-and all Linears that share the input. A cold expert gives its `nearmiss_gram` as
-`prior`, which `shrink_cold_expert_gram` blends in. The output Fisher is floored
-at `1e-2` times its positive median and damped by 0.1. Two full-Gram
-least-squares passes refit the scales. `encode_urtq_gated_ffn` encodes a dense
-gated FFN after the zero-byte `ffn_anticluster_permutation` of its hidden units.
-Open: no campaign stage applies that permutation or captures near-miss Grams.
+One factor serves all rates and all Linears that share the input. `factor_gram` uses
+`nk_schedule` (dense `beta=0.75`, routed `beta=0.5`) and accepts a cold expert's near-miss prior.
+The search weights are `||row_i((I + beta (L - I))^{-1} C)||_2^2`. Full feedback uses the exact block pivots.
+Two full-Gram least-squares passes refit the scales. `encode_urtq_gated_ffn` applies
+`ffn_anticluster_permutation` to a dense gated FFN. No campaign stage applies that permutation.
+
+For DSV4.1 `urtq1-2`, `factor_dsv41_gram` uses the following rules for an expert with `n` routed visits.
+
+- Gate (`w1`) and up (`w3`) share the input Gram. From `T` layer rows in capture order, take
+  `C = min(T, 16384)` unweighted rows at indices `floor((2i + 1) T / (2C))` for `0 <= i < C`.
+  Combine the route-weighted observed Gram and the layer Gram after trace normalization.
+  Their weights are `n/(n+K)` and `K/(n+K)`, where `K=5120`. Use the prior alone at zero visits.
+  LDLQ uses `beta=1` and `sigma_reg=0.3`.
+- Down (`w2`) uses its own SwiGLU Gram and `beta=0.5`, with `sigma_reg=1.025 - n/(n+2304)`.
+  Only an unvisited expert uses its down projection's near-miss prior.
+- For each visited gate or up channel, use the mean squared route-weighted SwiGLU derivative over all
+  visits times the squared norm of the corresponding `w2` column. For gate input `g`, up input `u`,
+  `c=min(g,10)`, `d=clip(u,-10,10)` and `q=sigmoid(c)`, the derivatives are
+  `d q (1+c (1-q))` for `g<10` and `c q` for `abs(u)<10`, respectively. Each is zero outside its mask.
+  Sum in FP64. Pin the raw FP32 price `p` in `price_sha256`. Use
+  `1 + max(0, 1 - 256/n) (p/mean(p) - 1)` to shrink noisy prices toward one.
+  An all-zero vector gives ones. Both cases retain the analytic price label and raw digest.
+  Down and unvisited projections use unit prices with no digest. The common output price floor is
+  0.01 times the positive median. Damping is 0.1.
 
 `row_collapse_guard` alone sets the URTQ1 rate-dependent collapse limits. The encoder applies
 it to its stored render, and Stage 1 (`pqx_wires`) to each URTQ1 encoder and fold
@@ -19445,6 +19729,15 @@ backend that enforces the ABI checks of the C++ entry points;
 `tests/verify_m3_parity.py` runs the real one on a GPU. The CUDA encoder exists
 for `sm_120` and `sm_121a` only.
 
+**PQX routed objective.** Omit `flip_mu` for the standard B2 estimator below.
+An explicit finite, nonnegative `flip_mu` selects `prismaquant.pqx_pooled_objective.v2`.
+On a full URTQ1 menu, the lowest common admitted rate of at least 2 bpw supplies the shrinkage constant.
+The solver fits one expert sensitivity across common positive cells. It takes the cumulative minimum of each projection's admitted rate curve.
+Zero selects this pooled loss alone. A positive value adds `flip_mu` times the projection's share of stack visits times the URTQ1 weight error, divided by the stack count.
+The relative squared error at rate R is `(1.145 if R <= 1 else 1.17) * 4^-R`.
+The prices and solve inputs pin the weight. Replay checks the objective, prices and assignment.
+The exporter copies an explicit weight to `conditions.flip_mu` in `export.json`. Standard exports omit the field.
+
 **PQX tiers and solve.** `pact_campaign solve` with `lane: "pqx"` prices a campaign and
 solves its arms (`prismaquant/pqx_tiered_solve.py`). Its decoder costs come from a published
 encoder pool that a pinned decision record approves (`prismaquant/pqx_b2_pool.py`). The
@@ -19461,26 +19754,39 @@ each leaf must cover each row of the draw once, before a visit or a loss counts.
 active targets of a span come from the pinned completion mask, and a span without a
 contribution has a zero loss. The reader compares digests and tensor headers. It does
 not read the pool payload.
-A `pact-cap` or `pact-<bytes>` arm jointly optimizes routed experts and dense/lookup units under its per-rank resident byte cap via exact per-owner routed DP tables (`pact_routed_tiered_dp.build_owner_tier_tables`) coupled with `solve_pact_v2`, failing closed if any joint subproblem hits a search or coverage limit rather than falling back to minimum rungs. A `tier-<q256>` arm gives each expert one rung for gate, up and down at a target routed mean via `solve_owner_tiers`, and `solve_pact_v2` optimizes dense units across their full admitted menus within the remaining rank cap. All losses are exact fractions on one integer scale, so a comparison never rounds. For every routed MoE stack, `pqx_b2_pool.pool_cost_document` emits multi-span `routing_evidence` (`prismaquant.pqx_routing_evidence.v1`, `evidence_kind: "contributing_row_probe"`) at the stack's lowest common admitted quantized format at or above `R512`. `assemble_pqx_prices` reconciles span exposures and weighted span B2 against pinned unit prices, derives one closed-form Bühlmann–Straub Empirical-Bayes shrinkage constant `k = w / t` per stack (`buhlmann_straub_stack_moments`, falling back to `mode: "full_pool", k: null` when `t <= 0`), applies `apply_buhlmann_straub_prior` in both terms of the `routing_prior_beta` (default `0.15`) mixture across every routed cohort and quantized format (leaving `BF16` untouched and refusing pre-priored raw rows), and writes compact per-stack provenance to `schedule["routing_prior"]` (`prismaquant.pqx_routing_prior.v1`, `source: "buhlmann_straub_pooled"`). `planned_arms` requires complete `routing_prior` stack coverage, and `verify_arm` checks `gated` against priced inputs, validates any pinned topology against its digest, and recomputes `routing_prior`, routed menus, escapes and block losses from pinned `sensitivity` inputs via `verify_pqx_routing_prior`. A `uniform-<q256>` arm is a control. The summary records a control that needs an
+A `pact-cap` or `pact-<bytes>` arm jointly optimizes routed experts and dense/lookup units under its per-rank resident byte cap via exact per-owner routed DP tables (`pact_routed_tiered_dp.build_owner_tier_tables`) coupled with `solve_pact_v2`, failing closed if any joint subproblem hits a search or coverage limit rather than falling back to minimum rungs. A `tier-<q256>` arm gives each expert one rung for gate, up and down at a target routed mean via `solve_owner_tiers`, and `solve_pact_v2` optimizes dense units across their full admitted menus within the remaining rank cap. All losses are exact fractions on one integer scale, so a comparison never rounds. For every routed MoE stack, `pqx_b2_pool.pool_cost_document` emits multi-span `routing_evidence` (`prismaquant.pqx_routing_evidence.v2`, `evidence_kind: "contributing_row_probe"`) carrying per-projection `span_exposure` and raw per-span `span_cell_b2` across all common admitted positive-B2 quantized `(projection, format)` cells `cells`. `assemble_pqx_prices` reconciles per-projection span exposures and weighted `span_cell_b2` against pinned unit prices, derives one closed-form rate-shape Bühlmann–Straub Empirical-Bayes shrinkage constant `k = w / t` per stack (`buhlmann_straub_rate_shape_moments`, normalizing cells into visit-unit totals `Y_{s, e} = mean_c(B_{c, s, e} / P_c)` paired with cell-mean exposure `v_bar_{s, e}`, recomputing normalization from raw inputs in exact `Fraction` arithmetic at cancellation boundaries, and falling back to `mode: "full_pool", k: null` when `t <= 0`), applies `apply_buhlmann_straub_rate_shape_prior` to fit one shared scalar expert sensitivity `theta_e` (pooled mean `= 1`, `theta_e = 1` for unseen experts) and guard-escape-unbiased rate shapes `s_pool[c] = sum B / sum(v * theta)` in both terms of the `routing_prior_beta` (default `0.15`) mixture across every routed projection and quantized format (a rank-1 model that applies the pooled layer rate curve `s_pool[c]` to every expert at any visit count rather than noisy per-expert rate curves, leaving `BF16` untouched, never clipping non-monotone pooled steps, and refusing pre-priored raw rows), and writes compact per-stack provenance including `monotonicity_inversions` to `schedule["routing_prior"]` (`prismaquant.pqx_routing_prior.v2`, `source: "buhlmann_straub_rate_shape"`). `planned_arms` requires complete `routing_prior` stack coverage, and `verify_arm` checks `gated` against priced inputs, validates any pinned topology against its digest, and recomputes `routing_prior`, routed menus, escapes and block losses from pinned `sensitivity` inputs via `verify_pqx_routing_prior`.
+For selective routed URTQ1 encoding campaigns (`#6635`), `prismaquant/pact_sparse_select.py` plans the waves. `prismaquant/pact_sparse_surface.py` fits their prices on top of the same `buhlmann_straub_rate_shape_moments` / `apply_buhlmann_straub_prior` estimator: a deterministic stratified Wave-0 panel (`select_wave0_panel`: top-`K` certainty active experts by exposure plus seeded uniform-without-replacement random stratum over the remaining active experts, excluding zero-exposure experts from random draws and refusing zero random draws on non-census active populations) is evaluated across all candidate rungs while non-panel experts are evaluated on anchor rungs only (`C_0`); `fit_wave0_surface` computes exact span-level Bühlmann–Straub moments strictly over `C_0`, estimates Horvitz–Thompson totals (`T_y`, `T_x`, design-unbiased for the active population) and ratio rate shapes `s_hat = T_y / T_x` with Taylor-linearized log-ratio variance and exact finite-population correction (avoiding false zero variance when random draws all escape), and applies LOO cross-fitted depth Empirical Bayes (`s_tilde`) across layers (quadratic for `>= 4` layers, linear for `3`, constant for `2`); `plan_wave1_winners` acquires only Wave-1 target winners (`0` EI rounds) with iterative acquire-and-charge `apply_guard_fallback` (charging every attempted rung for stuck experts and failing closed if none is admitted); `build_executable_sparse_prices` defaults to `post_theta` (freezing Wave-0 `(s_tilde, k_L)` and updating only per-expert `theta_e` over acquired non-fill admitted cells — selected over `frozen_rank1` via masked replay on DSV4.1 against the full-grid `#6631` prior schedule, with cell-level `posterior_eb` deferred and `frozen_rank1` retained for comparison); and `build_selective_encode_manifest` / `validate_selective_encode_manifest` enforce hard ceilings (`<= 555s` predicted-seconds recomputed from the recorded timing model, `<= 16` experts per unit) and soft multiple-of-8 splitting into `prismaquant.selective_encode_manifest.v1` with explicit per-cell provenance (`cells_by_kind`), `fill` labeling/charging/exclusion from `theta_e`, and 1x expert-rung / 3x leaf-cell cost accounting. `tools/pact_sparse_replay.py` runs leak-free multi-seed discrete masked replay against the pinned full-grid prior schedule (`MaskedReplayOracle` poisons unobserved entries with `NaN`, verifies input SHA-256 pins, stamps commit/input digests, excludes known Wave-0 escapes from Wave-1 planning, and shares `pqx_tiered_solve.solve_joint_from_curves` for `--solver exact` and exact-oracle regret gating), reporting menu regret and actual discrete assignment regret (`post_theta` vs `frozen_rank1`) separately. A `uniform-<q256>` arm is a control. The summary records a control that needs an
 escaped cell as `refused_escaped_cells`, and an arm that does not fit as `infeasible`.
 With `uniform_repair_next_rung`, a separate arm `uniform-<q256>-repaired` gives each escaped
 expert its lowest admitted rung above the uniform one, and lists the experts and the cells. The strict arm
 stays refused. A repaired arm is a control too. Its mean after the repair must not be above the highest
 control rate of the envelope (1.5 at 8K on one Spark). If it is, the arm is `refused_control_rate`, and the row keeps the
 proposal.
-The cap of a rank is the available memory of the host, less a free floor of 6 GiB, the KV cache and
-the reserve. Each spec states `kv_cache_bytes`, the cache that the engine allocates on each rank. It
+The solve requires `admission_limit_bytes` per rank. Take the smaller of this limit and
+the available memory of the host less `free_floor_bytes` (6 GiB for release). Subtract the KV cache and
+the reserve to get the weight cap. Each spec states `kv_cache_bytes`, the cache that the engine allocates on each rank. It
 must hold the requests of the spec (including vLLM V1's 1 mandatory null KV block; for DeepSeek-V4.1 TP1, `116,928 * (933 + ceil(tokens / 64))` = `124,060,608` at 8K, `348,562,368` at 128K, and `2,024,842,176` at 1M, verified by Flux job `fB1X84jpm1y` on vLLM `0.36.0rc1.dev564+gfc6955592` with `enable_prefix_caching=False` and recorded in `WAVE3B_1SPARK_MEMORY_RECEIPT_V2.json` `c076ca56...`, `#6612`), and the budget charges all of it. The `memory` block of the profile `release` holds the measured envelope of
 one Spark: the KV of one request, the reserve and the runtime buffers at 8K, 128K and 1M tokens, and the
 highest fixed routed mean of a `tier-*` release. The reserve includes the MoE workspace and leaves out the KV cache. At 1M it is a projection. A solve for one Spark takes
 its reserve and runtime buffers from this envelope and refuses another reserve or context; dense rates are always controlled by PACT from B2 sensitivity across the full admitted pool menus (`dense_mix: "pact"`). For `tp2`, `ep2` and `pp2`, supply the minimum available memory across hosts and a reserve per rank.
-A runtime solve requires at least the TP1 reserve for the first context that covers the request, plus the TP1
-runtime buffers (8,491,486,976 B at 8K). This floor is a proxy. The two-Spark basis remains `UNMEASURED`.
+TP1 and TP2 use the V1 page geometry on each rank. For `L = max_model_len` each sliding group needs
+`S = min(133, 1 + ceil(L / 32))` blocks at a batch limit of 2048. The minimum is
+`116928 * (1 + sequences * (7 * S + 1 + ceil(L / 64)))` bytes. The cache must contain
+whole blocks. Prefix caching is off. The engine limit defaults to `context_tokens`. To prove a
+prompt with the generation API, specify a larger `max_model_len` in the solve for the output slot.
+The solver charges all pages and the reserve for this larger limit. The launcher adds no bytes.
+For TP2, the runtime solve requires a separate projected non-KV reserve of at least 18 GiB per
+rank, including runtime buffers. Only EP2 and PP2 use the TP1 reserve plus runtime buffers
+as a proxy (8,491,486,976 B at 8K). The two-Spark basis remains `UNMEASURED`.
+At 128K the TP1 reserve including runtime buffers is 11015949440 B from the Stage 4 trace.
+Only the TP1 `pact-109000000000` experiment at `context_tokens=131071` and `max_model_len=131072`
+can specify a 3 GiB `free_floor_bytes`. Its basis is `PROJECTED`. It exceeds a 108 GiB allocation.
 The solve and export record `reserve_bytes`, `reserve_floor_bytes`, `reserve_basis` and `mem_available_basis`.
 The exporter repeats the check from the pinned inputs.
 The use of an arm follows from its kind and this policy (`pqx_tiered_solve.arm_use`). A `pact-*` joint-budget arm (bounded directly by the exact per-rank `resident_caps` derived from the measured envelope's non-weight bytes and verified to `0 B` resident delta at export) or an envelope-admitted `tier-*` arm (`routed_mean_q256 <= max_routed_q256`) is a
-`release` when it is priced with `runtime: "vllm-pqx"`. Other arms are a `control`. A lookup-component plan is an
-`experiment`, and an arm without the bytes of the runtime is an `estimate`. Each arm also records its exact `bpp`, the
+`release` only with `runtime: "vllm-pqx"`, the release floor, the standard B2 objective and no lookup component or MXL1.
+An explicit `flip_mu`, a reduced floor, a lookup component or MXL1 makes a priced arm an `experiment`.
+Other priced arms are a `control`. An arm without the bytes of the runtime is an `estimate`. Each arm also records its exact `bpp`, the
 available memory that it needs, `dense_mix: "pact"`, and whether the non-weight envelope context was measured at or above its routed mean
 (`memory_basis`). The summary records the identity of the runtime and the `deployment`: the engine arguments and the allocator setting that the
 budget assumes. The work units of the pool and the arms run on `workers` spawned
@@ -19841,11 +20147,14 @@ gives each expert projection a shard axis. EP2 gives each rank an equal range of
 experts. Both split the attention, the shared experts, the head and whole `wo_a`
 groups. PP2 makes two equal stages, and the second stage must start at a KV source
 layer. The fixed bytes of a topology are those of the served release, not those of
-the source. A scaled 8-bit tensor is widened to BF16. `embed`, `engram.wkv` and
+the source. The current pin widens scaled 8-bit fixed tensors to BF16. For
+`engram.wkv`, `fixed_conversions` can retain both source planes only when the producer
+admits `mxfp8_32x32` and the pinned runtime lists that role. The weight and its
+32 by 32 scale grid then split on the same output rows. `embed`, `engram.wkv` and
 `attn_sink` split over the tensor ranks. A text-only plan excludes `gate.bias_vl`.
 Each file-backed table needs a `table_placements` entry. The optional menu
-`shared_experts` replaces the `dense` menu for the shared experts. The plan also records the KV
-bytes of each rank (`kv`), and `roster_sha256`. This digest names the checkpoint, the
+`shared_experts` replaces the `dense` menu for the shared experts. The plan also records the logical
+KV bytes of each rank (`kv`) and `roster_sha256`. This digest names the checkpoint, the
 units, their sources and their menus. It is the same for each topology, so one render pool
 serves all of them. The solve computes it again from the plan. The schedule keeps
 `release_topology`, and its check requires the experts 0 to E - 1 of each stack on the
@@ -19858,7 +20167,7 @@ profile. The export stage reads the block. Tests compare the bytes of each rank 
 budget of vllm-pqx 0.3.1.
 
 **Export of solved PQX arms.** `pact_campaign export-arm` and `pact_campaign export-arms` (also accepted by `tools/pact_host_stage.py`) with `lane: "pqx"`
-(`prismaquant/pqx_export.py`) write one or more solved arms of `tiered_frontier.json` as releases; the legacy v1 PACT DAG `export-arm` path is retired, and DSV4.1 DAG solve/batch-export nodes are tracked separately from `pqx_dsv41_dag.py` (which currently ends at `dsv41_b2`). Each
+(`prismaquant/pqx_export.py`) write one or more solved arms of `tiered_frontier.json` as releases. The legacy v1 PACT DAG `export-arm` path is retired. DSV4.1 DAG solve and batch export are separate from the encode, B2 and QuantMark targets in `pqx_dsv41_dag.py`. Each
 spec pins that file and repeats the digest that a person approved (`approved_solve_sha256`). The
 exporter then derives each arm again from the priced schedule (`pqx_tiered_solve.verify_arm`): the plan of the arms, the schedule, a
 fresh solve, the assignment, the replay proposal, the use and the bytes. A summary that says something else is refused, also under a new pin.
@@ -19882,10 +20191,21 @@ digest is refused. Each shard is hashed, and its plain tensors are pinned in the
 tokenizer and the prompt encoder files that the profile names must be there. The last step computes the stored
 bytes and the resident bytes of each rank from the tensor records on disk. Both must equal the solved
 arm with a difference of 0 B. One rename publishes the result, and `export.json` beside each release records the
-digests, the bytes, the runtime identity, the conditions (context, sequences, KV cache, available memory, dense mix) and the settings to
-serve: the environment and the arguments of `vllm serve`. The table settings are the names that `vllm-pqx` reads (`resident`, `host_ram`,
+digests, the bytes, the runtime identity and the dense mix. Its conditions include `context_tokens`, `max_model_len`,
+`sequences`, `kv_cache_bytes`, `required_mem_available_bytes`, `admission_limit_bytes`, `free_floor_bytes` and
+`embed_mode`. The export also records the environment and the arguments of `vllm serve`. The table settings are the names that `vllm-pqx` reads (`resident`, `host_ram`,
 `nvme`, `rdma`), and all Engram tables need one tier. The arguments include `--enforce-eager`, the KV cache, `--gpu-memory-utilization`
-below 1 and the parallelism of the topology. Two hosts also need the addresses of the site. A control arm needs `control: true`, and an experiment needs `experiment: true`.
+of 0.86 for TP2 or 0.90 for TP1 and the parallelism of the topology. Two hosts also need the addresses of the site. A control arm needs `control: true`, and an experiment needs `experiment: true`.
+
+For [DSV4.1 Stage 4](DSV41_STAGE4.md), `spark_mem_profile` records process and CUDA storage at worker
+phase boundaries. The host reads local Netdata power and RAM after each run. `pqx_stage4_qual`
+checks the eager and PIECEWISE runs against the same export. The route census permits only plain
+routes for BF16 and only native routes for quantized codecs. Any fallback fails the check.
+Each rank must start with the required available memory.
+Its peak UMA use must fit the requirement less the free floor. Each worker must
+complete the declared number of concurrent prompts. PIECEWISE must replay a graph during real decode.
+A missing trace, floor breach, short prompt, rank mismatch, or change to KV bytes, free floor or embedding tier prevents a serving PASS.
+The verifier reports tokens per joule across the assigned boards. The model quality gate stays separate.
 
 **DIAGRAM-2 — Serving lanes**
 
@@ -20489,10 +20809,13 @@ BOINC results are `ADVISORY_ONLY`. Host yields do not count toward the
 failure limit for trusted Flux fallback.
 
 **Worker isolation.** The supervisor checks signatures and fetches pinned
-ranges. `pq_worker_sandbox.py` restricts HTTPS origins and redirects,
-rejects nonpublic addresses including private IPv4 targets through NAT64,
-and removes PQ credentials from Hub and CDN requests. The compute child
-runs under `bwrap --unshare-net` with `HF_HUB_OFFLINE=1` and
+ranges. `pq_worker_sandbox.py` restricts HTTPS origins and redirects.
+By default, it rejects private addresses, including IPv4 targets through NAT64.
+Only fleet deployments and local tests can set `allow_private_fleet_origins`
+to `true` for the configured controller, staging server, contract server and
+input mirror. TLS checks still apply. Hugging Face and its CDN must always
+use public addresses. The worker removes PQ credentials from their requests.
+The compute child runs under `bwrap --unshare-net` with `HF_HUB_OFFLINE=1` and
 `TRANSFORMERS_OFFLINE=1`. The protocol accepts only listed operations.
 `trust_policy.py` rejects remote code execution and `auto_map` in campaign
 inputs. The audited DeepSeek profile permits digest checks on inert
@@ -20513,13 +20836,44 @@ lower poll priority than active worker traffic, and public `claim`/`yield`/
 use an earlier grant digest while the same attempt remains active.
 `VolunteerSupervisorV2` uses `OriginRedirectPolicy` to request a challenge,
 register a worker and submit consent through `/v2/enroll/*`.
+For a signed `FederatedPilot`, set `execution.federated.relay_v2`
+with separate HTTPS origins in `origin` and `staging_origin`. The default
+`staging_kind` is `local`. Use `r2` for the optional metered Worker. Set
+`max_single_upload_bytes` if the service overrides its default. A pilot can
+also supply its relay client and staging store directly. Both queues require
+one campaign and a valid signature on each manifest. The public queue also
+requires registry approval before it enables enrollment and token issuance.
+BOINC submission requires an explicit submitter. `TRUSTED_REMOTE_FLEET`
+uses static worker keys and direct leases with staging tokens. It refuses
+public enrollment, a public signing key and BOINC. The campaign loop holds
+an exclusive file lock for the life of the pump. Use one controller state
+directory per queue, campaign, relay, staging destination, signing key and
+BOINC project. The pump refuses pending deliveries without a recorded destination.
+It posts signed time every 15 seconds. It publishes only aggregate public
+progress. The private campaign status stays on the controller.
+
+Set `PQ_WORKER_RATE_MENU` to a JSON array to override the worker menu.
+The default remains `[1, 1.5, 2, 2.5, 3, 3.5]`. The signed menu can include
+all 18 URTQ1 rates. Workers require every encoder ABI v2 function to advertise
+0.5, 0.75, 1.25 or 1.75 bpw. DSV4.1 accepts these rates in federated units
+only when the plan enables `allow_v11`. Federated assembly rejects delta plans and units.
+
 With `allow_public_enrollment` enabled, `FederatedControllerV2` verifies signed
 registrations and consent against approved campaigns before it processes starts.
 It stores worker keys, consent and revocations in local SQLite.
 With `mint_upload_tokens` enabled, each grant and renewal includes signed
-R2 `PUT` capabilities for each rate and `GET` capabilities for the listed
-sidecars. `/v2/start` omits expired capabilities. Workers upload wire bytes
-directly through `deploy/cloudflare/r2_upload_meter_worker.js`
+staging `PUT` capabilities for each rate and `GET` capabilities for the
+packed Grams and optional priors. The controller stages these objects and
+publishes the pinned input manifest and numeric contract before each offer.
+Each signed offer generation has its own sidecar upload IDs. A retry uses
+the same IDs until the controller issues a new offer.
+`/v2/start` omits expired capabilities and returns signed terminal refusals.
+The controller records each staging ACK with the durable collection and
+retries it on a separate schedule with per-object backoff. An incomplete
+HTTPS download leaves the claim pending for retry. Local staging reaps acknowledged
+objects immediately unless a reader still holds them. It uses a 256 MiB limit.
+The optional R2 service uses a 100 MiB limit by default. It runs
+`deploy/cloudflare/r2_upload_meter_worker.js`
 (`deploy/cloudflare/wrangler.toml`), which preflights stateless Ed25519
 capabilities before invoking the global SQLite Durable Object meter.
 `dag_federated_r2_meter.py` issues one capability per lease and rate and
@@ -20538,6 +20892,56 @@ Cosign/SLSA/TUF release pins. Non-root offline worker containers live in
 `docker/Dockerfile.pq-worker` and `docker/Dockerfile.pq-worker-rocm`;
 `.github/workflows/release.yml` adds the keyless Cosign/SLSA handoff job
 for `boinc`, `cuda` and `rocm` artifacts without touching offline keys.
+
+**Runtime invalidation and auto-upgrade.** The controller signs a
+`SoftwarePolicy` with schema `pq.software-policy.v2`. Workers save the highest
+`policy_epoch`, policy digest and controller key in `software-policy-epoch.json`.
+They reject a missing policy after the first publication, a lower epoch or
+different data at the same epoch. The relay serves `GET /v2/software` with
+`Cache-Control: no-store` and a strong `ETag`. A matching `If-None-Match`
+returns HTTP 304. Workers verify the signature before they cache a policy
+and again when they use a cached policy.
+
+Idle workers check the policy on each discovery cycle. Active workers check
+it before each lease refresh, every 15 seconds by default. If the runtime
+or attempt becomes invalid, the worker immediately sends `SIGTERM` to the
+child. It sends `SIGKILL` if the child exceeds the grace period. It discards
+the saved attempt and rate journals without a failure, yield or claim.
+The controller revokes affected leases without charging the volunteer failure budget.
+
+The worker exits with `EX_UPGRADE_REQUIRED` (76) if the client version is
+below `min_client_version` or the policy disallows or revokes its image digest.
+An offer that requires a newer client also causes exit 76. If the policy
+lists allowed digests, an approved worker skips offers for other images.
+Without that list, a digest mismatch causes exit 76 only if the worker
+cannot run any offer in the scan.
+
+If only the offer or lease predates `min_manifest_issued_utc_s`, the daemon
+stays ready and immediately scans for fresh offers. BOINC mode returns 1
+without an advisory completion or a call to `boinc_finish(0)`.
+
+`pq-worker.service` sets `StartLimitIntervalSec=0` so systemd can restart
+`deploy/pq-deploy` after each rejection. The installer records the rejected
+digest. While the signed catalog lists that digest, it waits 15, 30, 60,
+then 300 seconds per retry, plus up to 20% jitter. It then verifies, pulls
+and starts the image again. Readiness alone does not clear the rejection.
+A new catalog digest clears it immediately and skips the delay. A supervised
+exit with a code other than 76 or a graceful shutdown also clears it.
+
+Run `python -m prismaquant.federated_relay_client invalidate-runtime` with
+`--state-dir`, `--relay-origin`, `--controller-seed-file`, `--from-catalog`
+and `--reason`. The command checks the live deploy catalog before it opens
+the database. It commits the new policy, lease revocations and offer
+cancellations together. Each invalidated cell keeps a permanent `revoked_reason`.
+The command immediately sends `software`, `cancel` and `offer_cancel` to the
+relay. Failed deliveries stay in `v2_outbound`. The command also keeps
+`PUBLIC_VOLUNTEER` rows of type `offer_cancel` there. The live `RelayPump`
+repeats the relay cancellation and uses `dag_boinc_adapter.outbound_sender`
+to cancel the BOINC workunit before it deletes the row.
+`flushed_outbound` counts rows the command deleted. `pending_boinc_cancellations`
+counts rows it sent to the relay and kept for BOINC.
+Use `--allow-unlisted` only for an emergency revocation without a live
+catalog check. Specify `--min-client-version` and the digests to revoke.
 
 **Release evidence.** `dag_federated_prep.py` pins weight ranges and
 packed Grams. `dag_federated_verify.py` checks all three projections,

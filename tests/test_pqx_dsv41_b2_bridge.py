@@ -1,4 +1,4 @@
-"""End-to-end DeepSeek-V4.1 pinned-pool B2 bridge to solve, compile, validate, and export-arm."""
+"""DeepSeek-V4.1 B2 through release solve and export. Budget four CPU cores and 4 GiB per worker."""
 import hashlib
 import math
 from pathlib import Path
@@ -101,7 +101,7 @@ def solved_bridge(world, broker, *, runtime=False):
     pool = dict(root="pool", decision=pin(root / "decision.json"), receipts=receipts, draw=pin(draw),
                 capture_manifest=pin(world.root / "CAPTURE_MANIFEST.json"), source_tensors=tensors, source_sha256=sources)
     solve = dict(lane="pqx", plan_inputs=approved, topology=topology, tier_rungs=list(F.RUNGS), min_rung_q256=256,
-                 target_rungs=[336], b2_pool=pool, mem_available_bytes=F.IDLE, context_tokens=8192, sequences=1, kv_cache_bytes=F.KV, workers=1)
+                 target_rungs=[336], b2_pool=pool, mem_available_bytes=F.IDLE, admission_limit_bytes=108 << 30, context_tokens=8192, sequences=1, kv_cache_bytes=F.KV, workers=1)
     if runtime:
         solve["runtime"] = "vllm-pqx"
     pact_campaign.main(["solve", put(root / "solve.json", solve)["path"], str(root / "solved")])
@@ -172,3 +172,159 @@ def test_host_stage_launcher_accepts_export_arms_without_widening_container_host
         pact_host_stage.host_stage_command("export-arms", ["/tmp/only-one"], environ={}, executable="/usr/bin/python3")
     with pytest.raises(SystemExit):
         pact_host_stage.host_stage_command("unknown-stage", ["/tmp/a", "/tmp/b"], environ={}, executable="/usr/bin/python3")
+
+
+def _release_pair(root, *, full):
+    """Two CPU layers. Keep draw, losses, guard refusal and planned menus identical across pool layouts."""
+    from prismaquant import pact_sparse_select as select
+    from tests.dag_fixtures.pqx_dsv41_dag import A, GUARD, fake_encode
+
+    refused = "layers.0.ffn.experts.1.w2"
+    plan, docs = F.campaign(root, escaped=[(refused, F.MENU[1])])
+    for doc in docs:
+        for name in plan["expert_units"]:
+            doc["contributing"][name] = 2 + int(name.split(".")[4])
+    dense = F.solve_spec(root, docs, routing_prior_beta=.35, target_rungs=[336], uniform_rungs=[])
+    decision = D.read(root / "decision.json")
+    evidence = decision["evidence"]
+    layers = (0, 1)
+    panel = select.Wave0Panel(layers, dict.fromkeys(layers, (0, 1, 2, 3)), dict.fromkeys(layers, (0,)),
+                              dict.fromkeys(layers, (1, 2, 3) if full else (1, 2)), F.RUNGS, (256,), 101)
+    wave = select.build_selective_encode_manifest(wave=0, panel=panel, packer=select.PackerConfig(),
+        requested_cells_by_layer={l: panel.cell_kind_map(l) for l in layers}, b2_probes=2)
+    encode = dict(experts=4, o_groups=8, depth_layers=[0, 1], menus=dict(
+        attn=[3, 3.5, 4], shared=[3, 3.5, 4], head=[6], routed=[1, 1.5, 2, 2.5, 3, 3.5]))
+    dag = D.make_sparse_plan(dict(layers=2), encode, [wave], source_tensors_sha256=evidence["source_tensors_sha256"])
+    assert dag["schema"] == "dsv41.dag.v6"
+    shapes = {x: (plan["units"][u]["out_features"], plan["units"][u]["in_features"]) for x, u in pqx_b2_pool.pool_leaves(plan).items()}
+    capture = dense["b2_pool"]["capture_manifest"]
+    work, units, renders = root / "wave", {}, {}
+    for unit in dag["units"]:
+        output = work / "encoded" / unit["id"]
+        fake_encode(dict(unit=unit, plan_doc=dag, digests=D.checkpoint(plan), capture=capture), output,
+                    dict(WSC_HOST="sparky", WSC_JOB="fixture"), refuse={(refused, 1.5)}, shapes=shapes, renderer=_real_renderer)
+        units[unit["id"]] = pin(output / "unit.json")
+        for file, record in D.read(output / "unit.json")["files"].items():
+            renders[f"{unit['id']}/{file}"] = record["tensors_sha256"]
+    D.seal_pool(dict(plan=put(work / "plan.json", dag), units=units, depth=dict(sha256=A), capture=capture,
+                     generation_id=evidence["bound"]["generation_id"], code_sha256=A, pins=dict(guard=GUARD, source=plan)), work)
+    manifest = work / "pool/POOL_MANIFEST.json"
+    evidence.update(guard=GUARD, bound=D.read(manifest)["bound"], pool_manifest_sha256=D.file_sha(manifest))
+    missing = {n: F.MENU[1:] for n in plan["expert_units"] if ".experts.3." in n and not full}
+    receipts = []
+    for i, doc in enumerate(docs):
+        for name, formats in missing.items():
+            for fmt in formats:
+                del doc["b2"][name][fmt]
+        receipts.append(put(work / f"receipt-{i}.json", dict(doc, evidence=evidence, renders=renders)))
+    pool = dict(dense["b2_pool"], root="wave/pool", decision=put(work / "decision.json", decision), receipts=receipts)
+    return plan, dense, dict(dense, b2_pool=pool), missing
+
+
+def _release_arm(root, output, plan, spec):
+    from prismaquant.pqx_tiered_solve import verify_arm
+
+    pact_campaign.solve_campaign(spec, root, output)
+    summary = D.read(output / "tiered_frontier.json")
+    row, assignment = verify_arm(summary, output, plan, "tier-336")
+    assert row["status"] == "complete" and row["use"] == ("experiment" if "flip_mu" in spec else "release")
+    return row, assignment
+
+
+@pytest.mark.parametrize("objective", [{}, {"flip_mu": 0}, {"flip_mu": .97}])
+def test_full_sparse_release_equals_dense(tmp_path, objective):
+    plan, dense, sparse, _ = _release_pair(tmp_path, full=True)
+    expected, assignment = _release_arm(tmp_path, tmp_path / "dense", plan, dense | objective)
+    row, actual = _release_arm(tmp_path, tmp_path / "sparse", plan, sparse | objective)
+    assert actual == assignment
+    for field in ("resident_by_rank", "wire_bytes", "loss", "loss_scale"):
+        assert row[field] == expected[field]
+
+
+@pytest.mark.parametrize("objective", [{}, {"flip_mu": 0}, {"flip_mu": .97}])
+def test_partial_sparse_release_prices_only_admitted_triples(tmp_path, objective):
+    from fractions import Fraction
+    from prismaquant.pqx_sparse_wave import sparse_frontier
+
+    plan, _, spec, missing = _release_pair(tmp_path, full=False)
+    spec |= objective
+    doc = pqx_b2_pool.pool_prices(tmp_path, spec["b2_pool"], plan, spec["plan_inputs"]["sha256"], 1)
+    frontier = sparse_frontier(doc, dict(solve=spec), "tp1", planning=False)
+    expected = frontier["arms"]["tier-336"]
+    root = tmp_path / "solved"
+    row, assignment = _release_arm(tmp_path, root, plan, spec)
+    schedule = D.read(root / row["schedule"]["path"])
+    assert len(missing) == 6 and schedule["not_encoded"] == missing
+    assert schedule["routing_prior"]["beta"] == .35
+    assert schedule["routing_prior"].get("objective") == frontier["objective"]
+    assert all(assignment[u] not in formats for u, formats in missing.items())
+    assert all(doc["per_unit"][u][fmt]["guard"]["reasons"] == [] for u, fmt in assignment.items())
+    for e, (_, q) in enumerate(expected["assignments"]):
+        assert {assignment[f"layers.{e // 4}.ffn.experts.{e % 4}.w{w}"] for w in (1, 2, 3)} == {F.MENU[F.RUNGS.index(q)]}
+    # A second prior changes this sum. The independent sparse solve charges the whole triple once.
+    total = sum(Fraction(m[0]["loss"]) for m in schedule["blocks"] if set(m[0]["assignment"]) <= plan["expert_units"].keys())
+    assert total == Fraction(expected["loss"]) > 0
+
+
+def test_sparse_release_replay_rejects_changed_pins_prices_and_missing_cells(tmp_path):
+    from copy import deepcopy
+    from fractions import Fraction
+    from prismaquant.pact_campaign_io import read_pin
+    from prismaquant.pact_campaign_prices import assemble_pqx_prices, verify_pqx_routing_prior
+    from prismaquant.pqx_tiered_solve import verify_arm
+
+    plan, _, spec, missing = _release_pair(tmp_path, full=False)
+    spec["flip_mu"] = .97
+    root = tmp_path / "solved"
+    _release_arm(tmp_path, root, plan, spec)
+    summary = D.read(root / "tiered_frontier.json")
+    prices = read_pin(root, summary["prices"])
+    inputs, schedule = prices["inputs"], read_pin(root, prices["schedule"])
+    # Export passes the complete price inputs to replay.
+    assert verify_arm(summary, root, inputs, "tier-336")[0] == summary["arms"]["tier-336"]
+    costs = read_pin(root, inputs["sensitivity"][0])
+    name = next(iter(missing))
+    for field, pattern in (("flip_mu", "flip_mu"), ("decision", "sparse pool"), ("receipts", "sparse pool")):
+        changed = deepcopy(summary)
+        if field == "flip_mu":
+            changed["inputs"][field] = 0
+        elif field == "decision":
+            changed["inputs"]["b2_pool"][field]["sha256"] = "a" * 64
+        else:
+            changed["inputs"]["b2_pool"][field][0]["sha256"] = "a" * 64
+        with pytest.raises(ValueError, match=pattern):
+            verify_arm(changed, root, plan, "tier-336")
+
+    def replay(change, label, pattern):
+        pin_prices = put(root / f"{label}-prices.json", dict(prices, **change))
+        with pytest.raises(ValueError, match=pattern):
+            verify_arm(dict(summary, prices=pin_prices), root, plan, "tier-336")
+
+    for label, value in (("dropped", []), ("overlap", F.MENU), ("duplicate", F.MENU[1:] * 2)):
+        altered = deepcopy(schedule)
+        altered["not_encoded"][name] = value
+        replay(dict(schedule=put(root / f"{label}.json", altered)), label, "not_encoded")
+    altered = deepcopy(schedule)
+    down = next(m[0] for m in altered["blocks"] if "layers.0.ffn.experts.0.w2" in m[0]["assignment"])
+    down["loss"] = str(2 * Fraction(down["loss"]))
+    replay(dict(schedule=put(root / "twice.json", altered)), "twice", "routed block menus or losses")
+    altered = deepcopy(schedule)
+    dense = next(m[-1] for m in altered["blocks"] if "layers.0.attn.wkv" in m[0]["assignment"])
+    dense["loss"] = str(Fraction(dense["loss"]) + 1)
+    replay(dict(schedule=put(root / "dense.json", altered)), "dense", "dense loss differs from pinned sensitivity")
+    for label in ("reprice", "missing", "pool"):
+        changed = deepcopy(costs)
+        if label == "reprice":
+            changed["per_unit"]["layers.0.ffn.experts.0.w2"][F.MENU[0]]["b2"] *= 2
+        elif label == "missing":
+            changed["not_encoded"][name].pop()
+        else:
+            changed["evidence"]["pool_manifest_sha256"] = "a" * 64
+        ref = put(root / f"{label}.json", changed)
+        replay(dict(inputs=dict(inputs, sensitivity=[ref])), label, "executable sparse pricing")
+    with pytest.raises(ValueError, match="executable sparse pricing"):
+        assemble_pqx_prices(inputs, root, root / "forged")
+    with pytest.raises(ValueError, match="executable sparse pricing"):
+        assemble_pqx_prices(inputs, root, root / "unverified", sparse=costs)
+    with pytest.raises(ValueError, match="executable sparse pricing"):
+        verify_pqx_routing_prior(schedule, inputs, root)

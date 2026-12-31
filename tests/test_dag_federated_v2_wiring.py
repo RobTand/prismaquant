@@ -158,7 +158,8 @@ def test_direct_queue_and_distinct_signing_keys(ctx):
 def test_restart_replays_outbound_and_preserves_tokens_and_nonce(ctx, tmp_path):
     first = ctx.backend()
     sid, offer = submit(ctx, first, tmp_path / "job")
-    lease = first.v2.start(*request(ctx, offer), from_relay=True)
+    start = request(ctx, offer)
+    lease = first.v2.start(*start, from_relay=True)
     rate, *rest = lease.expected_rate_bytes_map
     claim, parts = upload(ctx, lease, rate)
     records = first.v2.collect(lease, claim, iter(parts))
@@ -180,9 +181,10 @@ def test_restart_replays_outbound_and_preserves_tokens_and_nonce(ctx, tmp_path):
 
     assert not c.reconcile_outbound(lambda *_: False)
     assert c.reconcile_outbound(deliver)
-    assert [kind for _, kind, _ in sent] == ["offer", "grant", "ack", "ack"]
+    assert [kind for _, kind, _ in sent] == ["offer", "grant", "ack"]
     assert sent[1][2] == wire.loads(lease.canonical_bytes())
-    assert c.reconcile_outbound(deliver) and len(sent) == 4
+    assert sent[2][2] == dict(ack=[start[0].sha256, claim.sha256])
+    assert c.reconcile_outbound(deliver) and len(sent) == 3
     with pytest.raises(ValueError, match="nonce replay"):
         c.start(*request(ctx, offer))
     with pytest.raises(ValueError, match="token replay"):
@@ -621,6 +623,74 @@ def json_pin(path, doc):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(wire.codec.encoded(doc))
     return campaign._file(path)
+
+
+def test_pilot_dispatch_rejects_sparse_depth_edges_and_native_only_work(ctx, tmp_path):
+    base, pilot = pilot_graph(ctx, tmp_path, DagModelFamily.DSV41_UNIT_JSON)
+    target, = pilot.experts
+    bulk = replace(base.nodes[target], after=(), any_after=("dsv41_depth_gate",))
+    sparse = CampaignGraph(base.nodes | {target: bulk}, root=base.root, prepare=base.prepare,
+                           accept=base.accept, store=base.store)
+    with pytest.raises(ValueError, match="assembly-only"):
+        campaign.federated_pilot_graph(sparse, pilot)
+    for plan, delta, reason in ((dict(numeric_contract="urtq1-2"), False, "numeric_contract"),
+                                (dict(codec_family={"640": "MXL1"}, menus=dict(routed=[2.5])), False, "codec family"), ({}, True, "delta")):
+        unit = dict(kind="experts", rates=[2.5], delta=delta)
+        base.prepare = lambda *_: dict(op="encode", plan_doc=plan, unit=unit)
+        with pytest.raises(ValueError, match=reason):
+            campaign.federated_pilot_graph(base, pilot)
+
+
+def test_trusted_solve_publishes_and_recovers_the_same_solution(ctx, tmp_path, monkeypatch):
+    base, pilot = pilot_graph(ctx, tmp_path, DagModelFamily.DSV41_UNIT_JSON)
+    name, seen = "dsv41_solve", []
+
+    def accept(stage, spec, output):
+        seen.append((stage, spec, output.name))
+        return dict(solution=campaign._file(output / "solution.json"))
+
+    def bind():
+        trusted = replace(pilot, prepare=lambda stage, parents: dict(stage=stage), accept=accept)
+        graph = campaign.federated_pilot_graph(base, trusted, max_failures=1)
+        parents = {p: SimpleNamespace(spec=SimpleNamespace(node_key=str(i + 1) * 64))
+                   for i, p in enumerate(graph.parents[name])}
+        node = graph.nodes[name]
+        job = graph.bind(name, parents, dict.fromkeys(parents, {})).on_hosts(node, 1, ("dl380g10",))
+        assert job.spec.operation not in campaign.PRIVATE and "limits" not in job.request
+        return graph, node, job
+
+    def run(args):
+        stage, spec, output = args
+        assert stage == name and wire.loads(Path(spec).read_bytes()) == dict(stage=name)
+        json_pin(Path(output) / "solution.json", dict(chosen=42))
+
+    graph, node, job = bind()
+    record = job.attempt(1, write=True)
+    monkeypatch.setenv("OUT", str(job.root / "1"))
+    assert campaign.run_worker(run, name, *record.argv[-3:]) == 0
+    installed = job.verify(node, record, graph.accept, install=True)
+    assert campaign._doc(installed["solution"]) == dict(chosen=42)
+    graph, node, restarted = bind()
+    assert restarted.verify(node, record, graph.accept, install=False) == installed
+    assert seen == [(name, dict(stage=name), "result")] * 2
+
+
+@pytest.mark.parametrize("missing", ["limits", "memory"])
+def test_native_solve_needs_memory_limits_and_evidence(tmp_path, missing):
+    name = "dsv41_solve"
+    node = Node(("worker", name))
+    if missing == "memory":
+        node = replace(node, resource_req=replace(node.resource_req, host_limit_bytes=1 << 30))
+    graph = CampaignGraph({name: node}, root=tmp_path, prepare=lambda *_: dict(op="solve"),
+                          accept=lambda *_: pytest.fail("accepted without memory evidence"), store=campaign.CampaignStore)
+    job = graph.bind(name, {}, {}).on_hosts(node, 1, ("dl380g10",))
+    assert job.spec.operation == name and name in campaign.PRIVATE
+    result = job.root / "1" / "result"
+    json_pin(result / "solve.json", {})
+    campaign.publish_staged_json(result.parent / "completion.json", dict(key=job.spec.node_key, attempt=1,
+                                 request=job.digest, tree=campaign._campaign_tree(result, name)))
+    with pytest.raises(KeyError, match=missing):
+        job.verify(node, job.attempt(1), graph.accept, install=True)
 
 
 def test_qwen_stage9_prepares_with_the_rebound_catalog(ctx, tmp_path):

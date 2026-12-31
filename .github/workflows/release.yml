@@ -300,7 +300,10 @@ jobs:
 
   github-release:
     name: github release
-    needs: [build, dist, publish]
+    needs: [build, dist, publish, registry-publish]
+    if: >-
+      !cancelled() && needs.publish.result == 'success' &&
+      (needs.registry-publish.result == 'success' || needs.registry-publish.result == 'skipped')
     runs-on: ubuntu-24.04
     permissions:
       contents: write   # only this job may write to the repo
@@ -308,6 +311,12 @@ jobs:
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
         with:
           name: dist
+          path: dist
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        if: needs.registry-publish.result == 'success'
+        with:
+          name: deploy-catalog
           path: dist
 
       # gh is preinstalled on GitHub-hosted runners. GH_REPO is required
@@ -379,15 +388,21 @@ jobs:
           echo "${digest#sha256:}  handoff/$subject" | sha256sum --check
           echo "SUBJECT=$subject" >> "$GITHUB_ENV"
 
-      - name: Attest the launcher or OCI index with keyless Cosign and verify SLSA provenance
+      - &attest-runtime
+        name: Attest the launcher or OCI index with keyless Cosign and verify SLSA provenance
         env:
           IDENTITY: ${{ github.server_url }}/${{ github.workflow_ref }}
           ISSUER: https://token.actions.githubusercontent.com
         run: |
           set -euo pipefail
           cosign="$RUNNER_TEMP/cosign"
-          curl -fsSL https://github.com/sigstore/cosign/releases/download/v3.1.7/cosign-linux-amd64 -o "$cosign"
-          echo "51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe  $cosign" | sha256sum --check
+          case "$RUNNER_ARCH" in
+            ARM64) binary=cosign-linux-arm64; sha=c84ae4e7cf6e53144927a255cc74f160d737d916332d2e78eec681ec33b90977 ;;
+            X64) binary=cosign-linux-amd64; sha=51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe ;;
+            *) exit 1 ;;
+          esac
+          curl -fsSL "https://github.com/sigstore/cosign/releases/download/v3.1.7/$binary" -o "$cosign"
+          echo "$sha  $cosign" | sha256sum --check
           chmod 755 "$cosign"
           cd handoff
           jq -n '{
@@ -428,4 +443,119 @@ jobs:
           name: volunteer-${{ matrix.artifact }}-handoff
           path: ${{ matrix.artifact == 'boinc' && 'boinc.tar' || 'handoff/' }}
           compression-level: 0
+          if-no-files-found: error
+
+  # Reuse the two amd64 worker handoffs above. Each new image also uses a native runner.
+  volunteer-runtime-native:
+    needs: build
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      ARTIFACT: ${{ matrix.target }}
+      VERSION: ${{ needs.build.outputs.version }}
+    if: github.repository == 'RobTand/prismaquant' && !github.event.repository.private && vars.PQ_FREE_PUBLIC_RELEASE == 'true'
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - {target: worker-cuda-arm64, runner: ubuntu-24.04-arm}
+          - {target: relay-arm64, runner: ubuntu-24.04-arm}
+          - {target: relay-amd64, runner: ubuntu-24.04}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Export the native OCI index
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          docker buildx create --driver docker-container --use
+          mkdir handoff
+          docker buildx bake -f docker/docker-bake.hcl "$TARGET" --sbom=true --provenance=mode=max \
+            --set "$TARGET.output=type=oci,dest=handoff/oci,tar=false" --metadata-file metadata.json
+          jq -e --arg target "$TARGET" '.[$target]' metadata.json > handoff/build.json
+          digest=$(jq -er '."containerimage.digest" | select(test("^sha256:[a-f0-9]{64}$"))' handoff/build.json)
+          subject="pq-${TARGET%-*}"
+          cp "handoff/oci/blobs/sha256/${digest#sha256:}" "handoff/$subject"
+          echo "${digest#sha256:}  handoff/$subject" | sha256sum --check
+          echo "SUBJECT=$subject" >> "$GITHUB_ENV"
+      - *attest-runtime
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: volunteer-${{ matrix.target }}-handoff
+          path: handoff/
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+
+  registry-publish:
+    needs: [build, verify, dist, volunteer-runtime, volunteer-runtime-native]
+    if: github.repository == 'RobTand/prismaquant' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.deleted && !github.event.repository.private && vars.PQ_FREE_PUBLIC_RELEASE == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+      packages: write
+      id-token: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      IDENTITY: ${{ github.server_url }}/${{ github.workflow_ref }}
+      ISSUER: https://token.actions.githubusercontent.com
+    steps:
+      - name: Publish and sign the verified native digests and indexes
+        run: |
+          set -euo pipefail
+          cosign="$RUNNER_TEMP/cosign"
+          curl -fsSL https://github.com/sigstore/cosign/releases/download/v3.1.7/cosign-linux-amd64 -o "$cosign"
+          echo "51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe  $cosign" | sha256sum --check
+          chmod 755 "$cosign"
+          command -v skopeo
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          publish() {
+            local repository=$1 backend=$2 isas=$3 arch artifact digest wheel index
+            shift 3
+            local refs=()
+            for triplet in "$@"; do
+              IFS=: read -r arch artifact wheel <<< "$triplet"
+              gh run download "$GITHUB_RUN_ID" --name "volunteer-$artifact-handoff" --dir native
+              digest=$(jq -er '."containerimage.digest" | select(test("^sha256:[a-f0-9]{64}$"))' native/build.json)
+              echo "${digest#sha256:}  native/oci/blobs/sha256/${digest#sha256:}" | sha256sum --check
+              # Select the exact OCI index, including its SBOM and provenance.
+              jq -n --arg digest "$digest" --argjson size "$(stat -c%s "native/oci/blobs/sha256/${digest#sha256:}")" \
+                '{schemaVersion:2,manifests:[{mediaType:"application/vnd.oci.image.index.v1+json",digest:$digest,size:$size}]}' \
+                > native/oci/index.json
+              skopeo copy --all --preserve-digests oci:native/oci "docker://$repository:$GITHUB_SHA-$arch"
+              ref="$repository@$digest"
+              "$cosign" sign --yes "$ref"
+              refs+=("$ref")
+              jq -n --arg platform "linux/$arch" --arg backend "$backend" --arg ref "$ref" --arg digest "$digest" \
+                --arg wheel "$wheel" --arg isas "$isas" '{
+                  platform:$platform, backend:$backend, registry_ref:$ref, digest:$digest,
+                  supported_isas:($isas | split(" ")), encoder_abi:(if $wheel=="" then null else "urtq1-1" end),
+                  wheel_sha256:(if $wheel=="" then null else $wheel end),
+                  oidc_identity:env.IDENTITY, oidc_issuer:env.ISSUER
+                }' >> images.jsonl
+              rm -rf native
+            done
+            docker buildx imagetools create -t "$repository:$GITHUB_REF_NAME" --metadata-file index.json "${refs[@]}"
+            index=$(jq -er '."containerimage.descriptor".digest | select(test("^sha256:[a-f0-9]{64}$"))' index.json)
+            "$cosign" sign --yes "$repository@$index"
+          }
+          publish ghcr.io/robtand/pq-worker-cuda cuda "sm_120 sm_120a sm_121 sm_121a" \
+            amd64:cuda:e3ec9b662234fdd4b147414ad53ac78ff5aa17cd9286762d8257b92418f5d4e9 \
+            arm64:worker-cuda-arm64:3b14005dace6178e6481e7930bcbf38890889d87e53a4f9afe137c75c19fff63
+          publish ghcr.io/robtand/pq-worker-rocm rocm "gfx1100 gfx1151 gfx1201" \
+            amd64:rocm:126f00ae5c014c4ec919e30ab08dd59a934f0686ffd16ee2eedcc71c1c83e6ee
+          publish ghcr.io/robtand/pq-relay relay "" amd64:relay-amd64: arm64:relay-arm64:
+          jq -s '{schema:"prismaquant.deploy.v1",tag:env.GITHUB_REF_NAME,images:.}' images.jsonl > deploy-catalog.json
+          "$cosign" sign-blob --yes --bundle deploy-catalog.json.sigstore.json deploy-catalog.json
+          "$cosign" verify-blob --certificate-identity "$IDENTITY" --certificate-oidc-issuer "$ISSUER" \
+            --bundle deploy-catalog.json.sigstore.json deploy-catalog.json
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: deploy-catalog
+          path: deploy-catalog.json*
           if-no-files-found: error

@@ -181,7 +181,7 @@ def _engine(serve, architectures):
     for flag, kind in {"--load-format": str, "--max-model-len": int, "--max-num-seqs": int, "--max-num-batched-tokens": int, "--kv-cache-memory-bytes": int, "--gpu-memory-utilization": float,
                        "--tensor-parallel-size": int, "--pipeline-parallel-size": int}.items():
         p.add_argument(flag, type=kind, default=1 if "parallel" in flag else None)
-    for flag in ("--language-model-only", "--enforce-eager", "--enable-expert-parallel"):
+    for flag in ("--language-model-only", "--enforce-eager", "--enable-expert-parallel", "--no-enable-prefix-caching"):
         p.add_argument(flag, action="store_true")
     a = p.parse_args(serve["args"])
     graphs = NS(cudagraph_mode=NS(name="FULL_AND_PIECEWISE", has_full_cudagraphs=lambda: True), use_breakable_cudagraph=False)
@@ -196,6 +196,7 @@ def test_the_serve_settings_pass_the_engine_check_of_the_reader(exported, check_
     serve, told = record["serve"], record["conditions"]
     architectures, uma = json.loads((path / "config.json").read_bytes())["architectures"], tiering.HostTopology(True, 1 << 36, 1 << 36)
     a, config = _engine(serve, architectures)
+    assert a.no_enable_prefix_caching
     check_engine(config, uma)
     assert (a.tensor_parallel_size, a.pipeline_parallel_size, a.enable_expert_parallel) == dict(tp1=(1, 1, False), tp2=(2, 1, False), ep2=(2, 1, True), pp2=(1, 2, False))[topology]
     assert (a.max_model_len, a.max_num_seqs, a.kv_cache_memory_bytes) == (told["context_tokens"], told["sequences"], told["kv_cache_bytes"]) and 0 < a.gpu_memory_utilization < 1

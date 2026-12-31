@@ -4,6 +4,8 @@ from dataclasses import dataclass
 
 TILE, HALF_MASK = 16, 0xAAAA
 URTQ1_QUARTER_RATES_TOKEN = "urtq1_quarter_rates_v1"
+MXL1_TOKEN = "dsv41_mxl1_v1"
+MXL1_RATES = (2.5, 3, 3.25, 3.5, 3.75)
 EXTENDED_RATES_Q16 = range(16, 129)
 STRICT_INT_RATES, STRICT_HALF_RATES = tuple(range(1, 9)), (1.5, 2.5, 3.5)
 STRICT_RATES = tuple(sorted(STRICT_INT_RATES + STRICT_HALF_RATES))
@@ -12,6 +14,12 @@ EXTENDED_HALF_RATES = (4.5, 5.5, 6.5)
 def _wire_ok(condition, where):
     if not condition:
         raise ValueError(f"invalid PQX {where}")
+
+
+def mxl1_q(rate):
+    _wire_ok(type(rate) in (int, float) and rate in MXL1_RATES and (type(rate) is int or not rate.is_integer()),
+             f"MXL1 rate {rate!r}")
+    return int(4 * rate)
 
 
 @dataclass(frozen=True)

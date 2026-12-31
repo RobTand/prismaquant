@@ -1,0 +1,14 @@
+.git
+tests
+docs
+experiments
+archive
+bazel-*
+**/__pycache__
+**/.pytest_cache
+**/.mypy_cache
+**/.venv
+**/.cache
+**/*.pyc
+**/*.seed
+**/.env

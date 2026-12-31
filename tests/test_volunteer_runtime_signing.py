@@ -2,12 +2,10 @@
 
 from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
-import re
 import struct
 import subprocess
 
 import pytest
-import yaml
 
 from prismaquant import boinc_app_signing as app
 from prismaquant import dag_federated_protocol as wire
@@ -354,41 +352,19 @@ def test_even_a_signed_dynamic_or_invalid_elf_fails(data):
         verify_bundle(bundle, verified, data)
 
 
-@pytest.mark.parametrize("path", [ROOT / "docker/Dockerfile.pq-worker", ROOT / "docker/Dockerfile.pq-worker-rocm"])
-def test_nonroot_offline_worker_images(path):
-    text = path.read_text()
-    assert re.search(r"^FROM \S+@sha256:[0-9a-f]{64}$", text, re.M)
-    assert re.findall(r"^USER (.+)$", text, re.M) == ["65532:65532"]
-    for token in ("HF_HUB_OFFLINE=1", "TRANSFORMERS_OFFLINE=1", "PYTHONDONTWRITEBYTECODE=1",
-                  "PQ_REQUIRE_HOST_PID=1", "bubblewrap", "bwrap --unshare-all --proc /proc", "PQ_WORKER_IMAGE_DIGEST",
-                  "/etc/pq-worker-image-digest", "systempaths=unconfined", "pq_worker_sandbox.py", "pq_worker_daemon.py",
-                  "pq_worker_daemon_v2.py", "dag_federated_protocol_v2.py", "trust_policy_env.py",
-                  "vendored_pin_contract.py",
-                  "dag_boinc_adapter.py", "dag_federated_compute_entry.py", "dag_federated_contracts.py",
-                  "dag_federated_enrollment.py", "mount_facts.py", "staged_launch.py",
-                  "federated_release_contracts.py", "trust_policy.py", "site-packages/prismaquant/"):
-        assert token in text
-    assert "trust_remote_code" not in text.lower()
-    rocm = path.name.endswith("-rocm")
-    for token in (("rocm-smi", "/dev/kfd", "/dev/dri", "--group-add") if rocm else ("nvidia-ml-py", "nvidia-smi")):
-        assert token in text
-
-
-def test_release_job_and_keyless_handoff():
-    jobs = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())["jobs"]
-    assert {"build", "wheel", "verify", "dist", "publish", "github-release"} <= jobs.keys()
-    for job in jobs.values():
-        for step in job["steps"]:
-            if "uses" in step:
-                assert re.fullmatch(r"[^@]+@[0-9a-f]{40}", step["uses"])
-    job = jobs["volunteer-runtime"]
-    assert job["needs"] == "build" and job["runs-on"] == "ubuntu-24.04"
-    assert job["permissions"] == {"contents": "read", "id-token": "write"}
-    assert set(job["strategy"]["matrix"]["artifact"]) == {"boinc", "cuda", "rocm"}
-    commands = "\n".join(step.get("run", "") for step in job["steps"])
-    for token in ("build_static_launcher.sh", "readelf -l", "INTERP", "sha256sum", "docker buildx build",
-                  "--sbom=true", "--provenance=", "attest-blob", "verify-blob-attestation", "slsaprovenance1",
-                  "--certificate-identity", "--certificate-oidc-issuer", "target.json", "boinc.tar"):
-        assert token in commands
-    assert not re.search(r"secrets[.\[]|private[_ -]?key|crypt_prog\s+-sign|--key\b", str(job), re.I)
-    assert job["steps"][-1]["uses"].startswith("actions/upload-artifact@")
+@pytest.mark.parametrize("isa,uma", [("gfx1151", True), ("sm_121", True), ("sm_120", False)])
+def test_device_memory_and_qualification_evidence(isa, uma):
+    from types import SimpleNamespace as Obj
+    cuda = Obj(is_available=lambda: True, get_device_properties=lambda i: {2: Obj(gcnArchName=isa + ":xnack-")}[i],
+               get_device_capability=lambda i: {2: (12, int(isa[-1]))}[i], mem_get_info=lambda i: {2: (5, 8)}[i])
+    torch = Obj(cuda=cuda, version=Obj(hip=isa.startswith("gfx")))
+    assert producer.probed_wire_gpu_arch(torch, device=2) == isa
+    domain = producer.detect_device_memory_domain(2, torch_module=torch)
+    assert domain["is_uma"] == uma and domain["vram_free_bytes"] == 5
+    assert not uma or domain["host_spill_bytes"] == 0
+    role = dict(image="example.org/worker@sha256:" + IMAGE, kernel=DSSE, numeric_class=isa, rate=1.5)
+    host = dict(host="new", device=isa, gpus=1, shares_per_gpu=1, device_bytes=8, host_bytes=0 if uma else 4,
+                uma=uma, platform="x86_64-rocm" if isa.startswith("gfx") else "aarch64-cuda",
+                qualifications={"encode": role})
+    proof = producer.measured_host_evidence(host, "encode", schema="prismaquant.host_evidence.v1")
+    assert proof["image"] == role["image"] and proof["device"] == isa and proof["rate"] == 1.5

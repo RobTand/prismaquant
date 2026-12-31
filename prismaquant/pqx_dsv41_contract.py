@@ -1,5 +1,88 @@
 """The numerical contract shared by the DSV4.1 workers and the pool reader."""
 from math import isfinite
+import re
+
+from .digests import is_sha256hex
+
+ROUTED_ENCODER = "urtq1-2"
+ROUTED_RATES = (0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3, 3.5, 4, 4.5)
+POOL_ROWS = 16384
+SWIGLU_PRICE = "swiglu_vjp_w2_norm2"
+PRICE_ROLES = ("w1", "w3")  # In the order of the pinned SwiGLU cotangents.
+
+
+def routed_schedule(samples, width, role):
+    """Return the feedback and damping for each routed input basis."""
+    if role == "w2":
+        return 0.5, 1.025 - samples / (samples + width)
+    return 1.0, 0.3
+
+
+def factor_dsv41_gram(encoder, hess, samples, prior, role):
+    """Select the prior and schedule for the pinned encoder shared by the workers."""
+    if (type(samples) is not int or samples < 0 or role not in (*PRICE_ROLES, "w2")
+            or (prior is not None) != (role != "w2" or samples == 0)):
+        raise ValueError("invalid routed Gram inputs or prior")
+    return encoder.factor_routed_gram(hess, samples, prior, *routed_schedule(samples, len(hess), role))
+
+
+def valid_routed_price(row, *, numeric_contract):
+    """Check a routed marker after its wire shape has been verified. Old B2 rows can lack a price label."""
+    unit, label = row.get("unit_price"), row.get("price", "unit (routed policy)")
+    if numeric_contract is None:
+        return "numeric_contract" not in row and unit is True and "price_sha256" not in row and (label == "unit (routed policy)" or
+            isinstance(label, str) and re.fullmatch(r"unit \(verified: (?:0|[1-9][0-9]*) visits, 0 completion cotangents\)", label) is not None)
+    role, n, floors = row["leaf"].rsplit(".", 1)[-1], row.get("samples"), row.get("floored_rows")
+    if not (row.get("numeric_contract") == numeric_contract == ROUTED_ENCODER and role in (*PRICE_ROLES, "w2")
+            and type(n) is int and n >= 0 and type(floors) is int and 0 <= floors < row["shape"][0]):
+        return False
+    priced = role in PRICE_ROLES and n > 0
+    beta, sigma = routed_schedule(n, row["shape"][1], role)
+    return (unit is (not priced) and row.get("price") == (SWIGLU_PRICE if priced else "unit (routed policy)")
+            and (is_sha256hex(row.get("price_sha256")) if priced else "price_sha256" not in row and floors == 0)
+            and row.get("near_miss_prior") is (role == "w2" and n == 0)
+            and type(row.get("beta")) in (int, float) and type(row.get("sigma_reg")) in (int, float)
+            and (row.get("beta"), row.get("sigma_reg")) == (beta, sigma))
+
+
+class RoutedInputs:
+    """All projections of an expert share one visit count. Each leaf shares its prices across rates."""
+
+    def __init__(self):
+        self.samples, self.prices = {}, {}
+
+    def consistent(self, row):
+        leaf, n = row["leaf"], row["samples"]
+        price = row.get("price_sha256"), row["floored_rows"]
+        return (self.samples.setdefault(leaf.rsplit(".", 1)[0], n) == n
+                and self.prices.setdefault(leaf, price) == price)
+
+
+PLANES = ("ext.trellis", "urtq1", "su", "sv")
+
+
+def cell_planes(fmt):
+    if fmt.startswith("MXL1_"):
+        from .mxl1 import PLANES as lattice
+        return lattice
+    return PLANES
+
+
+def cell_layout(row, header, *, allow_v11=False):
+    """A cell binds its rate and exact plane inventory to one codec."""
+    fmt, rate = row["format"], row["rate"]
+    if fmt.startswith("MXL1_"):
+        from .mxl1 import check_tensors
+        from .urtq_names import format_mxl1_name
+        if fmt != format_mxl1_name(rate) or row["scale_dtype"] != "e8m0":
+            raise ValueError("invalid MXL1 format or exponent dtype")
+        return check_tensors(header, rate, row["shape"], row.get("mxl1"))
+    from .urtq_names import format_urtq_name
+    from .urtq_spec import check_urtq_tensors
+    kw = dict(allow_v11=True) if allow_v11 else {}
+    if "mxl1" in row or fmt != format_urtq_name(rate, **kw):
+        raise ValueError("invalid URTQ1 cell format or rate")
+    return check_urtq_tensors(header, rate, row["scale_dtype"], row["shape"], **kw)
 
 
 def measured(value):

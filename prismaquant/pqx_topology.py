@@ -49,8 +49,46 @@ def unit_shard_shape(unit, topology):
     return unit["in_features"] // (n if axis == "row" else 1), unit["out_features"] // (n if axis == "column" else 1)
 
 
+MX_TOKEN = "dsv41_native_mx_v1"
+
+
+def native_wkv(must_understand):
+    """Stage 0 checks producer support before testing the pinned reader's separate MX contract."""
+    if MX_TOKEN not in must_understand:
+        return False
+    from . import pqx_runtime
+
+    mx = getattr(pqx_runtime.contract_v2(), "DSV41_NATIVE_CONTRACT", {})
+    fmt = "mxfp8_32x32"
+    check.require(mx.get("schema") == "vllm_pqx.dsv41_native.v1" and mx.get("capability_token") == MX_TOKEN
+                  and "sm_121a" in mx.get("targets", ()) and mx.get("routes", {}).get(fmt) == "native"
+                  and mx.get("planes", {}).get(fmt) == ("F8_E4M3[N,K]", "F8_E8M0[N/32,K/32]"),
+                  "the pinned runtime lacks mxfp8_32x32 for engram.wkv")
+    return True
+
+
+def fixed_conversions(sizes, pairs, must_understand):
+    """The same widening decisions drive the budget and the fixed tensor copy plan.
+
+    Stage 0 validates producer tokens first. Only a pinned reader with the named role
+    can keep a source pair. A preserved pair has two ordinary fixed tensor owners.
+    """
+    preserve = native_wkv(must_understand)
+    widened = {}
+    for key in sizes.keys() & pairs.keys():
+        desc = pairs[key]
+        check.require(desc.scale_key in sizes, f"{key}: missing fixed scale")
+        if preserve and key.endswith(".engram.wkv.weight"):
+            check.require(desc.scale_key == key.removesuffix("weight") + "scale"
+                          and (desc.weight_dtype, desc.scale_dtype, desc.block_shape, desc.scale_direction)
+                          == ("F8_E4M3", "F8_E8M0", (32, 32), "multiply"), f"{key}: expected mxfp8_32x32")
+        else:
+            widened[key] = desc
+    return widened, {d.scale_key for d in widened.values()}
+
+
 def served_fixed_bytes(sizes, header, pairs, scales, release, topology):
-    """``{tensor: (artifact bytes, bytes on each owner rank)}``. A scaled 8-bit source is widened to BF16 and its scale plane goes."""
+    """``{tensor: (artifact bytes, bytes on each owner rank)}``. Only widened pairs lose their scales."""
     out, degree = {}, TOPOLOGIES[topology][1]
     for key, size in sizes.items():
         shape = list(pairs[key].logical_shape) if key in pairs else header[key]["shape"]
@@ -62,7 +100,7 @@ def served_fixed_bytes(sizes, header, pairs, scales, release, topology):
 
 
 def kv_layout(text, count, release, topology):
-    """KV bytes of each rank for a context token and for the windows of a sequence, from the records the profile declares."""
+    """Logical records for each rank. The engine also needs page padding, state and a null block."""
     ranks, degree = TOPOLOGIES[topology]
     latent, key = release.kv_record_bytes
     ratios, sources, span = text["compress_ratios"], text[release.kv_source_layers], count if degree == ranks else count // ranks
@@ -70,6 +108,13 @@ def kv_layout(text, count, release, topology):
     token = [sum(Fraction(latent + key, ratios[s]) for s in sources if s in own) for own in layers]
     check.require(all(n.denominator == 1 for n in map(Fraction, token)), "fractional KV bytes for a token")
     return dict(bytes_per_context_token=[int(n) for n in token], window_bytes_per_sequence=[len(own) * text["sliding_window"] * latent for own in layers])
+
+
+def v1_cache_bytes(pages, tokens, sequences):
+    """V1 SlidingWindowManager charges one extra block for alignment. Each request has one compressor state."""
+    sliding = min(pages["max_sliding_blocks"], -(-tokens // pages["sliding_block_tokens"]) + 1)
+    blocks = -(-tokens // pages["block_tokens"]) + pages["sliding_groups"] * sliding + 1
+    return (sequences * blocks + 1) * pages["block_bytes"]
 
 
 def pool_roster_sha256(config_sha256, index_sha256, units, sources, rows, routed, menus):
@@ -112,3 +157,35 @@ def artifact_contract(sizes, pairs, scales, release, topology):
             names[key] = dict(name=name, dtype="BF16") if key in pairs else dict(name=name)
     return dict(config=dict(architectures=[release.architecture], tie_word_embeddings=False, text_config=dict(tie_word_embeddings=False)),
                 fixed_tensors=dict(sorted(names.items())), moe_boundary=dict(release.moe_boundaries)[topology])
+
+
+def mxl1_rank_bytes(unit, rate, ranks, *, runtime=None):
+    """Charge the actual local exception count. Only a routed trellis occupies a slab slot."""
+    from .mxl1 import layout_for, linear_bytes
+
+    k, n = unit["in_features"], unit["out_features"]
+    info = unit.get("mxl1")
+    full = layout_for(k, n, rate, info)
+    axis = unit.get("tp_axis", "replicated")
+    routed = unit["structure"] == "routed_moe"
+    if runtime:
+        wire = runtime.mxl1_leaf_bytes(k, n, rate, span=info["span"], exceptions=info["exceptions"], routed=routed, wire=True)
+        check.require(wire == full.disk_bytes, "MXL1 wire price differs from runtime")
+    check.require(axis in ("row", "column", "replicated") and len(ranks) in (1, 2), "MXL1 placement")
+    if axis == "replicated":
+        inventory = [dict(span=info["span"], exceptions=info["exceptions"])] * len(ranks)
+    else:
+        check.require(len(ranks) == 2 and len(info.get(axis, ())) == 2 and k % 2 == n % 2 == 0, "MXL1 shard inventory")
+        k, n = (k // 2, n) if axis == "row" else (k, n // 2)
+        inventory = info[axis]
+    check.require(not routed or n % 32 == 0, "MXL1 routed widths must be multiples of 32 on each rank")
+    held = []
+    for part in inventory:
+        check.require(isinstance(part, dict) and part.keys() == {"span", "exceptions"} and type(part["span"]) is int
+                      and part["span"] <= info["span"], "MXL1 rank plane")
+        local = linear_bytes(k, n, rate, **part)
+        size = local.routed_bytes if routed else local.resident_bytes
+        if runtime:
+            check.require(size == runtime.mxl1_leaf_bytes(k, n, rate, routed=routed, **part), "MXL1 resident price differs from runtime")
+        held.append(size)
+    return full.disk_bytes, held

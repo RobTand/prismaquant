@@ -15,6 +15,8 @@ from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, bytes_sha512
 
 from .dag_federated_protocol_v2 import (
     CapabilityTier, Record, _protocol_sources,
+    EX_UPGRADE_REQUIRED, SOFTWARE_POLICY_TYPE, SOFTWARE_POLICY_SCHEMA, SoftwarePolicy,
+    parse_client_version, worker_policy_target,
     check, ROUTED_ONLY_OPERATIONS, TIER_A_ONLY_OPERATIONS, ALLOWED_OPERATIONS,
     HMAC, _ID, loads, federated_number,
     finite_rates, _P, _L, _D,
@@ -37,11 +39,31 @@ from .dag_federated_protocol_v2 import (
     _LeaseReport, LeaseYieldReport, LeaseFailureReportV2, RoleUploadEntry,
     UploadReceiptMeta, WorkerClaimEnvelope, _TRUSTED_MODES, ServerVerifiedReceipt,
     shipcard_eligible, SandboxInputFile, ChildCancellationPolicy, SandboxChildRequest,
-    SandboxChildResult, PublicCampaignStatusSnapshot,
+    SandboxChildResult, PublicCampaignStatusSnapshot, StartRejection, START_REJECTION_TYPE, MAX_SAFE_INTEGER,
 )
 
 class WorkerRefused(PermissionError):
     """The controller refused a credential or worker."""
+
+
+class RelayPermanentError(ValueError):
+    """An HTTP refusal that needs a decision by the caller."""
+
+    def __init__(self, message, status_code: int | None = None):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+class StaleStart(ValueError):
+    """The worker can sign a fresh request for this offer."""
+
+
+START_MAX_AGE_S = 60
+
+
+def require_fresh_start(request, now, max_age_s=START_MAX_AGE_S):
+    if not 0 <= now - request.requested_utc_s <= max_age_s:
+        raise StaleStart("stale or future start")
 
 
 def worker_name(host):
