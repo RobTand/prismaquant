@@ -201,7 +201,7 @@ class PoolIntervention:
         _, self.pool = dag.open_pool(spec)
         self.rate = args.rate
         self.layer = args.layer
-        self.fmt = dag.format_urtq_name(self.rate)
+        self.fmt = dag.routed_format({}, self.rate)
         rows, at, self.sha = self.pool.layer(args.layer)
         self.files = {}
         for name, menu in rows.items():

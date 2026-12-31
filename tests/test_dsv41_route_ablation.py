@@ -1,6 +1,9 @@
 """One CPU, 2 GiB including Torch. The toy model has seven experts and two mHC streams."""
 
+import ast
+import inspect
 import math
+from pathlib import Path
 import struct
 import weakref
 from types import SimpleNamespace as NS
@@ -192,3 +195,25 @@ def test_pool_seal_covers_the_rendered_bytes_including_scalar_markers(tmp_path, 
     with pytest.raises(ValueError, match="digest"):
         ab.read_pool_tensors(f, sha)
     assert drops == [f, f]
+
+
+@pytest.mark.parametrize("module", [ab, ab.qm])
+def test_workers_read_only_names_that_the_shared_modules_define(module):
+    """The GPU constructors do not run here. A name that moved to another module must still fail."""
+    for n in ast.walk(ast.parse(Path(module.__file__).read_text())):
+        owner = vars(module).get(n.value.id) if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) else None
+        if inspect.ismodule(owner) and owner.__name__.startswith("prismaquant."):
+            assert hasattr(owner, n.attr), f"{module.__name__}:{n.lineno} {owner.__name__}.{n.attr}"
+
+
+def test_intervention_requires_an_admitted_urtq1_cell(monkeypatch):
+    leaf, fmt = "layers.1.ffn.experts.0.w1", "URTQ1_KA1_M0000"
+    cell = dict(admitted=True)
+    pool = NS(layer=lambda layer: ({leaf: {fmt: cell}}, {(leaf, fmt): "block"}, {}))
+    monkeypatch.setattr(ab.dag, "load_dsv41_json", lambda *args: ({}, ""))
+    monkeypatch.setattr(ab.dag, "open_pool", lambda spec: ({}, pool))
+    args = NS(pool_input="input", pins={}, rate=1, layer=1)
+    assert ab.PoolIntervention(args).files == {"block": [leaf]}
+    cell["admitted"] = False
+    with pytest.raises(ValueError, match="unadmitted"):
+        ab.PoolIntervention(args)

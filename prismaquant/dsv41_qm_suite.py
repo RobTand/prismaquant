@@ -515,7 +515,7 @@ class Reference:
         self.bf16 = self.identity["product_precision"] == "bf16"
         if self.bf16:
             config.update(dtype="bf16", expert_dtype=None)
-        workers.check_shared(args.pins["shared_source"], args.model)
+        dag.check_shared(args.pins["shared_source"], args.model)
         self.cfg = model.ModelArgs(**config)
         self.layout = model.EngramLayout.from_args(self.cfg)
         tokenizer = args.model / "tokenizer.json"
