@@ -3076,11 +3076,13 @@ def test_v11_triton_delta_render_matches_all_18_rates_and_fixes_quarter_rate_k2(
 
 
 def test_v10_invariance_and_v11_checkout_extra_boundary(job, monkeypatch, tmp_path):
-    """v1.0 worker/writer module lists and container env stay unchanged; v1.1 adds only the allowlisted checkout extra modules."""
-    assert D.worker_files(allow_v11=False) == ("pqx_dsv41_workers.py", "pqx_dsv41_contract.py")
-    assert D.b2_writer_files(allow_v11=False) == ("pqx_dsv41_dag.py", "pqx_dsv41_workers.py", "pqx_dsv41_contract.py")
-    assert D.worker_files(allow_v11=True) == ("pqx_dsv41_workers.py", "pqx_dsv41_contract.py", *D.V11_CODEC_FILES)
-    assert D.b2_writer_files(allow_v11=True) == ("pqx_dsv41_dag.py", "pqx_dsv41_workers.py", "pqx_dsv41_contract.py", *D.V11_B2_FILES)
+    """Both writers pin the pool reader. Only v1.1 adds the approved checkout modules."""
+    worker = ("pqx_dsv41_workers.py", "pqx_dsv41_contract.py")
+    writer = ("pqx_dsv41_dag.py", *worker, "pqx_dsv41_pool.py")
+    assert D.worker_files(allow_v11=False) == worker
+    assert D.b2_writer_files(allow_v11=False) == writer
+    assert D.worker_files(allow_v11=True) == (*worker, *D.V11_CODEC_FILES)
+    assert D.b2_writer_files(allow_v11=True) == (*writer, *D.V11_B2_FILES)
     assert D.writer_sha256(allow_v11=False) != D.writer_sha256(allow_v11=True)
 
     cmd_v10 = K._container(job.spec, tmp_path / "o1", tmp_path / "s1", "c1", "img", None)

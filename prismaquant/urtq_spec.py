@@ -95,33 +95,21 @@ def moe_plan_table_bytes(local_experts, roles, global_experts) -> int:
     return 48 * local_experts * roles + 4 * local_experts + 8 * global_experts if local_experts else 0
 
 
-def select_routing_reference_format(common_formats, *, allow_v11=False, min_rung_q256: int = 512) -> str:
-    """Lowest common admitted quantized format at or above ``min_rung_q256`` (default ``R512`` / 2.0 bpw).
-
-    Equal-rate ties break deterministically by lexicographic format name.
-    """
-    _check_urtq(type(min_rung_q256) is int and min_rung_q256 > 0, "min_rung_q256 must be a positive integer")
-    candidates = []
-    for fmt in common_formats:
-        if fmt == "BF16":
-            continue
-        if is_urtq_format_name(fmt):
-            q256 = TILE * urtq_rate(parse_urtq_format_name(fmt, allow_v11=allow_v11), allow_v11=allow_v11).words
-        elif fmt in ("FP8_E4M3", "FP8_E4M3_BLOCK"):
-            q256 = 8 * 256
-        elif isinstance(fmt, str) and fmt.startswith("EXL3_EXT_"):
-            match = re.fullmatch(r"EXL3_EXT_KA([1-8])_M([0-9A-F]{4})", fmt)
-            _check_urtq(bool(match), f"extended EXL3 format {fmt!r}")
-            q256 = TILE * ResolvedRate(int(match[1]), int(match[2], 16)).words
-        elif isinstance(fmt, str) and fmt.startswith("EXL3_"):
-            q256 = int(round(parse_exl3_format_name(fmt, allow_extended=True) * 256))
-        else:
-            continue
-        if q256 >= min_rung_q256:
-            candidates.append((q256, fmt))
-    if not candidates:
-        raise ValueError(f"no common admitted quantized format at or above R{min_rung_q256}")
-    return min(candidates)[1]
+def quantized_format_q256(fmt, *, allow_v11=False) -> int | None:
+    """Bit-rate in ``q256`` units for a quantized leaf format, or ``None`` for ``BF16`` / unrecognized formats."""
+    if not isinstance(fmt, str) or fmt == "BF16":
+        return None
+    if is_urtq_format_name(fmt):
+        return TILE * urtq_rate(parse_urtq_format_name(fmt, allow_v11=allow_v11), allow_v11=allow_v11).words
+    if fmt in ("FP8_E4M3", "FP8_E4M3_BLOCK"):
+        return 8 * 256
+    if fmt.startswith("EXL3_EXT_"):
+        match = re.fullmatch(r"EXL3_EXT_KA([1-8])_M([0-9A-F]{4})", fmt)
+        _check_urtq(bool(match), f"extended EXL3 format {fmt!r}")
+        return TILE * ResolvedRate(int(match[1]), int(match[2], 16)).words
+    if fmt.startswith("EXL3_"):
+        return int(round(parse_exl3_format_name(fmt, allow_extended=True) * 256))
+    return None
 
 
 def required_tokens(scale_dtype, *, rate=None, allow_v11=False) -> frozenset[str]:

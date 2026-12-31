@@ -170,6 +170,7 @@ def test_any_after_controls_readiness_without_changing_pins(tmp_path, ledger, ba
     assert begun.bound["load"] == plain and backend.events[-1] == ("submit", plain.spec.node_key, ())
     backend.jobs[start.records["first"].submission_id] = DONE
     assert run.reconcile().records == begun.records
+    assert run.telemetry.summarize()["opened_by"] == {"load": "second"}
 
 
 def test_lost_ack_durable_before_call_and_restart(tmp_path, backend, monkeypatch):
@@ -1168,3 +1169,28 @@ def test_interrupted_before_native_submit_can_rebind_after_proven_absence(tmp_pa
     del fleet.capacities["host_a"]
     record = dag.Reconciler(graph, fleet, ledger, tmp_path).reconcile().records["work"]
     assert record.attempt == 1 and json.loads(path.read_bytes())["producer"] == "host_b"
+
+
+def test_expand_refuses_unsealed_changed_conflicting_or_unreachable_work():
+    accepted = {"panel": {"@result": {"sha256": "a" * 64}}}
+    graph = lambda extra: CampaignGraph({"panel": Node()}, expansion=("panel", lambda receipt: extra))
+    gated = graph({"price": Node(any_after=("panel",))})
+    assert gated.expand(accepted) == ("price",)
+    mixed = CampaignGraph({"panel": Node(), "peer": Node()}, expansion=("panel", lambda _: {"price": Node(any_after=("panel", "peer"))}))
+    with pytest.raises(ValueError, match="bypasses"):
+        mixed.expand(accepted)
+    g = graph({"solve": Node(after=("price",)), "price": Node(after=("panel",))})
+    with pytest.raises(ValueError, match="unaccepted"):
+        g.expand({})
+    assert g.expand(accepted) == ("price", "solve")
+    assert not g.expand(accepted)
+    assert list(dict(g.walk(accepted))) == ["panel", "price", "solve"]
+    assert list(dict(g.walk({}))) == ["panel"]
+    with pytest.raises(ValueError, match="changed"):
+        g.expand({"panel": {"@result": {"sha256": "b" * 64}}})
+    for extra in ({}, {"panel": Node()}, {"other": Node()}, {"bad": Node(after=("missing",))},
+                  {"a": Node(after=("b",)), "b": Node(after=("a",))}):
+        g = graph(extra)
+        with pytest.raises(ValueError):
+            g.expand(accepted)
+        assert g.parents == {"panel": ()} and list(g.nodes) == ["panel"]

@@ -1,7 +1,7 @@
 """Bind measured B2, isolated latency, resident storage and actual wire frames to one schedule."""
 from collections import defaultdict
 from fractions import Fraction
-from math import isclose, isfinite
+from math import isfinite
 
 from .digests import DIRECT_ASCII_STRICT as codec, is_sha256hex
 from .pact_campaign_io import (
@@ -245,12 +245,12 @@ def allowed_decoder_rates(allowed_formats, family, contract):
 
 _ROUTING_EVIDENCE_KEYS = frozenset({"schema", "evidence_kind", "unit_exposure", "stacks"})
 _ROUTING_STACK_EVIDENCE_KEYS = frozenset({
-    "reference_format", "projections", "experts", "spans", "span_weights", "span_exposure_sum", "span_b2",
+    "projections", "experts", "spans", "span_weights", "span_exposure", "cells", "span_cell_b2",
 })
 _FORBIDDEN_RAW_ROW_PRIOR_KEYS = ("zero_visit_prior", "routing_prior")
 
 
-def _validate_doc_routing_evidence(doc, doc_routed_names, units):
+def _validate_doc_routing_evidence(doc, doc_routed_names, units=None):
     """Validate one sensitivity document's ``routing_evidence`` against its per-unit visits and draw metadata."""
     from .pact_routed_tiered_dp import ROUTING_EVIDENCE_KIND, ROUTING_EVIDENCE_SCHEMA
     from .pqx_spec import resolve_moe_expert_role
@@ -268,7 +268,7 @@ def _validate_doc_routing_evidence(doc, doc_routed_names, units):
             "routing_evidence.unit_exposure does not match the document's routed_moe units")
     doc_stacks = set()
     for unit in doc_routed_names:
-        role = resolve_moe_expert_role(unit, units[unit])
+        role = resolve_moe_expert_role(unit, units[unit] if units is not None else None)
         require(role is not None, f"{unit}: routed_moe unit cannot resolve MoE expert role")
         doc_stacks.add(role[0])
     require(set(ev["stacks"].keys()) <= doc_stacks,
@@ -313,15 +313,41 @@ def _validate_doc_routing_evidence(doc, doc_routed_names, units):
                 and all(type(w) is int and w > 0 for w in span_weights)
                 and sum(span_weights) == completion_tokens,
                 f"{stack}: routing_evidence span_weights must be positive ints summing to completion_tokens ({completion_tokens})")
+        projs = srec["projections"]
+        experts_list = srec["experts"]
+        require(isinstance(projs, list) and bool(projs) and all(isinstance(p, str) and bool(p) for p in projs)
+                and len(set(projs)) == len(projs),
+                f"{stack}: invalid routing_evidence projections")
+        require(isinstance(experts_list, list) and len(experts_list) >= 2
+                and all(type(e) is int and e >= 0 for e in experts_list)
+                and len(set(experts_list)) == len(experts_list),
+                f"{stack}: invalid routing_evidence experts")
+        exp_mat = srec["span_exposure"]
+        require(isinstance(exp_mat, list) and len(exp_mat) == len(projs)
+                and all(isinstance(p_rows, list) and len(p_rows) == len(spans)
+                        and all(isinstance(row, list) and len(row) == len(experts_list)
+                                and all(type(x) is int and x >= 0 for x in row) for row in p_rows)
+                        for p_rows in exp_mat),
+                f"{stack}: routing_evidence span_exposure must be a P x R x E matrix of non-negative ints")
         if per_proj_row_cap is not None:
-            projs = srec["projections"]
-            exp_sum_mat = srec["span_exposure_sum"]
-            require(isinstance(projs, list) and bool(projs) and isinstance(exp_sum_mat, list) and len(exp_sum_mat) == len(spans),
-                    f"{stack}: invalid projections or span_exposure_sum")
-            for r, row in enumerate(exp_sum_mat):
-                cap = len(projs) * per_proj_row_cap * (spans[r][1] - spans[r][0])
-                require(isinstance(row, list) and all(type(x) is int and 0 <= x <= cap for x in row),
-                        f"{stack} span {spans[r]}: span_exposure_sum exceeds draw cap {cap}")
+            for pi, p_rows in enumerate(exp_mat):
+                for r, row in enumerate(p_rows):
+                    cap = per_proj_row_cap * (spans[r][1] - spans[r][0])
+                    require(all(x <= cap for x in row),
+                            f"{stack}.{projs[pi]} span {spans[r]}: span_exposure exceeds draw cap {cap}")
+        cells = srec["cells"]
+        require(isinstance(cells, list) and bool(cells)
+                and all(isinstance(c, list) and len(c) == 2 and c[0] in projs
+                        and isinstance(c[1], str) and bool(c[1]) and c[1] != "BF16" for c in cells)
+                and len({tuple(c) for c in cells}) == len(cells),
+                f"{stack}: routing_evidence cells must be a non-empty list of unique [projection, format] pairs")
+        span_cell_b2 = srec["span_cell_b2"]
+        require(isinstance(span_cell_b2, list) and len(span_cell_b2) == len(cells)
+                and all(isinstance(c_rows, list) and len(c_rows) == len(spans)
+                        and all(isinstance(row, list) and len(row) == len(experts_list)
+                                and all(type(x) in (int, float) and isfinite(x) and x >= 0.0 for x in row) for row in c_rows)
+                        for c_rows in span_cell_b2),
+                f"{stack}: routing_evidence span_cell_b2 must be a C x R x E matrix of finite non-negative numbers")
     return ev
 
 
@@ -403,18 +429,19 @@ def _parse_pqx_unit_menu(name, unit, menu, *, compat_profile, tokens, v11, unifi
 
 
 def _apply_pqx_routing_prior(units, costs, routing_evidence, beta, *, allow_v11=False):
-    """Apply the closed-form Bühlmann–Straub Empirical-Bayes routing prior to every routed MoE cohort.
+    """Apply the closed-form 2-level rate-shape Bühlmann–Straub Empirical-Bayes routing prior to every routed MoE stack.
 
-    Derives one stack-level ``k = w / t`` from multi-span evidence at the stack's lowest common admitted quantized
-    format ``>= R512``, reconciles span exposures and span B2 totals against pinned per-unit costs, shrinks every
-    quantized format in both terms of the ``beta``-uniform mixture, leaves ``BF16`` untouched, and returns compact
-    per-stack provenance.
+    Reconciles per-projection span exposures and per-cell span B2 totals against pinned unit prices, derives one
+    stack-level shrinkage constant ``k = w / t`` from common admitted positive-pool cells (falling back to
+    ``mode="full_pool", k=None`` when ``t <= 0``), fits one shared scalar expert sensitivity ``theta_e``, reconstructs
+    guard-escape-unbiased rate shapes ``s_pool`` in both terms of the ``beta``-uniform mixture without clipping
+    non-monotone steps, leaves ``BF16`` untouched, and returns compact per-stack provenance.
     """
     from .pqx_spec import resolve_moe_expert_role
-    from .urtq_spec import select_routing_reference_format
+    from .urtq_spec import quantized_format_q256
     from .pact_routed_tiered_dp import (
-        DEFAULT_MIN_RUNG_Q256, ROUTING_EVIDENCE_KIND, ROUTING_PRIOR_SCHEMA, ROUTING_PRIOR_SOURCE,
-        apply_buhlmann_straub_prior, buhlmann_straub_stack_moments,
+        ROUTING_EVIDENCE_KIND, ROUTING_PRIOR_SCHEMA, ROUTING_PRIOR_SOURCE,
+        apply_buhlmann_straub_rate_shape_prior, buhlmann_straub_rate_shape_moments,
     )
 
     require(type(beta) in (int, float) and isfinite(beta) and 0.0 < beta < 1.0,
@@ -461,12 +488,6 @@ def _apply_pqx_routing_prior(units, costs, routing_evidence, beta, *, allow_v11=
         require(bool(projections) and srec["projections"] == projections,
                 f"{stack}: routing_evidence projections differ from stack projections")
 
-        stack_member_units = [by_expert[e][p] for e in experts for p in projections]
-        common_fmts = set.intersection(*({f for f in costs[u] if f != "BF16"} for u in stack_member_units))
-        expected_ref = select_routing_reference_format(common_fmts, allow_v11=allow_v11, min_rung_q256=DEFAULT_MIN_RUNG_Q256)
-        require(srec["reference_format"] == expected_ref,
-                f"{stack}: routing_evidence reference_format {srec['reference_format']!r} differs from {expected_ref!r}")
-
         spans = srec["spans"]
         span_weights = srec["span_weights"]
         require(isinstance(spans, list) and len(spans) >= 2
@@ -474,39 +495,103 @@ def _apply_pqx_routing_prior(units, costs, routing_evidence, beta, *, allow_v11=
                 and spans[0][0] == 0
                 and all(a[1] == b[0] for a, b in zip(spans, spans[1:])),
                 f"{stack}: routing_evidence spans must be at least two contiguous row spans starting at 0")
-        n_spans = len(spans)
+        n_spans, n_experts, n_proj = len(spans), len(experts), len(projections)
         require(isinstance(span_weights, list) and len(span_weights) == n_spans
                 and all(type(w) is int and w > 0 for w in span_weights),
                 f"{stack}: routing_evidence span_weights must hold positive integers matching spans")
 
-        exp_sum_mat = srec["span_exposure_sum"]
-        span_b2_mat = srec["span_b2"]
-        n_experts = len(experts)
-        require(isinstance(exp_sum_mat, list) and len(exp_sum_mat) == n_spans
-                and all(isinstance(row, list) and len(row) == n_experts
-                        and all(type(x) is int and x >= 0 for x in row) for row in exp_sum_mat),
-                f"{stack}: routing_evidence span_exposure_sum must be an R x E matrix of non-negative ints")
-        require(isinstance(span_b2_mat, list) and len(span_b2_mat) == n_spans
-                and all(isinstance(row, list) and len(row) == n_experts
-                        and all(type(x) in (int, float) and isfinite(x) and x >= 0.0 for x in row) for row in span_b2_mat),
-                f"{stack}: routing_evidence span_b2 must be an R x E matrix of finite non-negative numbers")
+        exp_mat = srec["span_exposure"]
+        require(isinstance(exp_mat, list) and len(exp_mat) == n_proj
+                and all(isinstance(p_rows, list) and len(p_rows) == n_spans
+                        and all(isinstance(row, list) and len(row) == n_experts
+                                and all(type(x) is int and x >= 0 for x in row) for row in p_rows)
+                        for p_rows in exp_mat),
+                f"{stack}: routing_evidence span_exposure must be a P x R x E matrix of non-negative ints")
 
+        for pi, proj in enumerate(projections):
+            for ei, e in enumerate(experts):
+                u = by_expert[e][proj]
+                want_exp = unit_exposure[u]
+                got_exp = sum(exp_mat[pi][r][ei] for r in range(n_spans))
+                require(got_exp == want_exp,
+                        f"{stack}.{proj} expert {e}: span_exposure ({got_exp}) disagrees with unit_exposure ({want_exp})")
+
+        expected_cells = []
+        for proj in projections:
+            active_e = [e for e in experts if unit_exposure[by_expert[e][proj]] > 0]
+            require(bool(active_e), f"{stack}.{proj}: no active routed expert")
+            common_p = sorted(set.intersection(*({f for f in costs[by_expert[e][proj]] if f != "BF16"} for e in active_e)))
+            for fmt in common_p:
+                if any(float(costs[by_expert[e][proj]][fmt]["b2"]) > 0.0 for e in active_e):
+                    expected_cells.append([proj, fmt])
+        require(bool(expected_cells), f"{stack}: no common admitted positive-B2 quantized cell")
+        require(srec["cells"] == expected_cells,
+                f"{stack}: routing_evidence cells differ from expected common positive-B2 cells")
+
+        span_cell_b2 = srec["span_cell_b2"]
+        require(isinstance(span_cell_b2, list) and len(span_cell_b2) == len(expected_cells)
+                and all(isinstance(c_rows, list) and len(c_rows) == n_spans
+                        and all(isinstance(row, list) and len(row) == n_experts
+                                and all(type(x) in (int, float) and isfinite(x) and x >= 0.0 for x in row) for row in c_rows)
+                        for c_rows in span_cell_b2),
+                f"{stack}: routing_evidence span_cell_b2 must be a C x R x E matrix of finite non-negative numbers")
+
+        proj_idx = {p: pi for pi, p in enumerate(projections)}
         total_w = sum(span_weights)
-        for idx, e in enumerate(experts):
-            exp_units = [by_expert[e][p] for p in projections]
-            want_exp_sum = sum(unit_exposure[u] for u in exp_units)
-            got_exp_sum = sum(exp_sum_mat[r][idx] for r in range(n_spans))
-            require(got_exp_sum == want_exp_sum,
-                    f"{stack} expert {e}: span_exposure_sum ({got_exp_sum}) disagrees with unit_exposure ({want_exp_sum})")
-            reconciled_b2 = float(sum(Fraction(span_weights[r], total_w) * Fraction(span_b2_mat[r][idx]) for r in range(n_spans)))
-            cost_b2 = float(sum(Fraction(costs[u][expected_ref]["b2"]) for u in exp_units))
-            require(isclose(reconciled_b2, cost_b2, rel_tol=1e-9, abs_tol=0.0),
-                    f"{stack} expert {e}: weighted span_b2 ({reconciled_b2}) disagrees with {expected_ref} b2 ({cost_b2})")
+        for ci, (proj, fmt) in enumerate(expected_cells):
+            pi = proj_idx[proj]
+            for ei, e in enumerate(experts):
+                u = by_expert[e][proj]
+                if unit_exposure[u] == 0:
+                    require(all(span_cell_b2[ci][r][ei] == 0.0 for r in range(n_spans)),
+                            f"{stack}.{proj}/{fmt} expert {e}: zero-exposure span_cell_b2 must be zero")
+                    continue
+                for r in range(n_spans):
+                    require(not (exp_mat[pi][r][ei] == 0 and span_cell_b2[ci][r][ei] > 0.0),
+                            f"{stack}.{proj}/{fmt} expert {e} span {spans[r]}: zero-exposure span cell has nonzero B2")
+                reconciled_b2 = float(sum(Fraction(span_weights[r], total_w) * Fraction(span_cell_b2[ci][r][ei]) for r in range(n_spans)))
+                cost_b2 = float(costs[u][fmt]["b2"])
+                require(reconciled_b2 == cost_b2,
+                        f"{stack}.{proj}/{fmt} expert {e}: weighted span_cell_b2 ({reconciled_b2}) disagrees with b2 ({cost_b2})")
 
-        n_proj = len(projections)
-        moments = buhlmann_straub_stack_moments(exp_sum_mat, span_b2_mat, span_weights, exposure_divisor=n_proj)
+        cell_span_exposure = [exp_mat[proj_idx[proj]] for proj, _ in expected_cells]
+        moments = buhlmann_straub_rate_shape_moments(cell_span_exposure, span_cell_b2, span_weights)
+
+        all_cells, cell_proj_index, cell_b2_raw, avail_mask = [], [], [], []
+        for pi, proj in enumerate(projections):
+            members = [by_expert[e][proj] for e in experts]
+            target_fmts = sorted({f for m in members for f in costs[m] if f != "BF16"})
+            require(bool(target_fmts), f"{stack}.{proj}: routed MoE cohort has no quantized formats to price")
+            for fmt in target_fmts:
+                all_cells.append((proj, fmt))
+                cell_proj_index.append(pi)
+                avail_mask.append([fmt in costs[m] for m in members])
+                cell_b2_raw.append([float(costs[m][fmt]["b2"]) if fmt in costs[m] else 0.0 for m in members])
+
+        proj_exposure = [[unit_exposure[by_expert[e][proj]] for e in experts] for proj in projections]
+        cell_to_idx = {cell: ci for ci, cell in enumerate(all_cells)}
+        common_indices = [cell_to_idx[(proj, fmt)] for proj, fmt in expected_cells]
+        _, s_pool, planned = apply_buhlmann_straub_rate_shape_prior(
+            proj_exposure, cell_b2_raw, cell_proj_index, common_indices,
+            k=moments.k, beta=beta, available_mask=avail_mask,
+        )
+
+        monotonicity_inversions = 0
+        for proj in projections:
+            by_q = defaultdict(list)
+            for ci, (cp, fmt) in enumerate(all_cells):
+                if cp != proj:
+                    continue
+                q256 = quantized_format_q256(fmt, allow_v11=allow_v11)
+                if q256 is not None:
+                    by_q[q256].append(float(s_pool[ci]))
+            ordered_q = sorted(by_q)
+            for qa, qb in zip(ordered_q, ordered_q[1:]):
+                if any(sb > sa for sa in by_q[qa] for sb in by_q[qb]):
+                    monotonicity_inversions += 1
+
         stacks_provenance[stack] = dict(
-            reference_format=expected_ref,
+            cells=expected_cells,
             experts=moments.experts,
             active_experts=moments.active_experts,
             zero_exposure_experts=moments.zero_exposure_experts,
@@ -517,25 +602,14 @@ def _apply_pqx_routing_prior(units, costs, routing_evidence, beta, *, allow_v11=
             k=moments.k,
             w=moments.w,
             t=moments.t,
+            monotonicity_inversions=monotonicity_inversions,
         )
 
-        for proj in projections:
-            members = [by_expert[e][proj] for e in experts]
-            exposures = [unit_exposure[m] for m in members]
-            target_fmts = sorted({f for m in members for f in costs[m] if f != "BF16"})
-            require(bool(target_fmts), f"{stack}.{proj}: routed MoE cohort has no quantized formats to price")
-            avail_mask = [[fmt in costs[m] for fmt in target_fmts] for m in members]
-            raw_matrix = [
-                [float(costs[m][fmt]["b2"]) if fmt in costs[m] else 0.0 for fmt in target_fmts]
-                for m in members
-            ]
-            _, _, _, planned = apply_buhlmann_straub_prior(
-                exposures, raw_matrix, k=moments.k, beta=beta, available_mask=avail_mask,
-            )
-            for idx, m in enumerate(members):
-                for j, fmt in enumerate(target_fmts):
-                    if avail_mask[idx][j]:
-                        costs[m][fmt] = dict(costs[m][fmt], b2=float(planned[idx, j]))
+        for ci, (proj, fmt) in enumerate(all_cells):
+            for ei, e in enumerate(experts):
+                if avail_mask[ci][ei]:
+                    u = by_expert[e][proj]
+                    costs[u][fmt] = dict(costs[u][fmt], b2=float(planned[ci, ei]))
 
     return dict(
         schema=ROUTING_PRIOR_SCHEMA,
@@ -544,6 +618,12 @@ def _apply_pqx_routing_prior(units, costs, routing_evidence, beta, *, allow_v11=
         beta=beta,
         stacks=stacks_provenance,
     )
+
+
+def _full_grid_sensitivity(root, ref):
+    doc = read_pin(root, ref)
+    require("sparse_evidence" not in doc, "sparse pool evidence requires executable sparse pricing")
+    return doc
 
 
 def verify_pqx_routing_prior(schedule, prices_inputs, root):
@@ -566,7 +646,7 @@ def verify_pqx_routing_prior(schedule, prices_inputs, root):
 
     raw_costs, expected_escapes, evidence_docs, unrouted = {}, {}, [], set()
     for ref in prices_inputs["sensitivity"]:
-        doc = read_pin(root, ref)
+        doc = _full_grid_sensitivity(root, ref)
         doc_unrouted = doc.get("unrouted_units")
         if doc_unrouted is not None:
             require(isinstance(doc_unrouted, list) and all(isinstance(n, str) for n in doc_unrouted),
@@ -674,7 +754,7 @@ def assemble_pqx_prices(spec, base, output, *, gate_estimator=GATE_ESTIMATOR):
             "q_half_bits is false, but a unit allows half rates")
     unrouted, escapes, evidence_docs, recorded_visits, routed_docs_without_evidence = set(), {}, [], {}, False
     for ref in spec["sensitivity"]:
-        doc = read_pin(base, ref)
+        doc = _full_grid_sensitivity(base, ref)
         scope = doc.get("token_scope", "all")
         require(scope in ("all", "completion") and scope == spec.get("token_scope", scope), "different B2 token_scope")
         if "decode_always_a16" in doc:

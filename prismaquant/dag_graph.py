@@ -29,6 +29,8 @@ class Node:
     cache_group: str | None = None
     #: Wait for one acceptance. These nodes supply no input pins.
     any_after: tuple[str, ...] = ()
+    #: A private stage can verify its immutable inputs outside the admission lock.
+    verify_inputs: Callable[[dict], None] | None = None
 
 
 def stage_of(name):
@@ -233,13 +235,24 @@ class CampaignGraph:
                 required.update(edges[name])
         return cls({n: replace(build(n), after=parents) for n, parents in edges.items() if n in required}, **kwargs)
 
-    def __init__(self, nodes, *, root=None, prepare=None, accept=None, store=None):
+    def __init__(self, nodes, *, root=None, prepare=None, accept=None, store=None, expansion=None):
         check.require(bool(nodes), "empty campaign")
         check.require((root is None) == (prepare is None) == (accept is None) == (store is None), "incomplete stage contract")
         self.root, self.prepare, self.accept, self.store = root, prepare, accept, store
-        self.parents = {name: tuple(node.after) for name, node in nodes.items()}
+        self.expansion, self.expanded_from = expansion, None
+        self.published_expansion = {}
+        check.require(expansion is None or isinstance(expansion, tuple) and len(expansion) == 2
+                      and expansion[0] in nodes and callable(expansion[1]), "invalid expansion barrier")
+        self.nodes = self._initial = self._ordered(nodes)
+        self._extra = {}
+        self.parents = {name: tuple(node.after) for name, node in self.nodes.items()}
+
+    @staticmethod
+    def _ordered(nodes):
         order = TopologicalSorter()
-        for name, parents in self.parents.items():
+        for name, node in nodes.items():
+            check.require(isinstance(node, Node), f"{name}: invalid node")
+            parents = node.after
             check.string(name, where="node", pattern=re.compile(r"[\w.-]+(?:\[[\w.-]+\])?"))
             check.require(isinstance(nodes[name].any_after, tuple), f"{name} needs a tuple for any_after")
             deps = (*parents, *nodes[name].any_after)
@@ -249,7 +262,47 @@ class CampaignGraph:
             check.require(nodes[name].colocate in (None, *parents), f"{name} must run on the host of one of its parents")
             if nodes[name].cache_group is not None:
                 check.string(nodes[name].cache_group, where="cache_group")
-        self.nodes = {n: nodes[n] for n in order.static_order()}
+        return {n: nodes[n] for n in order.static_order()}
+
+    def expand(self, accepted):
+        """Append the descendants of one accepted barrier. Its pinned output fully determines the extension."""
+        check.require(self.expansion is not None, "no expansion policy")
+        barrier, derive = self.expansion
+        check.require("@result" in accepted.get(barrier, {}), "unaccepted expansion barrier")
+        receipt = accepted[barrier]
+        for ref in receipt.values():
+            check.sha256(check.mapping(ref, where="barrier output").get("sha256"), where="expansion input")
+        pin = codec.sha256(receipt)
+        key = receipt["@result"]["sha256"]
+        check.require(self.published_expansion.get(key, pin) == pin, "status expanded_from differs from the accepted barrier")
+        if self.expanded_from is not None:
+            check.require(pin == self.expanded_from, "changed expansion input")
+            return ()
+        extra = derive(deepcopy(receipt))
+        check.require(isinstance(extra, dict) and extra and self.nodes.keys().isdisjoint(extra), "empty or conflicting expansion")
+        ordered = self._ordered(self.nodes | extra)
+        descendants = {barrier}
+        for name in ordered:
+            if name in extra:
+                node = extra[name]
+                check.require(not descendants.isdisjoint(node.after) or node.any_after and descendants.issuperset(node.any_after),
+                              f"{name}: expansion bypasses {barrier}")
+                descendants.add(name)
+        added = {n: ordered[n] for n in ordered if n in extra}
+        self._extra = added
+        self.nodes = self._initial | added
+        self.parents.update((n, tuple(v.after)) for n, v in added.items())
+        self.expanded_from = pin
+        return tuple(added)
+
+    def walk(self, accepted, on_expand=None):
+        """A controller or preview accepts each result before this iterator advances."""
+        yield from self._initial.items()
+        if self.expansion and self.expansion[0] in accepted:
+            added = self.expand(accepted)
+            if added and on_expand:
+                on_expand(self)
+            yield from self._extra.items()
 
     def bind(self, name, bound, accepted):
         node = self.nodes[name]
