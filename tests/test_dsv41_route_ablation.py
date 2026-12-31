@@ -2,6 +2,7 @@
 
 import math
 import struct
+import weakref
 from types import SimpleNamespace as NS
 
 import numpy as np
@@ -95,7 +96,12 @@ class Toy:
         return nn.Identity(), torch.tensor([[1.], [0.]])
 
     def blocks(self, states):
-        return map(block, range(8))
+        for i in range(8):
+            current = block(i)
+            gate = weakref.ref(current.ffn.gate)
+            yield current
+            del current
+            assert gate() is None, f"L{i} still owns its gate at the layer handoff"
 
     def step(self, layer, state):
         assert getattr(state.shared, "next_layer", 0) == layer.layer_id
@@ -105,7 +111,7 @@ class Toy:
         _, ids = layer.ffn.gate(x)
         h = state.h
         if layer.layer_id == 0:
-            h = h + layer.perturbation * torch.tensor([1., 7.]).reshape(1, 2, 1, 1)
+            h = h + getattr(layer, "perturbation", 0) * torch.tensor([1., 7.]).reshape(1, 2, 1, 1)
         if layer.layer_id == 1:
             h = h + (ids == 6).any(-1).reshape(-1, 2, 1, 1)
         if layer.layer_id == 6:
@@ -150,6 +156,9 @@ def test_causal_paths_are_independent_and_continue_through_last_layer():
     assert result["layers"]["live_router"][6]["sparse_index_overlap"] == 1
     assert result["layers"]["live_both"][6]["sparse_index_overlap"] == 0
     assert result["layers"]["live_both"][5]["sparse_index_overlap"] is None
+    # With the intervention after L00 the prefix must also release its block.
+    later = ab.run_modes(toy, pack, 3, toy, NS(_stratified_macro_bootstrap=bootstrap))
+    assert all(row["macro_kl"] == 0 for row in later["mode_4"].values())
 
 
 def test_clean_experts_take_the_changed_ids_with_the_exact_teacher_mass_by_rank():
@@ -166,11 +175,13 @@ def test_clean_experts_take_the_changed_ids_with_the_exact_teacher_mass_by_rank(
     assert selected.tolist() == [[4, -1]]
 
 
-def test_pool_seal_covers_the_rendered_bytes_including_scalar_markers(tmp_path):
+def test_pool_seal_covers_the_rendered_bytes_including_scalar_markers(tmp_path, monkeypatch):
     from safetensors.torch import save_file
     from prismaquant.digests import bytes_sha256hex
 
     f = tmp_path / "unit.safetensors"
+    drops = []
+    monkeypatch.setattr(ab, "_drop_page_cache", drops.append)
     tensors = dict(z=torch.tensor(4, dtype=torch.int32), a=torch.tensor([1, 3], dtype=torch.int16))
     save_file(tensors, f)
     sha = bytes_sha256hex(b"a|torch.int16|(2,)|" + struct.pack("<hh", 1, 3) + b"z|torch.int32|()|" + struct.pack("<i", 4))
@@ -180,3 +191,4 @@ def test_pool_seal_covers_the_rendered_bytes_including_scalar_markers(tmp_path):
     save_file(tensors, f)
     with pytest.raises(ValueError, match="digest"):
         ab.read_pool_tensors(f, sha)
+    assert drops == [f, f]

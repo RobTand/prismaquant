@@ -22,6 +22,7 @@ from . import pqx_dsv41_dag as dag
 from .io_engine import ordered_thread_map
 from .mxfp4_widen import dequantize_mxfp4_source
 from .pqx_dsv41_dag import need
+from .pqx_dsv41_workers import _drop_page_cache
 from .tensor_digests import tensor_payload_buffer
 
 MODES = ("fixed", "live_router", "live_both", "routes_only")
@@ -130,11 +131,13 @@ def run_modes(ref, pack, target, intervention, compare):
     clean = ref.start(pack.tokens)
     output = ref.output()
     totals = {name: {} for name in MODES}
+    final = None
     for block in ref.blocks(clean):
         layer = block.layer_id
         if layer < target:
             for state in clean:
                 ref.step(block, state)
+            del block
             continue
         if layer == target:
             paths = {"teacher": clean, **{mode: [s.fork() for s in clean] for mode in MODES[:-1]}}
@@ -162,8 +165,10 @@ def run_modes(ref, pack, target, intervention, compare):
                 totals[mode][layer] = totals[mode].get(layer, 0) + sample
         if layer == horizon:
             local = at_depth(block, paths, masks, pack.rows, output)
-    need(block.layer_id == ref.cfg.n_layers - 1, "incomplete remaining-layer replay")
-    final = at_depth(block, paths, masks, pack.rows, output)
+        if layer == ref.cfg.n_layers - 1:
+            final = at_depth(block, paths, masks, pack.rows, output)
+        del block
+    need(final is not None and layer == ref.cfg.n_layers - 1, "incomplete remaining-layer replay")
 
     def scores(mode):
         return [dict(row, row_kl=k) for row, k in zip(pack.rows, final[mode]["row_kl"], strict=True)]
@@ -179,6 +184,7 @@ def read_pool_tensors(path, expected):
     """Check the marker against the same bytes used to render the intervention."""
     with open(path, "rb", opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW)) as f:
         tensors = load(f.read())
+    _drop_page_cache(path)
     digest = dag.IncrementalSha256()
     for name, t in sorted(tensors.items()):
         digest.update(f"{name}|{t.dtype}|{tuple(t.shape)}|".encode())

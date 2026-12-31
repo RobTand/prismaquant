@@ -3,7 +3,9 @@
 import hashlib
 import math
 import os
+import weakref
 from contextlib import nullcontext
+from threading import Event
 from types import SimpleNamespace as NS
 
 import numpy as np
@@ -129,7 +131,7 @@ def test_verifier_requires_sealed_positive_replay(change):
 def test_reference_rebuilds_complete_batches_for_a_nonsequential_replay():
     worker = object.__new__(qm.Reference)
     worker.batch, worker.identity = 2, {"kv": "fp4", "product_precision": "bf16"}
-    worker.device, worker.cfg = "cpu", NS(index_source_layers=[], index_topk=512)
+    worker.device, worker.cfg = "cpu", NS(n_layers=1, index_source_layers=[], index_topk=512)
     worker.model = NS(set_dtype=lambda dtype: nullcontext(), sparse_attn=None)
     pack = NS(rows=[dict(domain=str(i), scored_tokens=1) for i in range(10)],
               tokens=np.arange(30).reshape(10, 3), mask=np.array([[1, 0]] * 10))
@@ -312,6 +314,97 @@ def test_source_products_preserve_lossless_wo_a_and_apply_block_scales():
     assert torch.equal(worker.weight({"a.wo_a.weight": raw["q.weight"], "a.wo_a.scale": scale}, "a.wo_a"), result)
 
 
+def test_direct_reads_own_split_tensors_and_hash_the_entire_release(tmp_path, monkeypatch):
+    from safetensors.torch import save_file
+
+    shard = tmp_path / "part.safetensors"
+    data = dict(marker=torch.tensor(42, dtype=torch.int32), w=torch.arange(125).reshape(5, 25).bfloat16(),
+                s=torch.tensor([1., 2.]).to(torch.float8_e8m0fnu), other=torch.tensor([17], dtype=torch.int8))
+    save_file(data, shard)
+    blob = shard.read_bytes()
+    ref = object.__new__(qm.Reference)
+    ref.root, ref.index, ref.checked = tmp_path, {k: shard.name for k in data}, set()
+    ref.export = dict(files={shard.name: dict(sha256=hashlib.sha256(blob).hexdigest())})
+    reads = []
+
+    def rotating(path, spans):
+        buf = bytearray(32)
+        for lo, hi in spans:
+            assert 0 < hi - lo <= 17
+            reads.append((lo, hi))
+            buf[3:3 + hi - lo] = path.read_bytes()[lo:hi]
+            yield buf, 3, hi - lo
+        buf[:] = bytes(len(buf))
+
+    monkeypatch.setattr(qm.workers, "STEP", 17)
+    monkeypatch.setattr(qm.workers, "direct", rotating)
+    result = ref.read(["s", "marker", "w"])
+    assert set(result) == {"s", "marker", "w"}
+    for key, value in result.items():
+        assert value.dtype == data[key].dtype and value.shape == data[key].shape
+        assert torch.equal(value.float(), data[key].float())
+    assert sum(b - a for a, b in reads) == len(blob)
+    reads.clear()
+    assert ref.read(["marker"])["marker"].item() == 42
+    assert sum(b - a for a, b in reads) == 4
+    ref.checked.clear()
+    save_file(dict(data, other=torch.tensor([18], dtype=torch.int8)), shard)
+    with pytest.raises(ValueError, match="PQX file"):
+        ref.read(["marker"])
+    assert not ref.checked
+
+
+@pytest.mark.parametrize("kv", ["fp8", "bf16"])
+def test_full_standard_handoff_releases_l00_before_l01_allocation(kv):
+    class ReachedL01(Exception):
+        pass
+
+    ref = object.__new__(qm.Reference)
+    ref.identity = qm.qm_source_identity("bf16", kv)
+    ref.batch, ref.device, ref.cfg = 4, "cpu", NS(n_layers=40, index_source_layers=[])
+    ref.model = NS(set_dtype=lambda dtype: nullcontext(), sparse_attn=None, act_quant=None, fp4_act_quant=None)
+    ref.layout, ref.layers = NS(layer_ids=()), [0, 1]
+    pack = NS(rows=range(210), tokens=np.zeros((210, 2048), dtype=int), mask=np.ones((210, 2047), dtype=bool))
+    ref.start = lambda tokens: [qm.State(torch.empty((*ids.shape, 4, 5120), dtype=torch.bfloat16, device="meta"),
+                                        None, NS(), None) for ids in torch.as_tensor(tokens).split(ref.batch)]
+    previous, residuals = [], []
+    prefetched = Event()
+
+    def read(layer):
+        raw = torch.empty(1)
+        if layer == 1:
+            prefetched.set()
+        return raw
+
+    def step(block, state):
+        assert prefetched.wait(30) and previous[-1]() is None
+        state.h = torch.empty_like(state.h)
+        residuals.append(weakref.ref(state.h))
+
+    def build(layer, raw):
+        assert all(handle() is None for handle in previous)
+        block = torch.nn.Module()
+        block.layer_id = layer
+        block.experts = torch.nn.Parameter(torch.empty((384, 3, 2304, 5120), dtype=torch.bfloat16, device="meta"))
+        if layer == 0:
+            previous.extend(map(weakref.ref, (block, block.experts, raw)))
+            return block
+        streams = [r() for r in residuals]
+        assert sum(len(h) for h in streams) == 420
+        assert len(set(map(id, streams))) == len(streams)
+        lower = block.experts.nbytes + sum(h.nbytes for h in streams)
+        assert lower == 62_411_243_520
+        budget = qm.dag.booking(True, 32 << 30, 76 << 30)
+        sample = dict(cgroup_peak_bytes=1, cgroup_file_bytes=0, rss_bytes=1, gpu_envelope_bytes=lower,
+                      combined_bytes=1 + lower, booked_gib=108)
+        assert qm.dag.check_memory(sample, budget)["gpu_envelope_bytes"] == lower
+        raise ReachedL01
+
+    ref.read, ref.block, ref.step = read, build, step
+    with pytest.raises(ReachedL01):
+        ref.prepare(pack, range(210))
+
+
 def test_engram_prefetch_reads_only_unique_rows_and_preserves_repeated_hashes(tmp_path, monkeypatch):
     from safetensors.torch import save_file
     from prismaquant import io_rs
@@ -321,7 +414,7 @@ def test_engram_prefetch_reads_only_unique_rows_and_preserves_repeated_hashes(tm
     data = {name + "weight": torch.arange(8.).reshape(-1, 1).repeat(1, 32).to(torch.float8_e4m3fn),
             name + "scale": torch.ones(8, 1).to(torch.float8_e8m0fnu)}
     save_file(data, shard)
-    reads = []
+    reads, drops = [], []
 
     def read(buffers, spans):
         for fd, offset, plane, start, size in spans:
@@ -329,6 +422,7 @@ def test_engram_prefetch_reads_only_unique_rows_and_preserves_repeated_hashes(tm
             memoryview(buffers[plane]).cast("B")[start:start + size] = os.pread(fd, size, offset)
 
     monkeypatch.setattr(io_rs, "pread_batch", read)
+    monkeypatch.setattr(qm.workers, "_drop_page_cache", drops.append)
     worker = object.__new__(qm.Reference)
     worker.source_root, worker.export, worker.batch = tmp_path, None, 1
     worker.source_index = {k: shard.name for k in data}
@@ -337,13 +431,14 @@ def test_engram_prefetch_reads_only_unique_rows_and_preserves_repeated_hashes(tm
     states = [NS(hashes=torch.tensor([[[[6, 2, 6]]]])), NS(hashes=torch.tensor([[[[2, 6, 2]]]]))]
     raw, = worker.blocks(states)
     assert sum(reads) == 2 * (32 + 1)
+    assert drops == [shard]
     assert [raw[name + "weight"].float()[s.hashes.flatten(), 0].tolist() for s in states] == [[6, 2, 6], [2, 6, 2]]
 
 
 def test_kv_gate_compares_same_product_on_scored_tokens_only():
     ref = object.__new__(qm.Reference)
     ref.device, ref.batch = "cpu", 3
-    ref.cfg = NS(index_source_layers=[2], index_topk=512)
+    ref.cfg = NS(n_layers=3, index_source_layers=[2], index_topk=512)
     ref.identity = dict(kv="bf16", product_precision="bf16")
     ref.model = NS(set_dtype=lambda dtype: nullcontext(), sparse_attn=None, act_quant=None, fp4_act_quant=None)
     pack = NS(rows=[dict(domain=str(i), scored_tokens=1) for i in range(10)],

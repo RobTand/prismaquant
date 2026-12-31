@@ -22,10 +22,11 @@ from unittest.mock import patch
 
 import numpy as np
 import torch
-from safetensors import safe_open
 
 from . import pqx_dsv41_dag as dag
+from . import pqx_dsv41_workers as workers
 from .io_engine import ordered_thread_map
+from .mapped_weights import DescriptorShardReader
 from .pqx_dsv41_dag import need
 
 TEACHER = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
@@ -365,7 +366,6 @@ def arm_identity(args, export):
 
 def render_pqx_weight(tensors, key, device, *, rate=None):
     """Use the producer's bounded decoder, including the v1.1 quarter rates."""
-    from .pqx_dsv41_workers import _render_urtq1_chunked
     from .urtq_spec import URTQ1_MARKER
 
     marker = tensors[key + ".urtq1"]
@@ -374,7 +374,7 @@ def render_pqx_weight(tensors, key, device, *, rate=None):
     words = t.shape[-1]
     actual = words // 16 if words % 16 == 0 else words / 16
     need(rate is None or actual == rate, f"{key} rate")
-    return _render_urtq1_chunked(t, tensors[key + ".su"], tensors[key + ".sv"], actual, device).bfloat16()
+    return workers._render_urtq1_chunked(t, tensors[key + ".su"], tensors[key + ".sv"], actual, device).bfloat16()
 
 
 @contextmanager
@@ -435,11 +435,55 @@ class State:
         return State(self.h, self.mix, copy.copy(self.shared), self.hashes)
 
 
+def _read_shard(path, names, expected):
+    """Copy selected tensors out of the rotating direct buffers. Hash a new export in the same pass."""
+    spans, writes, tensors = [], [], {}
+
+    def plan(lo, hi, target=None):
+        # Coalesce adjacent tensors, including small scales. Split large tensors at the buffer limit.
+        while lo < hi:
+            if not spans or spans[-1][1] != lo or lo - spans[-1][0] == workers.STEP:
+                spans.append((lo, lo))
+                writes.append([])
+            base = spans[-1][0]
+            end = min(hi, base + workers.STEP)
+            spans[-1] = base, end
+            if target is not None:
+                writes[-1].append((lo - base, target[:end - lo]))
+                target = target[end - lo:]
+            lo = end
+
+    with path.open("rb") as f, DescriptorShardReader(f.fileno(), "pt") as shard:
+        cursor = 0
+        for key in sorted(names, key=lambda k: shard.tensor_span(k)[0]):
+            lo, hi, dtype, shape, code = shard.tensor_span(key)
+            if code == "F8_E8M0":
+                dtype = torch.float8_e8m0fnu
+            need(dtype is not None, f"unsupported {key} dtype {code}")
+            tensors[key] = torch.empty(shape, dtype=dtype, device="cpu")
+            if expected is not None:
+                plan(cursor, lo)
+            plan(lo, hi, memoryview(tensors[key].reshape(-1).view(torch.uint8).numpy()))
+            cursor = hi
+        if expected is not None:
+            plan(cursor, os.fstat(f.fileno()).st_size)
+            digest = dag.IncrementalSha256()
+    with closing(workers.direct(path, spans)) as reads:
+        for targets, (buf, skip, size) in zip(writes, reads, strict=True):
+            data = memoryview(buf)[skip:skip + size]
+            if expected is not None:
+                digest.update(data)
+            for pos, target in targets:
+                target[:] = data[pos:pos + len(target)]
+    if expected is not None:
+        need(digest.hexdigest() == expected, f"PQX file {path}")
+    return tensors
+
+
 class Reference:
     """Stream official Blocks. Keep each batch's shared attention state separate."""
 
     def __init__(self, args, export=None):
-        from .pqx_dsv41_workers import check_shared
         from tokenizers import Tokenizer
         from types import SimpleNamespace
 
@@ -471,7 +515,7 @@ class Reference:
         self.bf16 = self.identity["product_precision"] == "bf16"
         if self.bf16:
             config.update(dtype="bf16", expert_dtype=None)
-        check_shared(args.pins["shared_source"], args.model)
+        workers.check_shared(args.pins["shared_source"], args.model)
         self.cfg = model.ModelArgs(**config)
         self.layout = model.EngramLayout.from_args(self.cfg)
         tokenizer = args.model / "tokenizer.json"
@@ -506,13 +550,13 @@ class Reference:
             by_file.setdefault(self.index[key], []).append(key)
         tensors = {}
         for file, names in by_file.items():
-            path = self.root / file
+            expected = None
             if self.export and file not in self.checked:
-                need(dag.file_sha(path) == self.export["files"][file]["sha256"], f"PQX file {file}")
+                expected = self.export["files"][file]["sha256"]
+                need(dag.is_digest(expected), f"PQX file {file}")
+            tensors.update(_read_shard(self.root / file, names, expected))
+            if expected is not None:
                 self.checked.add(file)
-            with safe_open(path, framework="pt", device="cpu") as shard:
-                for key in names:
-                    tensors[key] = shard.get_tensor(key).clone()
         return tensors
 
     def layer_rows(self, layer, j, unique):
@@ -522,12 +566,22 @@ class Reference:
         shape = self.layout.num_embeddings[j], self.layout.head_dim
 
         def planes(root, index):
-            def part(leaf):
-                return [(root / index[name + leaf], name + leaf)]
-
-            table = RowEmbedding(shape, part("weight"), device="cpu", dtype=torch.bfloat16, scale_parts=part("scale"))
+            weight, scale = (root / index[name + leaf] for leaf in ("weight", "scale"))
+            table = RowEmbedding(shape, [(weight, name + "weight")], device="cpu", dtype=torch.bfloat16,
+                                 scale_parts=[(scale, name + "scale")])
             with closing(table):
-                return table._raw_rows(unique, None)
+                # A full draw touches over 14 GB of file pages. Drop each batch before the next read.
+                planes = [torch.empty((len(unique), cols), dtype=dtype, device="cpu") for cols, dtype in table._row_layout()]
+                start = 0
+                for rows in unique.split(1 << 16):
+                    try:
+                        for dst, src in zip(planes, table._raw_rows(rows, None), strict=True):
+                            dst[start:start + len(rows)].copy_(src)
+                        start += len(rows)
+                    finally:
+                        for path in {weight, scale}:
+                            workers._drop_page_cache(path)
+                return planes
 
         source = planes(self.source_root, self.source_index)
         if self.export:
@@ -602,13 +656,15 @@ class Reference:
             raw = self.read(self.layers[layer])
             if layer in draws:
                 raw.update(self.layer_rows(layer, *draws[layer]))
-            return raw
+            return layer, raw
 
-        for layer, raw in enumerate(ordered_thread_map(read_layer, range(len(self.layers)), max_workers=2, max_in_flight=2)):
-            block = self.block(layer, raw)
-            del raw
-            yield block
-            del block
+        # One current layer and one lookahead. An enumerate tuple would retain the previous raw layer.
+        with closing(ordered_thread_map(read_layer, range(len(self.layers)), max_workers=2, max_in_flight=2)) as layers:
+            for layer, raw in layers:
+                block = self.block(layer, raw)
+                del raw
+                yield block
+                del block
 
     def step(self, block, state):
         m = self.model
@@ -642,6 +698,7 @@ class Reference:
             original = [s.fork() for s in states] if report and kv != "fp4" else states
             masks = scored_masks(pack.mask[selection], self.device, self.batch)
             overlaps = {}
+            hc_pre = None
             for block in self.blocks(states):
                 if original is not states:
                     for state in original:
@@ -655,14 +712,17 @@ class Reference:
                     hit, total = counts.tolist()
                     need(total > 0, "empty reference index sets")
                     overlaps[str(block.layer_id)] = dict(slots=total, matches=hit, overlap=hit / total)
+                hc_pre = block.hc_pre if block.layer_id == self.cfg.n_layers - 1 else None
+                del block  # Release the caller's reference before the generator builds the next block.
+            need(hc_pre is not None, "incomplete reference replay")
             norm, head = self.output()
             hidden = {i: h for group, s in zip(groups, states, strict=True)
-                      for i, h in zip(group, norm(block.hc_pre(s.h, s.mix)), strict=True)}
+                      for i, h in zip(group, norm(hc_pre(s.h, s.mix)), strict=True)}
             if report:
                 need(set(overlaps) == set(map(str, self.cfg.index_source_layers)), "missing index source")
                 scores = []
                 for group, base, mask in zip(groups, original, masks, strict=True):
-                    clean = norm(block.hc_pre(base.h, base.mix))
+                    clean = norm(hc_pre(base.h, base.mix))
                     for i, h, valid in zip(group, clean, mask, strict=True):
                         kl = finite_kl(head, h[valid], hidden[i][valid]).mean().item()
                         scores.append(dict(pack.rows[i], row_kl=kl))
