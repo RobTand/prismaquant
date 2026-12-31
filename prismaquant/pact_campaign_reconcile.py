@@ -1222,8 +1222,15 @@ def federated_pilot_graph(base, pilot, *, controller=None, staging_store=None, m
 
     manifests = set()
     for target, manifest in pilot.experts.items():
+        if dsv and target in nodes:
+            require(depth not in nodes[target].any_after, "sparse v6 units are assembly-only")
         require(target.startswith(seal + "[") and target in nodes and depth in nodes[target].after
                 and manifest.sha256 not in manifests, "duplicate, pilot or unknown expert")
+        if dsv:
+            # Native encode descriptors have no parent inputs. A v6 depth gate is only a scheduling dependency.
+            spec = base.prepare(target, {})
+            if spec.get("op") == "encode":
+                family.require_volunteer_unit(spec["plan_doc"], spec["unit"])
         manifests.add(manifest.sha256)
         suffix = manifest.sha256
         prep, prior = f"expert_prep[{suffix}]", None

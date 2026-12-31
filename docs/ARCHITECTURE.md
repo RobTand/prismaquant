@@ -15051,10 +15051,12 @@ The existing encode worker takes a sorted expert list and a rate menu. Each pack
 and a predicted duration of at most 555 seconds. `pqx_dsv41_sparse.expert_rate_batch` maps one unit to one
 `EXPERT_RATE_ENCODE` batch with a descriptor for each expert and rate. The inverse checks the entire batch
 against the pinned manifest. The `codec_family` metadata describes each rung. The federated adapter
-accepts only URTQ1 work. It uses the federation rate contract and creates no leases. The federated unit writer
-checks the same pinned v6 work as the native worker before it accepts signed candidate wires.
-The signed URTQ1 rates must match the pinned plan and its v1.1 capability. Delta units remain ineligible.
-The routed numeric contract still requires a native seal.
+accepts signed URTQ1 wires for assembly only on v6. The unit writer checks the pinned unit and rate capability.
+The pilot dispatcher requires the depth gate in `after`. It refuses v6 bulk units with a gate in `any_after`.
+It issues no leases for depth pilots, delta work or MXL1 cells. A plan with `numeric_contract` requires
+native encoding and sealing. The adapter refuses even a URTQ1 anchor in such a plan.
+The trusted pilot solver uses the internal operation `trusted_dsv41_solve` with staged publication.
+Its callbacks retain `dsv41_solve`. The native sparse solver checks memory evidence on every attempt.
 
 The selector and release reader share `pqx_b2_receipts.pool_cost_document`. It emits `prismaquant.pqx_routing_evidence.v2` with exposure by span and
 scores for `C_0`. Once B2 has measured exposure, `sparse_evidence` records the seal and freezes `C_0` for each

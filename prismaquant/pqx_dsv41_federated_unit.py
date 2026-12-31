@@ -5,7 +5,7 @@ import os
 from .dag_federated_contracts import Dsv41CellPlane, compute_dsv41_cell_wire_sha256
 from .digests import IncrementalSha256
 from .pqx_dsv41_dag import (
-    PLANES, _POOL_DTYPES, _pool_file, check_unit_files, encode_plan, is_delta_plan, need, plan_allows_v11, uses_mxl1, write_dsv41_json,
+    PLANES, _POOL_DTYPES, _pool_file, check_unit_files, encode_plan, need, plan_allows_v11, require_volunteer_unit, write_dsv41_json,
 )
 from .safetensors_header import read_descriptor_header, safetensors_header_spans
 
@@ -59,9 +59,7 @@ def unit_wire_digests(output, unit):
 def write_federated_unit(output, spec, receipts, *, verifier_key):
     """Check every assembled tensor against the verifier. The result has no native job or memory sample."""
     unit, plan = spec["unit"], encode_plan(spec)
-    need(unit["kind"] == "experts", "only routed experts can use volunteer wires")
-    need(not unit.get("delta") and not is_delta_plan(plan), "federated volunteer wires do not support delta units")
-    need(not uses_mxl1(plan, unit), "unsupported federated codec family")
+    require_volunteer_unit(plan, unit)
     allow_v11 = plan_allows_v11(plan)
     need(spec.get("allow_v11", allow_v11) is allow_v11, "allow_v11 differs from the plan")
     groups, verified = {}, {}

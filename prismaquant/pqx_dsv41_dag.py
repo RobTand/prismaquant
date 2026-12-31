@@ -374,6 +374,13 @@ def uses_mxl1(plan, unit):
                 any(families[str(int(256*r))] == "MXL1" for r in unit.get("rates", plan["menus"]["routed"])))
 
 
+def require_volunteer_unit(plan, unit):
+    need(unit["kind"] == "experts", "only routed experts can use volunteer wires")
+    need(not unit.get("delta") and not is_delta_plan(plan), "federated volunteer wires do not support delta units")
+    need(not uses_mxl1(plan, unit), "unsupported federated codec family")
+    need("numeric_contract" not in plan, "numeric_contract requires a native encoder")
+
+
 def encode_hosts(docs, fleet, unit, *, plan=None):
     """The hosts of one unit, in inventory order. An added host also needs a pinned ``host_evidence.v1`` for exactly this image and wheel.
 

@@ -1129,7 +1129,7 @@ def test_wave_b_mixed_expansion_prices_and_signed_handoff(lane, tmp_path):
     assert solved["arms"]["tier-640"]["assignments"] == [
         ["MXL1", 640] if e < count else ["URTQ1", 256] for count in (6, 3, 2) for e in range(6)]
 
-    # A volunteer can deliver the URTQ1 anchor only. Keep the accepted native pool immutable.
+    # A signed anchor cannot replace the native numeric encoder. Keep the accepted pool immutable.
     unit = next(u for u in plan["units"] if u.get("rates") == [1])
     ref = output(f"dsv41_encode[{unit['id']}]", "unit")
     result = dag.load_dsv41_json(**ref)[0]
@@ -1139,7 +1139,9 @@ def test_wave_b_mixed_expansion_prices_and_signed_handoff(lane, tmp_path):
                 digests=marker["digests"], guard=GUARD, bind=result["bind"], capture=result["capture"],
                 code_sha256=result["code_sha256"], manifests=dict.fromkeys(dag.leaves_of(unit, plan), A))
     assert sparse.expert_rate_batch(first, unit["id"])["jobs"][0]["rate_label"] == R1
-    receipts, public = _signed_handoff(root, spec, result)
+    with pytest.raises(ValueError, match="numeric_contract"):
+        _signed_handoff(root, spec, result)
+    assert dag.read(root / "unit.json") == result
     lattice = next(u for u in plan["units"] if u["id"] == wave["units"][0]["unit_id"])
     mixed = spec | dict(work_spec(tmp_path, plan, lattice), plan_doc=plan)
     assert dag.encode_plan(mixed) == plan
@@ -1153,7 +1155,7 @@ def test_wave_b_mixed_expansion_prices_and_signed_handoff(lane, tmp_path):
     with pytest.raises(ValueError, match="unsupported federated codec"):
         sparse.expert_rate_batch(wave, lattice["id"])
     with pytest.raises(ValueError, match="unsupported federated codec"):
-        fed.write_federated_unit(root, mixed, receipts, verifier_key=public)
+        fed.write_federated_unit(root, mixed, [], verifier_key=b"")
 
 
 @pytest.mark.parametrize("lane", [dict(mixed=True, target=640)], indirect=True)

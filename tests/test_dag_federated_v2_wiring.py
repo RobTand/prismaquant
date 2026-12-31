@@ -625,6 +625,22 @@ def json_pin(path, doc):
     return campaign._file(path)
 
 
+def test_pilot_dispatch_rejects_sparse_depth_edges_and_native_only_work(ctx, tmp_path):
+    base, pilot = pilot_graph(ctx, tmp_path, DagModelFamily.DSV41_UNIT_JSON)
+    target, = pilot.experts
+    bulk = replace(base.nodes[target], after=(), any_after=("dsv41_depth_gate",))
+    sparse = CampaignGraph(base.nodes | {target: bulk}, root=base.root, prepare=base.prepare,
+                           accept=base.accept, store=base.store)
+    with pytest.raises(ValueError, match="assembly-only"):
+        campaign.federated_pilot_graph(sparse, pilot)
+    for plan, delta, reason in ((dict(numeric_contract="urtq1-2"), False, "numeric_contract"),
+                                (dict(codec_family={"640": "MXL1"}, menus=dict(routed=[2.5])), False, "codec family"), ({}, True, "delta")):
+        unit = dict(kind="experts", rates=[2.5], delta=delta)
+        base.prepare = lambda *_: dict(op="encode", plan_doc=plan, unit=unit)
+        with pytest.raises(ValueError, match=reason):
+            campaign.federated_pilot_graph(base, pilot)
+
+
 def test_trusted_solve_publishes_and_recovers_the_same_solution(ctx, tmp_path, monkeypatch):
     base, pilot = pilot_graph(ctx, tmp_path, DagModelFamily.DSV41_UNIT_JSON)
     name, seen = "dsv41_solve", []
