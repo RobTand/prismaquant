@@ -177,7 +177,7 @@ def unit_files(output, unit, plan, digests, bind, refuse=(), shapes=None, render
                 if routed and "numeric_contract" in plan:
                     down = x.endswith(".w2")
                     active = sparse and "codec_family" in plan and expert < 2
-                    rows[-1].update(numeric_contract=plan["numeric_contract"], samples=k if active else 0, beta=0.5 if down else 1.,
+                    rows[-1].update(numeric_contract=plan["numeric_contract"], samples=(k if down else n) if active else 0, beta=0.5 if down else 1.,
                                     sigma_reg=1.025 - .5 * active if down else .3, near_miss_prior=down and not active, floored_rows=0)
                     if active and not down:
                         rows[-1].update(price="swiglu_vjp_w2_norm2", price_sha256=A, unit_price=False)
