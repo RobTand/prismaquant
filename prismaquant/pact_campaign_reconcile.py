@@ -1970,8 +1970,8 @@ def _observation(out):
 def campaign_status(out):
     """Check the published expansion against its terminal pin without querying the scheduler."""
     saved = _observation(out)
-    if "expanded_from" in saved:
-        attempt = saved["attempts"]["dsv41_select"]
+    attempt = saved["attempts"].get("dsv41_select")
+    if "expanded_from" in saved and attempt and attempt["pin"]:
         receipt = _doc(attempt["pin"])
         require(receipt["node_key"] == attempt["key"] and saved["expanded_from"] == codec.sha256(
             receipt["outputs"] | {"@result": dict(sha256=attempt["key"])}), "invalid status expanded_from")
@@ -2238,8 +2238,8 @@ def _run_campaign(stack, spec, out, until, dry_run, backend, ledger, records, fe
                                requested_ranks=world, available_ranks=available)
     saved = _observation(out) if (dry_run or graph.expansion) and (out / "status.json").exists() else {}
     if graph.expansion and saved.get("recipe") == plan["recipe"] and saved["target"] == until and "expanded_from" in saved:
-        attempt = saved["attempts"][graph.expansion[0]]
-        graph.published_expansion[attempt["key"]] = saved["expanded_from"]
+        if attempt := saved["attempts"].get(graph.expansion[0]):
+            graph.published_expansion[attempt["key"]] = saved["expanded_from"]
     if dry_run:
         return _preview_campaign(graph, plan, saved.get("attempts", {}), gate)
     require_share(out)

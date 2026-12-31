@@ -125,9 +125,9 @@ def _sparse_rate_menu(doc, prices, policy, planning, *, research=False):
             allowed = prices.available_mask[layer][e].copy()
             if planning:
                 missing = states[e] == layout.MISSING
-                if not allowed.any():
-                    # All acquired rungs failed a guard. Only a higher rate can rescue this expert.
-                    missing[:np.flatnonzero(~missing)[-1] + 1] = False
+                refused = np.flatnonzero(~missing & ~allowed)
+                if refused.size:  # The guard refused an acquired rate. Request only a higher rate of this expert.
+                    missing[:refused[-1] + 1] = False
                 allowed |= missing
             costs = sum((v[e] * prices.theta[layer][e]) * shape
                         for v, shape in zip(adjusted, surface.s_tilde[layer], strict=True))
@@ -211,7 +211,7 @@ def _targets(losses, mask, solve, bounds):
                                   payload_bytes=ceil(sum(picks) * bytes_per_q))
 
 
-def _reserve_sparse_rates(prices, plan, mask, limit, budget):
+def _reserve_sparse_rates(prices, plan, losses, mask, limit, budget):
     """Reserve the smallest number of real pairs that can satisfy every target."""
     rungs = prices.surface.tier_rungs
     # With equal-size triples, each expert can save at most the difference between
@@ -229,8 +229,8 @@ def _reserve_sparse_rates(prices, plan, mask, limit, budget):
             low = rungs[available[0]]
             total += low
             if low > cheapest:
-                savings.append((cheapest - low, (l, e, cheapest)))
-    for delta, key in sorted(savings):
+                savings.append((cheapest - low, losses[row, np.flatnonzero(possible)[0]] - losses[row, available[0]], (l, e, cheapest)))
+    for delta, _, key in sorted(savings):
         if total <= limit:
             break
         reserve[key] = "feasibility"
@@ -243,7 +243,7 @@ def _boundary(prices, plan, policy, losses, mask, codecs, exposure, targets, lim
     """Rank missing winners and their uncertain Pareto neighbors by loss at risk."""
     surface, scored = prices.surface, {}
     rungs = surface.tier_rungs
-    reserve, total = _reserve_sparse_rates(prices, plan, mask, limit, policy["max_pairs"])
+    reserve, total = _reserve_sparse_rates(prices, plan, losses, mask, limit, policy["max_pairs"])
     mu = policy["solve"].get("flip_mu", 0.)
     pareto = dp.pareto_rungs(losses, mask)
     for _, picks, _ in targets:
