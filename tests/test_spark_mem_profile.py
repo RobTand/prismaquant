@@ -176,6 +176,7 @@ def test_phase_hooks_follow_completed_chunks_and_detach(tmp_path, monkeypatch, e
     module = module_from_spec(spec)
     spec.loader.exec_module(module)
     monkeypatch.setattr(module.pqx_runtime, "identity_v2", lambda: {})
+    monkeypatch.setattr(module.pqx_runtime, "verify_extension_wheel", lambda path: "a" * 64)
     monkeypatch.setattr(module, "mark", record)
     worker = module.ProfileWorker()
     worker.parallel_config = NS(tensor_parallel_size=1)
@@ -274,18 +275,47 @@ def test_probe_uses_exported_cache_and_observed_work(monkeypatch):
     with pytest.raises(ValueError, match="token usage drift"):
         measure_probe(lambda *args: complete(42, 128000, 1, 1), 131071, "eager")
 
+    mxl1_spec = spec | dict(must_understand=["urtq1", "dsv41_mxl1_v1"])
+    with pytest.raises(ValueError, match="routed MXL1 requires eager mode"):
+        probe_argv(mxl1_spec, 0, "graph", 23000)
+    eager_win = measure_probe(complete, 131071, "eager", iter(range(0, 1000, 20)).__next__,
+                              sequences=1, collect_windows=True)
+    assert eager_win["windows"]["prefill"]["tokens"] == 4096 and eager_win["windows"]["decode"]["tokens"] == 512
 
-def test_profile_worker_selects_mxl1_runtime_identity_when_contract_present(monkeypatch):
+
+def test_profile_worker_selects_mxl1_runtime_identity_and_verifies_loaded_extension(tmp_path, monkeypatch):
+    from zipfile import ZipFile
+
     seen = {}
 
     class Worker:
         rank = 0
 
         def load_model(self):
-            self.model_runner = NS(get_model=lambda: NS(named_modules=lambda: ()))
+            self.model_runner = NS(get_model=lambda: NS(named_modules=lambda: ()), kv_caches=())
+            self.model_config = NS(enforce_eager=True, max_model_len=8192)
+            self.cache_config = NS(enable_prefix_caching=False, kv_cache_memory_bytes=124060608, gpu_memory_utilization=.9)
+            self.parallel_config = NS(tensor_parallel_size=1, enable_expert_parallel=False)
+            self.vllm_config = NS(scheduler_config=NS(max_num_seqs=1, max_num_batched_tokens=2048))
 
+        def initialize_from_config(self, config):
+            return config
+
+    loaded_so = tmp_path / "_urtq.abi3.so"
+    loaded_so.write_bytes(b"ELF-mxl1-sm121-exact")
+    good_whl = tmp_path / "good.whl"
+    with ZipFile(good_whl, "w") as zf:
+        zf.writestr("pqx_ext/_urtq.abi3.so", b"ELF-mxl1-sm121-exact")
+    bad_whl = tmp_path / "bad.whl"
+    with ZipFile(bad_whl, "w") as zf:
+        zf.writestr("pqx_ext/_urtq.abi3.so", b"ELF-stale-abi2-binary")
+
+    for key in ("PQX_RELEASE_SHA256", "DSV41_IMAGE_DIGEST", "DSV41_FLOOR_BYTES", "DSV41_ADMISSION_BYTES", "PQX_EMBED_MODE", "PQX_ENGRAM_MODE", "PYTORCH_CUDA_ALLOC_CONF"):
+        monkeypatch.setenv(key, "1")
+    monkeypatch.setenv("DSV41_WHEEL", str(good_whl))
     monkeypatch.setitem(sys.modules, "vllm", NS(__version__="v1"))
     monkeypatch.setitem(sys.modules, "vllm.v1.worker.gpu_worker", NS(Worker=Worker))
+    monkeypatch.setitem(sys.modules, "pqx_ext", NS(_urtq=NS(__file__=str(loaded_so))))
     monkeypatch.setitem(
         sys.modules,
         "vllm_pqx",
@@ -304,3 +334,11 @@ def test_profile_worker_selects_mxl1_runtime_identity_when_contract_present(monk
     worker = module.ProfileWorker()
     worker.load_model()
     assert seen["weight_load"]["runtime"] == expected
+    worker.initialize_from_config(NS(num_blocks=1061))
+    assert seen["kv_init"]["live"]["wheel_sha256"] == profile.file_sha256hex(good_whl)
+
+    monkeypatch.setenv("DSV41_WHEEL", str(bad_whl))
+    seen.clear()
+    with pytest.raises(ValueError, match="unexpected loaded URTQ extension"):
+        worker.initialize_from_config(NS(num_blocks=1061))
+    assert "kv_init" not in seen

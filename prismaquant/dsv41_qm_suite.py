@@ -17,7 +17,6 @@ from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
-from zipfile import ZipFile
 from unittest.mock import patch
 
 import numpy as np
@@ -341,19 +340,39 @@ def score_quantmark_arm(pack, backend, verifier, compare, refs, stq=None, previo
 
 def load_release(root, export_sha):
     """The export binds the same release to the BF16 and live arms."""
+    from .model_profiles.structure import load_structure_spec
     from .pqx_checkpoint import read_checkpoint_sums
     from .pqx_runtime import PIN_MXL1, PIN_V2
     from .urtq_names import MXL1_TOKEN
+    from .urtq_spec import MOE_BOUNDARY_TOKENS, PQX_TOKENS, PQX_V11_TOKENS, URTQ1_QUARTER_RATES_TOKEN
 
     need(dag.is_digest(export_sha), "missing export digest")
     doc, _ = dag.load_dsv41_json(root / "export.json", export_sha)
     pin = doc["serve"]["env"]["PQX_RELEASE_SHA256"]
     sums = root / "release/SHA256SUMS"
-    has_mxl1 = MXL1_TOKEN in doc.get("must_understand", ())
-    valid_runtime = doc["runtime"] == PIN_MXL1 or (not has_mxl1 and doc["runtime"] == PIN_V2)
-    need(doc["source_sha256"] == EXPORT_SOURCE and valid_runtime and dag.file_sha(sums) == pin and
+    need(doc["source_sha256"] == EXPORT_SOURCE and dag.file_sha(sums) == pin and
          read_checkpoint_sums(sums) == {f: entry["sha256"] for f, entry in doc["files"].items()},
          "PQX source, release or runtime")
+    tokens = doc.get("must_understand")
+    cfg, _ = dag.load_dsv41_json(root / "release/config.json", doc["files"]["config.json"]["sha256"])
+    qcfg = cfg.get("quantization_config", {})
+    v11_allowed = PQX_V11_TOKENS - {"rtq1", "extended_half_rates", "period16_mask", "arbitrary_period16_mask"}
+    release_spec = load_structure_spec("deepseek_v41").release
+    topology = doc.get("topology")
+    need(topology in release_spec.moe_boundaries, "PQX topology")
+    need(isinstance(tokens, list) and all(type(t) is str for t in tokens) and len(set(tokens)) == len(tokens)
+         and tokens == qcfg.get("must_understand") and "urtq1" in tokens
+         and set(tokens) & MOE_BOUNDARY_TOKENS == {dict(release_spec.moe_boundaries)[topology]}
+         and set(tokens) <= (v11_allowed if URTQ1_QUARTER_RATES_TOKEN in tokens else PQX_TOKENS),
+         "PQX must_understand")
+    has_mxl1 = MXL1_TOKEN in tokens
+    valid_runtime = doc["runtime"] == PIN_MXL1 or (not has_mxl1 and doc["runtime"] == PIN_V2)
+    need(valid_runtime, "PQX source, release or runtime")
+    index, _ = dag.load_dsv41_json(root / "release/model.safetensors.index.json",
+                                   doc["files"]["model.safetensors.index.json"]["sha256"])
+    weight_map = index.get("weight_map", {})
+    need(isinstance(weight_map, dict) and any(k.endswith(".mxl1_trellis") for k in weight_map) == has_mxl1,
+         "PQX MXL1 leaves differ from must_understand")
     return doc
 
 
@@ -785,8 +804,9 @@ def check_resident(weights, resident, routes, *, mxl1_selected=False):
     for codec, counts in routes.items():
         if codec != "bf16":
             need(counts.get("plain", 0) == 0, f"non-native {codec} route")
+    need(("mxl1" in routes) == mxl1_selected, "MXL1 route census differs from must_understand")
     if mxl1_selected:
-        need(routes.get("mxl1", {}).get("native", 0) >= 1, "MXL1 export has no native mxl1 route")
+        need(routes["mxl1"].get("native", 0) >= 1, "MXL1 export has no native mxl1 route")
     return buffers
 
 
@@ -807,18 +827,14 @@ class Native:
         os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
         from vllm import LLM, SamplingParams
         from vllm_pqx import ops, runtime_contract
-        from pqx_ext import _urtq
 
         has_mxl1 = MXL1_TOKEN in export.get("must_understand", ())
         use_mxl1 = export["runtime"] == runtime.PIN_MXL1
         need(use_mxl1 or not has_mxl1, "MXL1 export requires PIN_MXL1")
         pin = runtime.identity_mxl1() if use_mxl1 else runtime.identity_v2()
         need(export["runtime"] == pin, "PQX export runtime")
-        wheel_sha = dag.file_sha(args.wheel)
+        wheel_sha = runtime.verify_extension_wheel(args.wheel)
         need(wheel_sha == (MXL1_WHEEL_SHA256 if use_mxl1 else V2_WHEEL_SHA256), "PQX extension wheel")
-        binary = Path(_urtq.__file__)
-        with ZipFile(args.wheel) as wheel:
-            need(binary.read_bytes() == wheel.read("pqx_ext/" + binary.name), "unexpected loaded URTQ extension")
         if args.arm in ("C", "D"):
             need(torch.cuda.get_device_capability()[0] == 10,
                  f"{args.arm} needs an SM10x MXFP4 indexer. On GB10 report B to E as a combined change.")

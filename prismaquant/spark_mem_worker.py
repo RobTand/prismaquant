@@ -9,7 +9,6 @@ from vllm.v1.worker.gpu_worker import Worker
 from vllm_pqx import ops
 
 from . import pqx_runtime
-from .digests import file_sha256hex
 from .spark_mem_profile import check, engram_wkv_bytes, mark
 
 
@@ -117,7 +116,7 @@ class ProfileWorker(Worker):
         env = os.environ
         config = self.vllm_config
         live = dict(release_sha256=env["PQX_RELEASE_SHA256"], image_digest=env["DSV41_IMAGE_DIGEST"],
-                    wheel_sha256=file_sha256hex(env["DSV41_WHEEL"]), vllm_version=vllm.__version__,
+                    wheel_sha256=pqx_runtime.verify_extension_wheel(env["DSV41_WHEEL"]), vllm_version=vllm.__version__,
                     max_model_len=self.model_config.max_model_len, sequences=config.scheduler_config.max_num_seqs,
                     admission_limit_bytes=int(env["DSV41_ADMISSION_BYTES"]),
                     max_num_batched_tokens=config.scheduler_config.max_num_batched_tokens,

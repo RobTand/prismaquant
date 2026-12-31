@@ -7036,6 +7036,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/digests",
         ":prismaquant/spark_mem_profile",
+        ":prismaquant/urtq_names",
     ],
 )
 
@@ -8822,7 +8823,6 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
-        ":prismaquant/digests",
         ":prismaquant/pqx_runtime",
         ":prismaquant/spark_mem_profile",
     ],
