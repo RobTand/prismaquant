@@ -65,6 +65,14 @@ def open_directory(filename, *, create=False, identity=None):
         raise ManifestRefused(str(exc)) from exc
 
 
+def sync_directory(path):
+    directory = open_directory(Path(path).absolute())
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
 def open_regular(filename):
     """Refuse symlinks in every component, including a raced final component."""
     filename = Path(path(os.fspath(filename)))

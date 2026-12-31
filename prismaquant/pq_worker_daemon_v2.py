@@ -24,7 +24,7 @@ from .artifact_store import publish_atomic
 from .dag_federated_contracts import fed_is_v11_quarter_rate
 from .dag_federated_enrollment import CapabilityUpdateRequest, EnrollmentConflict, EnrollmentRequest, PowSolution
 from .dag_federated_protocol_v2 import MAX_RELAY_METADATA_BYTES
-from .dag_federated_r2_meter import R2MeterError, verify_r2_capability_token
+from .dag_federated_capability import R2MeterError, verify_r2_capability_token
 from .dag_federated_protocol import (
     TrustClass, VolunteerCampaignConsent, check, codec, ed25519_public_key, federated_number, loads,
 )
@@ -32,7 +32,7 @@ from .pq_worker_daemon import (
     GpuSample, NvidiaSmiProbe, NvmlProbe, RocmSmiProbe, _MAX_POWER_WATTS, _MAX_TEMP_C,
     main as _v1_main,
 )
-from .staged_manifest import open_directory, open_regular, read_document, replace_private_file
+from .staged_manifest import sync_directory as _sync_directory, open_directory, open_regular, read_document, replace_private_file
 
 
 _READY = Path("/tmp/pq-worker-ready")
@@ -57,14 +57,6 @@ class _InvalidLease(ValueError):
 
 class _IncompatibleAttempt(ValueError):
     pass
-
-
-def _sync_directory(path):
-    directory = open_directory(path)
-    try:
-        os.fsync(directory)
-    finally:
-        os.close(directory)
 
 
 def _initial_lease(doc):

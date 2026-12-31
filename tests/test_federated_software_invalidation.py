@@ -20,7 +20,7 @@ from prismaquant import pq_worker_daemon_v2 as daemon
 from prismaquant import pq_worker_sandbox as sandbox
 from prismaquant.dag_federated_backend import FederatedPullBackend
 from prismaquant.dag_federated_relay import KeylessRelayV2
-from tests.test_pq_worker_sandbox import (
+from tests.dag_fixtures.federated_worker import (
     API, CONTROLLER, KEY, PIN, PUBLIC, WORKER, WORKER_ID, Process, _worker_deploy, installed_boinc,
     job as worker_job, response, write_results,
 )

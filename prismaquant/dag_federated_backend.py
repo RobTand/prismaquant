@@ -567,7 +567,7 @@ class FederatedControllerV2:
             self._ready(queue)
         self._authorize(queue, manifest)
         if self.staging_store is not None and queue in QUEUES and previous is None:
-            from .dag_federated_prep import public_metadata
+            from .dag_federated_sidecars import public_metadata
 
             check.require(publication is not None, "missing prepared inputs")
             _, expected, _ = public_metadata(manifest, publication, self.staging_store.config.max_single_upload_bytes)
@@ -630,7 +630,7 @@ class FederatedControllerV2:
             sidecars, offer, publication = self.one("SELECT sidecar_keys,offer,publication FROM v2_cells WHERE id=?",
                                                     lease.manifest_sha256)
             if sidecars:
-                from .dag_federated_prep import sidecars_for_offer
+                from .dag_federated_sidecars import sidecars_for_offer
 
                 generation = loads(offer)["offer_generation"] if publication else 1
                 for role, key in sidecars_for_offer(loads(sidecars), generation).items():

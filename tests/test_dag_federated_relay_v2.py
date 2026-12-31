@@ -20,7 +20,7 @@ from prismaquant.dag_federated_relay import (
     CONTROLLER_CONTRACT_TYPE, ControllerContract, KeylessRelayV2, MAX_RELAY_METADATA_BYTES,
     OfferCancellation, RELAY_LEASE_TYPE, RELAY_POLL_TYPE,
 )
-from prismaquant.federated_relay_client import RelayClient, RelayPermanentError
+from prismaquant.federated_relay_transport import RelayClient, RelayPermanentError
 
 
 ROOT = Path(__file__).parents[1]

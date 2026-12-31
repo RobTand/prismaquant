@@ -1180,7 +1180,7 @@ def federated_pilot_graph(base, pilot, *, controller=None, staging_store=None, m
     """Splice collection into the native producer rows. A failed verification advances to the next DAG round."""
     from . import pact_campaign_wire
     from .dag_federated_backend import CAMPAIGNS, collection_node
-    from .dag_federated_prep import prepared_inputs, public_metadata
+    from .dag_federated_sidecars import prepared_inputs, public_metadata
     from .dag_federated_protocol import ed25519_public_key
 
     dsv = pilot.family == DagModelFamily.DSV41_UNIT_JSON

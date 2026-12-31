@@ -30,7 +30,7 @@ from prismaquant.dag_federated_r2_meter import R2MeteredTokenMint
 from prismaquant.dag_federated_relay import (
     ControllerContract, ControllerTime, KeylessRelayV2, _validated_forwarded_allow_ips, create_relay_app, main, wire,
 )
-from prismaquant.federated_relay_client import StagingClient
+from prismaquant.federated_relay_transport import StagingClient
 from prismaquant.pq_worker_sandbox import OriginRedirectPolicy
 
 

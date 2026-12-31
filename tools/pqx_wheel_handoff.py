@@ -69,7 +69,7 @@ def _match(field, value, pattern):
     return value
 
 
-def _file(path, name):
+def _wheel_path(path, name):
     _match("wheel_file", path, r"[A-Za-z0-9._+][A-Za-z0-9._/+-]*\.whl")
     if set(path.split("/")) & {".", ".."} or posixpath.basename(path) != name:
         raise ValueError(f"unsafe wheel_file or wrong filename for {name}")
@@ -129,7 +129,7 @@ def _wheel(doc, mapped_target=None):
         digest = _match("manifest_sha256", doc.get("manifest_sha256"), SHA)
     return Wheel(name, _match("wheel_sha256", doc.get("wheel_sha256"), SHA), version, backend, arch, target,
                  py, abi, _url(doc["wheel_url"], name) if "wheel_url" in doc else "",
-                 _file(doc["wheel_file"], name) if "wheel_file" in doc else "", manifest, digest)
+                 _wheel_path(doc["wheel_file"], name) if "wheel_file" in doc else "", manifest, digest)
 
 
 def _merge_envelope(row, envelope):
@@ -215,6 +215,12 @@ def select_worker_entries(handoff, *, allow_incompatible_abi=False, worker_pytho
 
 
 def _verified_file(directory, name, digest, *, manifest=False):
+    """Hash the wheel as a stream. Parse a manifest only from its verified bytes."""
+    def verify(measure, *args):
+        actual = measure(*args).hexdigest()
+        if actual != digest:
+            raise ValueError(f"{name} SHA-256 mismatch, expected {digest}, got {actual}")
+
     try:
         fd = os.open(directory / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as stream:
@@ -222,15 +228,11 @@ def _verified_file(directory, name, digest, *, manifest=False):
                 raise ValueError(f"{name} is not a regular file")
             if manifest:
                 raw = stream.read()
-                actual = hashlib.sha256(raw).hexdigest()
-            else:
-                actual = hashlib.file_digest(stream, "sha256").hexdigest()
+                verify(hashlib.sha256, raw)
+                return _loads(raw)
+            verify(hashlib.file_digest, stream, "sha256")
     except OSError as exc:
         raise ValueError(f"cannot read {name}: {exc}") from exc
-    if actual != digest:
-        raise ValueError(f"{name} SHA-256 mismatch, expected {digest}, got {actual}")
-    if manifest:
-        return _loads(raw)
 
 
 def _check_manifest(doc, entry):
@@ -269,14 +271,14 @@ def verify_handoff_dir(handoff, directory):
             _check_manifest(doc, entry)
 
 
-def _source(entry, wheel_dir_rel, mode):
+def _wheel_source(entry, wheel_dir_rel, mode):
     if mode == "auto":
         mode = "file" if entry.wheel_file or wheel_dir_rel is not None else "url"
     if mode == "file":
         if entry.wheel_file:
             return "FILE", entry.wheel_file
         if wheel_dir_rel:
-            return "FILE", _file(posixpath.join(str(wheel_dir_rel), entry.wheel_filename), entry.wheel_filename)
+            return "FILE", _wheel_path(posixpath.join(str(wheel_dir_rel), entry.wheel_filename), entry.wheel_filename)
         raise ValueError(f"{entry.target} requires wheel_file or --wheel-dir-rel")
     if mode == "url":
         if not entry.wheel_url:
@@ -292,7 +294,7 @@ def _source(entry, wheel_dir_rel, mode):
 def build_bake_vars(handoff, *, wheel_dir_rel=None, source_mode="auto", allow_incompatible_abi=False):
     values, versions = {}, {}
     for entry in select_worker_entries(handoff, allow_incompatible_abi=allow_incompatible_abi):
-        kind, value = _source(entry, wheel_dir_rel, source_mode)
+        kind, value = _wheel_source(entry, wheel_dir_rel, source_mode)
         backend = "PQX_EXT_" + entry.backend.upper()
         versions.setdefault(backend, set()).add(entry.version)
         prefix = backend + "_" + entry.arch.upper()
@@ -306,7 +308,7 @@ def build_bake_vars(handoff, *, wheel_dir_rel=None, source_mode="auto", allow_in
             values[backend + "_VERSION"] = next(iter(pins))
         elif source_mode == "pypi":
             raise ValueError("PyPI requires the same CUDA version for both architectures")
-    return {"variable": {key: {"default": value} for key, value in values.items()}}
+    return {"variable": {key: {"default": value} for key, value in sorted(values.items())}}
 
 
 def build_docker_args(handoff, target, *, wheel_dir_rel=None, source_mode="auto", allow_incompatible_abi=False):
@@ -314,7 +316,7 @@ def build_docker_args(handoff, target, *, wheel_dir_rel=None, source_mode="auto"
     if not matching:
         raise ValueError(f"missing target {target}")
     entry, = select_worker_entries(matching, allow_incompatible_abi=allow_incompatible_abi)
-    kind, value = _source(entry, wheel_dir_rel, source_mode)
+    kind, value = _wheel_source(entry, wheel_dir_rel, source_mode)
     args = [f"PQX_EXT_VERSION={entry.version}"]
     if kind == "PYPI":
         args.append(f"PQX_EXT_SHA256_{entry.arch.upper()}={entry.wheel_sha256}")
@@ -365,7 +367,7 @@ def check_repo_pins(repo_root):
         pin(bake, f"PQX_EXT_{key}_SHA256", digest)
         pin(release, triplet, digest)
         pins[target] = digest
-    return {"version": version, "rocm_url": url, "sha256": pins}
+    return {"rocm_url": url, "sha256": dict(sorted(pins.items())), "version": version}
 
 
 def main(argv=None):
@@ -388,7 +390,7 @@ def main(argv=None):
             if args.emit_bake_vars or args.emit_build_args or args.verify_dir:
                 raise ValueError("verification and build outputs require --handoff")
             pins = check_repo_pins(args.repo_root)
-            print(json.dumps(pins, sort_keys=True) if args.json else f"Worker pins agree for {pins['version']}")
+            print(json.dumps(pins) if args.json else f"Worker pins agree for {pins['version']}")
             return 0
         if args.emit_build_args != bool(args.target):
             raise ValueError("use --emit-build-args with --target")
@@ -401,7 +403,7 @@ def main(argv=None):
                        allow_incompatible_abi=args.allow_incompatible_abi)
         lines = build_docker_args(handoff, args.target, **options) if args.emit_build_args else []
         if args.emit_bake_vars:
-            data = json.dumps(build_bake_vars(handoff, **options), indent=2, sort_keys=True)
+            data = json.dumps(build_bake_vars(handoff, **options), indent=2)
             if args.emit_bake_vars == "-":
                 print(data)
             else:
@@ -412,7 +414,7 @@ def main(argv=None):
         elif args.emit_bake_vars != "-":
             worker_entries = select_worker_entries(handoff, allow_incompatible_abi=args.allow_incompatible_abi)
             targets = {e.target: e.wheel_sha256 for e in worker_entries}
-            print(json.dumps({"targets": targets}, sort_keys=True) if args.json else ", ".join(targets))
+            print(json.dumps({"targets": dict(sorted(targets.items()))}) if args.json else ", ".join(targets))
         return 0
     except (ValueError, OSError) as exc:
         print(f"pqx_wheel_handoff: {exc}", file=sys.stderr)

@@ -22,20 +22,12 @@ from .dag_federated_r2_meter import (
     R2MeterError, R2SpendCeilingConfig, R2StagingReaper, SQLiteReservationMeter, verify_r2_capability_token,
 )
 from .digests import IncrementalSha256, bytes_sha256hex
-from .staged_manifest import open_regular, read_document
+from .staged_manifest import sync_directory as _sync_directory, open_regular, read_document
 
 _CHUNK = 256 << 10
 LOCAL_MAX_OBJECT_BYTES = 256 << 20
 _ROUTES = {("PUT", "/v2/upload"): "PUT", ("GET", "/v2/object"): "GET", ("HEAD", "/v2/object"): "HEAD",
            ("GET", "/v2/list"): "LIST", ("POST", "/v2/ack"): "ACK", ("POST", "/v2/reap"): "REAP"}
-
-
-def _sync_directory(path):
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
 
 
 class LocalStagingStore(SQLiteReservationMeter):
