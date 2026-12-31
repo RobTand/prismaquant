@@ -1143,6 +1143,13 @@ def test_wave_b_mixed_expansion_prices_and_signed_handoff(lane, tmp_path):
     lattice = next(u for u in plan["units"] if u["id"] == wave["units"][0]["unit_id"])
     mixed = spec | dict(work_spec(tmp_path, plan, lattice), plan_doc=plan)
     assert dag.encode_plan(mixed) == plan
+    pinned = dict(plan=output("dsv41_select", "plan"), unit=lattice, allow_v11=True, mxl1=True,
+                  source_tensors_sha256=plan["source_tensors_sha256"])
+    assert dag.encode_plan(pinned) == plan
+    with pytest.raises(ValueError, match="codec family"):
+        dag.encode_plan(dict(pinned, mxl1=False))
+    with pytest.raises(ValueError, match="another sparse source"):
+        dag.encode_plan(dict(pinned, source_tensors_sha256="f" * 64))
     with pytest.raises(ValueError, match="unsupported federated codec"):
         sparse.expert_rate_batch(wave, lattice["id"])
     with pytest.raises(ValueError, match="unsupported federated codec"):

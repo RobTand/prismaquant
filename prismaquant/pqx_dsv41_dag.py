@@ -402,14 +402,11 @@ def encode_hosts(docs, fleet, unit, *, plan=None):
 def encode_plan(spec):
     """Do not let a worker expand a different box or interpret an unknown codec as URTQ1."""
     unit, plan = spec["unit"], spec.get("plan_doc")
-    if "plan_doc" not in spec and "plan" in spec:
+    pinned = "plan_doc" not in spec and "plan" in spec
+    if pinned:
         plan, _ = load_dsv41_json(**_file_pin(spec["plan"], "encode plan"))
         entry = next((u for u in plan["units"] if u["id"] == unit["id"]), None)
         need(codec.encoded(entry) == codec.encoded(unit) and spec_allows_v11(spec) == plan_allows_v11(plan), "another encode plan")
-        if is_sparse_plan(plan) and "waves" in plan:
-            check_sparse_plan(plan, plan)
-        check_families(plan)
-        return plan
     need(isinstance(plan, dict), "missing encode plan")
     check_families(plan)
     need(spec.get("mxl1", False) is ("codec_family" in plan), "codec family and MXL1 worker differ")
@@ -417,6 +414,12 @@ def encode_plan(spec):
         need("expert_ids" not in unit and "selective_manifest" not in spec, "explicit expert IDs require a pinned sparse plan")
         return plan
     need(spec.get("allow_v11", False) is plan_allows_v11(plan), "sparse rate capability differs from plan")
+    if pinned:
+        if "waves" in plan or "manifest_sha256" in unit or "codec_family" in plan:
+            check_sparse_plan(plan, plan)
+            need(spec.get("source_tensors_sha256") == plan["source_tensors_sha256"], "another sparse source")
+        if "selective_manifest" not in spec:
+            return plan
     if unit["kind"] == "experts":
         from . import pqx_dsv41_sparse as sparse
         ref = _file_pin(spec.get("selective_manifest"), "selective manifest")
