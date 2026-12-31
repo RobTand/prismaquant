@@ -15083,8 +15083,13 @@ The second wave appends one manifest at the next index.
   `tier_rungs`, `min_rung_q256`, `target_rungs` and `admission_limit_bytes`. Each target caps the mean
   rate in units of 1/256 bit per weight. Give the per-rank budget left for routed payloads and MX workspace
   after all other costs, including fixed weights, tables, scale overhead for URTQ1, buffers and KV.
-  Use TP1 or TP2 with EP=1 and PP=1. The controller checks this before dispatch. The exact tier DP
-  uses equal-size expert triples. MXFP4 includes its scale bytes at 4.25 bits per weight.
+  Use TP1 or TP2 with EP=1 and PP=1. The controller checks this before dispatch.
+  MXFP4 includes its scale bytes at 4.25 bits per weight. For MXL1, charge each local trellis in a
+  256-byte aligned slot and add its verified exponent plane. TP2 splits gate and up by output and
+  down by input. For missing cells, use the maximum span of 27 and allow an exception in every group.
+  The exact tier DP first minimizes loss under the mean rate and the nominal payload bound. If the
+  result exceeds either rank cap, exact PACT checks the full menu against both rate and local bytes.
+  A mixed arm reports `payload_bytes_by_rank` and its maximum in `payload_bytes`.
 * With a native MX rung, reserve projection workspace once per rank. The bound follows
   `vllm-pqx` commit `e0754af82`, `runtime_contract.MX_MOE_PASS_ROWS` and `ops._mx_moe_pass`.
   Use `S = 2048 × experts_per_token`, hidden size `H`, and local intermediate width
@@ -15113,6 +15118,8 @@ The second wave appends one manifest at the next index.
   It first reserves a rate for each expert with no admission.
   It then takes the largest remaining savings in Q256 until the cheapest available or requested
   assignment fits every target and byte cap. Equal savings favor the smaller predicted loss increase.
+  If the MXL1 plane or slot costs exceed a rank cap, the selector minimizes the number of acquisitions
+  under all caps before it minimizes loss.
   Each expert can save at most the difference between
   its cheapest admitted and cheapest possible rate. Thus the reservation uses the fewest pairs.
   An insufficient pair budget stops selection before dispatch. New cells still have to pass the guard.

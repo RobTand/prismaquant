@@ -1,5 +1,6 @@
 """Plan one selective routed refinement and solve the admitted menu on the fleet DAG."""
 from collections import Counter, defaultdict
+from dataclasses import dataclass
 from fractions import Fraction
 from math import ceil, fsum, isfinite, sqrt
 from pathlib import Path
@@ -185,8 +186,73 @@ def _mx_workspace(hidden, width, top_k, ranks):
     return 4 * h + max(2 * h, 24 * i, 18 * i + 8 * MX_MOE_PASS_ROWS * hidden)
 
 
+@dataclass(frozen=True)
+class _RankBudget:
+    cap: int
+    rungs: tuple
+    payload: np.ndarray  # expert × rung × rank
+
+    def used(self, picks):
+        return self.payload[np.arange(len(picks)), [self.rungs.index(q) for q in picks]].sum(axis=0)
+
+    def fit(self, losses, mask, limit, *, available=None):
+        """The rate optimum exceeded a rank cap. Solve all independent constraints with exact PACT."""
+        from .pqx_tiered_solve import _solve_joint_subproblem
+
+        # The first additive coordinate is total Q256. The others are local bytes.
+        caps = (limit, *([self.cap] * self.payload.shape[-1]))
+        # A missing pair costs more than the largest possible loss difference.
+        charge = 1 + sum(map(Fraction, losses.max(axis=1))) if available is not None else 0
+        blocks = []
+        for row, choices in enumerate(mask):
+            options = []
+            for j in np.flatnonzero(choices):
+                loss = Fraction(losses[row, j])
+                if available is not None and not available[row, j]:
+                    loss += charge
+                q = self.rungs[j]
+                options.append((str(q), loss, (q, *self.payload[row, j].tolist())))
+            blocks.append((str(row), options))
+        solution = _solve_joint_subproblem([], blocks, (0,) * len(caps), caps, "dsv41_sparse_rank_budget")
+        need(solution, "no sparse assignment fits the mean rate and each rank budget")
+        picks = tuple(int(solution[key]) for key, _ in blocks)
+        need(sum(picks) <= limit and max(self.used(picks)) <= self.cap, "sparse assignment exceeds budget")
+        return picks
+
+
+def _rank_budget(doc, plan, rungs, ranks, cap, bytes_per_q):
+    """Read local MXL1 inventories from verified cells. Bound each missing plane by all-exception pages."""
+    from .mxl1 import linear_bytes
+    from .pqx_topology import mxl1_rank_bytes
+
+    n = plan["layers"] * plan["experts"]
+    payload = np.empty((n, len(rungs), ranks), dtype=np.int64)
+    for j, q in enumerate(rungs):
+        if plan["codec_family"].get(str(q)) != "MXL1":
+            payload[:, j] = ceil(q * bytes_per_q)
+            continue
+        rate = layout.rate(q)
+        fmt = routed_format(plan, rate)
+        payload[:, j] = 0
+        for row in range(n):
+            layer, expert = divmod(row, plan["experts"])
+            for w in (1, 2, 3):
+                menu = doc["per_unit"][f"layers.{layer}.ffn.experts.{expert}.w{w}"]
+                out, k = next(iter(menu.values()))["shape"]
+                if fmt in menu:
+                    unit = dict(in_features=k, out_features=out, structure="routed_moe", mxl1=menu[fmt]["mxl1"])
+                    if ranks == 2:
+                        unit["tp_axis"] = "row" if w == 2 else "column"
+                    payload[row, j] += mxl1_rank_bytes(unit, rate, range(ranks))[1]
+                else:
+                    k, out = (k // ranks, out) if w == 2 else (k, out // ranks)
+                    need(out % 32 == 0, "invalid local MXL1 routed width")
+                    payload[row, j] += linear_bytes(k, out, rate, span=27, exceptions=k * out // 512).routed_bytes
+    return _RankBudget(cap, tuple(rungs), payload)
+
+
 def _sparse_limits(doc, plan, solve, topology, top_k):
-    """All routed triples have the same size. Each target and rank cap bounds the sum of Q256 rates."""
+    """All triples have equal parameter counts. Their nominal payload is a lower bound on each rank."""
     ranks = _degree(topology)
     width, hidden = next(iter(doc["per_unit"]["layers.0.ffn.experts.0.w1"].values()))["shape"]
     for leaf, menu in doc["per_unit"].items():
@@ -200,11 +266,16 @@ def _sparse_limits(doc, plan, solve, topology, top_k):
     upper = cap * ranks * 2048 // params
     limits = {t: min(n * t, upper) for t in solve["target_rungs"]}
     need(min(limits.values()) >= n * solve["tier_rungs"][0], "no sparse budget after MX workspace reserve")
-    return limits, reserve, cap, Fraction(params, 2048 * ranks)
+    bytes_per_q = Fraction(params, 2048 * ranks)
+    budget = None
+    if "MXL1" in plan.get("codec_family", {}).values():
+        need(width % ranks == 0, "uneven MXL1 intermediate shard")
+        budget = _rank_budget(doc, plan, solve["tier_rungs"], ranks, cap, bytes_per_q)
+    return limits, reserve, cap, bytes_per_q, budget
 
 
 def _targets(losses, mask, solve, bounds):
-    limits, reserve, cap, bytes_per_q = bounds
+    limits, reserve, cap, bytes_per_q, budget = bounds
     rungs = tuple(solve["tier_rungs"])
     step, _ = dp._tier_slots(rungs)
     n = len(losses)
@@ -217,8 +288,17 @@ def _targets(losses, mask, solve, bounds):
         curve = tables.curve(0, limit, limit)
         need(curve, f"no admitted solution under target R{target}")
         picks, loss = tables.backtrack({0: curve[0][0]})
-        yield target, picks, dict(loss=str(loss), mx_workspace_bytes=reserve, payload_cap_bytes=cap,
-                                  payload_bytes=ceil(sum(picks) * bytes_per_q))
+        facts = dict(mx_workspace_bytes=reserve, payload_cap_bytes=cap)
+        if budget is not None:
+            if max(budget.used(picks)) > cap:
+                # A higher rate can use fewer bytes across families. Restore all eligible choices.
+                picks = budget.fit(losses, mask, n * target)
+                loss = sum(Fraction(losses[i, rungs.index(q)]) for i, q in enumerate(picks))
+            held = budget.used(picks).tolist()
+            facts.update(payload_bytes_by_rank=held, payload_bytes=max(held))
+        else:
+            facts["payload_bytes"] = ceil(sum(picks) * bytes_per_q)
+        yield target, picks, dict(facts, loss=str(loss))
 
 
 def _reserve_sparse_rates(prices, plan, losses, mask, limit, budget):
@@ -249,18 +329,31 @@ def _reserve_sparse_rates(prices, plan, losses, mask, limit, budget):
     return reserve, total
 
 
-def _boundary(prices, plan, policy, losses, mask, codecs, exposure, targets, limit):
+def _boundary(prices, plan, policy, losses, mask, codecs, exposure, targets, limit, budget=None):
     """Rank missing winners and their uncertain Pareto neighbors by loss at risk."""
     surface, scored = prices.surface, {}
     rungs = surface.tier_rungs
     reserve, total = _reserve_sparse_rates(prices, plan, losses, mask, limit, policy["max_pairs"])
+    if budget is not None:
+        available = np.vstack([prices.available_mask[l] for l in surface.layers])
+        picks = [rungs[i] for i in available.argmax(axis=1)]
+        for l, e, q in reserve:
+            picks[l * plan["experts"] + e] = q
+        if max(budget.used(picks)) > budget.cap:
+            picks = budget.fit(losses, mask, limit, available=available)
+            total = sum(picks)
+            reserve = {(*divmod(row, plan["experts"]), q): "feasibility" if available[row].any() else "guard_fallback"
+                       for row, q in enumerate(picks) if not available[row, rungs.index(q)]}
+            need(len(reserve) <= policy["max_pairs"], "too few pairs to reach all sparse targets")
+        used = budget.used(picks)
     mu = policy["solve"].get("flip_mu", 0.)
     pareto = dp.pareto_rungs(losses, mask)
     for _, picks, _ in targets:
         for row, q in enumerate(picks):
             layer, e = divmod(row, plan["experts"])
-            live = list(np.flatnonzero(pareto[row]))
-            pos = live.index(rungs.index(q))
+            winner = rungs.index(q)
+            live = sorted(set(np.flatnonzero(pareto[row])) | {winner})
+            pos = live.index(winner)
             for i in live[max(0, pos - 1):pos + 2]:
                 rate = rungs[i]
                 if plan["cell_states"][str(layer)][e][i] != layout.MISSING or codecs[row][i] not in (URTQ, "MXL1"):
@@ -283,13 +376,21 @@ def _boundary(prices, plan, policy, losses, mask, codecs, exposure, targets, lim
     ordered = sorted(scored, key=lambda k: (not scored[k][0], -scored[k][1], k))
 
     # Spend spare Q256 on a winning guard escape when it costs no extra acquisition.
+    fallback = {(l, e): q for (l, e, q), reason in reserve.items() if reason == "guard_fallback"}
     for l, e, q in ordered:
-        if not scored[l, e, q][0] or prices.available_mask[l][e].any():
+        if not scored[l, e, q][0] or (l, e) not in fallback:
             continue
-        low = rungs[np.flatnonzero(mask[l * plan["experts"] + e])[0]]
-        if (l, e, low) in reserve and total + q - low <= limit:
+        row = l * plan["experts"] + e
+        low = fallback[l, e]
+        if total + q - low <= limit:
+            if budget is not None:
+                delta = budget.payload[row, rungs.index(q)] - budget.payload[row, rungs.index(low)]
+                if max(used + delta) > budget.cap:
+                    continue
+                used += delta
             del reserve[l, e, low]
             reserve[l, e, q] = "guard_fallback"
+            del fallback[l, e]
             total += q - low
     wanted = dict(reserve)
     for key in ordered:
@@ -337,7 +438,7 @@ def sparse_frontier(doc, policy, topology, *, planning, experts_per_token=None):
                   plan_sha256=doc["evidence"]["bound"]["plan_sha256"], costs_sha256=doc.verified_sha256)
     if planning:
         requested, result["acquisitions"] = _boundary(prices, plan, policy, losses, mask, codecs, exposure, targets,
-                                                       min(bounds[0].values()))
+                                                       min(bounds[0].values()), bounds[-1])
         result["wave"] = _pack(plan, requested)
         if "mxl1" in policy:
             costs, allowed, labels, _ = _sparse_rate_menu(doc, prices, policy, planning, research=True)

@@ -30,6 +30,10 @@ class Layout:
 
     resident_bytes = disk_bytes
 
+    @property
+    def routed_bytes(self):
+        return self.resident_bytes + (-self.trellis_bytes % 256)
+
 
 def _groups(k, n):
     _mxl_ok(all(type(d) is int and 0 < d < 2**31 for d in (k, n))

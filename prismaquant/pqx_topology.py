@@ -184,7 +184,7 @@ def mxl1_rank_bytes(unit, rate, ranks, *, runtime=None):
         check.require(isinstance(part, dict) and part.keys() == {"span", "exceptions"} and type(part["span"]) is int
                       and part["span"] <= info["span"], "MXL1 rank plane")
         local = linear_bytes(k, n, rate, **part)
-        size = local.resident_bytes + (-local.trellis_bytes % 256 if routed else 0)
+        size = local.routed_bytes if routed else local.resident_bytes
         if runtime:
             check.require(size == runtime.mxl1_leaf_bytes(k, n, rate, routed=routed, **part), "MXL1 resident price differs from runtime")
         held.append(size)

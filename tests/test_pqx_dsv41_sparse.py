@@ -1003,6 +1003,47 @@ def test_native_workspace_is_reserved_once_per_rank_and_native_never_encodes(sco
         sparse_frontier(doc, policy, topology, experts_per_token=2, planning=True)
 
 
+@pytest.mark.parametrize("larger_rank", [0, 1])
+def test_mixed_tp2_cap_charges_each_local_plane_and_one_workspace(larger_rank):
+    import struct
+    from prismaquant import mxl1, pqx_sparse_wave as wave
+
+    # Four 16-row groups. One group on the larger rank uses a second exponent.
+    # w2 splits the input axis. w1 and w3 split the output axis.
+    bits = [0] * 4
+    bits[2 * larger_rank] = 0xffff
+    units = {}
+    for e in range(2):
+        for w in (1, 2, 3):
+            leaf = f"{STACK}.{e}.w{w}"
+            n, k = shape_of(leaf)
+            raw = struct.pack("<4s4BII2fII4H", b"MXL1", 127, 2, 127, 128, n, k, 4, 8, 0, 0, *bits) + bytes(56)
+            units[leaf] = {"MXL1_K4_10": dict(shape=[n, k], mxl1=mxl1.plane_info(raw, k, n))}
+    families = {"256": "URTQ1", "640": "MXL1"}
+    plan = dict(layers=1, experts=2, codec_family=families, waves=[dict(codec_family=families | {"1088": "MXFP4_NATIVE"})])
+    # Each 320-byte trellis uses a 512-byte slab slot. The two local planes take 96 and 92 bytes.
+    workspace = 2048 * 2 * (4 * 32 + 24 * 32)
+    solve = dict(tier_rungs=[256, 640, 1088], min_rung_q256=256, target_rungs=[256, 640])
+    loss = np.array([[2., 1., 0.]] * 2)
+
+    def arms(cap, mask):
+        bounds = wave._sparse_limits(dict(per_unit=units), plan, dict(solve, admission_limit_bytes=workspace + cap), "tp2", 2)
+        return list(wave._targets(loss, mask, solve, bounds))
+
+    all_rates = np.ones_like(loss, dtype=bool)
+    low, high = arms(3648, all_rates)
+    assert low[1] == (256, 256) and high[1] == (640, 640)
+    facts = high[2]
+    assert facts["mx_workspace_bytes"] == workspace and facts["payload_cap_bytes"] == facts["payload_bytes"] == 3648
+    assert facts["payload_bytes_by_rank"][larger_rank] == 3648
+    assert facts["payload_bytes_by_rank"][1 - larger_rank] == 3624
+    limited = arms(3647, all_rates)[1]
+    assert sorted(limited[1]) == [256, 640] and max(limited[2]["payload_bytes_by_rank"]) == 2208
+    solve["target_rungs"] = [640]
+    with pytest.raises(ValueError, match="each rank budget"):
+        arms(3647, np.array([[False, True, False]] * 2))
+
+
 @pytest.mark.parametrize("sealed", [dict(second=False, native=False)], indirect=True)
 def test_mxl1_competes_at_the_same_rate_without_claiming_an_urtq1_wire(sealed, scored, tmp_path):
     from prismaquant.pqx_sparse_wave import sparse_frontier, validate_policy
@@ -1152,6 +1193,9 @@ def test_wave_b_mixed_expansion_prices_and_signed_handoff(lane, tmp_path):
     assert solved["arms"]["tier-640"]["assignments"] == [
         ["MXL1", 640] if e < count else ["URTQ1", 256] for count in (6, 3, 2) for e in range(6)]
 
+    # The 33 lattice projections each need a 92-byte plane and 128 bytes of slab padding.
+    assert solved["arms"]["tier-640"]["payload_bytes_by_rank"] == [26_496 + 33 * (92 + 128)]
+
     # A signed anchor cannot replace the native numeric encoder. Keep the accepted pool immutable.
     unit = next(u for u in plan["units"] if u.get("rates") == [1])
     ref = output(f"dsv41_encode[{unit['id']}]", "unit")
@@ -1179,6 +1223,20 @@ def test_wave_b_mixed_expansion_prices_and_signed_handoff(lane, tmp_path):
         sparse.expert_rate_batch(wave, lattice["id"])
     with pytest.raises(ValueError, match="unsupported federated codec"):
         fed.write_federated_unit(root, mixed, [], verifier_key=b"")
+
+
+@pytest.mark.parametrize("lane", [dict(mixed=True, target=640)], indirect=True)
+def test_mixed_tp1_trellis_only_cap_cannot_admit_the_original_eleven_experts(lane):
+    lane.solve(admission_limit_bytes=26_496)
+    end = lane.run()
+    assert end["reason"] == "VERIFIED", [a["detail"] for a in end["attempts"].values() if a.get("detail")]
+    for stage, role in (("dsv41_select", "selection"), ("dsv41_solve", "solve")):
+        ref = dag.read(end["attempts"][stage]["pin"]["path"])["outputs"][role]
+        arm = dag.load_dsv41_json(**ref)[0]["arms"]["tier-640"]
+        assert arm["payload_cap_bytes"] == 26_496
+        assert arm["assignments"].count(["MXL1", 640]) == 6
+        assert arm["assignments"].count(["URTQ1", 256]) == 12
+        assert arm["payload_bytes"] == 24_696 and arm["payload_bytes_by_rank"] == [24_696]
 
 
 @pytest.mark.parametrize("lane", [dict(mixed=True, target=640)], indirect=True)
@@ -1436,7 +1494,7 @@ def test_tightest_target_requires_cheapest_real_acquisitions(anchor, budget):
     prices = SimpleNamespace(surface=surface, available_mask={0: current}, planned_b2={0: np.where(current, losses, np.nan)})
     solve = dict(tier_rungs=list(rungs), min_rung_q256=256, target_rungs=[512, 384])
     mask = np.ones_like(current)
-    bounds = {512: 3072, 384: 2304}, 0, 9216, Fraction(3)
+    bounds = {512: 3072, 384: 2304}, 0, 9216, Fraction(3), None
     targets = list(wave._targets(losses, mask, solve, bounds))
 
     def acquire(limit):
