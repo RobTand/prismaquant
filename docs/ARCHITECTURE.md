@@ -14967,7 +14967,8 @@ The capture node publishes the full plan. A routed encode node pins its own sele
 Capture acceptance gates the pilots. Depth acceptance gates bulk work. The encode keys exclude both receipts,
 so adding a wave keeps the accepted Wave-0 jobs. The depth pilots use full-menu Wave-0 units. Both host families
 must exercise each planned routed rate on each depth layer. Parity checks the stored guard of each admitted
-projection and sends only complete expert triples to the live MoE plan. Each wave must retain the Wave-0 panel
+projection and sends only complete expert triples to the live MoE plan. Paired L2 evidence can name the exact Wave-0 plan or the full plan. The depth verdict binds the full
+plan. Every B2 writer identity includes the shared pool reader, also for v4 and v5. Each wave must retain the Wave-0 panel
 (`panel[L].expert_ids`, certainty and random strata, and seed), anchor rungs, codec families, probes and price mode.
 Rows of `cell_states[L]` follow the expert IDs. Columns follow `tier_rungs` in units of 1/256 bit per weight.
 The `dsv41.pool_manifest.v2` seal contains the plan, its SHA-256 binding, the unit records and the Wave-0
@@ -14986,7 +14987,7 @@ The existing encode worker takes a sorted expert list and a rate menu. Each pack
 and a predicted duration of at most 555 seconds. `pqx_dsv41_sparse.expert_rate_batch` maps one unit to one
 `EXPERT_RATE_ENCODE` batch with a descriptor for each expert and rate. The inverse checks the entire batch
 against the pinned manifest. The `codec_family` metadata describes each rung. The worker accepts only URTQ1
-encode work. The adapter uses the federation rate contract and creates no leases. The federated unit writer
+encode work. The planner uses these batches for later URTQ1 waves. The federated unit writer
 checks the same pinned v6 work as the native worker before it accepts signed candidate wires. Its v1.0
 rate gate still applies.
 

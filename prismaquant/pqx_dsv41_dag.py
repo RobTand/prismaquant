@@ -49,7 +49,7 @@ V11_B2_FILES = ("pqx_rates.py", "pqx_spec.py", "urtq_names.py", "urtq_spec.py")
 V11_CODEC_FILES = (*V11_B2_FILES, "urtq_encode_fast.py")
 V11_B2_MODULES = tuple(f.removesuffix(".py") for f in V11_B2_FILES)
 V11_CODEC_MODULES = tuple(f.removesuffix(".py") for f in V11_CODEC_FILES)
-SPARSE_FILES = ("pqx_dsv41_pool.py", "pqx_dsv41_sparse.py", "pact_selective_manifest.py")
+SPARSE_FILES = ("pqx_dsv41_sparse.py", "pact_selective_manifest.py")
 DECISION_SCHEMA = "prismaquant.pqx_release_decision.v1"
 BUDGET, WALL_S, SOFT_S = 36 << 30, 600, 555
 L2_LEAVES = {"model.layers.2.ffn.shared_experts.w1": "layers.2.ffn.shared_experts.w1",
@@ -115,13 +115,13 @@ def worker_files(*, allow_v11=False, plan=None):
     """Checkout Python modules hashed into the encode worker identity."""
     base = ("pqx_dsv41_workers.py", "pqx_dsv41_contract.py")
     if is_sparse_plan(plan):
-        base += ("pqx_dsv41_dag.py", *SPARSE_FILES)
+        base += ("pqx_dsv41_dag.py", "pqx_dsv41_pool.py", *SPARSE_FILES)
     return (*base, *V11_CODEC_FILES) if allow_v11 else base
 
 
 def b2_writer_files(*, allow_v11=False, plan=None):
     """Checkout Python modules hashed into the B2 writer identity."""
-    base = ("pqx_dsv41_dag.py", "pqx_dsv41_workers.py", "pqx_dsv41_contract.py")
+    base = ("pqx_dsv41_dag.py", "pqx_dsv41_workers.py", "pqx_dsv41_contract.py", "pqx_dsv41_pool.py")
     if is_sparse_plan(plan):
         base += (*SPARSE_FILES, "pact_sparse_select.py", "pact_routed_tiered_dp.py")
     return (*base, *V11_B2_FILES) if allow_v11 else base
@@ -650,6 +650,17 @@ def check_paired_l2(pairs, menus, cells, grams_sha256):
         need(not all(losses[leaf, rows] > 0 for rows in L2_GROUPS), f"{leaf}: higher Fisher token loss on both row groups")
 
 
+def paired_plan_matches(plan, plan_sha, paired_sha):
+    """The dense L2 pilots belong to the original panel. Only routed cells can follow it."""
+    if paired_sha == plan_sha:
+        return True
+    if not is_sparse_plan(plan) or len(plan["waves"]) < 2:
+        return False
+    from .pqx_dsv41_sparse import rebuild_sparse_plan
+    frozen = rebuild_sparse_plan(plan, plan["waves"][:1])
+    return paired_sha == bytes_sha256hex(encode_dsv41_json(frozen))
+
+
 def check_depth(spec):
     """E-C: judge each parity receipt again, on each family, before the fan-out."""
     routed_only = bool(spec.get("routed_only"))
@@ -731,7 +742,8 @@ def check_depth(spec):
         except OSError as exc:
             raise ValueError("cannot read paired L2 evidence") from exc
         need(isinstance(evidence, dict) and evidence.get("schema") == "dsv41.paired_l2.v1" and evidence.get("draw_role") == "encode"
-             and evidence.get("plan_sha256") == plan_sha and evidence.get("capture_manifest_sha256") == spec["capture"]["sha256"],
+             and paired_plan_matches(plan, plan_sha, evidence.get("plan_sha256"))
+             and evidence.get("capture_manifest_sha256") == spec["capture"]["sha256"],
              "paired L2 evidence needs this encode draw, plan and capture")
         check_paired_l2(evidence.get("pairs"), plan["menus"], *l2_inputs(evidence, spec["capture"], *l2))
     return dict(schema="dsv41.depth.v4", verdict="PASS", producers=proofs, limits=spec["limits"], largest=worst, plan_sha256=plan_sha, capture_manifest_sha256=spec["capture"]["sha256"], paired_l2=paired,

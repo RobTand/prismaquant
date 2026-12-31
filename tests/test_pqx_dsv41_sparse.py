@@ -853,3 +853,14 @@ def test_pricing_changes_only_b2_identity(monkeypatch):
     assert {"pqx_dsv41_sparse.py", "pqx_dsv41_pool.py", "pact_selective_manifest.py",
             "pqx_dsv41_dag.py", "pqx_dsv41_workers.py"} <= files
     assert dag.writer_sha256(plan=plan) != writer
+
+
+def test_paired_plan_binds_only_exact_panel_or_complete_plan():
+    plan = plan_for()
+    pin = lambda doc: tensors.sha(dag.encode_dsv41_json(doc))
+    for source in (plan, plan_for(second=False)):
+        assert dag.paired_plan_matches(plan, pin(plan), pin(source))
+    for source in (plan_for(second=False, source="f" * 64), plan_for(second=False, random=(2,))):
+        assert not dag.paired_plan_matches(plan, pin(plan), pin(source))
+    for v11 in (False, True):
+        assert dag.b2_writer_files(allow_v11=v11).count("pqx_dsv41_pool.py") == 1
