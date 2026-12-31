@@ -369,8 +369,8 @@ def encode_plan(spec):
     need(spec.get("allow_v11", False) is plan_allows_v11(plan), "sparse rate capability differs from plan")
     if unit["kind"] == "experts":
         from . import pqx_dsv41_sparse as sparse
-        wave, _ = load_dsv41_json(**_file_pin(spec.get("selective_manifest"), "selective manifest"))
-        batch = sparse.expert_rate_batch(wave, unit["id"], allow_v11=plan_allows_v11(plan))
+        ref = _file_pin(spec.get("selective_manifest"), "selective manifest")
+        batch = sparse.pinned_rate_batch(ref, unit["id"], allow_v11=plan_allows_v11(plan))
         need(is_digest(spec.get("source_tensors_sha256")) and unit.get("source_tensors_sha256") == spec["source_tensors_sha256"],
              "another sparse source")
         jobs = batch["jobs"]
@@ -1078,8 +1078,8 @@ def read_dsv41_decision(path, sha256, *, wave=False):
     need(isinstance(doc, dict), f"{path}: not a release decision")
     schema = doc.get("schema")
     if wave:
-        need(schema == WAVE_DECISION and doc.keys() == {"schema", "plans", "evidence", "policy_sha256", "selection_sha256"}
-             and is_digest(doc["policy_sha256"]) and (doc["selection_sha256"] is None or is_digest(doc["selection_sha256"])),
+        need(schema == WAVE_DECISION and doc.keys() == {"schema", "plans", "evidence", "selection_sha256"}
+             and (doc["selection_sha256"] is None or is_digest(doc["selection_sha256"])),
              f"{path}: invalid derived wave decision")
     elif schema == DECISION_SCHEMA:
         need(set(doc) == {"schema", "plans", "evidence"}, f"{path}: not a release decision")
@@ -1377,18 +1377,24 @@ def _check_pilot_replay_value(val, base_val, where):
     return rel
 
 
-def b2_decision(spec, output):
-    """Prove the whole decision before the first forward job. Then list what each layer must score."""
-    check_b2_inputs(spec)
+def _pool_roster(spec, plan, pool):
     from .io_engine import ordered_thread_map
 
-    decision = read_dsv41_decision(**spec["decision"], wave="wave_policy" in spec)
-    g, _ = open_capture(spec["capture"]["root"], spec["capture"]["sha256"], spec["pins"])
-    plan, pool = open_pool(spec, g)
-    check_b2_mounts(spec["runtime"], (pool.root, spec["plan"]["path"], spec["decision"]["path"]))
     layers = list(ordered_thread_map(pool.layer, range(-1, plan["layers"]), max_workers=8))
     roster = dsv41_roster_sha256([rows for rows, *_ in layers], spec["pins"]["source"], allow_v11=pool.allow_v11, plan=plan)
     need(roster == spec["b2"]["roster_sha256"], f"the pool has the roster {roster}, not the pinned {spec['b2']['roster_sha256']}")
+    return layers, roster
+
+
+def b2_decision(spec, output):
+    """Prove the whole decision before the first forward job. Then list what each layer must score."""
+    check_b2_inputs(spec)
+
+    decision = read_dsv41_decision(**spec["decision"], wave="wave_inputs" in spec)
+    g, _ = open_capture(spec["capture"]["root"], spec["capture"]["sha256"], spec["pins"])
+    plan, pool = open_pool(spec, g)
+    check_b2_mounts(spec["runtime"], (pool.root, spec["plan"]["path"], spec["decision"]["path"]))
+    layers, roster = _pool_roster(spec, plan, pool)
     decided(decision["evidence"], b2_facts(spec, plan, pool, g["identity_sha256"], roster))
     filter_set, pilot_set = _check_incremental_b2_config(spec["b2"], pool.allow_v11)
     delta_unit_ids = set()
@@ -1851,27 +1857,42 @@ def drop_state(spec, output):
     write_dsv41_json(output / "dropped.json", dict(schema="dsv41.b2_dropped.v1", shard=spec["shard"]))
 
 
+def _verify_wave_inputs(spec):
+    """Recheck direct file pins after the cold verifier releases the pool and DP tables."""
+    pins = [spec["plan"], spec["pool"]]
+    if spec["op"] == "wave_decision":
+        pins.append(spec["wave_inputs"]["plan_inputs"])
+        if "refinement" in spec:
+            pins.append(spec["refinement"]["selection"])
+    else:
+        pins.extend((spec["draw"], spec["decision"], spec["manifest"], spec["policy"]["solve"]["plan_inputs"],
+                     *spec["receipts"].values()))
+    for ref in pins:
+        need(file_sha(Path(ref["path"])) == ref["sha256"], f"changed wave input {ref['path']}")
+
+
 def wave_outputs(spec):
     if spec["op"] != "wave_decision":
         from .pqx_sparse_wave import derive_sparse_frontier
         return derive_sparse_frontier(spec, read_dsv41_decision(**spec["decision"], wave=True))
-    policy = spec["wave_policy"]
+    from .pqx_sparse_wave import check_release
+
     plan, pool = open_pool(spec)
-    release, sha = load_dsv41_json(**policy["solve"]["plan_inputs"])
+    release, sha = load_dsv41_json(**spec["wave_inputs"]["plan_inputs"])
     selection = spec.get("refinement")
-    expected = policy["plan_sha256"]
+    expected = spec["wave_inputs"]["plan_sha256"]
     if selection:
         record, _ = load_dsv41_json(**selection["selection"])
-        need(record["plan_sha256"] == expected and record["policy_sha256"] == digest(policy)
-             and record["inputs"]["receipts"] == selection["receipts"], "foreign sparse selection")
+        need(record["plan_sha256"] == expected and record["inputs"]["receipts"] == selection["receipts"],
+             "foreign sparse selection")
         expected = record["expanded_plan_sha256"]
     need(pool.bound["plan_sha256"] == expected, "wave plan digest mismatch")
     identity = generation(Path(spec["capture"]["root"]) / "GENERATION.json", spec["pins"])["identity_sha256"]
-    evidence = b2_facts(spec, plan, pool, identity, spec["b2"]["roster_sha256"])
-    need(all(release[k] == evidence[k] for k in ("config_sha256", "index_sha256", "roster_sha256")),
-         "wave solve plan differs from the checkpoint or roster")
+    _, roster = _pool_roster(spec, plan, pool)
+    evidence = b2_facts(spec, plan, pool, identity, roster)
+    check_release(release, plan, evidence)
     return dict(decision=dict(schema=WAVE_DECISION, plans={release["release_topology"]: sha}, evidence=evidence,
-                              policy_sha256=digest(policy), selection_sha256=selection and selection["selection"]["sha256"]))
+                              selection_sha256=selection and selection["selection"]["sha256"]))
 
 
 def run_wave_stage(spec, output):
@@ -1950,7 +1971,7 @@ def accept_dsv41(stage, spec, output):
             need(m["units"].keys() == spec["units"].keys() and m["bound"]["pool"] == str(output / "pool") and m["bound"]["depth_receipt_sha256"] == spec["depth"]["sha256"], "another pool")
         return dict(pool=dict(path=str(manifest), sha256=sha))
     if op == "decision":
-        need(read(output / "evidence.json") == read_dsv41_decision(**spec["decision"], wave="wave_policy" in spec)["evidence"], "another decision")
+        need(read(output / "evidence.json") == read_dsv41_decision(**spec["decision"], wave="wave_inputs" in spec)["evidence"], "another decision")
         return dict(evidence=ref("evidence.json"), expected=ref("expected.json"))
     if op == "preload":
         doc, sha = load_dsv41_json(output / "preload.json")
@@ -2167,8 +2188,13 @@ def graph(docs, out, until, fleet, documents, launcher, store):
         if not req.gpus:
             req = replace(req, host_limit_bytes=req.memory_gib * GIB)
         nodes[name] = Node((*launcher, "--worker", stage_of(name)), after=tuple(dict.fromkeys(after)), resource_req=req, bind_host=bind, colocate=colocate, revision=revisions.get(name),
-                           cache_group=cache_group, any_after=any_after, input_pins=identity)
+                           cache_group=cache_group, any_after=any_after, input_pins=identity,
+                           verify_inputs=_verify_wave_inputs if stage_of(name) in ("dsv41_wave_decision", "dsv41_select", "dsv41_solve") else None)
         prepare[name] = make
+
+    def check_revisions():
+        unknown = revisions.keys() - nodes.keys()
+        need(not unknown, f"unknown execution.revisions nodes: {sorted(unknown)}")
 
     def gpu(hosts, shape, estimate, output_bytes):
         amounts, drains = {}, set()
@@ -2196,6 +2222,7 @@ def graph(docs, out, until, fleet, documents, launcher, store):
     if "pool" not in docs:
         add("dsv41_capture", (), lambda p: dict(op="capture", capture=capture, pins=pins, plan=plan))
         if until == "dsv41_capture":
+            check_revisions()
             return CampaignGraph(nodes, root=Path(out) / "objects", prepare=lambda name, parents: prepare[name](parents), accept=accept_dsv41, store=store)
         _encode_nodes(docs, plan, add, gpu, shared, fleet, worker_sha, base)
     if "b2" in docs:
@@ -2210,14 +2237,15 @@ def graph(docs, out, until, fleet, documents, launcher, store):
             def derive(receipt):
                 before = set(nodes)
                 _refine_nodes(docs, plan, receipt, add, gpu, shared, fleet, worker_sha, base)
+                check_revisions()
                 return {n: v for n, v in nodes.items() if n not in before}
             expansion = "dsv41_select", derive
     required = {expansion[0] if expansion else until}
     for name in reversed(CampaignGraph(nodes).nodes):
         if name in required:
             required.update(nodes[name].after, nodes[name].any_after)
-    unknown = revisions.keys() - nodes.keys()
-    need(not unknown, f"unknown execution.revisions nodes: {sorted(unknown)}")
+    if not expansion:
+        check_revisions()
     return CampaignGraph({n: v for n, v in nodes.items() if n in required}, root=Path(out) / "objects", expansion=expansion,
                          prepare=lambda name, parents: prepare[name](parents), accept=accept_dsv41, store=store)
 
@@ -2331,7 +2359,8 @@ def _b2_nodes(docs, plan, add, gpu, shared):
 
     context = {}
     if "sparse_policy" in docs:
-        context["wave_policy"] = docs["sparse_policy"]
+        policy = docs["sparse_policy"]
+        context["wave_inputs"] = dict(plan_sha256=policy["plan_sha256"], plan_inputs=policy["solve"]["plan_inputs"])
         if "refinement" in docs:
             context["refinement"] = docs["refinement"]
 
@@ -2414,6 +2443,7 @@ def _sparse_target(docs, add, name, extra=()):
         scores = p["dsv41_b2"]
         draw = docs["b2"]["draw"]
         return dict(op="select" if name == "dsv41_select" else "sparse_solve", policy=docs["sparse_policy"],
+                    experts_per_token=docs["b2"]["experts_per_token"],
                     draw=dict(path=str(Path(docs["runtime"]["draws"]) / draw), sha256=docs["pins"]["draws"][draw]["sha256"]),
                     plan=p["dsv41_capture"]["plan"], pool=p["dsv41_encode"]["pool"], manifest=scores["manifest"],
                     decision=p["dsv41_wave_decision"]["decision"],
@@ -2455,9 +2485,6 @@ def _refine_nodes(docs, prior, receipt, add, gpu, shared, fleet, worker_sha, bas
         if name.startswith(("dsv41_parity[", "dsv41_encode[")) and name not in new_units:
             return
         deps = {n: rename(n) for n in after}
-        if name in new_units:
-            deps["dsv41_depth_gate"] = rename("dsv41_depth_gate")
-            any_after = ()
         add(rename(name), deps.values(), lambda p: make({n: p[parent] for n, parent in deps.items()}), *args,
             colocate=colocate and rename(colocate), any_after=tuple(map(rename, any_after)), **kw)
 

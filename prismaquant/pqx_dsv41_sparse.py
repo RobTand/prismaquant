@@ -1,5 +1,6 @@
 """Routed DSV4.1 work and storage. The fleet DAG owns the jobs and their grants."""
 from copy import deepcopy
+from functools import lru_cache
 from itertools import product
 from pathlib import Path
 
@@ -8,7 +9,7 @@ from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
 from .pact_selective_manifest import NATIVE_MXFP4, manifest_sha256
 from .pqx_dsv41_pool import (
     _fmt_name, check, check_shared, dsv41_header, encode_dsv41_json, is_digest, is_sparse_plan,
-    load_dsv41_json, make_plan, need, plan_allows_v11,
+    load_dsv41_json, make_plan, need, parse_dsv41_json, plan_allows_v11,
 )
 
 PLAN = "dsv41.dag.v6"
@@ -152,11 +153,33 @@ def has_native(plan):
 
 def expert_rate_batch(manifest, unit_id, *, allow_v11=False):
     """Verify a dispatch and recover the exact expert and rate pairs."""
+    return _rate_batch(*_index(manifest), unit_id, allow_v11)
+
+
+def _index(manifest):
     pin = manifest_sha256(manifest)
-    unit = next((u for u in manifest["units"] if u["unit_id"] == unit_id), None)
-    require(unit and manifest["projections_per_expert"] == 3, "missing unit or wrong projection count")
+    require("codec_family" in manifest, "missing codec_family")
+    require(manifest["projections_per_expert"] == 3, "wrong projection count")
+    return pin, manifest["codec_family"], {u["unit_id"]: u for u in manifest["units"]}
+
+
+@lru_cache(maxsize=4)
+def _validated_manifest(sha256, raw):
+    require(bytes_sha256hex(raw) == sha256, "selective manifest SHA-256 mismatch")
+    return _index(parse_dsv41_json(raw, "selective manifest"))
+
+
+def pinned_rate_batch(ref, unit_id, *, allow_v11):
+    """A cache hit needs both the file pin and byte equality with the previously validated read."""
+    raw = Path(ref["path"]).read_bytes()
+    return _rate_batch(*_validated_manifest(ref["sha256"], raw), unit_id, allow_v11)
+
+
+def _rate_batch(pin, families, units, unit_id, allow_v11):
+    unit = units.get(unit_id)
+    require(unit, "missing unit")
     rates = unit["rates_q256"]
-    require(all(manifest.get("codec_family", {}).get(str(q), "URTQ1") == "URTQ1" for q in rates),
+    require(all(families.get(str(q)) == "URTQ1" for q in rates),
             "unsupported sparse encoder family or unsupported federated codec family")
     labels = {q: _fmt_name(rate(q), allow_v11=allow_v11) for q in rates}
     kinds = {tuple(cell): kind for kind, pairs in unit["cells_by_kind"].items() for cell in pairs}

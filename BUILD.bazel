@@ -10148,6 +10148,7 @@ pq_py_library(
         ":prismaquant/pqx_dsv41_pool",
         ":prismaquant/pqx_dsv41_sparse",
         ":prismaquant/pqx_sparse_fit",
+        ":prismaquant/pqx_topology",
         "@pq_pip//numpy",
     ],
 )

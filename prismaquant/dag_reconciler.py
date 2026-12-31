@@ -71,6 +71,13 @@ def _publish_attempt(path, value):
         return bytes_sha256hex(raw)
 
 
+class _ColdVerification(Exception):
+    """Return a read-only check to the controller without keeping its ledger lock."""
+
+    def __init__(self, name, identity, verify):
+        self.name, self.identity, self.verify = name, identity, verify
+
+
 class ControllerLedger:
     def __init__(self, path: Path):
         self.path = Path(path).resolve()
@@ -486,7 +493,35 @@ class Reconciler:
         self.terminal = terminal
         return latest
 
-    def _outcome(self, name, bound, item, result):
+    def _verify_bound_result(self, name, node, dispatch, record, digest, terminal, checked):
+        def verify():
+            with self.telemetry.verifying(name, record):
+                return dispatch.verify(node, record, self.graph.accept, install=digest is None)
+
+        if node.verify_inputs is None:
+            return verify()
+        # A new traversal must recover the same request, attempt and completion.
+        completion = dispatch.root / str(record.attempt) / "completion.json"
+        identity = (dispatch.digest, codec.sha256(terminal),
+                    dispatch.final_cgroup_peak, bytes_sha256hex(read_document(completion, 4096)[0]))
+        if name not in checked:
+            raise _ColdVerification(name, (identity, digest), verify)
+        (before, prior_pin), expected = checked[name]
+        # A peer can publish the identical terminal pin while we verify. _outcome checks its full contents.
+        check.require(before == identity and prior_pin in (None, digest), f"changed attempt during verification of {name}")
+        if isinstance(expected, Exception):
+            raise expected
+
+        def recheck(stage, inputs, output):
+            node.verify_inputs(inputs)
+            return {k: v for k, v in expected.items() if k != "tree"}
+
+        # The store checks the completion, limits, tree and every output SHA again.
+        outputs = dispatch.verify(node, record, recheck, install=digest is None)
+        check.require(outputs == expected, f"changed result during verification of {name}")
+        return outputs
+
+    def _outcome(self, name, bound, item, result, checked):
         spec, record, job, intent = item
         pin = self._pin(record)
         result.records[name] = record
@@ -515,6 +550,7 @@ class Reconciler:
                 return job
             raw = read_document(pin, 16 << 20)[0] if pin.exists() else None
             digest = bytes_sha256hex(raw) if raw is not None else None
+            terminal = _terminal(record, job, intent)
             outputs, evidence = {}, {}
             if job.state == JobState.SUCCEEDED:
                 if spec.resource_req.host_limit_bytes is not None:
@@ -524,9 +560,8 @@ class Reconciler:
                     evidence["final_cgroup_peak"] = peak
                 outputs = self.verified.get(digest)
                 if outputs is None:
-                    with self.telemetry.verifying(name, record):
-                        outputs = dispatch.verify(node, record, self.graph.accept, install=raw is None)
-            data = _terminal(record, job, intent) | dict(request=bound.digest, inputs=bound.inputs, outputs=outputs, **evidence)
+                    outputs = self._verify_bound_result(name, node, dispatch, record, digest, terminal, checked)
+            data = terminal | dict(request=bound.digest, inputs=bound.inputs, outputs=outputs, **evidence)
             if raw is not None:
                 saved = decode_document(raw)
                 if job.failure == FailureClass.HOST_YIELD and "yield_until_utc" in saved:
@@ -595,13 +630,23 @@ class Reconciler:
         require_share(self.pins)
         start, waited, result = time.monotonic(), 0.0, None
         try:
-            with self.ledger.controller() as waited:
-                result = self._reconcile()
-            return result
+            checked = {}
+            while True:
+                try:
+                    with self.ledger.controller() as delay:
+                        waited += delay
+                        result = self._reconcile(checked)
+                    return result
+                except _ColdVerification as pending:
+                    try:
+                        outputs = pending.verify()
+                    except (KeyError, TypeError, ValueError, OSError, RuntimeError) as exc:
+                        outputs = exc
+                    checked[pending.name] = pending.identity, outputs
         finally:  # Without the lock: another controller of this ledger must not wait for our telemetry file.
             self.telemetry.reconciled(waited, time.monotonic() - start - waited, result.accepted if result else {})
 
-    def _reconcile(self):
+    def _reconcile(self, checked):
         saved = self._owned_attempts()
         result = CampaignStatus()
         for name, node in self.graph.walk(result.accepted, self.telemetry.expanded):
@@ -613,7 +658,7 @@ class Reconciler:
             result.bound[name] = bound
             item = saved.get(bound.spec.node_key)
             if item:
-                job = result.jobs[name] = self._outcome(name, bound, item, result)
+                job = result.jobs[name] = self._outcome(name, bound, item, result, checked)
                 if not job.active:
                     self.telemetry.ended(name, item[1], job, result.hosts.get(name, ()), self._evidence)
                 if self.gate and name in result.accepted:
@@ -651,7 +696,7 @@ class Reconciler:
             external_wait = external_active or not leased.isdisjoint(eligible if capacities else owners)
             bound = result.bound[name]
             key, req = bound.spec.node_key, bound.spec.resource_req
-            self.telemetry.ready(name, bound, self.graph.parents[name], req, eligible)
+            self.telemetry.ready(name, bound, self.graph.parents[name], req, eligible, result.accepted)
             if slots <= 0:
                 result.waiting[name] = "concurrency limit"
                 result.waiting_for_lease |= external_wait

@@ -129,6 +129,7 @@ class DagTelemetryCollector:
         meta = _run_meta(self.events)
         self.host_yield_threshold = host_yield_threshold
         self.done = {e.get("node"): e["utc"] for e in self.events if e["event"] == "completed"}
+        self.acceptance = {e["key"]: i for i, e in enumerate(self.events) if e["event"] == "completed" and "key" in e}
         self.expanded(graph, meta)
         if bad:
             self.emit("telemetry_invalid", file=EVENTS_FILE, lines=bad)
@@ -136,8 +137,11 @@ class DagTelemetryCollector:
     def expanded(self, graph, meta=None):
         """Refresh the dependency map and reopen stages with new work."""
         self.parents = {n: list(graph.parents[n]) for n in sorted(graph.parents)} if graph is not None else meta.get("parents", {})
-        if not meta or self.parents != meta.get("parents") or self.host_yield_threshold != meta.get("host_yield_threshold"):
-            self.emit("run_meta", parents=self.parents, host_yield_threshold=self.host_yield_threshold,
+        self.gates = ({n: list(v.any_after) for n, v in graph.nodes.items() if v.any_after}
+                      if graph is not None else meta.get("any_after", {}))
+        if (not meta or self.parents != meta.get("parents") or self.gates != meta.get("any_after")
+                or self.host_yield_threshold != meta.get("host_yield_threshold")):
+            self.emit("run_meta", parents=self.parents, any_after=self.gates, host_yield_threshold=self.host_yield_threshold,
                       expanded_from=getattr(graph, "expanded_from", None))
         self.roster = defaultdict(set)
         for name in self.parents:
@@ -156,11 +160,17 @@ class DagTelemetryCollector:
         self.seen.add(_identity(doc))
         if event == "completed":
             self.done[doc["node"]] = doc["utc"]
+            self.acceptance[doc["key"]] = len(self.events) + len(self.pending)
         self.pending.append(doc)
 
-    def ready(self, name, bound, parents, req, hosts):
-        """All inputs of a node passed acceptance. The node waited for the controller since its last parent ended."""
-        self.emit("node_ready", once=True, node=name, key=bound.spec.node_key, attempt=1, gpus=req.gpus, eligible=list(hosts),
+    def ready(self, name, bound, parents, req, hosts, accepted=None):
+        """Record the first accepted gate member. Native finish times can precede acceptance."""
+        gate = None
+        if name in self.gates and accepted:
+            candidates = [p for p in self.gates[name] if p in accepted]
+            gate = min(candidates, key=lambda p: self.acceptance[accepted[p]["@result"]["sha256"]])
+            parents = (*parents, gate)
+        self.emit("node_ready", once=True, node=name, key=bound.spec.node_key, attempt=1, gpus=req.gpus, eligible=list(hosts), gate=gate,
                   deps_done_utc=max((self.done[p] for p in parents if p in self.done), default=None))
 
     def dispatched(self, name, record, hosts, req, *, cache_group=None, wave_hit=None):
@@ -589,6 +599,9 @@ def efficiency(events, parents=None, *, host_yield_threshold=None):
         raise ValueError("host_yield_threshold must be a positive integer")
     thresholds = THRESHOLDS | dict(host_yield_count=host_yield_threshold)
     attempts, ready = _attempts(events)
+    gates = meta.get("any_after", {})
+    opened = {e["node"]: e["gate"] for e in ready.values() if e.get("gate") in gates.get(e["node"], ())}
+    timing = {n: [*deps, opened[n]] if n in opened else deps for n, deps in parents.items()}
     ticks = [e for e in events if e["event"] == "reconcile"]
     yields = [(h, (a.at.get("dispatched", a.end), a.end + a.pause)) for a in attempts if a.outcome == "host_lab_yield" for h in set(a.hosts)]
     stages = {stage: _stage_summary([a for a in attempts if _stage(a.node) == stage]) for stage in dict.fromkeys(_stage(a.node) for a in attempts)}
@@ -601,7 +614,7 @@ def efficiency(events, parents=None, *, host_yield_threshold=None):
                 **({"expanded_from": meta["expanded_from"]} if "expanded_from" in meta else {}), thresholds=thresholds, attempts=len(attempts), events=len(events),
                 failed=sum(a.outcome == "failed" for a in attempts), host_lab_yields=len({(a.key, a.number) for a in attempts if a.outcome == "host_lab_yield"}),
                 hosts=hosts, load_balance_ratio=max(busy) / (sum(busy) / len(busy)) if busy and sum(busy) else 1.0, stages=stages,
-                critical_path=_critical_path(attempts, parents or {}), stragglers=sorted(slow, key=lambda s: -s["excess_s"])[:5],
+                any_after=gates, opened_by=opened, critical_path=_critical_path(attempts, timing), stragglers=sorted(slow, key=lambda s: -s["excess_s"])[:5],
                 hardware=energy, storage_tiers=tiers,
                 reconcile=dict(ticks=len(ticks), lock_wait_total_s=sum(t["reconcile_lock_wait_s"] for t in ticks),
                                lock_wait_max_s=max((t["reconcile_lock_wait_s"] for t in ticks), default=0.0),

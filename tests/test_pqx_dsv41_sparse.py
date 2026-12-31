@@ -83,6 +83,14 @@ def test_new_codec_metadata_cannot_dispatch_as_urtq1_or_change_source(tmp_path):
         dag.encode_plan(dict(plan_doc=dict(menus=plan["menus"]), unit=unit))
     with pytest.raises(ValueError, match="work unit"):
         dag.encode_plan(dict(spec, unit=dict(unit, expert_ids=[True, 2])))
+    wave = deepcopy(plan["waves"][-1])
+    del wave["codec_family"]
+    with pytest.raises(ValueError, match="codec_family"):
+        dag.encode_plan(dict(spec, selective_manifest=put(tmp_path / "missing.json", wave)))
+    dag.encode_plan(spec)
+    Path(spec["selective_manifest"]["path"]).write_bytes(b"{}")
+    with pytest.raises(ValueError, match="SHA-256"):
+        dag.encode_plan(spec)
     for wave in plan["waves"]:
         wave["codec_family"].update({"384": "PAIR_W16", "512": "MXFP4_LATTICE"})
     encode = dict(menus=plan["menus"], experts=6, o_groups=1, depth_layers=[0])
@@ -882,13 +890,13 @@ def test_paired_plan_binds_only_exact_panel_or_complete_plan():
         assert not dag.paired_plan_matches(plan, pin(plan), pin(source))
 
 
-def _dynamic_recipe(world, monkeypatch, target=512):
+def _dynamic_recipe(world, monkeypatch, target=512, *, anchor=256):
     from tests.dag_fixtures import pqx_dsv41_dag as lab
     from prismaquant.pqx_sparse_wave import POLICY
 
     root, layers = world.tmp, (0, 1, 2)
     panel = select.Wave0Panel(layers, dict.fromkeys(layers, tuple(range(6))), dict.fromkeys(layers, (0,)),
-                              dict.fromkeys(layers, (1,)), (256, 384, 512), (256,), 17)
+                              dict.fromkeys(layers, (1,)), (256, 384, 512), (anchor,), 17)
     w0 = select.build_selective_encode_manifest(wave=0, panel=panel, packer=select.PackerConfig(),
                                                 price_mode=select.PRICE_MODE_FROZEN_RANK1 if target == 256 else select.PRICE_MODE_POST_THETA,
                                                 requested_cells_by_layer={l: panel.cell_kind_map(l) for l in layers})
@@ -902,9 +910,17 @@ def _dynamic_recipe(world, monkeypatch, target=512):
             units[leaf] = dict(in_features=k, out_features=n, structure="routed_moe" if ".experts." in leaf else "dense")
             rows[leaf] = {r: dict(rate=r, shape=[n, k]) for r in dag.menu_of(leaf, plan["menus"])}
     roster = dag.dsv41_roster_sha256([rows], world.pins["source"], plan=plan)
+    units["lm_head"] = units.pop("head")
+    sources, slices = {"lm_head": "head.weight"}, {}
+    for name, unit in units.items():
+        prefix, grouped, g = name.partition(".wo_a.g")
+        if grouped:
+            sources[name] = prefix + ".wo_a.weight"
+            slices[name] = [i * unit["out_features"] for i in (int(g), int(g) + 1)]
+        elif ".experts." not in name:
+            sources.setdefault(name, name + ".weight")
     release = dict(units=units, expert_units={x: dict(tensor=x + ".weight") for x in units if ".experts." in x},
-                   source_keys={x: x + ".weight" for x in units if ".experts." not in x},
-                   release_topology="tp1", roster_sha256=roster, **world.pins["source"])
+                   source_keys=sources, source_rows=slices, release_topology="tp1", roster_sha256=roster, **world.pins["source"])
 
     def renderer():
         generator = torch.Generator().manual_seed(14)
@@ -1007,37 +1023,44 @@ def test_anchor_target_reuses_prior_scores_and_cannot_approve_export(tmp_path, m
         dag.read_dsv41_decision(**decision)
 
 
-@pytest.mark.parametrize("topology,reserve,payload", [("tp1", 930_000_000, 19584), ("tp2", 590_000_000, 9792)])
-def test_native_workspace_is_reserved_once_per_rank_and_native_never_encodes(scored, topology, reserve, payload):
-    from prismaquant.pqx_sparse_wave import sparse_frontier
+@pytest.mark.parametrize("topology,ranks,payload", [("tp1", 1, 19584), ("tp2", 2, 9792)])
+def test_native_workspace_is_reserved_once_per_rank_and_native_never_encodes(scored, topology, ranks, payload):
+    from prismaquant.pqx_sparse_wave import _mx_workspace, sparse_frontier
 
+    def activation_peak(h, i, k):
+        return 2048 * k * (4 * h + (2 * 2 + 2 * 4 + 3 * 4) * (i // ranks))
+
+    assert _mx_workspace(5120, 2304, 6, ranks) == activation_peak(5120, 2304, 6)
+    reserve = activation_peak(32, 64, 2)
     doc = scored[1]()
     solve = dict(tier_rungs=[256, 384, 512, 640, 1088], min_rung_q256=256, target_rungs=[1088],
                  admission_limit_bytes=reserve + payload, flip_mu=.97)
     policy = dict(solve=solve, max_pairs=1)
-    arm = sparse_frontier(doc, policy, topology, planning=False)["arms"]["tier-1088"]
+    arm = sparse_frontier(doc, policy, topology, experts_per_token=2, planning=False)["arms"]["tier-1088"]
     assert arm["assignments"] == [["MXFP4_NATIVE", 1088]] * 6
     assert arm["mx_workspace_bytes"] == reserve and arm["payload_bytes"] == arm["payload_cap_bytes"] == payload
     assert arm["loss"] == "0"
     solve["admission_limit_bytes"] -= 1
-    limited = sparse_frontier(doc, policy, topology, planning=False)["arms"]["tier-1088"]
+    limited = sparse_frontier(doc, policy, topology, experts_per_token=2, planning=False)["arms"]["tier-1088"]
     assert limited["payload_bytes"] < payload and any(family == "URTQ1" for family, _ in limited["assignments"])
     solve["admission_limit_bytes"] = reserve
     with pytest.raises(ValueError, match="workspace"):
-        sparse_frontier(doc, policy, topology, planning=True)
+        sparse_frontier(doc, policy, topology, experts_per_token=2, planning=True)
 
 
 @pytest.mark.parametrize("sealed", [dict(second=False, native=False)], indirect=True)
-def test_mxl1_competes_at_the_same_rate_without_claiming_an_urtq1_wire(sealed, scored):
+def test_mxl1_competes_at_the_same_rate_without_claiming_an_urtq1_wire(sealed, scored, tmp_path):
     from prismaquant.pqx_sparse_wave import sparse_frontier, validate_policy
 
     doc = scored[1]()
     solve = dict(tier_rungs=[256, 384, 512, 640], min_rung_q256=256, target_rungs=[256],
                  admission_limit_bytes=10**6, flip_mu=0)
+    solve["plan_inputs"] = put(tmp_path / "release.json", dict(release_topology="tp1"))
     policy = dict(solve=solve, max_pairs=2, mxl1={"256": .0001}, plan_sha256=sealed.spec["plan"]["sha256"])
     validate_policy(policy, sealed.plan)
     selected = sparse_frontier(doc, policy, "tp1", planning=True)
-    assert selected["arms"]["tier-256"]["assignments"] == [["MXL1", 256]] * 6
+    assert selected["research_arms"]["tier-256"]["assignments"] == [["MXL1", 256]] * 6
+    assert selected["arms"]["tier-256"]["assignments"] == [["URTQ1", 256]] * 6
     final = sparse_frontier(doc, policy, "tp1", planning=False)
     assert final["arms"]["tier-256"]["assignments"] == [["URTQ1", 256]] * 6
     assert final["objective"]["mu"] == 0.
@@ -1053,15 +1076,18 @@ def test_flip_priority_uses_exposure_in_the_first_seven_layers_only():
 
     layers = range(8)
     plan = dict(experts=2, cell_states={str(l): [["encoded", "not_encoded"]] * 2 for l in layers})
-    surface = SimpleNamespace(tier_rungs=(256, 512), var_log_s={l: np.zeros((3, 2)) for l in layers})
+    surface = SimpleNamespace(tier_rungs=(256, 512), var_log_s={l: np.zeros((3, 2)) for l in layers},
+                              sampled_ok={l: np.ones((3, 2), dtype=bool) for l in layers})
     prices = SimpleNamespace(surface=surface, available_mask={l: np.array([[True, False]] * 2) for l in layers},
                              planned_b2={l: np.array([[1., np.nan]] * 2) for l in layers})
     losses = np.array([[1., .5]] * 16)
     exposure = [.01, .01] * 6 + [.01, .1, .3, .01]
     targets = [(512, [512] * 16, {})]
     def selected(mu):
+        mask = np.vstack(list(prices.available_mask.values()))
+        mask[:, 1] = True
         return _boundary(prices, plan, dict(max_pairs=1, solve=dict(flip_mu=mu)), losses,
-                         np.ones_like(losses, dtype=bool), [["URTQ1"] * 2] * 16, exposure, targets)
+                         mask, [["URTQ1"] * 2] * 16, exposure, targets, 16 * 512)[0]
     assert selected(0) == {0: {(0, 512): "winner"}}
     assert selected(.97) == {6: {(1, 512): "winner"}}
     prices.available_mask[7][0, 0] = False
@@ -1100,3 +1126,285 @@ def test_discount_needs_a_complete_strict_win_in_every_span():
     assert _paired_distortion({0: (1., 3.), 1: (4., 4.)}, [1, 2, 3], curve).tolist() == [.1875, .25, .125]
     for high in ((4., 2.), (4., 3.), (4., 0.)):
         assert np.array_equal(_paired_distortion({0: (1., 3.), 1: high}, [1, 2, 3], curve), curve)
+
+
+@pytest.fixture
+def lane(tmp_path, monkeypatch, request):
+    from tests.dag_fixtures.pqx_dsv41_dag import campaign, make_broker
+
+    world, broker = make_world(tmp_path), make_broker(tmp_path, monkeypatch)
+    recipe = _dynamic_recipe(world, monkeypatch, **getattr(request, "param", {}))
+
+    def run(target="dsv41_solve"):
+        return campaign(world, broker, target, recipe=recipe)
+
+    def change(section, **changes):
+        doc = dag.read(recipe)
+        path = Path(doc[section]["path"])
+        doc[section] = put(path, dag.read(path) | changes)
+        put(recipe, doc)
+
+    def solve(**changes):
+        replay = dag.read(tmp_path / "replay.json")
+        replay["solve"]["fit"] = put(tmp_path / "solve.json", dag.read(tmp_path / "solve.json") | changes)
+        change("sparse_policy", replay=put(tmp_path / "replay.json", replay))
+
+    return SimpleNamespace(run=run, recipe=recipe, out=tmp_path / "out", broker=broker, change=change, solve=solve)
+
+
+@pytest.mark.parametrize("node", ["dsv41_encode[L00-w1-r512-b000]", "dsv41_b2[refine-002_004-L00_02]"])
+def test_refined_revision_retries_only_failed_work(lane, monkeypatch, node):
+    from tests.dag_fixtures import pqx_dsv41_dag as lab
+
+    op = "fake_encode" if "encode" in node else "fake_b2"
+    original = getattr(lab, op)
+
+    def broken(spec, *args, **kw):
+        if (op == "fake_encode" and spec["unit"]["id"] in node or
+                op == "fake_b2" and "refinement" in spec and spec["part"]["name"] in node):
+            raise ValueError("injected worker failure")
+        return original(spec, *args, **kw)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(lab, op, broken)
+        failed = lane.run()
+    assert failed["exit_code"] == 2 and failed["first_unmet"] == node
+    before = len(lane.broker.jobs)
+    lane.change("execution", revisions={node + "-typo": 1})
+    with pytest.raises(ValueError, match="unknown execution.revisions"):
+        lane.run()
+    assert all("--check-worker" in job["args"] for job in list(lane.broker.jobs.values())[before:])
+    lane.change("execution", revisions={node: 1})
+    end = lane.run()
+    assert end["reason"] == "VERIFIED" and end["attempts"][node]["key"] != failed["attempts"][node]["key"]
+    assert failed["expanded_from"] == end["expanded_from"]
+    for name, attempt in failed["attempts"].items():
+        if attempt["pin"] and attempt["state"] == "SUCCEEDED":
+            assert end["attempts"][name] == attempt
+
+
+@pytest.mark.parametrize("lane", [dict(anchor=512)], indirect=True)
+def test_rank_cap_exhaustion_stops_before_expansion(lane):
+    # Eighteen triples of 6144 parameters cost 3 bytes per Q256. The rank cap
+    # forces a mean of 384 despite a nominal target of 512. Three R256s are essential.
+    lane.solve(admission_limit_bytes=20_736)
+    lane.change("sparse_policy", max_pairs=2, mxl1={"256": 1.e-12})
+    failed = lane.run()
+    assert failed["exit_code"] == 2 and failed["first_unmet"] == "dsv41_select"
+    assert not any("refine" in n or "-w1-" in n for n in failed["attempts"])
+    lane.change("sparse_policy", max_pairs=3)
+    end = lane.run()
+    assert end["reason"] == "VERIFIED"
+    selection = dag.read(end["attempts"]["dsv41_select"]["pin"]["path"])["outputs"]["selection"]
+    assert dag.load_dsv41_json(**selection)[0]["acquisitions"]["feasibility"]["selected"] == 3
+    solve = dag.read(end["attempts"]["dsv41_solve"]["pin"]["path"])["outputs"]["solve"]
+    assert dag.load_dsv41_json(**solve)[0]["arms"]["tier-512"]["payload_bytes"] == 20_736
+
+
+def test_policy_changes_leave_wave_zero_jobs_intact(lane):
+    first = lane.run("dsv41_select")
+    assert first["reason"] == "VERIFIED"
+    previous = first["attempts"]["dsv41_select"]["key"]
+    for change in (lambda: lane.solve(flip_mu=.97), lambda: lane.solve(target_rungs=[384]),
+                   lambda: lane.change("sparse_policy", max_pairs=4)):
+        change()
+        next_run = lane.run("dsv41_select")
+        assert next_run["reason"] == "VERIFIED"
+        assert next_run["attempts"]["dsv41_select"]["key"] != previous
+        previous = next_run["attempts"]["dsv41_select"]["key"]
+        for name, attempt in first["attempts"].items():
+            if name != "dsv41_select":
+                assert next_run["attempts"][name] == attempt
+
+
+def test_release_sources_and_supported_topology_are_mandatory(lane, tmp_path):
+    release = dag.read(tmp_path / "release.json")
+    for topology in ("ep2", "pp2"):
+        lane.solve(plan_inputs=put(tmp_path / "other.json", dict(release, release_topology=topology)))
+        with pytest.raises(ValueError, match="TP1 or TP2"):
+            lane.run()
+        assert not lane.broker.jobs
+    sources = release["expert_units"]
+    a, b = (f"{STACK}.{i}.w2" for i in (2, 3))
+    sources[a]["tensor"], sources[b]["tensor"] = sources[b]["tensor"], sources[a]["tensor"]
+    lane.solve(plan_inputs=put(tmp_path / "swap.json", release))
+    refused = lane.run()
+    assert refused["exit_code"] == 2 and refused["first_unmet"] == "dsv41_wave_decision"
+    assert "dsv41_b2" not in refused["attempts"]
+
+
+def test_native_controller_preflight_recovery_and_follow_up_plan(lane, tmp_path, monkeypatch):
+    backend = controller.dag_flux_backend.FluxBackend
+    init = backend.__init__
+    preview = lambda: controller.run_campaign(lane.recipe, lane.out, dry_run=True)
+    pending = preview()
+    assert pending["target"] == "dsv41_solve" and pending["expansion_pending"] == "dsv41_select"
+    assert "dsv41_solve" in pending["missing"] and pending["deferred"]["dsv41_solve"] == ["dsv41_select"]
+    with monkeypatch.context() as patch:
+        patch.setattr(backend, "__init__", lambda self, *a, **kw: init(self, *a, clock=lambda: lane.broker.now, **kw))
+        end = controller.run_campaign(lane.recipe, lane.out, records=tmp_path / "records", ledger=tmp_path / "ledger.db")
+    assert end["reason"] == "VERIFIED"
+    assert any("--check-worker" in job["args"] for job in lane.broker.jobs.values())
+    summary = dag.read(lane.out / "dag_efficiency_summary.json")
+    gates = {n: list(node["any_after"]) for n, node in end["nodes"].items() if node["any_after"]}
+    assert summary["any_after"] == gates and summary["opened_by"].keys() == gates.keys()
+    assert ["dsv41_capture"] in gates.values() and ["dsv41_depth_gate[refine]"] in gates.values()
+    published = lane.out / "status.json"
+    put(published, dict(end, expanded_from="f" * 64))
+    for action in (lambda: controller.campaign_status(lane.out), preview, lane.run):
+        with pytest.raises(ValueError, match="expanded_from"):
+            action()
+    put(published, {k: v for k, v in end.items() if k != "expanded_from"})
+    assert lane.run()["expanded_from"] == end["expanded_from"]
+    wave = dag.read(end["attempts"]["dsv41_select"]["pin"]["path"])["outputs"]["wave"]
+    recipe = dag.read(lane.recipe)
+    encode = dag.read(recipe["encode"]["path"])
+    encode["selective_manifests"].append(wave)
+    recipe["encode"] = put(tmp_path / "next-encode.json", encode)
+    put(lane.recipe, {k: v for k, v in recipe.items() if k not in ("sparse_policy", "b2")})
+    again = lane.run("dsv41_encode")
+    assert again["reason"] == "VERIFIED"
+    selected = dag.load_dsv41_json(**wave)[0]
+    units = {f"dsv41_encode[{u['unit_id']}]" for u in selected["units"]}
+    assert units and units == {name for name in again["nodes"] if "-w1-" in name}
+    for name in units:
+        assert again["attempts"][name] == end["attempts"][name]
+
+
+def test_research_curve_is_separate_from_executable_acquisitions(lane):
+    def arms(status, node, role):
+        ref = dag.read(status["attempts"][node]["pin"]["path"])["outputs"][role]
+        return dag.load_dsv41_json(**ref)[0]
+
+    baseline = lane.run()
+    lane.change("sparse_policy", mxl1={"512": 1.e-12})
+    with_curve = lane.run()
+    assert baseline["reason"] == with_curve["reason"] == "VERIFIED"
+    research = arms(with_curve, "dsv41_select", "selection")["research_arms"]["tier-512"]
+    assert research["assignments"] == [["MXL1", 512]] * 18
+    assert arms(baseline, "dsv41_select", "wave") == arms(with_curve, "dsv41_select", "wave")
+    assert arms(baseline, "dsv41_solve", "solve")["arms"] == arms(with_curve, "dsv41_solve", "solve")["arms"]
+
+
+def test_native_mxl1_curve_is_invalid(tmp_path):
+    from prismaquant.pqx_sparse_wave import validate_policy
+
+    plan = plan_for()
+    solve = dict(tier_rungs=plan["waves"][0]["tier_rungs"], min_rung_q256=256, target_rungs=[512],
+                 admission_limit_bytes=10**10, plan_inputs=put(tmp_path / "release.json", dict(release_topology="tp2")))
+    with pytest.raises(ValueError, match="MXL1"):
+        validate_policy(dict(solve=solve, mxl1={"1088": .1}, plan_sha256=put(tmp_path / "plan.json", plan)["sha256"]), plan)
+
+
+@pytest.mark.parametrize("change", ["input", "output"])
+def test_cold_accept_releases_ledger_and_rechecks_pins(lane, monkeypatch, tmp_path, change):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import closing
+    from threading import Event
+
+    first = lane.run("dsv41_select")
+    assert first["reason"] == "VERIFIED"
+    original = dag.accept_dsv41
+    paused, resume = Event(), Event()
+    files = {}
+
+    def hold(stage, spec, output):
+        result = original(stage, spec, output)
+        if stage == "dsv41_select":
+            files.update(input=Path(spec["draw"]["path"]), output=Path(result["selection"]["path"]))
+            paused.set()
+            assert resume.wait(120)
+        return result
+
+    monkeypatch.setattr(dag, "accept_dsv41", hold)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        running = executor.submit(lane.run)
+        try:
+            assert paused.wait(120)
+            _, docs, build, *_ = controller._family(lane.recipe, "dsv41_capture")
+            records = tmp_path / "records"
+            backend = controller.dag_flux_backend.FluxBackend(Path(lane.broker.source["checkout"]), records,
+                                                              fleet=controller._fleet(docs), clock=lambda: lane.broker.now)
+            with closing(controller.ControllerLedger(tmp_path / "ledger.db")) as ledger:
+                graph = build(docs, lane.out, "dsv41_capture")
+                tick = controller.Reconciler(graph, backend, ledger, records / "pins", out=tmp_path / "other").reconcile()
+                assert tick.pins["dsv41_capture"] == first["attempts"]["dsv41_capture"]["pin"]
+            path = files[change]
+            path.chmod(0o644)
+            raw = path.read_bytes()
+            path.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
+        finally:
+            resume.set()
+        end = running.result(timeout=120)
+    assert end["reason"] == "CONTRACT_FAILURE" and end["first_unmet"] == "dsv41_select"
+    assert "expanded_from" not in end and "dsv41_solve" not in end["attempts"]
+
+
+@pytest.mark.parametrize("anchor,budget", [(512, 1), (640, 2)])
+def test_tightest_target_requires_cheapest_real_acquisitions(anchor, budget):
+    from fractions import Fraction
+    from prismaquant import pqx_sparse_wave as wave
+
+    rungs = (256, 384, 512, 640)
+    panel = select.Wave0Panel((0,), {0: tuple(range(6))}, {0: (0,)}, {0: (3,)}, rungs, (anchor,), 14)
+    w0 = select.build_selective_encode_manifest(wave=0, panel=panel, requested_cells_by_layer={0: panel.cell_kind_map(0)},
+                                                packer=select.PackerConfig(allow_fill=False))
+    plan = sparse.make_sparse_plan(dict(layers=1), dict(experts=6, depth_layers=[0], o_groups=1,
+        menus=dict(routed=[1, 1.5, 2, 2.5], head=[4], attn=[3], shared=[3])), [w0], source_tensors_sha256=A)
+    current = np.array(plan["cell_states"]["0"]) == sparse.ENCODED
+    losses = np.tile([.29, .146, .073, .036], (6, 1))
+    surface = SimpleNamespace(tier_rungs=rungs, var_log_s={0: np.ones((3, 4))}, sampled_ok={0: np.ones((3, 4), bool)})
+    prices = SimpleNamespace(surface=surface, available_mask={0: current}, planned_b2={0: np.where(current, losses, np.nan)})
+    solve = dict(tier_rungs=list(rungs), min_rung_q256=256, target_rungs=[512, 384])
+    mask = np.ones_like(current)
+    bounds = {512: 3072, 384: 2304}, 0, 9216, Fraction(3)
+    targets = list(wave._targets(losses, mask, solve, bounds))
+
+    def acquire(limit):
+        return wave._boundary(prices, plan, dict(max_pairs=limit, solve=solve), losses, mask,
+                              [["URTQ1"] * 4] * 6, [1 / 6] * 6, targets, 2304)
+
+    requested, counts = acquire(budget)
+    assert set(requested[0]) == {(i, 256) for i in range(1, budget + 1)}
+    assert counts["feasibility"] == dict(wanted=budget, selected=budget, dropped=0)
+    assert counts["winner"]["dropped"] == counts["winner"]["wanted"] > 0
+    assert sum(c["selected"] for c in counts.values()) == budget
+    actual = sparse.rebuild_sparse_plan(plan, [w0, wave._pack(plan, requested)])
+    admitted = np.array(actual["cell_states"]["0"]) == sparse.ENCODED
+    solved = list(wave._targets(losses, admitted, solve, bounds))
+    assert sum(solved[1][1]) <= 2304
+    if budget > 1:
+        with pytest.raises(ValueError, match="too few pairs"):
+            acquire(budget - 1)
+
+
+@pytest.mark.parametrize("refused", [192, 512])
+def test_guard_floor_and_common_expert_estimator(refused):
+    from prismaquant.pqx_sparse_wave import _sparse_rate_menu
+
+    rungs = (128, 192, 256, 512, 640)
+    family = {str(q): "URTQ1" for q in rungs}
+    states = [[sparse.ENCODED if q == refused else sparse.MISSING for q in rungs]] * 2
+    plan = dict(allow_v11=True, cell_states={"0": states}, waves=[dict(codec_family=family, units=[])])
+    doc = dict(sparse_evidence=dict(seal=dict(plan=plan)), routing_evidence=dict(stacks={
+        STACK: dict(span_exposure=[[[1, 1]]] * 3)}))
+    shape = np.array([[5., 4., 3., 2., 1.]] * 3)
+    surface = SimpleNamespace(tier_rungs=rungs, layers=(0,), routing_prior_beta=.1, s_tilde={0: shape})
+    available = np.zeros((2, len(rungs)), dtype=bool)
+    available[1, rungs.index(refused)] = True
+    prices = SimpleNamespace(surface=surface, available_mask={0: available}, theta={0: np.array([1., 2.])})
+    costs, mask, *_ = _sparse_rate_menu(doc, prices, dict(solve={}), True)
+    assert mask[0].tolist() == [q > refused for q in rungs]
+    assert mask[1].all() and costs[1].tolist() == [30., 24., 18., 12., 6.]
+
+
+def test_refused_panel_does_not_report_zero_uncertainty():
+    from prismaquant.pqx_sparse_wave import _boundary
+
+    plan = dict(experts=1, waves=[dict(price_mode=select.PRICE_MODE_POST_THETA)], cell_states={"0": [["encoded", "not_encoded"]]})
+    surface = SimpleNamespace(tier_rungs=(256, 512), var_log_s={0: np.zeros((3, 2))},
+                              sampled_ok={0: np.array([[True, False]] * 3)})
+    prices = SimpleNamespace(surface=surface, available_mask={0: np.array([[True, False]])})
+    cells, _ = _boundary(prices, plan, dict(solve={}, max_pairs=1), np.array([[2., 1.]]), np.ones((1, 2), bool),
+                          [["URTQ1"] * 2], [1.], [(256, [256], {})], 256)
+    assert cells == {0: {(0, 512): "boundary"}}

@@ -1584,7 +1584,7 @@ def b2(spec, output, telemetry, device="cuda:0", request=Path("/scratch/request.
     common, sweep = _attach(spec)
     part, runtime, method, model = spec["part"], spec["runtime"], spec["pins"]["method"], _model(spec)
     # The facts of the release decision, from the bytes that this job opens, before any forward work.
-    decision = D.read_dsv41_decision(**spec["decision"], wave="wave_policy" in spec)
+    decision = D.read_dsv41_decision(**spec["decision"], wave="wave_inputs" in spec)
     plan, pool = D.open_pool(spec)
     facts = D.b2_facts(spec, plan, pool, D.generation(Path(spec["capture"]["root"]) / "GENERATION.json")["identity_sha256"], spec["b2"]["roster_sha256"])
     D.decided(decision["evidence"], facts)

@@ -1956,8 +1956,7 @@ def run_worker(run_stage, stage, request_path, digest, attempt):
         return code
 
 
-def campaign_status(out):
-    """Read the last observation without opening SQLite or querying the scheduler."""
+def _observation(out):
     saved = campaign_json(read_document(Path(out).resolve() / "status.json", 16 << 20)[0])
     require(saved["schema"] == "prismaquant.pact_status.v1" and saved["target"] in ALL_TARGETS
             and saved["exit_code"] in (0, 2, 3, 4, 5), "unknown status")
@@ -1965,6 +1964,17 @@ def campaign_status(out):
         require(saved["target"] in saved["nodes"] and saved["nodes"].keys() == saved["attempts"].keys()
                 and all(a["state"] == JobState.SUCCEEDED and a["pin"] for a in saved["attempts"].values()),
                 "incomplete status")
+    return saved
+
+
+def campaign_status(out):
+    """Check the published expansion against its terminal pin without querying the scheduler."""
+    saved = _observation(out)
+    if "expanded_from" in saved:
+        attempt = saved["attempts"]["dsv41_select"]
+        receipt = _doc(attempt["pin"])
+        require(receipt["node_key"] == attempt["key"] and saved["expanded_from"] == codec.sha256(
+            receipt["outputs"] | {"@result": dict(sha256=attempt["key"])}), "invalid status expanded_from")
     return saved
 
 
@@ -1996,7 +2006,7 @@ def campaign_snapshot(plan, result, records):
 
 
 def _status_nodes(graph):
-    return {n: dict(after=node.after, resources=asdict(node.resource_req)) for n, node in graph.nodes.items()}
+    return {n: dict(after=node.after, any_after=node.any_after, resources=asdict(node.resource_req)) for n, node in graph.nodes.items()}
 
 
 def _preview_campaign(graph, plan, saved, gate):
@@ -2035,8 +2045,12 @@ def _preview_campaign(graph, plan, saved, gate):
             if size > capacity[fs]:
                 return plan | dict(exit_code=3, reason="RESOURCE_REFUSAL", first_unmet=name, device=fs,
                                    requested=size, available=capacity[fs])
-    return plan | dict(exit_code=0, reason="PREVIEW", missing=missing, first_unmet=next(iter(missing), None),
-                       deferred={n: [p for p in graph.parents[n] if p not in accepted] for n in missing if n not in bound})
+    deferred = {n: [p for p in graph.parents[n] if p not in accepted] for n in missing if n not in bound}
+    if graph.expansion and not graph.expanded_from:
+        plan["expansion_pending"] = graph.expansion[0]
+        missing.append(plan["target"])
+        deferred[plan["target"]] = [graph.expansion[0]]
+    return plan | dict(exit_code=0, reason="PREVIEW", missing=missing, first_unmet=next(iter(missing), None), deferred=deferred)
 
 
 def _limits(profile, live):
@@ -2177,7 +2191,6 @@ def _run_campaign(stack, spec, out, until, dry_run, backend, ledger, records, fe
     if federated_state_dir is not None and "federated" not in docs["execution"]:
         docs = docs | dict(execution=docs["execution"] | dict(federated={}))
     profile = docs["execution"]
-    saved = campaign_status(out) if dry_run and (out / "status.json").exists() else {}
     checkout = Path(__file__).resolve().parents[1]
     native = not dry_run and backend is None
     if native:
@@ -2223,6 +2236,10 @@ def _run_campaign(stack, spec, out, until, dry_run, backend, ledger, records, fe
         if name in nodes and world > (available := graph.nodes[name].resource_req.nodes):
             return plan | dict(exit_code=3, reason="RESOURCE_REFUSAL", first_unmet=name,
                                requested_ranks=world, available_ranks=available)
+    saved = _observation(out) if (dry_run or graph.expansion) and (out / "status.json").exists() else {}
+    if graph.expansion and saved.get("recipe") == plan["recipe"] and saved["target"] == until and "expanded_from" in saved:
+        attempt = saved["attempts"][graph.expansion[0]]
+        graph.published_expansion[attempt["key"]] = saved["expanded_from"]
     if dry_run:
         return _preview_campaign(graph, plan, saved.get("attempts", {}), gate)
     require_share(out)
@@ -2232,12 +2249,15 @@ def _run_campaign(stack, spec, out, until, dry_run, backend, ledger, records, fe
         if native:
             from .pqx_runtime import PIN
 
-            require(docs["plan"].get("lane", "pqx") == "pqx", "native preflight requires a PQX plan")
-            runtime = codec.sha256(dict(
-                lane="pqx", pin=PIN,
-                environment=docs["plan"].get("environment"), stages=sorted({stage_of(n) for n in graph.nodes}),
-                draw=docs.get("draw"), measurement=docs.get("measurement"), execution=docs["execution"],
-            ))
+            if "plan" in docs:
+                require(docs["plan"].get("lane", "pqx") == "pqx", "native preflight requires a PQX plan")
+                inputs = dict(environment=docs["plan"].get("environment"), draw=docs.get("draw"), measurement=docs.get("measurement"))
+            elif "runtime" in docs:
+                inputs = dict(runtime=docs["runtime"], pins=docs["pins"])
+            else:
+                inputs = dict(recipe=plan["recipe"])
+            runtime = codec.sha256(dict(lane="pqx", pin=PIN, stages=sorted({stage_of(n) for n in graph.nodes}),
+                                        execution=docs["execution"], **inputs))
             verified = _worker_checks(checkout, source, runtime)
         _preflight(graph, docs, backend, verified)
     publish_atomic(out / "revisions", raw, name=plan["recipe"])

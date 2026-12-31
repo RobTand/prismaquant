@@ -15023,24 +15023,53 @@ The second wave appends one manifest at the next index.
   `tier_rungs`, `min_rung_q256`, `target_rungs` and `admission_limit_bytes`. Each target caps the mean
   rate in units of 1/256 bit per weight. Give the per-rank budget left for routed payloads and MX workspace
   after all other costs, including fixed weights, tables, scale overhead for URTQ1, buffers and KV.
-  The exact tier DP uses equal-size expert triples. MXFP4 includes its scale bytes at 4.25 bits per weight.
-  With an MX anchor the solver reserves 930,000,000 bytes per TP1 rank or 590,000,000 per TP2 rank once.
-  The reserve covers MX passes of up to 2,048 tokens. The payload estimate cannot certify serving residency.
-* Optional `routing_prior_beta` controls the exposure prior. Omit `flip_mu` for the sparse empirical prices.
-  Explicit zero selects pooled distortion. A positive value also charges the exposure share of each stack
-  times the distortion and `flip_mu` (#6650). A paired discount requires a strict win in every span.
-  The optional `mxl1` map supplies positive relative distortion by decimal rung string. This research
-  curve competes during selection. No MXL1 writer exists in this checkout. Only URTQ1 goes to the encoder.
-  Native MXFP4 uses the verified source. A predicted MXL1 cell cannot appear in the final assignment.
-* The derived `dsv41.wave_decision.v1` binds each seal and the policy. The selector fits the verified B2
-  receipts. It uses the fitted surface to request a replacement for each expert with no admitted rate.
-  Only the selector can use an empty admission mask. It then ranks missing Pareto winners
-  and uncertain neighbors. Frozen rank-one pricing uses only winners and guard fallbacks. Layers 0 through 6 receive extra
-  priority proportional to flip exposure. Refinement disables padding. The controller accepts the
-  exact selected manifest and plan before `CampaignGraph.expand` appends their descendants.
-  Recovery repeats this operation from the same accepted pins. The controller records the expanded
-  parents and digest in status and telemetry. The existing preloads and reverse cuts score only new
-  cells. The join requires identical contributions and disjoint scores.
+  Use TP1 or TP2 with EP=1 and PP=1. The controller checks this before dispatch. The exact tier DP
+  uses equal-size expert triples. MXFP4 includes its scale bytes at 4.25 bits per weight.
+* With a native MX rung, reserve projection workspace once per rank. The bound follows
+  `vllm-pqx` commit `e0754af82`, `runtime_contract.MX_MOE_PASS_ROWS` and `ops._mx_moe_pass`.
+  Use `S = 2048 × experts_per_token`, hidden size `H`, and local intermediate width
+  `I = moe_intermediate_size / tp_size`. Read the dimensions from the verified projection shapes.
+  FP32 terms take `4SH` bytes. Add the largest of the following live allocations.
+  - Repeated BF16 inputs take `2SH` bytes.
+  - BF16 gate and up, their FP32 copies and three FP32 activation temporaries take `24SI` bytes.
+  - Gate and up, the activation, BF16 intermediate and two FP32 reduction buffers take
+    `18SI + 8 × 2048 × H` bytes.
+  For H=5120, width 2304 and six routes, this gives 931,135,488 bytes for TP1 or 591,396,864 for TP2.
+  Charge the caller's output, routing metadata, allocator and other kernel costs separately.
+  This research bound does not certify serving residency or change the pinned runtime.
+* Optional `routing_prior_beta` controls the exposure prior. Omit `flip_mu` to use the same empirical
+  sensitivity for measured and missing rungs. Explicit zero selects pooled distortion. A positive value
+  adds the stack exposure share times the distortion and `flip_mu` (#6650).
+  A paired discount requires a strict win in every span. The optional `mxl1` map gives positive relative
+  distortion by non-native rung string. The selector reports this alternative in `research_arms`.
+  It cannot change acquisitions, feasibility or the final solve. Only URTQ1 goes to the encoder.
+  Native MXFP4 uses the verified source.
+* Each `dsv41.wave_decision.v1` binds its seal and release input. The controller checks the actual
+  source names, shapes, group slices and menus against the physical pool and the claimed roster.
+  The frontier reader repeats the release check. A change to targets, `max_pairs` or flip weight
+  invalidates selection and solve. It preserves all initial B2 results.
+* The selector first reserves a rate above the highest rejected rung for each expert with no admission.
+  It then takes the largest remaining savings in Q256 until the cheapest available or requested
+  assignment fits every target and byte cap. Each expert can save at most the difference between
+  its cheapest admitted and cheapest possible rate. Thus the reservation uses the fewest pairs.
+  An insufficient pair budget stops selection before dispatch. New cells still have to pass the guard.
+  The remaining slots go to missing Pareto winners and uncertain neighbors. An unsampled panel
+  cannot establish certainty. Frozen rank-one pricing omits optional neighbors. The #6635 DSV4.1
+  policy gives extra priority to flip exposure in layers 0 through 6. Early route changes can affect
+  more downstream layers. This cutoff affects acquisition only. The selection receipt gives wanted,
+  selected and dropped counts for each category in `acquisitions`. Each pair has one category.
+  The manifest lists rates required for feasibility as winners. Refinement disables padding.
+* The controller checks the selected manifest and plan before `CampaignGraph.expand` appends
+  descendants. It checks revision names against the complete graph before dispatching the extension.
+  A preview lists the pending barrier and final target. A restart derives the same expansion from
+  accepted pins and checks any published `expanded_from` for this recipe, target and selector key.
+  Each unit reads its manifest. Identical bytes with the same SHA-256 pin reuse a bounded index of validated units.
+  The controller checks cold wave results outside the ledger lock. It then recovers the attempt
+  under lock and checks the request, completion and file pins again before publication.
+  Status and telemetry show content parents in `after` (telemetry `parents`) and dispatch gates in
+  `any_after`. Only the first accepted gate member enters critical path timing. Gates supply no
+  cache keys, so a later plan can reuse the selected encodes. Preloads and reverse cuts score
+  only new cells. The join requires identical contributions and disjoint scores.
 * `dsv41_solve` uses only admitted triples. It emits a `prismaquant.dsv41_sparse_solve.v1` research
   proposal in layer and expert order. Each pair records the family and rate. Keep export separate.
   The release gate still requires human `approved_solve_sha256`. This path changes no serving default.

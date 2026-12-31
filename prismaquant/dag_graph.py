@@ -29,6 +29,8 @@ class Node:
     cache_group: str | None = None
     #: Wait for one acceptance. These nodes supply no input pins.
     any_after: tuple[str, ...] = ()
+    #: A private stage can verify its immutable inputs outside the admission lock.
+    verify_inputs: Callable[[dict], None] | None = None
 
 
 def stage_of(name):
@@ -238,6 +240,7 @@ class CampaignGraph:
         check.require((root is None) == (prepare is None) == (accept is None) == (store is None), "incomplete stage contract")
         self.root, self.prepare, self.accept, self.store = root, prepare, accept, store
         self.expansion, self.expanded_from = expansion, None
+        self.published_expansion = {}
         check.require(expansion is None or isinstance(expansion, tuple) and len(expansion) == 2
                       and expansion[0] in nodes and callable(expansion[1]), "invalid expansion barrier")
         self.nodes = self._initial = self._ordered(nodes)
@@ -270,6 +273,8 @@ class CampaignGraph:
         for ref in receipt.values():
             check.sha256(check.mapping(ref, where="barrier output").get("sha256"), where="expansion input")
         pin = codec.sha256(receipt)
+        key = receipt["@result"]["sha256"]
+        check.require(self.published_expansion.get(key, pin) == pin, "status expanded_from differs from the accepted barrier")
         if self.expanded_from is not None:
             check.require(pin == self.expanded_from, "changed expansion input")
             return ()
@@ -279,7 +284,9 @@ class CampaignGraph:
         descendants = {barrier}
         for name in ordered:
             if name in extra:
-                check.require(not descendants.isdisjoint(extra[name].after), f"{name}: expansion bypasses {barrier}")
+                node = extra[name]
+                check.require(not descendants.isdisjoint(node.after) or node.any_after and descendants.issuperset(node.any_after),
+                              f"{name}: expansion bypasses {barrier}")
                 descendants.add(name)
         added = {n: ordered[n] for n in ordered if n in extra}
         self._extra = added
