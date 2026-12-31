@@ -79,6 +79,7 @@ CONTROLLER_KEYS = {"roster_kind", "tiers", "tier_sources", "default_tier", "arm_
 FAMILIES = {family.SCHEMA: family for family in (pqx_dsv41_dag, g3_dag)}
 ALL_TARGETS = (*TARGETS, *(target for family in FAMILIES.values() for target in family.TARGETS))
 PRIVATE = (GPU - {"measure"}) | EXPORT | pqx_dsv41_dag.STAGES | g3_dag.STAGES | {"federated_collect"}
+PILOT_SOLVE = "trusted_dsv41_solve"
 FALLBACK = VolunteerRoute.ROUTE_TRUSTED_FLUX_FALLBACK
 
 
@@ -1245,6 +1246,7 @@ def federated_pilot_graph(base, pilot, *, controller=None, staging_store=None, m
     if dsv:
         depend(score, seal)
         add(solve, 6, (score, seal))
+        nodes[solve] = replace(nodes[solve], operation=PILOT_SOLVE)
     add("mode_a", 7, (seal, score, solve))
     if dsv:
         add("dsv41_export", 8, ("mode_a", solve))
@@ -1330,7 +1332,7 @@ def federated_pilot_graph(base, pilot, *, controller=None, staging_store=None, m
             _accept_verdict(WorkManifestV2.parse(request["manifest"]), _doc(request["collection"]),
                             _doc(pins["verdict"]), pilot.verifier_public_key, controller)
             return pins
-        pins = pilot.accept(stage, request, output)
+        pins = pilot.accept(solve if stage == PILOT_SOLVE else stage, request, output)
         if stage == "expert_prep":
             validate = public_metadata if store is not None else prepared_inputs
             validate(WorkManifestV2.parse(request["manifest"]), pins, maximum)
@@ -1355,7 +1357,7 @@ def federated_pilot_graph(base, pilot, *, controller=None, staging_store=None, m
                     verifier_key=pilot.verifier_public_key)
         return pins
 
-    extra = {stage_of(name) for name in work}
+    extra = {nodes[name].operation or stage_of(name) for name in work}
     return CampaignGraph(nodes, root=base.root, prepare=prepare, accept=accept, store=base.store)
 
 
@@ -1930,21 +1932,23 @@ def run_worker(run_stage, stage, request_path, digest, attempt):
         if rank:
             directory = directory.with_name(f"{attempt}-rank-{rank}")
         directory.mkdir()
-        output = directory / ("result" if stage in PRIVATE else "stage")
+        operation = request.get("operation", stage)
+        require(operation == stage or (stage, operation) == ("dsv41_solve", PILOT_SOLVE), "wrong worker operation")
+        output = directory / ("result" if operation in PRIVATE else "stage")
         evidence = {}
         telemetry = WorkerTelemetry(native if not rank else directory)
         with telemetry.hardware() if os.environ.get("CUDA_VISIBLE_DEVICES", "-1") not in ("", "-1") else nullcontext():
-            if stage in pqx_dsv41_dag.STAGES:  # These workers time their own reads, encoding and writes.
+            if operation in pqx_dsv41_dag.STAGES:  # These workers time their own reads, encoding and writes.
                 from .pqx_dsv41_workers import execute_dsv41
                 evidence["memory"] = execute_dsv41(pqx_dsv41_dag.attempt_spec(request), output, telemetry)
-            elif stage in g3_dag.STAGES:
+            elif operation in g3_dag.STAGES:
                 run_stage(stage, request["spec"], output, telemetry)
             else:
                 with telemetry.span("compute"):
                     _execute(run_stage, stage, request["spec"], output)
         if not rank:
             with telemetry.span("verify"):
-                tree = _campaign_tree(output, stage, sync=True)
+                tree = _campaign_tree(output, operation, sync=True)
             publish_staged_json(directory / "completion.json", dict(key=path.parent.name, request=digest,
                                 attempt=int(attempt), tree=tree, **evidence))
         return 0

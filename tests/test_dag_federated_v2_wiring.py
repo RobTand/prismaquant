@@ -625,6 +625,58 @@ def json_pin(path, doc):
     return campaign._file(path)
 
 
+def test_trusted_solve_publishes_and_recovers_the_same_solution(ctx, tmp_path, monkeypatch):
+    base, pilot = pilot_graph(ctx, tmp_path, DagModelFamily.DSV41_UNIT_JSON)
+    name, seen = "dsv41_solve", []
+
+    def accept(stage, spec, output):
+        seen.append((stage, spec, output.name))
+        return dict(solution=campaign._file(output / "solution.json"))
+
+    def bind():
+        trusted = replace(pilot, prepare=lambda stage, parents: dict(stage=stage), accept=accept)
+        graph = campaign.federated_pilot_graph(base, trusted, max_failures=1)
+        parents = {p: SimpleNamespace(spec=SimpleNamespace(node_key=str(i + 1) * 64))
+                   for i, p in enumerate(graph.parents[name])}
+        node = graph.nodes[name]
+        job = graph.bind(name, parents, dict.fromkeys(parents, {})).on_hosts(node, 1, ("dl380g10",))
+        assert job.spec.operation not in campaign.PRIVATE and "limits" not in job.request
+        return graph, node, job
+
+    def run(args):
+        stage, spec, output = args
+        assert stage == name and wire.loads(Path(spec).read_bytes()) == dict(stage=name)
+        json_pin(Path(output) / "solution.json", dict(chosen=42))
+
+    graph, node, job = bind()
+    record = job.attempt(1, write=True)
+    monkeypatch.setenv("OUT", str(job.root / "1"))
+    assert campaign.run_worker(run, name, *record.argv[-3:]) == 0
+    installed = job.verify(node, record, graph.accept, install=True)
+    assert campaign._doc(installed["solution"]) == dict(chosen=42)
+    graph, node, restarted = bind()
+    assert restarted.verify(node, record, graph.accept, install=False) == installed
+    assert seen == [(name, dict(stage=name), "result")] * 2
+
+
+@pytest.mark.parametrize("missing", ["limits", "memory"])
+def test_native_solve_needs_memory_limits_and_evidence(tmp_path, missing):
+    name = "dsv41_solve"
+    node = Node(("worker", name))
+    if missing == "memory":
+        node = replace(node, resource_req=replace(node.resource_req, host_limit_bytes=1 << 30))
+    graph = CampaignGraph({name: node}, root=tmp_path, prepare=lambda *_: dict(op="solve"),
+                          accept=lambda *_: pytest.fail("accepted without memory evidence"), store=campaign.CampaignStore)
+    job = graph.bind(name, {}, {}).on_hosts(node, 1, ("dl380g10",))
+    assert job.spec.operation == name and name in campaign.PRIVATE
+    result = job.root / "1" / "result"
+    json_pin(result / "solve.json", {})
+    campaign.publish_staged_json(result.parent / "completion.json", dict(key=job.spec.node_key, attempt=1,
+                                 request=job.digest, tree=campaign._campaign_tree(result, name)))
+    with pytest.raises(KeyError, match=missing):
+        job.verify(node, job.attempt(1), graph.accept, install=True)
+
+
 def test_qwen_stage9_prepares_with_the_rebound_catalog(ctx, tmp_path):
     base, spec = pilot_graph(ctx, tmp_path, DagModelFamily.QWEN4_WIRE_CATALOG)
     docs = dict(draw={}, selection=dict(stage4=dict(arms=dict(student=dict(assignment="approved")))))

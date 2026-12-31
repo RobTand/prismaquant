@@ -31,6 +31,8 @@ class Node:
     any_after: tuple[str, ...] = ()
     #: A private stage can verify its immutable inputs outside the admission lock.
     verify_inputs: Callable[[dict], None] | None = None
+    #: Bind the worker contract separately when two graphs share a public stage name.
+    operation: str | None = None
 
 
 def stage_of(name):
@@ -313,11 +315,13 @@ class CampaignGraph:
                 label = f"{parent}/{role}"
                 check.require(label not in pins, "duplicate input pin")
                 pins[label] = ref["sha256"]
-        stage = stage_of(name)
+        stage = node.operation or stage_of(name)
         after = tuple(bound[p].spec.node_key for p in parents)
         request = None
         if self.prepare:
             request = dict(schema="prismaquant.pact_job.v1", name=name, spec=self.prepare(name, parents))
+            if node.operation:
+                request["operation"] = stage
             if node.revision is not None:
                 check.require(type(node.revision) in (str, int) and str(node.revision).strip(), "invalid revision")
                 request["revision"] = node.revision
