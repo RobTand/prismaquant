@@ -860,7 +860,7 @@ def _dynamic_recipe(world, monkeypatch, target=512, *, anchor=256, mixed=False):
             n, k = shapes[leaf] = shape_of(leaf)
             units[leaf] = dict(in_features=k, out_features=n, structure="routed_moe" if ".experts." in leaf else "dense")
             rows[leaf] = {r: dict(rate=r, shape=[n, k]) for r in dag.menu_of(leaf, plan["menus"])}
-    roster = dag.dsv41_roster_sha256([rows], world.pins["source"], plan=plan)
+    roster = dag.dsv41_roster_sha256([rows], world.pins["source"], plan=plan, allow_v11=dag.plan_allows_v11(plan))
     units["lm_head"] = units.pop("head")
     sources, slices = {"lm_head": "head.weight"}, {}
     for name, unit in units.items():
