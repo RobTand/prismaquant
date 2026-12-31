@@ -386,7 +386,7 @@ def _parse_pqx_unit_menu(name, unit, menu, *, compat_profile, tokens, v11, unifi
     from .pact_v2_binder import extended_assignment_rate, unit_allows_half_bits
     from .pqx_spec import (HOST_BF16_FORMAT, LOOKUP_STRUCTURES, NATIVE_LEAF_FORMATS,
                            parse_exl3_format_name, pqx_lookup_bytes)
-    from .urtq_spec import is_urtq_format_name, parse_urtq_format_name
+    from .urtq_spec import MXL1_TOKEN, is_mxl1_format_name, is_urtq_format_name, parse_mxl1_format_name, parse_urtq_format_name
 
     shape = [unit["out_features"], unit["in_features"]]
     lookup = unit.get("structure") in LOOKUP_STRUCTURES
@@ -396,8 +396,14 @@ def _parse_pqx_unit_menu(name, unit, menu, *, compat_profile, tokens, v11, unifi
             require(bad_key not in row, f"{name}/{fmt}: raw sensitivity row must not carry {bad_key}")
         if lookup:
             layout = pqx_lookup_bytes(name, unit, fmt, unified_memory, require=require)
-        native = is_urtq_format_name(fmt)
-        rate = (None if lookup or fmt in NATIVE_LEAF_FORMATS else parse_urtq_format_name(fmt, allow_v11=v11) if native
+        lattice = is_mxl1_format_name(fmt)
+        if lattice:
+            from .mxl1 import layout_for
+            require(MXL1_TOKEN in tokens and row.get("mxl1") == unit.get("mxl1"), f"{name}: MXL1 plane differs from schedule")
+            layout_for(shape[1], shape[0], parse_mxl1_format_name(fmt), row.get("mxl1"))
+        native = lattice or is_urtq_format_name(fmt)
+        rate = (None if lookup or fmt in NATIVE_LEAF_FORMATS else parse_mxl1_format_name(fmt) if lattice
+                else parse_urtq_format_name(fmt, allow_v11=v11) if native
                 else extended_assignment_rate(fmt, compat_profile, tokens).k if fmt.startswith("EXL3_EXT_")
                 else parse_exl3_format_name(fmt))
         if native:
@@ -844,7 +850,7 @@ def assemble_pqx_prices(spec, base, output, *, gate_estimator=GATE_ESTIMATOR):
                                 compat_profile=compat_profile, must_understand=must_understand, fused_groups=fused,
                                 runtime=spec.get("runtime"), serving_target=spec.get("serving_target"),
                                 unified_memory=fixed.get("unified_memory"))
-    part = {k: spec[k] for k in ("partition", "release_topology") if k in spec}
+    part = {k: spec[k] for k in ("partition", "release_topology", "codec_family") if k in spec}
     if "partition" in part:
         pqx_check_partition(part["partition"], units, len(resident))
     schedule = dict(lane="pqx", byte_scope=PQX_BYTE_SCOPE, units=units, gated=gated, blocks=list(blocks),

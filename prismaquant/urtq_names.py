@@ -1,5 +1,5 @@
 """Exact URTQ1 tile rates and PACT names."""
-from .pqx_rates import HALF_MASK, URTQ1_QUARTER_RATES_TOKEN, ResolvedRate, TileRate
+from .pqx_rates import HALF_MASK, MXL1_RATES, MXL1_TOKEN, URTQ1_QUARTER_RATES_TOKEN, ResolvedRate, TileRate, mxl1_q
 
 FAMILY = "URTQ1"
 RATES = (1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5, 5.5, 6, 6.5, 7, 8)
@@ -52,3 +52,21 @@ def parse_urtq_format_name(fmt, *, allow_v11=False):
     rate = _NAMES[fmt]
     urtq_rate(rate, allow_v11=allow_v11)
     return rate
+
+
+MXL1 = "MXL1"
+_MXL1_NAMES = {f"MXL1_K4_{int(4 * r)}": r for r in MXL1_RATES}
+
+
+def is_mxl1_format_name(fmt):
+    return isinstance(fmt, str) and fmt.startswith("MXL1_")
+
+
+def format_mxl1_name(rate):
+    return f"MXL1_K4_{mxl1_q(rate)}"
+
+
+def parse_mxl1_format_name(fmt):
+    if not is_mxl1_format_name(fmt) or fmt not in _MXL1_NAMES:
+        raise ValueError(f"invalid MXL1 format {fmt!r}")
+    return _MXL1_NAMES[fmt]

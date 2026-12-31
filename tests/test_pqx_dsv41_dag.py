@@ -47,6 +47,7 @@ from tests.dag_fixtures.pqx_dsv41_dag import (
     fake_b2,
     fake_encode,
     fake_parity,
+    fake_triton,
     live_result,
     make_broker,
     make_world,
@@ -2381,51 +2382,6 @@ def test_pool_deltas_uses_chunked_render_bit_exact_on_head(monkeypatch):
     assert torch.equal(source, source_orig)
     assert finished == [("head.safetensors", "head")]
     assert deltas("head") is out
-
-
-def fake_triton(monkeypatch):
-    """The render kernel on the CPU. NumPy runs the body of the kernel for many tiles at once, and an offset outside a plane fails."""
-    import numpy as np
-    import torch
-
-    class V(np.ndarray):
-        def to(self, dtype, bitcast=False):
-            return self.view(dtype) if bitcast else self.astype(dtype)
-
-    class Pointer:
-        def __init__(self, plane, at=0):
-            self.plane, self.at = plane, at
-
-        def __add__(self, offset):
-            assert np.asarray(offset).min() >= 0
-            return Pointer(self.plane, self.at + offset)
-
-    def store(pointer, value):
-        pointer.plane[pointer.at] = value
-
-    class Launch:
-        def __init__(self, body):
-            self.body = body
-
-        def __getitem__(self, grid):
-            def launch(*args, num_warps, **constants):
-                assert all(x.is_contiguous() for x in args if isinstance(x, torch.Tensor))
-                for lo in range(0, *grid, 8192):
-                    tl.program_id = lambda axis: np.arange(lo, min(lo + 8192, *grid))[:, None].view(V)
-                    self.body(*(Pointer(x.reshape(-1).numpy()) if isinstance(x, torch.Tensor) else np.full((1, 1), x, np.int32).view(V) for x in args), **constants)
-            return launch
-
-    asm = {"mul.rn.f32 $0, $1, $2;": np.multiply, "sub.rn.f32 $0, $1, $2;": np.subtract}
-    tl = SimpleNamespace(constexpr=int, arange=lambda a, b: np.arange(a, b, dtype=np.int32).view(V), full=lambda shape, x, dtype: np.full(shape, x, dtype), store=store,
-                         load=lambda p: p.plane[p.at].view(V), where=lambda c, a, b: np.where(c, a, b).view(V),
-                         inline_asm_elementwise=lambda text, constraints, args, **_: asm[text](*args),
-                         **{k: getattr(np, k) for k in ("int32", "int64", "uint32", "uint64", "float32")})
-    monkeypatch.setitem(sys.modules, "triton", SimpleNamespace(jit=Launch, language=tl))
-    monkeypatch.setitem(sys.modules, "triton.language", tl)
-    monkeypatch.setattr(K, "_TRITON_RENDER_SUB_KERNEL", None)
-    monkeypatch.setattr(K, "_TRITON_URTQ_BOOKS", {})
-    monkeypatch.setattr(K, "_TRITON_URTQ_SCHEDULES", {})
-    return K._triton_render_sub_kernel()
 
 
 def random_planes(k, n, rate, gen):

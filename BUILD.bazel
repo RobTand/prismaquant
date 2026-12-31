@@ -242,6 +242,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/digests",
         ":prismaquant/ieee_matmul",
+        ":prismaquant/mxl1",
         ":prismaquant/pqx_pool",
         ":prismaquant/pqx_spec",
         ":prismaquant/tensor_digests",
@@ -5002,6 +5003,12 @@ pq_py_library(
     srcs = [
         "prismaquant/pqx_dsv41_contract.py",
     ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/mxl1",
+        ":prismaquant/urtq_names",
+        ":prismaquant/urtq_spec",
+    ],
 )
 
 pq_py_library(
@@ -5592,6 +5599,19 @@ pq_py_library(
     ],
 )
 
+pq_py_library(
+    name = "prismaquant/mxl1",
+    srcs = [
+        "prismaquant/mxl1.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+        ":prismaquant/pqx_rates",
+        "@pq_pip//numpy",
+    ],
+)
+
 filegroup(
     name = "files/prismaquant",
     srcs = glob(["prismaquant/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
@@ -5631,6 +5651,7 @@ pq_py_library(
         ":prismaquant/activation_operators",
         ":prismaquant/digests",
         ":prismaquant/exl3_lane",
+        ":prismaquant/mxl1",
         ":prismaquant/nvfp4_activation_contract",
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pact_campaign_mixed",
@@ -5848,7 +5869,6 @@ pq_py_library(
         ":prismaquant/pact_v2_binder",
         ":prismaquant/pact_v2_cli",
         ":prismaquant/pqx_b2_pool",
-        ":prismaquant/pqx_runtime",
         ":prismaquant/pqx_schedule",
         ":prismaquant/pqx_spec",
         ":prismaquant/pqx_topology",
@@ -7760,7 +7780,6 @@ pq_py_library(
         ":prismaquant/pqx_dsv41_contract",
         ":prismaquant/pqx_dsv41_pool",
         ":prismaquant/pqx_dsv41_sparse",
-        ":prismaquant/urtq_names",
         "@pq_pip//numpy",
     ],
 )
@@ -7885,6 +7904,7 @@ pq_py_library(
         ":prismaquant/pqx_spec",
         ":prismaquant/serving_scope",
         ":prismaquant/stock_formats",
+        ":prismaquant/urtq_names",
         ":prismaquant/urtq_spec",
     ],
 )
@@ -8079,6 +8099,7 @@ pq_py_library(
         ":prismaquant/dag_federated_contracts",
         ":prismaquant/digests",
         ":prismaquant/io_engine",
+        ":prismaquant/mxl1",
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pact_routed_tiered_dp",
         ":prismaquant/pqx_dsv41_contract",
@@ -8736,6 +8757,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/contract_checks",
         ":prismaquant/digests",
+        ":prismaquant/mxl1",
     ],
 )
 
@@ -9065,12 +9087,13 @@ pq_py_library(
         ":prismaquant/io_engine",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/registry",
+        ":prismaquant/mxl1",
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pqx_b2_pool",
+        ":prismaquant/pqx_dsv41_contract",
         ":prismaquant/pqx_dsv41_mode_a",
         ":prismaquant/pqx_pool",
         ":prismaquant/pqx_release_compiler",
-        ":prismaquant/pqx_runtime",
         ":prismaquant/pqx_schedule",
         ":prismaquant/pqx_spec",
         ":prismaquant/pqx_tiered_solve",
@@ -9428,6 +9451,7 @@ pq_py_library(
         ":prismaquant/dag_worker_telemetry",
         ":prismaquant/digests",
         ":prismaquant/io_engine",
+        ":prismaquant/mxl1",
         ":prismaquant/pqx_dsv41_dag",
         ":prismaquant/pqx_dsv41_sparse",
         ":prismaquant/urtq_names",
@@ -10366,6 +10390,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/digests",
+        ":prismaquant/mxl1",
         ":prismaquant/pqx_rates",
         ":prismaquant/pqx_spec",
         ":prismaquant/urtq_names",
@@ -11007,6 +11032,7 @@ pq_py_library(
         ":prismaquant/digests",
         ":prismaquant/io_engine",
         ":prismaquant/io_rs",
+        ":prismaquant/mxl1",
         ":prismaquant/pqx_checkpoint",
         ":prismaquant/pqx_pool",
         ":prismaquant/pqx_spec",
@@ -11385,6 +11411,7 @@ pq_py_library(
         ":prismaquant/contract_checks",
         ":prismaquant/digests",
         ":prismaquant/exl3_lane",
+        ":prismaquant/mxl1",
         ":prismaquant/pqx_runtime",
         ":prismaquant/pqx_spec",
         ":prismaquant/pqx_topology",
@@ -13298,6 +13325,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/digests",
+        ":prismaquant/mxl1",
         ":prismaquant/pqx_spec",
         ":prismaquant/safetensors_header",
     ],
@@ -13332,6 +13360,7 @@ pq_py_library(
         "prismaquant/pqx_dsv41_dag.py",
     ],
     data = [
+        "prismaquant/mxl1.py",
         "prismaquant/pact_routed_tiered_dp.py",
         "prismaquant/pact_selective_manifest.py",
         "prismaquant/pact_sparse_select.py",
@@ -13361,7 +13390,6 @@ pq_py_library(
         ":prismaquant/pqx_dsv41_pool",
         ":prismaquant/pqx_dsv41_sparse",
         ":prismaquant/urtq_names",
-        ":prismaquant/urtq_spec",
     ],
 )
 

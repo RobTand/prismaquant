@@ -9,8 +9,7 @@ from .pact_campaign_prices import _validate_doc_routing_evidence
 from .pact_routed_tiered_dp import DEFAULT_ROUTING_PRIOR_BETA
 from .pqx_b2_pool import _VerifiedSparseCost, check
 from .pqx_dsv41_contract import measured
-from .pqx_dsv41_pool import encode_dsv41_json, plan_allows_v11
-from .urtq_names import format_urtq_name
+from .pqx_dsv41_pool import encode_dsv41_json, plan_allows_v11, routed_format
 
 
 @dataclass(frozen=True)
@@ -44,7 +43,7 @@ def sparse_pool_prices(doc, *, routing_prior_beta=DEFAULT_ROUTING_PRIOR_BETA):
     native = select.native_anchor_rungs(wave["codec_family"], rungs, anchors)
     config = select.SparsePanelConfig(anchors, seed=wave["panel_seed"], price_mode=wave["price_mode"],
                                       routing_prior_beta=routing_prior_beta, b2_probes=wave["b2_probes"])
-    fmt = {q: format_urtq_name(layout.rate(q), allow_v11=plan_allows_v11(plan)) for q in rungs if q not in native}
+    fmt = {q: routed_format(plan, layout.rate(q), allow_v11=plan_allows_v11(plan)) for q in rungs if q not in native}
     frozen, observed, acquired, admitted, exposure, fill = [], {}, {}, {}, {}, {}
     for layer in range(plan["layers"]):
         key, stack = str(layer), f"layers.{layer}.ffn.experts"

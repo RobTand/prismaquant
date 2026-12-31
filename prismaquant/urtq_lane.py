@@ -6,15 +6,16 @@ import sys
 from dataclasses import dataclass
 
 from . import exl3_lane
+from .urtq_names import MXL1, is_mxl1_format_name, parse_mxl1_format_name
 from .urtq_spec import (ACTIVATION_CONTRACT, CODEBOOK, FAMILY, URTQ1_MARKER, urtq_linear_bytes, urtq_rate,
                         is_urtq_format_name, parse_urtq_format_name, render_urtq1)
 
 
 def trellis_lane(fmt):
-    """The hook module of a PQX trellis format name (``EXL3_*`` or ``URTQ1_*``), or ``None``."""
+    """The hook module of a PQX trellis format name (``EXL3_*``, ``MXL1_*`` or ``URTQ1_*``), or ``None``."""
     if exl3_lane.is_exl3_format_name(fmt):
         return exl3_lane
-    return sys.modules[__name__] if is_urtq_format_name(fmt) else None
+    return sys.modules[__name__] if is_urtq_format_name(fmt) or is_mxl1_format_name(fmt) else None
 
 
 def pqx_format(fmt):
@@ -51,17 +52,28 @@ def uniform_control_dominance(grid, q256, shape_multiset, *, expected_control_bi
 
 
 def _urtq_parse_rung(fmt, *, allow_v11=False):
+    if is_mxl1_format_name(fmt):
+        return MXL1, int(256 * parse_mxl1_format_name(fmt))
     rate = parse_urtq_format_name(fmt, allow_v11=allow_v11)
     return FAMILY, 16 * urtq_rate(rate, allow_v11=allow_v11).words
 
 
 def urtq_format_lane(fmt, *, allow_v11=False):
     family, q256 = _urtq_parse_rung(fmt, allow_v11=allow_v11)
-    return family, ACTIVATION_CONTRACT, q256
+    return family, "bf16" if family == MXL1 else ACTIVATION_CONTRACT, q256
 
 
 def _urtq_render(weight, fmt=None, *, qname=None, activations=None, levers=None):
     """The FP32 operator ``W_hat [N, K]``. Stage 1 scores ``dW`` in FP32 against the source."""
+    if is_mxl1_format_name(fmt):
+        from .urtq_spec import render_mxl1
+        t = (levers or {}).get("mxl1_tensors")
+        if not t or set(t) != {"mxl1_trellis", "mxl1_plane"}:
+            raise ValueError(f"{qname}: MXL1 render requires the stored pair")
+        w = render_mxl1(t["mxl1_trellis"].to(weight.device), t["mxl1_plane"], parse_mxl1_format_name(fmt))
+        if w.shape != weight.shape:
+            raise ValueError(f"{qname}: MXL1 shape differs from source")
+        return w
     if not levers or "urtq_tensors" not in levers:
         raise ValueError(f"{qname}: URTQ1 render requires the encoded urtq_tensors")
     t = levers["urtq_tensors"]
@@ -82,9 +94,18 @@ class UrtqShapeBits:
         return 8 * urtq_linear_bytes(*reversed(shape), self.rate).disk_bytes
 
 
+def _mxl1_shape_bits(shape):
+    raise ValueError(f"MXL1 {shape} requires the actual exponent span and exception count")
+
+
 def _urtq_format(canonical, *, structure=None):
     from .stock_formats import FormatSpec
 
+    if is_mxl1_format_name(canonical):
+        return FormatSpec(canonical, parse_mxl1_format_name(canonical), 32, 8, "uint8_e8m0", "fp4_e2m1",
+                          family="mxl1", bits_for_shape_fn=_mxl1_shape_bits, min_capability_sm=121,
+                          producer_eligible=False, render_owner="mxl1", requires_production_render=True,
+                          quantize_dequantize=_urtq_render)
     rate = parse_urtq_format_name(canonical)
     return FormatSpec(canonical, rate, 16, 16, "fp16", CODEBOOK, family="urtq1", bits_for_shape_fn=UrtqShapeBits(rate),
                       producer_eligible=False, render_owner="urtq1", requires_production_render=True,
@@ -92,14 +113,14 @@ def _urtq_format(canonical, *, structure=None):
 
 
 def _urtq_require_family(value, *, owner):
-    if value != FAMILY:
-        raise ValueError(f"{owner}: invalid URTQ1 family {value!r}")
+    if value not in (FAMILY, MXL1):
+        raise ValueError(f"{owner}: invalid PQX trellis family {value!r}")
     return value
 
 
 def _urtq_signature(fmt, shared_fields, *, structure=None):
     family, activation, q256 = urtq_format_lane(fmt)
-    fields = dict(family=family, grid=CODEBOOK, activation_contract=activation, q256=str(q256))
+    fields = dict(family=family, grid="mxl1" if family == MXL1 else CODEBOOK, activation_contract=activation, q256=str(q256))
     return tuple((k, v) for k, v in fields.items() if k in shared_fields)
 
 

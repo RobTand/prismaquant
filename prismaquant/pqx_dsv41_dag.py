@@ -31,15 +31,14 @@ import shutil
 from .dag_graph import CampaignGraph, Node, stage_of
 from .dag_protocol import ResourceReq
 from .digests import DIRECT_ASCII_STRICT as codec, IncrementalSha256, bytes_sha256hex, file_sha256hex
-from .pqx_dsv41_contract import DECISION_SCHEMA_V2, check_decision_v2_agreement, check_method, rejections
+from .pqx_dsv41_contract import DECISION_SCHEMA_V2, PLANES, cell_layout, cell_planes, check_decision_v2_agreement, check_method, rejections
 from .pqx_dsv41_pool import (
     DEPTH_LAYERS, _POOL_DTYPES, _file_stamp, _fmt_name, cells, check, check_depth_layers, check_shared,
     dsv41_header, encode_dsv41_json, expert_ids, is_digest, is_sparse_plan, leaves_of, load_dsv41_json,
-    make_plan, menu_of, need, parse_dsv41_json, plan_allows_v11, unit_rates,
+    check_families, make_plan, menu_of, need, parse_dsv41_json, plan_allows_v11, routed_format, unit_rates,
 )
 from .pqx_dsv41_sparse import check_sparse_manifest, check_sparse_plan, make_sparse_plan, native_shapes
 from .urtq_names import parse_urtq_format_name
-from .urtq_spec import check_urtq_tensors
 
 SCHEMA = "prismaquant.dsv41_campaign.v1"
 TARGETS = ("dsv41_capture", "dsv41_depth_gate", "dsv41_encode", "dsv41_b2_pilot", "dsv41_b2")
@@ -58,7 +57,6 @@ L2_GROUPS = ((20, 28), (28, 36))
 FAMILIES = ("spark", "celestia")
 NUMERICS = ("dsv41_common.py", "dsv41_engram.py", "dsv41_sweep.py")
 CONTRACT = "fp32_render_and_delta"
-PLANES = ("ext.trellis", "urtq1", "su", "sv")
 #: How a kind of host encodes. The batch and the tile limit are those of the qualified runs of that kind.
 KINDS = {"spark": dict(cores=10, batch=8, max_tiles=2048, unified=True, bank_cache=False),
          "celestia": dict(cores=6, batch=4, max_tiles=1024, unified=False, bank_cache=True),
@@ -93,6 +91,9 @@ def tree_sha(root, names=None):
 
 
 def _parse_fmt(name, *, allow_v11=False):
+    if name.startswith("MXL1_"):
+        from .urtq_names import parse_mxl1_format_name
+        return parse_mxl1_format_name(name)
     return parse_urtq_format_name(name, allow_v11=True) if allow_v11 else parse_urtq_format_name(name)
 
 
@@ -116,6 +117,8 @@ def worker_files(*, allow_v11=False, plan=None):
     base = ("pqx_dsv41_workers.py", "pqx_dsv41_contract.py")
     if is_sparse_plan(plan):
         base += ("pqx_dsv41_dag.py", *SPARSE_FILES)
+    if plan and "codec_family" in plan:
+        return tuple(dict.fromkeys((*base, "pqx_dsv41_dag.py", "pqx_dsv41_pool.py", "mxl1.py", *V11_CODEC_FILES)))
     return (*base, *V11_CODEC_FILES) if allow_v11 else base
 
 
@@ -124,6 +127,8 @@ def b2_writer_files(*, allow_v11=False, plan=None):
     base = ("pqx_dsv41_dag.py", "pqx_dsv41_workers.py", "pqx_dsv41_contract.py")
     if is_sparse_plan(plan):
         base += (*SPARSE_FILES, "pact_sparse_select.py", "pact_routed_tiered_dp.py")
+    if plan and "codec_family" in plan:
+        return tuple(dict.fromkeys((*base, "pqx_dsv41_pool.py", "mxl1.py", *V11_B2_FILES)))
     return (*base, *V11_B2_FILES) if allow_v11 else base
 
 
@@ -333,7 +338,13 @@ def _may(policy, *what):
     return True
 
 
-def encode_hosts(docs, fleet, unit):
+def uses_mxl1(plan, unit):
+    families = plan.get("codec_family")
+    return bool(families and unit["kind"] == "experts" and
+                any(families[str(int(256*r))] == "MXL1" for r in unit.get("rates", plan["menus"]["routed"])))
+
+
+def encode_hosts(docs, fleet, unit, *, plan=None):
     """The hosts of one unit, in inventory order. An added host also needs a pinned ``host_evidence.v1`` for exactly this image and wheel.
 
     Only the Sparks have measured dense and head rates."""
@@ -345,6 +356,8 @@ def encode_hosts(docs, fleet, unit):
         if not h.gpus or not _may(policy, h.host, "encode", unit["kind"], admission_span(unit)):
             continue
         kind = policy[h.host]["kind"]
+        if kind != "spark" and uses_mxl1(plan or docs.get("encode", {}), unit):
+            continue
         if h.host in BUILTIN_FLEET:
             ok = unit["kind"] == "experts" or kind == "spark"
         else:
@@ -360,6 +373,8 @@ def encode_plan(spec):
     """Do not let a worker expand a different box or interpret an unknown codec as URTQ1."""
     unit, plan = spec["unit"], spec.get("plan_doc")
     need(isinstance(plan, dict), "missing encode plan")
+    check_families(plan)
+    need(spec.get("mxl1", False) is ("codec_family" in plan), "codec family and MXL1 worker differ")
     if not is_sparse_plan(plan):
         need("expert_ids" not in unit and "selective_manifest" not in spec, "explicit expert IDs require a pinned sparse plan")
         return plan
@@ -374,12 +389,13 @@ def encode_plan(spec):
         need(box and wave["projections_per_expert"] == 3
              and codec.encoded(unit) == codec.encoded(sparse.routed_unit(box, pin, spec["source_tensors_sha256"])),
              "work unit differs from the selective manifest")
-        need(all(wave.get("codec_family", {}).get(str(q)) == "URTQ1" for q in box["rates_q256"]), "unsupported sparse encoder family")
+        need(all(wave.get("codec_family", {}).get(str(q)) == plan.get("codec_family", {}).get(str(q), "URTQ1")
+                 for q in box["rates_q256"]), "unsupported sparse encoder family")
     return plan
 
 
 def pilots(plan, *, routed_only=False, units=None):
-    """Sparse depth uses full-menu Wave-0 panels. Each complete expert supplies three live slots."""
+    """Use full-menu panels. MXL1 needs a whole expert for each live rate."""
     first = {}
     pool_units = plan["units"] if units is None else units
     for u in pool_units:
@@ -390,15 +406,15 @@ def pilots(plan, *, routed_only=False, units=None):
             first.setdefault((u["layer"], u["kind"]), u["id"])
     want = {(l, "experts") for l in plan["depth_layers"]} if routed_only else {(-1, "head"), *((l, k) for l in plan["depth_layers"] for k in ("dense", "experts"))}
     need(set(first) == want, "the plan has no required pilot units for each depth layer")
-    if is_sparse_plan(plan):
+    if is_sparse_plan(plan) or "codec_family" in plan:
         menu = plan["menus"]["routed"]
         for layer in plan["depth_layers"]:
-            full = [u for u in pool_units if u["layer"] == layer and u.get("rates") == menu]
+            full = [u for u in pool_units if u["layer"] == layer and u["kind"] == "experts" and u.get("rates", menu) == menu]
             need(full, f"layer {layer}: no pilot covers all planned routed rates")
             slots = 0
-            for i, unit in enumerate(sorted(full, key=lambda u: -len(u["expert_ids"]))):
+            for i, unit in enumerate(sorted(full, key=lambda u: -len(expert_ids(u)))):
                 first[layer, "experts" if not i else unit["id"]] = unit["id"]
-                slots += 3 * len(unit["expert_ids"])
+                slots += (1 if "codec_family" in plan else 3) * len(expert_ids(unit))
                 if slots >= len(menu):
                     break
     return first
@@ -441,16 +457,16 @@ def fisher_label(leaf):
     return "exact completion diagonal" if leaf == "head" else "completion-masked Rademacher estimate"
 
 
-def check_rows(name, rows, head, guard, *, allow_v11=False):
-    """Each row has exactly its four tensors, of the shapes and types of its rate, and no tensor is left. Its verdict follows from its record."""
+def check_rows(name, rows, head, guard, *, allow_v11=False, plan=None):
+    """Each row has exactly its tensors, of the shapes and types of its rate, and no tensor is left. Its verdict follows from its record."""
     own = []
-    v11_kw = dict(allow_v11=True) if allow_v11 else {}
     for r in rows:
-        mine = {k: f"{r['leaf']}|{r['format']}.{k}" for k in PLANES}
+        mine = {k: f"{r['leaf']}|{r['format']}.{k}" for k in cell_planes(r["format"])}
         own += mine.values()
         g, where = r["guard"], f"{name}: {r['leaf']} {r['rate']}"
-        need(set(mine.values()) <= set(head) and r["format"] == _fmt_name(r["rate"], allow_v11=allow_v11), f"{where}: tensors")
-        layout = check_urtq_tensors({k: head[v] for k, v in mine.items()}, r["rate"], r["scale_dtype"], r["shape"], **v11_kw)
+        codec = plan if plan and ".experts." in r["leaf"] else {}
+        need(set(mine.values()) <= set(head) and r["format"] == routed_format(codec, r["rate"], allow_v11=allow_v11), f"{where}: tensors")
+        layout = cell_layout(r, {k: head[v] for k, v in mine.items()}, allow_v11=allow_v11)
         need((r["wire_bytes"], r["resident_bytes"]) == (layout.disk_bytes, layout.resident_bytes), f"{where}: bytes")
         routed, price = ".ffn.experts." in r["leaf"], r.get("price")
         valid = (price == "unit (routed policy)" or isinstance(price, str) and re.fullmatch(
@@ -483,7 +499,7 @@ def check_unit_files(here, unit, plan, guard, digests, bind, *, rows=None, prelo
         need(m["bind"] == bind and m["guard"] == guard and m["digests"] == digests and set(m["files"]) == {file} <= have and is_digest(m["files"][file]["tensors_sha256"]), f"{unit['id']}/{name}: another job, guard, checkpoint or file")
         head = dsv41_header(here / file, m["files"][file]["tensors_sha256"] if preload else None)
         need(sum(b - a for a, b in (h["data_offsets"] for h in head.values())) == m["files"][file]["bytes"], f"{unit['id']}/{file}: payload bytes")
-        check_rows(name, m["rows"], head, guard, allow_v11=v11)
+        check_rows(name, m["rows"], head, guard, allow_v11=v11, plan=plan)
         if "expert_ids" in unit:
             from .pqx_dsv41_sparse import expert_file
             need(len(m["rows"]) == 3 and all(expert_file(r["leaf"], r["rate"]) == file for r in m["rows"]),
@@ -505,18 +521,27 @@ def check_unit_files(here, unit, plan, guard, digests, bind, *, rows=None, prelo
 # ---- live parity and the depth gate --------------------------------------------------------------------------------------
 
 
-def picked(cell_list, *, sparse=False):
+def picked(cell_list, *, sparse=False, families=None):
     """Choose mixed live rates for the parity bundle. Sparse pilots maximize coverage across complete experts."""
     good = {}
     for x, r, ok in sorted(cell_list):
         good.setdefault(x, []).extend([r] if ok else [])
+    triples = {}
+    if families:
+        for x in list(good):
+            if ".experts." in x:
+                triples.setdefault(x.rpartition(".")[0], []).append(x)
+        for stem, leaves in triples.items():
+            need(set(leaves) == {stem + "." + r for r in ("w1", "w2", "w3")}, f"incomplete expert {stem}")
+            good[stem] = sorted(set.intersection(*(set(good.pop(x)) for x in leaves)))
     lost = sorted(x for x, v in good.items() if not v)
     rates = {x: v[(int(x.split(".")[4]) if ".experts." in x else 0) % len(v)] for x, v in good.items() if v}
-    if sparse:
+    if sparse or triples:
         # Live MoE requires complete triples. Still check the stored guard on every admitted leaf.
-        incomplete = {x.rpartition(".")[0] for x in lost if ".experts." in x}
+        incomplete = {x.rpartition(".")[0] for x in lost if ".experts." in x and not triples}
         rates = {x: r for x, r in rates.items() if x.rpartition(".")[0] not in incomplete}
-        lost = [x for x in lost if ".experts." not in x]
+        if sparse:
+            lost = [x for x in lost if ".experts." not in x]
         # Match distinct rates to live slots. A greedy choice can strand a rate after guard rejections.
         slots = [x for x in rates if ".experts." in x]
         need(slots, "sparse pilot has no complete admitted expert")
@@ -534,15 +559,19 @@ def picked(cell_list, *, sparse=False):
         for rate in sorted({r for x in slots for r in good[x]}):
             assign(rate, set())
         rates.update(matched)
+        for stem, leaves in triples.items():
+            if stem in rates:
+                rates.update(dict.fromkeys(leaves, rates.pop(stem)))
     return rates, lost
 
 
-def check_live(name, doc, cell_list, limits, *, head=False, routed_only=False, sparse=False):
+def check_live(name, doc, cell_list, limits, *, head=False, routed_only=False, sparse=False, families=None):
     """The live plans ran for each leaf of ``cell_list``, which comes from the accepted units and never from the receipt.
 
     A layer needs a dense measurement and a MoE measurement (or MoE only when ``routed_only`` is set for a delta parity job).
     All errors are finite and within ``limits``, and no plan holds another number of bytes."""
-    (rates, lost), linear, moe = picked(cell_list, sparse=sparse), doc["live"]["linear"], doc["live"]["moe"]
+    (rates, lost), linear, moe = picked(cell_list, sparse=sparse, families=families), doc["live"]["linear"], doc["live"]["moe"]
+    need(doc.get("codec_family") == families, f"{name}: another parity codec family")
     need(not lost and doc["native_fallback"] == [], f"{name}: a native fallback that the plan does not have: {lost or doc['native_fallback']}")
     alone = {x: r for x, r in rates.items() if ".experts." not in x}
     routed = {x.rpartition(".")[0] for x in rates if ".experts." in x}
@@ -584,7 +613,7 @@ def check_parity(name, doc, spec, units):
     else:
         need(kinds == ({"head"} if spec["layer"] == -1 else {"dense", "experts"}), f"{name}: needs a dense and an expert unit")
     check_live(name, doc, listed, spec["limits"], head=spec["layer"] == -1, routed_only=routed_only,
-               sparse=any("expert_ids" in u["unit"] for u in units.values()))
+               sparse=any("expert_ids" in u["unit"] for u in units.values()), families=spec.get("plan_doc", {}).get("codec_family"))
     return doc
 
 
@@ -650,25 +679,32 @@ def check_paired_l2(pairs, menus, cells, grams_sha256):
         need(not all(losses[leaf, rows] > 0 for rows in L2_GROUPS), f"{leaf}: higher Fisher token loss on both row groups")
 
 
+def parity_families(plan, layer):
+    return ("spark",) if plan.get("codec_family") and int(layer) >= 0 else FAMILIES
+
+
 def check_depth(spec):
     """E-C: judge each parity receipt again, on each family, before the fan-out."""
     routed_only = bool(spec.get("routed_only"))
     layers = {str(l) for l in (spec["depth_layers"] if routed_only else (*spec["depth_layers"], -1))}
-    need(set(spec["parity"]) == layers and all(set(v) == set(FAMILIES) for v in spec["parity"].values()), f"the depth gate needs a parity receipt of the layers {sorted(layers)} on each of {FAMILIES}")
+    need(set(spec["parity"]) == layers and all(
+        "spark" in by and set(by) == set(parity_families(by["spark"]["spec"].get("plan_doc", {}), layer))
+        for layer, by in spec["parity"].items()),
+        f"the depth gate needs a parity receipt of the layers {sorted(layers)} on each required family")
     need(is_digest(spec["plan"].get("sha256")) and is_digest(spec["capture"].get("sha256")), "missing depth plan or capture digest")
     plan, plan_sha = load_dsv41_json(spec["plan"]["path"], spec["plan"]["sha256"])
     need(plan["depth_layers"] == spec["depth_layers"], "another depth plan")
     check_depth_layers(plan["layers"], plan["depth_layers"])
-    if is_sparse_plan(plan):
+    if is_sparse_plan(plan) or "codec_family" in plan:
         _check_pool_plan(plan, plan)
         by_id = {u["id"]: u for u in plan["units"]}
         pilot_ids = pilots(plan)
     worst, l2, live_moe_rates = {}, None, {f: set() for f in FAMILIES}
     for layer, by in spec["parity"].items():
         refs = by["spark"]["spec"]["units"]
-        need(refs == by["celestia"]["spec"]["units"], f"{layer}: families used different units")
+        need(all(refs == item["spec"]["units"] and item["spec"].get("plan_doc", {}).get("codec_family") == plan.get("codec_family") for item in by.values()), f"{layer}: families used different units")
         units = _units(refs)
-        if is_sparse_plan(plan):
+        if is_sparse_plan(plan) or "codec_family" in plan:
             need(set(units) == {i for (l, _), i in pilot_ids.items() if l == int(layer)}
                  and all(u["unit"] == by_id[n] and u["code_sha256"] == spec["code_sha256"]
                          and {(x, r) for x, r, _ in u["cells"]} == cells(by_id[n], plan) for n, u in units.items()),
@@ -683,7 +719,7 @@ def check_depth(spec):
             check_parity(f"depth parity of layer {layer} on {family}", doc, item["spec"], units)
             if isinstance(doc["live"].get("moe"), dict):
                 live_moe_rates[family].update(doc["live"]["moe"].get("rates", ()))
-                if is_sparse_plan(plan):
+                if is_sparse_plan(plan) or "codec_family" in plan:
                     missing = sorted(set(plan["menus"]["routed"]) - set(doc["live"]["moe"]["rates"]))
                     need(not missing, f"depth parity on {family} layer {layer} missed planned routed rates {missing}")
             for row in (*doc["live"]["linear"].values(), *(doc["live"]["moe"] or {}).values()):
@@ -997,6 +1033,7 @@ class Pool:
         if is_sparse_plan(self.plan):
             need(d["without_rate"] == _without_rate(got["cells"]), f"{u['id']}: invalid guard summary")
         if self.federated and "verified" in d:
+            need("codec_family" not in self.plan, "unsupported federated codec family")
             need(d["verified"].keys() == {f"{leaf}|{_fmt_name(rate, allow_v11=self.allow_v11)}" for leaf, rate, _ in got["cells"]},
                  "invalid federated unit record")
         need(all(got[k] == d[k] for k in ("files", "markers", "cells")), f"{u['id']}: the record is not that of its files")
@@ -1031,7 +1068,7 @@ def dsv41_roster_sha256(layers, source, *, allow_v11=False, plan=None):
                 rows[name] = [int(g) * shapes[name][0], (int(g) + 1) * shapes[name][0]]
             stem, routed, _ = leaf.partition(".experts.")
             rates = plan["menus"]["routed"] if routed and is_sparse_plan(plan) else sorted(r["rate"] for r in menu.values())
-            formats = [_fmt_name(r, allow_v11=allow_v11) for r in rates]
+            formats = [routed_format(plan if plan and routed else {}, r, allow_v11=allow_v11) for r in rates]
             need(menus.setdefault(stem + ".experts" if routed else name, formats) == formats, f"{leaf}: the experts of a layer have different menus")
     return digest(dict(config=source["config_sha256"], index=source["index_sha256"], shapes=shapes, sources=sources, rows=rows, menus=menus))
 
@@ -1218,19 +1255,21 @@ def _check_pool_plan(plan, capture_plan):
         need(plan.keys() <= {"schema", "units", "menus", "native_fallback", "layers", "experts", "groups", "depth_layers"}, "invalid B2 pool plan")
         allow_v11 = False
     else:
-        need(plan.keys() <= {"schema", "units", "menus", "native_fallback", "layers", "experts", "groups", "depth_layers", "allow_v11", "base_plan_sha256", "base_pool_manifest_sha256"}
+        need(plan.keys() <= {"schema", "units", "menus", "native_fallback", "layers", "experts", "groups", "depth_layers", "allow_v11", "codec_family", "base_plan_sha256", "base_pool_manifest_sha256"}
              and type(plan.get("allow_v11")) is bool, "invalid v5 B2 pool plan")
         allow_v11 = plan["allow_v11"]
         has_base = ("base_plan_sha256" in plan, "base_pool_manifest_sha256" in plan)
         need(has_base in ((False, False), (True, True)), "v5 pool plan must carry both base digests or neither")
         if has_base == (True, True):
+            need("codec_family" not in plan, "a v4 delta requires URTQ1")
             need(is_digest(plan["base_plan_sha256"]) and is_digest(plan["base_pool_manifest_sha256"]), "invalid v5 base pool digests")
     layers, experts, _ = (check.integer(plan.get(k), where=k, minimum=1) for k in ("layers", "experts", "groups"))
+    check_families(plan)
     need(layers == capture_plan["layers"], "pool plan differs from capture layers")
     for key in ("head", "attn", "shared", "routed"):
         rates = plan["menus"].get(key)
-        need(isinstance(rates, list) and rates and len({_fmt_name(r, allow_v11=allow_v11) for r in rates}) == len(rates), f"invalid pool menu for {key}")
-    routed_menu = {_fmt_name(r, allow_v11=allow_v11) for r in plan["menus"]["routed"]}
+        need(isinstance(rates, list) and rates and len({routed_format(plan if key == "routed" else {}, r, allow_v11=allow_v11) for r in rates}) == len(rates), f"invalid pool menu for {key}")
+    routed_menu = {routed_format(plan, r, allow_v11=allow_v11) for r in plan["menus"]["routed"]}
     seen, dense, spans_by_rate = set(), set(), {}
     for u in plan["units"]:
         need(isinstance(u, dict) and {"id", "kind", "layer", "experts"} <= u.keys() <= ({"id", "kind", "layer", "experts"} if schema == "dsv41.dag.v4" else {"id", "kind", "layer", "experts", "rates", "delta"})
@@ -1250,8 +1289,8 @@ def _check_pool_plan(plan, capture_plan):
                  and name == f"L{layer:02d}-e{span[0]:03d}-{span[1]:03d}" + ("-v11" if is_delta else ""), "invalid expert pool unit")
             urates = u.get("rates")
             if urates is not None:
-                need(isinstance(urates, list) and urates and len({_fmt_name(r, allow_v11=allow_v11) for r in urates}) == len(urates), "invalid unit rates")
-                u_fmts = {_fmt_name(r, allow_v11=allow_v11) for r in urates}
+                need(isinstance(urates, list) and urates and len({routed_format(plan, r, allow_v11=allow_v11) for r in urates}) == len(urates), "invalid unit rates")
+                u_fmts = {routed_format(plan, r, allow_v11=allow_v11) for r in urates}
                 need(u_fmts <= routed_menu, "unit rates outside routed menu")
             else:
                 need(not is_delta, "delta unit must declare its rates")
@@ -1471,7 +1510,7 @@ def _preload_receipt(spec, *, warm):
             if active_formats is not None:
                 if unit["kind"] != "experts":
                     continue
-                u_fmts = {_fmt_name(r, allow_v11=pool.allow_v11) for r in unit_rates(f"layers.{layer}.ffn.experts.0.w1", unit, plan["menus"])}
+                u_fmts = {routed_format(plan, r, allow_v11=pool.allow_v11) for r in unit_rates(f"layers.{layer}.ffn.experts.0.w1", unit, plan["menus"])}
                 if u_fmts.isdisjoint(active_formats):
                     continue
             record = pool.record(unit)
@@ -1827,6 +1866,7 @@ def accept_dsv41(stage, spec, output):
         unit = spec["unit"]
         host = spec["policy"].get(doc["host"], {})
         plan = encode_plan(spec)
+        need(not uses_mxl1(plan, unit) or host.get("kind") == "spark", "MXL1 requires native sm_121a")
         admits(spec["policy"], doc["host"], "encode", unit["kind"], admission_span(unit))
         check_unit(doc)
         got = check_unit_files(output, unit, plan, spec["guard"], spec["digests"], doc["bind"], allow_v11=spec_allows_v11(spec))
@@ -1906,7 +1946,7 @@ def _check_target(docs, until):
 def _check_dsv41_encode(encode):
     sparse = "selective_manifests" in check.mapping(encode, where="encode")
     required = {"menus", "experts", "o_groups", "selective_manifests" if sparse else "experts_per_unit"}
-    optional = {"depth_layers", "paired_l2", "allow_v11"}
+    optional = {"depth_layers", "paired_l2", "allow_v11", "codec_family"}
     if sparse:
         refs = encode["selective_manifests"]
         need(isinstance(refs, list) and refs, "selective_manifests needs an ordered list of pins")
@@ -2123,7 +2163,8 @@ def _encode_nodes(docs, plan, add, gpu, shared, fleet, worker_sha, base):
     code = digest([worker_sha, pins["numerics_sha256"], pins["harness"]])
     v11_flag = dict(allow_v11=True) if allow_v11 else {}
     routed_flag = dict(routed_only=True) if routed_only else {}
-    plan_doc = {k: plan[k] for k in ("menus", "groups")}
+    plan_doc = {k: plan[k] for k in ("menus", "groups", "codec_family") if k in plan}
+    parity_doc = plan_doc.copy()
     pilot_units = active_units
     if is_sparse_plan(plan):
         plan_doc.update(schema=plan["schema"], **v11_flag)
@@ -2133,6 +2174,9 @@ def _encode_nodes(docs, plan, add, gpu, shared, fleet, worker_sha, base):
         first_wave = {box["unit_id"] for box in plan["waves"][0]["units"]}
         pilot_units = [u for u in active_units if u["kind"] != "experts" or u["id"] in first_wave]
 
+    if "codec_family" in plan:
+        v11_flag["mxl1"] = True
+
     def encode(unit, **pilot):
         if "expert_ids" in unit:
             pilot["selective_manifest"] = manifests[unit["id"]]
@@ -2141,7 +2185,7 @@ def _encode_nodes(docs, plan, add, gpu, shared, fleet, worker_sha, base):
                               shared_source=pins["shared_source"], numerics_sha256=pins["numerics_sha256"], policy=pins["fleet"], host_pins=host_pins,
                               code_sha256=code, **v11_flag, **pilot)
 
-    eligible = {name: encode_hosts(docs, fleet, u) for name, u in by_id.items()}
+    eligible = {name: encode_hosts(docs, fleet, u, plan=plan) for name, u in by_id.items()}
     producers = producer_pilots(plan, eligible, set(first.values()), units=pilot_units)
     for name, u in (by_id | {k: u for k, (_, u) in producers.items()}).items():
         hosts = (producers[name][0],) if name in producers else eligible[name]
@@ -2158,7 +2202,7 @@ def _encode_nodes(docs, plan, add, gpu, shared, fleet, worker_sha, base):
 
     def parity(layer, family, ids):
         def make(p):
-            return dict(shared, op="parity", layer=layer, family=family, limits=limits, units={i: p[unit_name(i)]["unit"] for i in ids}, plan_doc={k: plan[k] for k in ("menus", "groups")}, source=pins["source"], harness=pins["harness"],
+            return dict(shared, op="parity", layer=layer, family=family, limits=limits, units={i: p[unit_name(i)]["unit"] for i in ids}, plan_doc=parity_doc, source=pins["source"], harness=pins["harness"],
                         source_tensors_sha256=pins["source_tensors_sha256"], shared_source=pins["shared_source"], numerics_sha256=pins["numerics_sha256"], policy=pins["fleet"], hosts=host_pins, **v11_flag, **routed_flag)
         return make
 
@@ -2166,7 +2210,7 @@ def _encode_nodes(docs, plan, add, gpu, shared, fleet, worker_sha, base):
     parity_layers = tuple(plan["depth_layers"]) if routed_only else (*plan["depth_layers"], -1)
     for layer in parity_layers:
         ids = [i for (l, _), i in first.items() if l == layer]
-        for family in FAMILIES:
+        for family in parity_families(plan, layer):
             hosts = [h.host for h in fleet.hosts if pins["fleet"].get(h.host, {}).get("kind") == family and "parity" in pins["fleet"][h.host]["stages"]]
             need(hosts, f"no {family} host may judge the parity")
             name = f"dsv41_parity[{label(layer)}-{family}]"
@@ -2176,7 +2220,7 @@ def _encode_nodes(docs, plan, add, gpu, shared, fleet, worker_sha, base):
     def depth(p):
         # The judge gets the same request that the parity node had, so it repeats the same comparison.
         at = {str(l): {f: dict(parity=p[name]["parity"], spec=make(p)) for (m, f), (name, make) in judged.items() if m == l} for l in parity_layers}
-        keep = ("layer", "family", "limits", "units", "guard", "policy", "hosts", *(("routed_only",) if routed_only else ()))
+        keep = ("layer", "family", "limits", "units", "guard", "policy", "hosts", *(("plan_doc",) if "codec_family" in plan else ()), *(("routed_only",) if routed_only else ()))
         proofs = {k: dict(host=h, work=u, unit=p[unit_name(k)]["unit"]) for k, (h, u) in producers.items()}
         extra = (dict(routed_only=True, base_depth=docs["encode"]["base_depth"], base_pool=docs["encode"]["base_pool"])
                  if routed_only else dict(require_paired_l2=2 in plan["depth_layers"], paired_l2=docs["encode"].get("paired_l2")))
@@ -2212,6 +2256,8 @@ def _b2_nodes(docs, plan, add, gpu, shared):
     pinned = docs.get("pool")
     parents = () if pinned else ("dsv41_capture", "dsv41_encode")
     v11_flag = dict(allow_v11=True) if plan_allows_v11(plan) else {}
+    if "codec_family" in plan:
+        v11_flag["mxl1"] = True
     incremental = "routed_formats_filter" in b2
     has_pilot_check = incremental and bool(b2.get("pilot_check_formats"))
 

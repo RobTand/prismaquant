@@ -13,7 +13,6 @@ from fractions import Fraction
 from functools import partial
 import math
 
-from . import pqx_runtime
 from .digests import DIRECT_ASCII_STRICT as codec
 from .io_engine import ordered_process_map
 from .model_profiles import detect_profile
@@ -29,10 +28,10 @@ from .pact_routed_tiered_dp import (
 from .pact_v2_binder import WorkloadCaps, decode_workload, replay_pareto_v2, solve_and_publish_v2
 from .pact_v2_cli import replay_proposal_bytes
 from .pqx_b2_pool import POOL_GATE_ESTIMATOR, pool_prices
-from .pqx_schedule import PQX_RUNTIME, _mixed_native_layers, pqx_schedule_info, urtq1_moe_plan_tables
+from .pqx_schedule import PQX_RUNTIME, _mixed_native_layers, pqx_schedule_info, schedule_identity, urtq1_moe_plan_tables
 from .pqx_spec import EMBEDDING_LOOKUP_OWNERS, HOST_BF16_FORMAT, LOOKUP_STRUCTURES, pqx_lookup_bytes, pqx_owner_ranks
 from .pqx_topology import TOPOLOGIES, check_roster
-from .urtq_names import allows_v11, format_urtq_name
+from .urtq_names import MXL1_TOKEN, allows_v11, format_mxl1_name, format_urtq_name, is_mxl1_format_name
 
 SUMMARY_SCHEMA = "prismaquant.pqx_tiered_frontier.v2"
 _MEMORY = {"mem_available_bytes", "context_tokens", "sequences", "kv_cache_bytes"}
@@ -42,7 +41,14 @@ _FIELDS = {"lane", "plan_inputs", "topology", "b2_pool", "tier_rungs", "min_rung
 
 
 def _format(rung, schedule):
-    return format_urtq_name(rung // 256 if rung % 256 == 0 else rung / 256, allow_v11=allows_v11(schedule))
+    rate = rung // 256 if rung % 256 == 0 else rung / 256
+    if "codec_family" in schedule:
+        family = schedule["codec_family"].get(str(rung))
+        require(MXL1_TOKEN in schedule.get("must_understand", ()) and family in ("URTQ1", "MXL1"),
+                f"invalid codec family for R{rung}")
+        if family == "MXL1":
+            return format_mxl1_name(rate)
+    return format_urtq_name(rate, allow_v11=allows_v11(schedule))
 
 
 def _joint_arm_name(target):
@@ -132,6 +138,14 @@ def price_campaign(spec, base, output, plan):
     require(plan.get("quantizable_params") == expected_params,
             f"quantizable_params {plan.get('quantizable_params')} differs from untied scheduled units {expected_params}")
     costs = pool_prices(base, spec["b2_pool"], plan | dict(units=decoder), spec["plan_inputs"]["sha256"], spec.get("workers"))
+    if MXL1_TOKEN in plan.get("must_understand", ()):
+        units = dict(plan["units"])
+        for name, menu in costs["per_unit"].items():
+            planes = [row["mxl1"] for fmt, row in menu.items() if is_mxl1_format_name(fmt)]
+            if planes:
+                require(all(p == planes[0] for p in planes), f"{name}: MXL1 rungs have different source planes")
+                units[name] = units[name] | dict(mxl1=planes[0])
+        plan = plan | dict(units=units)
     if lookups or "lookup_prices" in plan:
         lookup = plan.get("lookup_prices", {})
         require(lookups and lookup.get("per_unit", {}).keys() == lookups
@@ -345,6 +359,22 @@ def _plan_joint_arms(joint_specs, schedule, info, experts, owners, menus, losses
     """Exact joint dense+routed allocations ``{arm_name: expert_rungs}`` sharing one per-owner routed DP pass."""
     require(not _mixed_native_layers(info.menus, info.roles), "joint PACT requires pure-trellis routed MoE layers")
     rungs, degree = config.tier_rungs, info.degree
+    if MXL1_TOKEN in info.must_understand:
+        # Per-expert exception lengths and rank-local exponent pairs invalidate the affine slot model.
+        from .pact_v2_binder import solve_pqx_schedule
+
+        by_format = {_format(q, schedule): q for q in rungs}
+        results = {}
+        for name, caps in joint_specs:
+            result = solve_pqx_schedule(schedule, WorkloadCaps(None, tuple(caps), None, None))
+            require(result.complete and result.status in ("complete", "infeasible"), f"{name}: incomplete MXL1 allocation")
+            if result.status == "infeasible":
+                results[name] = tuple(rungs[next(k for k in range(len(rungs)) if available[e, k])] for e in range(len(experts)))
+                continue
+            point, = result.points
+            chosen = dict(point.assignment)
+            results[name] = tuple(by_format[chosen[menus[e][0][0][0]]] for e in experts)
+        return results
     _, costs = _tier_slots(rungs)
     routed_units = {m for menu in menus.values() for members, _ in menu for m in members}
     dense_blocks = [menu for menu in schedule["blocks"] if routed_units.isdisjoint(menu[0]["assignment"])]
@@ -477,6 +507,12 @@ def planned_arms(spec, plan, memory, schedule):
     info, envelope = pqx_schedule_info(schedule, verify_options=True), memory["envelopes"].get(topology)
     require(allows_v11(plan) == allows_v11(schedule), "quarter-rate capability differs from the plan")
     require(info.runtime == spec.get("runtime"), "schedule runtime differs from solve inputs")
+    if MXL1_TOKEN in info.must_understand or "codec_family" in plan:
+        require(plan.get("codec_family") == schedule.get("codec_family") and MXL1_TOKEN in plan["must_understand"]
+                and MXL1_TOKEN in info.must_understand and set(plan["codec_family"]) == set(map(str, config.tier_rungs)),
+                "MXL1 rungs differ from the plan")
+        require(all(plan["units"][n].get("mxl1") == u.get("mxl1") for n, u in info.units.items()
+                    if "mxl1" in plan["units"][n]), "MXL1 schedule plane differs from price inputs")
     expected_beta = float(spec.get("routing_prior_beta", DEFAULT_ROUTING_PRIOR_BETA))
     prior = schedule.get("routing_prior")
     routed_stacks = {stack for stack, _, _ in info.roles.values()}
@@ -509,7 +545,7 @@ def planned_arms(spec, plan, memory, schedule):
                 and type(srec["w"]) in (int, float) and math.isfinite(srec["w"]) and srec["w"] >= 0
                 and type(srec["t"]) in (int, float) and math.isfinite(srec["t"]),
                 f"{stack}: invalid schedule routing_prior stack summary")
-    runtime = (pqx_runtime.identity_v2() if allows_v11(plan) else pqx_runtime.identity()) if spec.get("runtime") else None
+    runtime = schedule_identity(plan) if spec.get("runtime") else None
     if row is None:
         # No two-Spark measurement exists. Charge at least the corresponding TP1 reserve and runtime buffers per rank.
         tp1 = memory["envelopes"]["tp1"]
@@ -547,7 +583,7 @@ def planned_arms(spec, plan, memory, schedule):
     rows, limit = {}, row and row.get("control_q256", row["max_routed_q256"])
     for name, picks in arms.items():
         mean = Fraction(sum(picks), len(picks))
-        rows[name] = dict(use=arm_use(name, mean, row, experimental=has_lookups, runtime=runtime), routed_mean_bpw=str(mean / 256),
+        rows[name] = dict(use=arm_use(name, mean, row, experimental=has_lookups or MXL1_TOKEN in info.must_understand, runtime=runtime), routed_mean_bpw=str(mean / 256),
                           tier_counts={str(q): n for q, n in sorted(Counter(picks).items())}, **facts.get(name, {}))
         if row is None:
             rows[name].update(memory_basis="UNMEASURED", reserve_bytes=spec["reserve_bytes"], reserve_floor_bytes=floor,

@@ -352,7 +352,9 @@ class DeviceEncoderContext:
         return int(self.backend.urtq_trellis_search_workspace_bytes(tiles, k2))
 
     def _workspace(self, tiles, k2=None, *, k4=None):
-        need = self.workspace_bytes(tiles, k2, k4=k4)
+        return self._reserve(self.workspace_bytes(tiles, k2, k4=k4))
+
+    def _reserve(self, need):
         stream = torch.cuda.current_stream(self.device).cuda_stream if self.device.type == "cuda" else 0
         streams = self._work.__dict__  # Threads can share a stream (all CPU threads do), but never a workspace.
         if stream not in streams or streams[stream].numel() < need:
@@ -529,6 +531,67 @@ class UrtqEncoded:
     beta: float
     sigma_reg: float
     floored_rows: int  # output rows that the Fisher floor lifted
+
+
+@dataclass(frozen=True)
+class Mxl1Source:
+    exponents: torch.Tensor
+    plane: torch.Tensor
+    device_plane: torch.Tensor
+    info: dict
+
+
+def prepare_mxl1(scales, packed, device, *, ext=None):
+    """Build the full-matrix S_e table once from source bytes in the read-ahead step."""
+    from .mxl1 import plane_info
+    if ext is None:
+        import pqx_ext as ext
+
+    n, half_k = packed.shape
+    _check_encode(packed.dtype in (torch.int8, torch.uint8) and packed.device.type == scales.device.type == "cpu"
+                  and scales.dtype in (torch.uint8, torch.float8_e8m0fnu) and scales.shape == (n, half_k // 16),
+                  "MXL1 requires packed MXFP4 and source E8M0")
+    exps = scales.contiguous().view(torch.uint8)
+    plane = ext.mxfp4_plane(exps, packed.contiguous())
+    _check_encode(plane.device.type == "cpu" and plane.dtype == torch.int16 and plane.ndim == 1 and plane.is_contiguous(), "MXL1 plane")
+    info = plane_info(plane.numpy().tobytes(), half_k * 2, n, exponents=exps.numpy())
+    tiles = exps.T.repeat_interleave(2, dim=0).reshape(-1, 16)
+    return Mxl1Source(tiles.to(device), plane, plane.to(device), info)
+
+
+@torch.no_grad()
+def encode_mxl1_linear(ctx, source, weight, factor, rate, *, p_out=None):
+    """Search the original coordinates. Score the decoded E2M1 values under the full damped Gram."""
+    from .mxl1 import linear_bytes
+
+    n, k = weight.shape
+    info = source.info
+    layout = linear_bytes(k, n, rate, span=info["span"], exceptions=info["exceptions"])
+    ctx._require_abi(("mxfp4_workspace_bytes", "mxfp4_search"))
+    q, status = int(4 * rate), ctx.new_status()
+    p, floored = output_price(p_out, n, ctx.device)
+    gain = (factor.h.diagonal()[:, None] * p).sqrt()
+    x, gains = (pack_tiles(t).reshape(-1, 256).contiguous() for t in (weight.T, gain))
+    _check_encode(x.dtype == gains.dtype == torch.float32 and source.exponents.shape == (len(x), 16),
+                  "MXL1 targets, gains or exponent grid")
+    words = torch.empty((len(x), 4*q), device=ctx.device, dtype=torch.int16)
+    values = torch.empty_like(x)
+    for first in range(0, len(x), ctx.max_tiles):
+        part = slice(first, first + ctx.max_tiles)
+        work = ctx._reserve(ctx.backend.mxfp4_workspace_bytes(len(x[part]), q))
+        packed, decoded = ctx.backend.mxfp4_search(
+            x[part], gains[part], source.exponents[part], source.device_plane, q, work, status=status)
+        _check_encode(packed.shape == words[part].shape and packed.dtype == torch.int16 and decoded.shape == x[part].shape
+                      and decoded.dtype == torch.float32 and packed.device == decoded.device == ctx.device, "MXL1 search output")
+        words[part], values[part] = packed, decoded
+    ctx.check(status)
+    render = unpack_tiles(values.view(*layout.trellis_shape[:2], 256)).T
+    delta = render - weight
+    with ieee_matmul_ctx():
+        loss = float(((delta @ factor.h) * delta * p.T).sum(dtype=torch.float64))
+    _check_encode(math.isfinite(loss) and loss >= 0, "MXL1 loss")
+    tensors = dict(mxl1_trellis=words.view(layout.trellis_shape), mxl1_plane=source.plane.clone())
+    return UrtqEncoded(rate, tensors, "e8m0", loss, guard_render(weight, render, rate), 0., factor.sigma_reg, floored)
 
 
 @torch.no_grad()

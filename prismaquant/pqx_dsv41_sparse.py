@@ -8,7 +8,7 @@ from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
 from .pact_selective_manifest import NATIVE_MXFP4, manifest_sha256
 from .pqx_dsv41_pool import (
     _fmt_name, check, check_shared, dsv41_header, encode_dsv41_json, is_digest, is_sparse_plan,
-    load_dsv41_json, make_plan, need, plan_allows_v11,
+    load_dsv41_json, make_plan, need, plan_allows_v11, routed_format,
 )
 
 PLAN = "dsv41.dag.v6"
@@ -57,13 +57,17 @@ def routed_layout(waves, layers, experts, source_tensors_sha256):
 
 
 def make_sparse_plan(capture_plan, encode, waves, *, source_tensors_sha256):
-    """Build a static v6 pool plan. Only packed URTQ1 cells need encoder work."""
+    """Build a static v6 pool plan. Only packed URTQ1 and MXL1 cells need encoder work."""
     need(is_digest(source_tensors_sha256), "sparse plan requires the source tensor digest")
     layers, experts = check.integer(capture_plan["layers"], where="layers", minimum=1), encode["experts"]
     need(encode["menus"].keys() == {"head", "attn", "shared", "routed"}, "invalid sparse menus")
-    fixed = make_plan(capture_plan, dict(encode, experts_per_unit=experts))
     units, states = routed_layout(waves, layers, experts, source_tensors_sha256)
     wave = waves[0]
+    families = {q: f for q, f in wave["codec_family"].items() if f != NATIVE_MXFP4}
+    need("codec_family" not in encode or encode["codec_family"] == families, "codec_family differs from sparse wave")
+    if "MXL1" in families.values():
+        encode = dict(encode, codec_family=families)
+    fixed = make_plan(capture_plan, dict(encode, experts_per_unit=experts))
     routed = [rate(q) for q in wave["tier_rungs"] if wave["codec_family"][str(q)] != NATIVE_MXFP4]
     need(routed == fixed["menus"]["routed"], "sparse routed menu differs from the encoded rungs")
     for menu in ("head", "shared", "attn"):
@@ -79,9 +83,9 @@ def check_sparse_plan(plan, capture_plan):
                   depth_layers=plan["depth_layers"], allow_v11=plan_allows_v11(plan))
     expected = make_sparse_plan(capture_plan, encode, plan.get("waves"), source_tensors_sha256=plan["source_tensors_sha256"])
     need(codec.encoded(plan) == codec.encoded(expected), "sparse pool plan differs from selective manifests")
-    need(set(plan["waves"][0]["codec_family"].values()) <= {"URTQ1", NATIVE_MXFP4}, "unsupported sparse encoder family")
+    need(set(plan["waves"][0]["codec_family"].values()) <= {"URTQ1", "MXL1", NATIVE_MXFP4}, "unsupported sparse encoder family")
     for r in plan["menus"]["routed"]:
-        _fmt_name(r, allow_v11=plan_allows_v11(plan))
+        routed_format(plan, r, allow_v11=plan_allows_v11(plan))
 
 
 def check_sparse_manifest(m, plan):

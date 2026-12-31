@@ -11,6 +11,7 @@ from collections import Counter, defaultdict
 from contextlib import suppress
 from dataclasses import dataclass
 import errno
+from fractions import Fraction
 from math import inf
 import os
 from pathlib import Path, PurePosixPath
@@ -21,7 +22,7 @@ import stat
 from tempfile import TemporaryDirectory
 from threading import Lock
 
-from . import pqx_release_compiler as _compiler, pqx_runtime
+from . import pqx_release_compiler as _compiler
 from .dag_federated_contracts import TrustedPoolSealContract
 from .digests import DIRECT_ASCII_STRICT as codec, IncrementalSha256, bytes_sha256hex, is_sha256hex
 from .io_buffers import open_nofollow_directory, rename_new_at
@@ -29,7 +30,8 @@ from .io_engine import BoundedAsyncWriter, advise_dontneed_fd, ordered_process_m
 from .model_profiles import detect_profile
 from .pact_campaign_io import pin, read_pin, require, write
 from .prompt_encoder import read_inert_source_py
-from .pqx_b2_pool import PLANES, pool_file_header, pool_leaves, pool_tensor_digests, read_decision, read_pool
+from .pqx_dsv41_contract import cell_planes
+from .pqx_b2_pool import pool_file_header, pool_leaves, pool_tensor_digests, read_decision, read_pool
 from .pqx_dsv41_mode_a import verify_mode_a_pool
 from .pqx_pool import _check_sha256_pin, _verify_digest
 from .pqx_release_compiler import (
@@ -40,13 +42,13 @@ from .pqx_release_compiler import (
     _write_all_fd, build_physical_owner_map, compile_pqx_release, read_checkpoint_headers,
     source_assets, source_planes, write_aligned_shard,
 )
-from .pqx_schedule import PQX_RUNTIME
+from .pqx_schedule import PQX_RUNTIME, runtime_reader, schedule_identity
 from .pqx_spec import pqx_owner_ranks, resolve_moe_expert_role, unit_allows_half_bits
 from .pqx_tiered_solve import verify_arm
 from .pqx_topology import TOPOLOGIES
 from .safetensors_header import _read_shard_header, _strict_json_object, read_descriptor_header, validate_header_spans
 from .source_read_plan import weight_block_size
-from .urtq_names import allows_v11
+from .urtq_names import MXL1_TOKEN, allows_v11, is_mxl1_format_name, parse_mxl1_format_name
 from .urtq_spec import check_urtq_tensors, leaf_descriptor, moe_plan_table_bytes, parse_urtq_format_name
 
 SCHEMA = "prismaquant.pqx_export.v2"
@@ -239,12 +241,17 @@ def widen_plane(weight, scale, block, path, pins, *, rows=4096):
     return Plane("BF16", weight.shape, str(path), 0, 2 * n * k), made.hexdigest()
 
 
-def _file_bytes(release):
+def _file_bytes(release, lattice=None):
     """``{tensor: stored bytes}`` of every tensor file of a release, the tables in folders included."""
     spans = {}
     for path in sorted(Path(release).rglob("*.safetensors")):
-        header, _, _ = _read_shard_header(str(path))
-        header.pop("__metadata__", None)
+        if lattice is None:
+            header, _, _ = _read_shard_header(str(path))
+            header.pop("__metadata__", None)
+        else:
+            planes = {}
+            header, _ = pool_file_header(path, lattice=planes)
+            lattice.update((key.rpartition(".")[0], p) for key, p in planes.items())
         require(spans.keys().isdisjoint(header), f"{path.name}: a tensor is in two files")
         spans |= {k: h["data_offsets"][1] - h["data_offsets"][0] for k, h in header.items()}
     return spans
@@ -257,26 +264,52 @@ def release_bytes(release, plan, memory_split, runtime=None):
     fixed tensors that split over the tensor ranks. The pinned runtime holds each plane of a routed expert in a slab slot. A table is on its
     owner ranks when its tier is ``resident``, and on no rank in any other tier."""
     ranks, degree = TOPOLOGIES[plan["release_topology"]]
-    spans, resident, experts = _file_bytes(release), [0] * ranks, defaultdict(Counter)
+    lattice = {}
+    tokens = plan.get("must_understand", ())
+    spans = _file_bytes(release, lattice) if MXL1_TOKEN in tokens else _file_bytes(release)
+    resident, experts = [0] * ranks, defaultdict(Counter)
+    require(not any(k.endswith(".mxl1_plane") and k.rpartition(".")[0] not in lattice for k in spans),
+            "MXL1 tensor without plan token")
     slot, table = (lambda n: n), moe_plan_table_bytes
     if runtime:
-        rc = pqx_runtime.contract_v2() if allows_v11(plan) else pqx_runtime.contract()
+        rc = runtime_reader(tokens)
         slot, table = rc.aligned_slab_slot, rc.urtq1_moe_table_bytes
     stored, stacks = sum(spans.values()), defaultdict(set)
     for name, unit in plan["units"].items():
+        axis, role = unit.get("tp_axis", "replicated"), resolve_moe_expert_role(name) if unit["structure"] == "routed_moe" else None
+        if role:
+            stacks[role[0]].add(role[1])
+        if name in lattice:
+            from .pqx_topology import mxl1_rank_bytes
+            checked = lattice.pop(name)
+            n, k = checked.shape
+            require((n, k) == (unit["out_features"], unit["in_features"]) and checked.info == unit.get("mxl1", checked.info),
+                    f"{name}: stored MXL1 plane differs from solve")
+            trellis = spans.pop(f"{name}.mxl1_trellis")
+            rate = Fraction(8 * trellis, n * k)
+            owners = pqx_owner_ranks(unit, ranks, name) or range(ranks)
+            wire, held = mxl1_rank_bytes(unit | dict(mxl1=checked.info), int(rate) if rate.denominator == 1 else float(rate),
+                                         owners, runtime=rc if runtime else None)
+            require(wire == trellis + spans.pop(f"{name}.mxl1_plane"), f"{name}: MXL1 length")
+            for r, size in zip(owners, held, strict=True):
+                resident[r] += size
+            continue
         trellis, su, sv = (spans.pop(f"{name}.{p}") for p in ("ext.trellis", "su", "sv"))
         del spans[f"{name}.urtq1"]
-        axis, role = unit.get("tp_axis", "replicated"), resolve_moe_expert_role(name) if unit["structure"] == "routed_moe" else None
         parts = [trellis // (1 if axis == "replicated" else degree), su // (degree if axis == "row" else 1), sv // (degree if axis == "column" else 1)]
         held = sum(map(slot, parts)) if role else sum(parts)
         for r in pqx_owner_ranks(unit, ranks, name) or range(ranks):
             resident[r] += held
             if role:
-                stacks[role[0]].add(role[1])
                 experts[role[0]][r] += role[2] == "down"
+    require(not lattice, "unplanned MXL1 plane")
     for stack, counts in experts.items():
         for r, n in counts.items():
-            resident[r] += table(n, 3 if plan.get("gated", True) else 2, len(stacks[stack]))
+            total = len(stacks[stack])
+            if runtime and MXL1_TOKEN in tokens:
+                resident[r] += rc.dsv41_moe_table_bytes(n, 0, total, mxl1=total - n)
+            else:
+                resident[r] += table(n, 3 if plan.get("gated", True) else 2, total)
     tables = {k: t for t in plan["tables"] for k in (t["tensor"], t["tensor"].removesuffix("weight") + "scale")}
     stages = plan.get("partition", {}).get("stages")
     for name, size in spans.items():
@@ -400,8 +433,7 @@ def _prepare_arm(spec, base, *, workers=None, source_meta_cache=None, pool_cache
     require("points" in summary["arms"].get(spec["arm"], {}), f"arm {spec['arm']} has no solution: {summary['arms'].get(spec['arm'], {}).get('status', 'unknown arm')}")
     plan, inputs = read_pin(root, summary["prices"])["inputs"], summary["inputs"]
     v11 = allows_v11(plan)
-    identity = pqx_runtime.identity_v2 if v11 else pqx_runtime.identity
-    require(inputs.get("runtime") == PQX_RUNTIME and summary["runtime"] == identity(), "a release needs a solve that is priced with the pinned runtime")
+    require(inputs.get("runtime") == PQX_RUNTIME and summary["runtime"] == schedule_identity(plan), "a release needs a solve that is priced with the pinned runtime")
     arm, assignment = verify_arm(summary, root, plan, spec["arm"])
     require(arm["use"] == "release" or spec.get(arm["use"]) is True, f"arm {spec['arm']} has the use {arm['use']}, so its export must say {arm['use']}: true")
     (point,), (costs,) = arm["points"].values(), (read_pin(root, ref) for ref in plan["sensitivity"])
@@ -464,7 +496,10 @@ def _prepare_arm(spec, base, *, workers=None, source_meta_cache=None, pool_cache
         path = str(pool / name)
         if "mode_a" in manifest:
             stage8[path] = costs["per_unit"][unit][fmt]["render"], decisions
-        digests[path], chosen[unit] = digest, (row, path, {p: f"{row['leaf']}|{fmt}.{p}" for p in PLANES})
+        if is_mxl1_format_name(fmt):
+            require(row["mxl1"] == costs["per_unit"][unit][fmt]["mxl1"] == plan["units"][unit].get("mxl1"),
+                    f"{unit}: pool MXL1 plane differs from the solve")
+        digests[path], chosen[unit] = digest, (row, path, {p: f"{row['leaf']}|{fmt}.{p}" for p in cell_planes(fmt)})
         wanted[path].update(chosen[unit][2].values())
 
     require(all(t["kind"] == "raw" for t in plan["tables"]), "only raw tables have an exporter")
@@ -500,14 +535,23 @@ def _assemble_arm_leaves(prepared, pool_planes):
     """Build ``(leaves, atoms, key_of, file_of, pool_key_of)`` for one prepared arm from resolved pool planes."""
     leaves, atoms, key_of, file_of, pool_key_of = {}, defaultdict(list), {}, {}, {}
     for unit, (row, path, names) in prepared.chosen.items():
-        rate = parse_urtq_format_name(prepared.assignment[unit], allow_v11=prepared.v11)
+        fmt = prepared.assignment[unit]
         leaf = prepared.owners["recipe_to_leaf"][unit]
         entry = prepared.owners["expected_leaves"][leaf]
         own = {p: pool_planes[path][n] for p, n in names.items()}
-        check_urtq_tensors({p: dict(dtype=x.dtype, shape=list(x.shape)) for p, x in own.items()},
-                           rate, row["scale_dtype"], [entry["out_f"], entry["in_f"]], allow_v11=prepared.v11)
+        header = {p: dict(dtype=x.dtype, shape=list(x.shape)) for p, x in own.items()}
+        shape = [entry["out_f"], entry["in_f"]]
+        if is_mxl1_format_name(fmt):
+            from . import mxl1
+            rate = parse_mxl1_format_name(fmt)
+            mxl1.check_tensors(header, rate, shape, row.get("mxl1"))
+            descriptor = mxl1.descriptor(rate)
+        else:
+            rate = parse_urtq_format_name(fmt, allow_v11=prepared.v11)
+            check_urtq_tensors(header, rate, row["scale_dtype"], shape, allow_v11=prepared.v11)
+            descriptor = leaf_descriptor(rate, row["scale_dtype"], allow_v11=prepared.v11)
         require(type(rate) is int or unit_allows_half_bits(entry, leaf, native=True), f"{leaf}: fractional URTQ1 rate disabled")
-        leaves[leaf] = PqxLeaf(leaf_descriptor(rate, row["scale_dtype"], allow_v11=prepared.v11), own, dict.fromkeys(own), entry["in_f"] * entry["out_f"])
+        leaves[leaf] = PqxLeaf(descriptor, own, dict.fromkeys(own), entry["in_f"] * entry["out_f"])
         for p, n in names.items():
             release_key = f"{leaf}.{p}"
             key_of[path, n], file_of[release_key], pool_key_of[release_key] = release_key, path, n

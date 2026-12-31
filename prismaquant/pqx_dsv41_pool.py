@@ -40,6 +40,23 @@ def _fmt_name(rate, *, allow_v11=False):
     return format_urtq_name(rate, allow_v11=True) if allow_v11 else format_urtq_name(rate)
 
 
+def routed_format(plan, rate, *, allow_v11=False):
+    family = plan["codec_family"].get(str(int(rate * 256))) if "codec_family" in plan else "URTQ1"
+    if family == "MXL1":
+        from .urtq_names import format_mxl1_name
+        return format_mxl1_name(rate)
+    need(family == "URTQ1", "unsupported routed codec family")
+    return _fmt_name(rate, allow_v11=allow_v11)
+
+
+def check_families(plan):
+    families = plan.get("codec_family")
+    if "codec_family" in plan:
+        need(isinstance(families, dict) and families.keys() == {str(int(256 * r)) for r in plan["menus"]["routed"]}
+             and "MXL1" in families.values() and set(families.values()) <= {"URTQ1", "MXL1"},
+             "invalid routed codec_family map")
+
+
 def plan_allows_v11(plan):
     return bool(isinstance(plan, dict) and plan.get("allow_v11"))
 
@@ -81,12 +98,16 @@ def make_plan(capture_plan, encode, *, base_plan=None, base_plan_sha256=None, ba
         for l in range(layers - 1, -1, -1):
             units.append(dict(id=f"L{l:02d}-dense", kind="dense", layer=l, experts=None))
             units += [dict(id=f"L{l:02d}-e{lo:03d}-{min(lo + size, experts):03d}", kind="experts", layer=l, experts=[lo, min(lo + size, experts)]) for lo in range(0, experts, size)]
-        if not allow_v11:
+        check_families(encode)
+        if not allow_v11 and "codec_family" not in encode:
             return dict(schema="dsv41.dag.v4", units=units, menus=encode["menus"], native_fallback=[], layers=layers, experts=experts, groups=groups, depth_layers=list(depths))
         for key in ("head", "attn", "shared", "routed"):
             rates = encode["menus"].get(key)
-            need(isinstance(rates, list) and rates and len({_fmt_name(r, allow_v11=True) for r in rates}) == len(rates), f"invalid v1.1 menu for {key}")
-        return dict(schema="dsv41.dag.v5", allow_v11=True, units=units, menus=encode["menus"], native_fallback=[], layers=layers, experts=experts, groups=groups, depth_layers=list(depths))
+            need(isinstance(rates, list) and rates and len({routed_format(encode, r, allow_v11=allow_v11) if key == "routed"
+                 else _fmt_name(r, allow_v11=allow_v11) for r in rates}) == len(rates), f"invalid v1.1 menu for {key}")
+        family = {"codec_family": encode["codec_family"]} if "codec_family" in encode else {}
+        return dict(schema="dsv41.dag.v5", allow_v11=allow_v11, **family, units=units, menus=encode["menus"], native_fallback=[], layers=layers, experts=experts, groups=groups, depth_layers=list(depths))
+    need("codec_family" not in encode, "a v4 delta requires URTQ1")
     need(is_digest(base_plan_sha256) and is_digest(base_pool_manifest_sha256), "delta plan requires base_plan_sha256 and base_pool_manifest_sha256")
     need(isinstance(base_plan, dict) and base_plan.get("schema") == "dsv41.dag.v4", "delta plan requires a dsv41.dag.v4 base plan")
     need((base_plan["layers"], base_plan["experts"], base_plan["groups"]) == (layers, experts, groups), "delta plan dimensions differ from base plan")

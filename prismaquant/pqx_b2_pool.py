@@ -1,10 +1,10 @@
-"""Turn the B2 receipts of a published URTQ1 pool into the one Stage 1 cost document that ``assemble_pqx_prices`` reads.
+"""Turn the B2 receipts of a published DSV4.1 pool into the one Stage 1 cost document that ``assemble_pqx_prices`` reads.
 
 The chain of proof starts at a decision record, which the solve spec pins. It names the approved plan of each topology and the ``evidence``: the
 checkpoint, the roster, the capture, the encode jobs and their pool manifest, the guard, the draw and the B2 method. ``POOL_MANIFEST.json`` has the digest of
 each unit record, the record has the digest of each marker, and the marker has the tensor digest of its file. A receipt repeats the evidence
-that its job found, and names the tensor digest of each file that it scored. This reader hashes every record and reads every tensor header, but
-no payload. The exporter hashes the payload that it copies. The spec also pins the map ``source_sha256`` of every source file that a release copies.
+that its job found, and names the tensor digest of each file that it scored. This reader hashes every record and reads every tensor header and
+checks the MXL1 exponent planes. The exporter hashes the payload that it copies. The spec also pins the map ``source_sha256`` of every source file that a release copies.
 It must agree with the shard digests of the tensor record that the decision approves, and the approval of the solve covers the other files."""
 from collections import defaultdict
 from fractions import Fraction
@@ -23,13 +23,13 @@ from .digests import DIRECT_ASCII_STRICT, IncrementalSha256, bytes_sha256hex, is
 from .io_engine import ordered_process_map
 from .pact_campaign_io import pinned_bytes, read_pin
 from .pact_routed_tiered_dp import ROUTING_EVIDENCE_KIND, ROUTING_EVIDENCE_SCHEMA
-from .pqx_dsv41_contract import DECISION_SCHEMA_V2, check_decision_v2_agreement, check_method, measured, rejections
-from .pqx_dsv41_pool import cells as plan_cells, plan_allows_v11
+from .pqx_dsv41_contract import DECISION_SCHEMA_V2, PLANES, cell_layout, cell_planes, check_decision_v2_agreement, check_method, measured, rejections
+from .pqx_dsv41_pool import cells as plan_cells, plan_allows_v11, routed_format
 from .pqx_release_compiler import STREAM_BLOCK_BYTES, _OPEN, _disk_gate_for, _hash_pipeline
 from .pqx_spec import TORCH_TO_WIRE_DTYPE, resolve_moe_expert_role
 from .safetensors_header import read_descriptor_header, safetensors_header_spans
-from .urtq_names import allows_v11, format_urtq_name
-from .urtq_spec import (COLLAPSE_REL_FROB, COLLAPSE_ROW_MIN_REL_FROB, COLLAPSE_ROW_REL_FROB, check_urtq_tensors, collapse_reasons,
+from .urtq_names import MXL1_TOKEN, allows_v11, is_mxl1_format_name, parse_mxl1_format_name
+from .urtq_spec import (COLLAPSE_REL_FROB, COLLAPSE_ROW_MIN_REL_FROB, COLLAPSE_ROW_REL_FROB, collapse_reasons,
                         parse_urtq_format_name)
 
 DECISION_SCHEMA, SCHEMA = (
@@ -40,7 +40,6 @@ DECISION_SCHEMA, SCHEMA = (
 CONTRACT = "fp32_render_and_delta"
 POOL_GATE_ESTIMATOR = "linear_pool_v1"
 MANIFEST, RECORD = "POOL_MANIFEST.json", "COMPLETE.json"
-PLANES = ("ext.trellis", "urtq1", "su", "sv")
 _TORCH_NAME = {wire: name for name, wire in TORCH_TO_WIRE_DTYPE.items()}
 check = Contract(ValueError, "PQX B2 pool: ")
 _FIELDS = {"schema", "evidence", "rows", "active_targets", "renders", "contributing", "b2"}
@@ -116,25 +115,32 @@ def check_sources(base, files, tensors, evidence):
     check.require(isinstance(sums, dict) and all(is_sha256hex(v) for v in sums.values()) and held and held.items() <= sums.items(), "source_sha256 differs from the approved source shards, or has a value that is no digest")
 
 
-def pool_file_header(path):
+def pool_file_header(path, *, lattice=None):
     """``(tensor records, payload start)`` of one pool file. The records tile the file."""
     fd, blob = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC), []
     try:
         header, start, size = read_descriptor_header(fd, consume=lambda _, raw: blob.append(raw))
+        safetensors_header_spans(blob[0], data_bytes=size - start, where=str(path))
+        header.pop("__metadata__", None)
+        if lattice is not None:
+            from .mxl1 import read_plane
+            lattice.update((key, read_plane(fd, start, record)) for key, record in header.items() if key.endswith(".mxl1_plane"))
     finally:
         os.close(fd)
-    safetensors_header_spans(blob[0], data_bytes=size - start, where=str(path))
-    header.pop("__metadata__", None)
     return header, start
 
 
 def _check_b2_row(row, header, guard, where, *, allow_v11=False):
     """One marker row against the tensor records of its file and the campaign guard."""
-    rate, names = parse_urtq_format_name(row["format"], allow_v11=allow_v11), [f"{row['leaf']}|{row['format']}.{p}" for p in PLANES]
+    fmt = row["format"]
+    planes = cell_planes(fmt)
+    rate = parse_mxl1_format_name(fmt) if is_mxl1_format_name(fmt) else parse_urtq_format_name(fmt, allow_v11=allow_v11)
+    names = [f"{row['leaf']}|{fmt}.{p}" for p in planes]
     check.require(all(n in header for n in names), f"{where}: the file lacks a tensor of the cell")
-    layout = check_urtq_tensors(dict(zip(PLANES, (header[n] for n in names))), rate, row["scale_dtype"], row["shape"], allow_v11=allow_v11)
-    check.require((row["rate"], row["wire_bytes"], row["resident_bytes"]) == (rate, layout.disk_bytes, layout.resident_bytes),
-                  f"{where}: rate or wire bytes differ from the tensors")
+    mismatch = f"{where}: rate or wire bytes differ from the tensors"
+    check.require(type(row["rate"]) is type(rate) and row["rate"] == rate, mismatch)
+    layout = cell_layout(row, dict(zip(planes, (header[n] for n in names))), allow_v11=allow_v11)
+    check.require((row["wire_bytes"], row["resident_bytes"]) == (layout.disk_bytes, layout.resident_bytes), mismatch)
     check.require(row["guard_version"] == guard["version"] and row["guard"].keys() == {"rel_frob", "max_row_rel_frob", "reasons"}, f"{where}: guard record")
     if ".ffn.experts." in row["leaf"]:
         check.require(row.get("unit_price") is True, f"{where}: routed experts require unit prices")
@@ -260,11 +266,19 @@ def read_unit(root, evidence, part, digest, *, federated=False, allow_v11=False,
         check.require(marker["files"] == {file: files[file]} and is_sha256hex(files[file]["tensors_sha256"]), f"{where}: the marker is not that of its file")
         check.require(marker["bind"] == bind and marker["guard"] == evidence["guard"], f"{where}: another job or row-collapse guard")
         check.require(marker["digests"] == {k: evidence[k] for k in ("config_sha256", "index_sha256")}, f"{where}: another checkpoint")
-        header, _ = pool_file_header(here / file)
+        lattice = {}
+        header, _ = pool_file_header(here / file, lattice=lattice)
         check.require(sum(h["data_offsets"][1] - h["data_offsets"][0] for h in header.values()) == files[file]["bytes"], f"{where}: payload bytes")
         own = [n for row in marker["rows"] for n in _check_b2_row(row, header, evidence["guard"], f"{where}: {row['leaf']}|{row['format']}", allow_v11=allow_v11)]
         check.require(len(own) == len(header) and set(own) == header.keys(), f"{where}: a tensor without a cell, or a duplicate cell")
-        cells += [({k: row[k] for k in ("leaf", "format", "shape", "scale_dtype", "admitted", "guard", "rejected")}, data, files[file]["tensors_sha256"]) for row in marker["rows"]]
+        for row in marker["rows"]:
+            cell = {k: row[k] for k in ("leaf", "format", "shape", "scale_dtype", "admitted", "guard", "rejected")}
+            if "mxl1" in row:
+                plane = lattice[f"{row['leaf']}|{row['format']}.mxl1_plane"]
+                check.require(not federated and list(plane.shape) == row["shape"] and plane.info == row["mxl1"],
+                              f"{where}: MXL1 plane differs from the marker or unsupported federated cell")
+                cell["mxl1"] = plane.info
+            cells.append((cell, data, files[file]["tensors_sha256"]))
         seen += [[row["leaf"], row["rate"], row["admitted"]] for row in marker["rows"]]
     check.require(sorted(seen) == record["cells"], f"{part}: the cells differ from the unit record")
     return cells
@@ -318,7 +332,10 @@ def _read_pool(root, plan, evidence, workers):
         if sparse:
             expected = plan_cells(parts[name], encoded)
             for row, data, _ in part:
-                leaf, rate = row["leaf"], parse_urtq_format_name(row["format"], allow_v11=allows_v11(plan))
+                leaf, fmt = row["leaf"], row["format"]
+                rate = parse_mxl1_format_name(fmt) if is_mxl1_format_name(fmt) else parse_urtq_format_name(fmt, allow_v11=allows_v11(plan))
+                if ".experts." in leaf:
+                    check.require(fmt == routed_format(encoded, rate, allow_v11=allows_v11(plan)), f"{data}: sparse codec mismatch")
                 check.require((leaf, rate) in expected and (parts[name]["kind"] != "experts" or
                               data == f"{name}/{layout.expert_file(leaf, rate)}"), f"{data}: unplanned sparse cell")
                 check.require(leaf not in native or row["shape"] == native[leaf], f"{leaf}: native MXFP4 shape mismatch")
@@ -328,6 +345,10 @@ def _read_pool(root, plan, evidence, workers):
             unit, fmt = leaves.get(row["leaf"]), row["format"]
             check.require(unit is not None and (unit, fmt) not in cells, f"{data}: unknown or duplicate cell {row['leaf']}|{fmt}")
             check.require(row["shape"] == [units[unit]["out_features"], units[unit]["in_features"]], f"{unit}|{fmt}: the shape differs from the plan")
+            if is_mxl1_format_name(fmt) or ("codec_family" in plan and ".experts." in unit):
+                rate = parse_mxl1_format_name(fmt) if is_mxl1_format_name(fmt) else parse_urtq_format_name(fmt, allow_v11=allows_v11(plan))
+                check.require(MXL1_TOKEN in plan.get("must_understand", ()) and ".experts." in unit and
+                              fmt == routed_format(plan, rate, allow_v11=allows_v11(plan)), f"{unit}: MXL1 token or family mismatch")
             cells[unit, fmt] = row, data, digest
     check.require(cells, f"no pool cells below {root}")
     return cells, sparse
@@ -383,6 +404,8 @@ def pool_cost_document(plan, plan_sha256, root, receipts, evidence, targets, wor
     total, per_unit = sum(targets), defaultdict(dict)
     for (unit, fmt), (row, name, digest) in sorted(pool.items()):
         cell = dict(guard=row["guard"] | dict(reasons=row["rejected"]), shape=row["shape"], render=dict(file=name, tensors_sha256=digest))
+        if "mxl1" in row:
+            cell["mxl1"] = row["mxl1"]
         if row["admitted"]:
             cell["b2"] = float(sum(Fraction(b2) * weights[s] for s, b2 in scores[unit, fmt].items()) / total)
         per_unit[unit][fmt] = cell
@@ -437,7 +460,7 @@ def pool_cost_document(plan, plan_sha256, root, receipts, evidence, targets, wor
                     for proj, q in sparse["anchor_candidates"]:
                         if proj != p:
                             continue
-                        fmt = format_urtq_name(layout.rate(q), allow_v11=allows_v11(plan))
+                        fmt = routed_format(sparse["plan"], layout.rate(q), allow_v11=allows_v11(plan))
                         if all(fmt in admitted[by_expert[e][p]] for e in active_e):
                             check.require(any(per_unit[by_expert[e][p]][fmt]["b2"] > 0 for e in active_e),
                                           f"{stack}.{p}: non-positive frozen anchor")

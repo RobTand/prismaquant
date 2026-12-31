@@ -858,6 +858,12 @@ def _validate_pqx_release_inputs(output_dir, leaves, *, config, private, passthr
             raise ValueError(f"{leaf}: descriptor field outside the public allowlist")
         if fmt == QUANT_FORMAT:
             urtq_rate(entry.descriptor.get("bits_per_weight"), allow_v11=allow_v11)
+        if fmt == "mxl1":
+            from .mxl1 import descriptor
+            descriptor(entry.descriptor.get("bits_per_weight"))
+            tr = entry.tensors.get("mxl1_trellis")
+            if tr is None or len(tr.shape) != 3 or tr.shape[0] * tr.shape[1] * 256 != entry.params:
+                raise ValueError(f"{leaf}: MXL1 parameter count differs from the trellis")
         if entry.pins.keys() != entry.tensors.keys() or type(entry.params) is not int or entry.params <= 0:
             raise ValueError(f"{leaf}: every plane needs a pin and the leaf a parameter count")
         for suffix, tensor in entry.tensors.items():

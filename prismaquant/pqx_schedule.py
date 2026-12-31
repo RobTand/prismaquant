@@ -11,19 +11,32 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from functools import partial
 
-from . import exl3_lane, pqx_spec, urtq_spec
+from . import exl3_lane, pqx_runtime, pqx_spec, urtq_spec
 from .contract_checks import Contract
 from .digests import DIRECT_ASCII_STRICT
-from .pqx_topology import check_expert_owners
+from .pqx_topology import check_expert_owners, mxl1_rank_bytes
 from .pqx_runtime import pricing_scope
 from .urtq_lane import trellis_lane
-from .urtq_names import URTQ1_QUARTER_RATES_TOKEN
+from .urtq_names import MXL1_TOKEN, URTQ1_QUARTER_RATES_TOKEN, is_mxl1_format_name, parse_mxl1_format_name
 
 PQX_BYTE_SCOPE = "pqx_safetensors_v1_payload_bytes"
 PQX_COMPAT_STRICT = pqx_spec.COMPAT_STRICT
 PQX_RUNTIME = "vllm-pqx"
 
 _default_check = Contract(ValueError, "coverage_error: ")
+
+
+def runtime_reader(tokens):
+    if MXL1_TOKEN in tokens:
+        return pqx_runtime.contract_mxl1()
+    return pqx_runtime.contract_v2() if URTQ1_QUARTER_RATES_TOKEN in tokens else pqx_runtime.contract()
+
+
+def schedule_identity(plan):
+    tokens = plan.get("must_understand", ())
+    runtime_reader(tokens)
+    return dict(pqx_runtime.PIN_MXL1 if MXL1_TOKEN in tokens else
+                pqx_runtime.PIN_V2 if URTQ1_QUARTER_RATES_TOKEN in tokens else pqx_runtime.PIN)
 
 
 @dataclass(frozen=True)
@@ -126,6 +139,9 @@ def pqx_cohorts(units, gated, *, compat_profile=PQX_COMPAT_STRICT, must_understa
             roles[name] = layer, expert, projection = role
             proj_key = "up" if gated and not split_ok and projection == "gate" else projection
             group = (layer, expert, proj_key) if per_expert_ok else (layer, proj_key)
+            if MXL1_TOKEN in must_understand:
+                check.require(gated and mixed_ok, "MXL1 requires per_expert_mixed_k and gated experts")
+                group = (layer, expert)
         groups[group].append(name)
     check.require(len(set(roles.values())) == len(roles), "duplicate PQX expert projection")
     for members in fused:  # A fused group keeps its declared physical order, whatever the unit order.
@@ -186,8 +202,6 @@ def _vllm_pqx_layout(layout, fmt, unit, name, routed, i, o, *, rc, rate, v11, ch
     Clean-room ``vllm-pqx`` serves URTQ1, native FP8 E4M3, and BF16 leaves only (zero legacy EXL3/mul1 leaves).
     URTQ1 leaves use the contract's leaf formula with the actual bias item size; routed URTQ1 experts hold each plane
     in a 256 B slab slot with no bias and no resident marker."""
-    from . import pqx_runtime
-
     bias = pqx_runtime.bias_itemsize(unit, rc=rc)
     if urtq_spec.is_urtq_format_name(fmt):
         price, code = ((rc.urtq1_leaf_bytes_k4, urtq_spec.k4_of(rate)) if v11
@@ -227,6 +241,8 @@ def _classify_moe_expert_bucket(role_formats, role_shapes, gated):
         else:
             return None
     fmts = tuple(role_formats.values())
+    if all(is_mxl1_format_name(f) for f in fmts):
+        return "C"
     if all(trellis_lane(f) is not None for f in fmts):
         return "A"
     if len(set(fmts)) == 1 and fmts[0] in pqx_spec.NATIVE_LEAF_FORMATS:
@@ -313,11 +329,16 @@ def validate_pqx_assignment(assignment, units, roles, gated, degree, *, compat_p
     tokens = frozenset(must_understand)
     v11 = URTQ1_QUARTER_RATES_TOKEN in tokens
     if runtime:
-        from . import pqx_runtime
-        rc = pqx_runtime.contract_v2() if v11 else pqx_runtime.contract()
+        rc = runtime_reader(tokens)
     check.require(type(degree) is int and degree > 0, "invalid PQX degree")
     wire, resident = 0, [0] * degree
     projections, stacks, urtq, routed_native = {}, {}, {}, {}
+    lattice = MXL1_TOKEN in tokens
+    if lattice:
+        from .mxl1 import check_experts
+        check_experts({n: "mxl1" if is_mxl1_format_name(f) else "urtq1" if urtq_spec.is_urtq_format_name(f) else f
+                       for n, f in assignment.items()})
+        check.require(compat_profile == pqx_spec.COMPAT_EXTENDED and degree in (1, 2), "MXL1 profile or degree")
     for name, fmt in assignment.items():
         unit = units[name]
         owners = pqx_spec.pqx_owner_ranks(unit, degree, name, require=req)
@@ -334,6 +355,21 @@ def validate_pqx_assignment(assignment, units, roles, gated, degree, *, compat_p
             wire += layout.disk_bytes
             for r in ranks:
                 resident[r] += layout.resident_bytes
+            continue
+        if is_mxl1_format_name(fmt):
+            from .mxl1 import check_role
+            check_role(name)
+            rate = parse_mxl1_format_name(fmt)
+            check.require(lattice and not unit.get("has_bias") and not unit.get("bias_bytes")
+                          and (type(rate) is int or _unit_allows_half_bits(unit, name, native=True, check=check)),
+                          f"{name}: MXL1 token, bias or rate")
+            if name in roles:
+                check.require(len(ranks) == degree, f"{name}: MXL1 does not support expert parallelism")
+                urtq[roles[name]] = fmt
+            size, held = mxl1_rank_bytes(unit, rate, ranks, runtime=rc if runtime else None)
+            wire += size
+            for r, amount in zip(ranks, held, strict=True):
+                resident[r] += amount
             continue
         check.require(trellis_lane(fmt) is not None or fmt in pqx_spec.NATIVE_LEAF_FORMATS,
                       f"{name}: expected an EXL3, URTQ1, native or BF16 format")
@@ -376,6 +412,9 @@ def validate_pqx_assignment(assignment, units, roles, gated, degree, *, compat_p
                 layout = _vllm_pqx_layout(layout, fmt, unit, name, name in roles, i_l, o_l, rc=rc, rate=rate, v11=v11, check=check)
         for r in ranks:
             resident[r] += layout.resident_bytes
+            if lattice and not include_moe_tables and name in roles and roles[name][2] == "down":
+                check.require(urtq_spec.is_urtq_format_name(fmt), "only URTQ1 and MXL1 can share routed layers")
+                resident[r] += urtq_spec.moe_plan_table_bytes(1, 3, 1) - 8
     pqx_spec.validate_moe_projection_cohorts(projections, gated=gated, compat_profile=compat_profile,
                                              must_understand=must_understand, max_buckets_per_layer=max_buckets_per_layer)
     # P1-16: per_expert_mixed_k and split_gate_up_k apply strictly to trellis rates (matching urtq_spec & vllm_pqx/spec.py).
@@ -414,9 +453,11 @@ def urtq1_moe_plan_tables(units, roles, gated, degree, runtime=None, *, must_und
     tables, roles_n = {}, 3 if gated else 2
     price = urtq_spec.moe_plan_table_bytes
     if experts and runtime == PQX_RUNTIME:
-        from . import pqx_runtime
-        rc = pqx_runtime.contract_v2() if URTQ1_QUARTER_RATES_TOKEN in must_understand else pqx_runtime.contract()
+        rc = runtime_reader(must_understand)
         price = rc.urtq1_moe_table_bytes
+    if MXL1_TOKEN in must_understand:
+        # The down projection pays the local entry. Only the global map is a first-use cost.
+        price = lambda n, roles, total: 8 * total if n else 0
     for layer, owners in experts.items():
         local = [sum(r in ranks for ranks in owners.values()) for r in range(degree)]
         tables[layer] = {("table", r, f"urtq1_moe_plan:{layer}"): (0, tuple(price(n, roles_n, len(owners)) if q == r else 0 for q in range(degree)))
@@ -530,9 +571,14 @@ def pqx_schedule_info(schedule, *, verify_options: bool = False, check: Contract
     if compat_profile != PQX_COMPAT_STRICT or must_understand or max_buckets is not None or placed or fused or runtime:
         scope = dict(units=units, compat_profile=compat_profile, must_understand=sorted(set(must_understand)),
                      max_buckets_per_layer=max_buckets) | ({"fused_groups": [list(g) for g in fused]} if fused else {})
+        if "codec_family" in schedule:
+            check.require(MXL1_TOKEN in must_understand and isinstance(schedule["codec_family"], dict), "invalid codec family map")
+            scope["codec_family"] = schedule["codec_family"]
         if runtime:
-            from .pqx_runtime import PIN, PIN_V2
+            from .pqx_runtime import PIN, PIN_V2, PIN_MXL1
             scope |= {"runtime": runtime, "runtime_contract_sha256": PIN["contract_sha256"]}
+            if MXL1_TOKEN in must_understand:
+                scope["mxl1_runtime"] = PIN_MXL1
             if URTQ1_QUARTER_RATES_TOKEN in must_understand:
                 scope["runtime_contract_v2_sha256"] = PIN_V2["contract_sha256"]
     if placed:
@@ -547,6 +593,10 @@ def pqx_schedule_info(schedule, *, verify_options: bool = False, check: Contract
                                   compat_profile=compat_profile, must_understand=must_understand,
                                   max_buckets_per_layer=max_buckets, unified_memory=unified_memory, check=check)
             for n, fmt in o.assignment.items():
+                if "codec_family" in schedule and n in roles:
+                    q = urtq_spec.quantized_format_q256(fmt, allow_v11=URTQ1_QUARTER_RATES_TOKEN in must_understand)
+                    check.require((is_mxl1_format_name(fmt) or urtq_spec.is_urtq_format_name(fmt))
+                                  and schedule["codec_family"].get(str(q)) == fmt.partition("_")[0], f"{n}: routed codec differs from menu")
                 by_unit[n].add(fmt)
     unit_formats = {n: frozenset(fmts) for n, fmts in by_unit.items()}
     offered_formats = frozenset().union(*unit_formats.values())
@@ -555,6 +605,9 @@ def pqx_schedule_info(schedule, *, verify_options: bool = False, check: Contract
                                                        and unit_formats[n].isdisjoint(cells) for n, cells in escapes.items()),
                   "row_collapse_escapes names an unknown unit or a cell that the unit still offers")
     for fmt in offered_formats | frozenset().union(*escapes.values()):
+        if is_mxl1_format_name(fmt):
+            check.require(MXL1_TOKEN in must_understand, "missing MXL1 token")
+            parse_mxl1_format_name(fmt)
         if urtq_spec.is_urtq_format_name(fmt):
             urtq_spec.parse_urtq_format_name(fmt, allow_v11=URTQ1_QUARTER_RATES_TOKEN in must_understand)
     return PqxScheduleInfo(

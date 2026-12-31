@@ -14965,8 +14965,9 @@ ordered `prismaquant.selective_encode_manifest.v1` documents. The planner and wo
 `encode.selective_manifests`. This list replaces `experts_per_unit` and cannot be combined with a delta pool.
 The capture node publishes the full plan. A routed encode node pins its own selective manifest and unit.
 Capture acceptance gates the pilots. Depth acceptance gates bulk work. The encode keys exclude both receipts,
-so adding a wave keeps the accepted Wave-0 jobs. The depth pilots use full-menu Wave-0 units. Both host families
-must exercise each planned routed rate on each depth layer. Parity checks the stored guard of each admitted
+so adding a wave keeps the accepted Wave-0 jobs. The depth pilots use full-menu Wave-0 units. For URTQ1, both host families must
+exercise each planned routed rate on each depth layer. A panel that includes MXL1 requires native
+`sm_121a` on a Spark for expert search and depth parity. The URTQ1 head keeps both parity checks. Parity checks the stored guard of each admitted
 projection and sends only complete expert triples to the live MoE plan. Each wave must retain the Wave-0 panel
 (`panel[L].expert_ids`, certainty and random strata, and seed), anchor rungs, codec families, probes and price mode.
 Rows of `cell_states[L]` follow the expert IDs. Columns follow `tier_rungs` in units of 1/256 bit per weight.
@@ -14974,7 +14975,7 @@ The `dsv41.pool_manifest.v2` seal contains the plan, its SHA-256 binding, the un
 `anchor_candidates`. The seal hashes each linked payload. If its size or timestamps change before acceptance,
 the controller verifies the bytes again.
 
-* An `encoded` cell has one file per expert and rate. Its marker binds the three URTQ1 projections to the tensor
+* An `encoded` cell has one file per expert and rate. Its marker binds the three projections of one codec family to the tensor
   SHA-256. Each projection must pass its guard before B2 scores it.
 * A `not_encoded` cell has no file or score. The sparse price reader returns `available_mask=False` and `NaN`.
 * A `zero_encode_native` cell uses the pinned MXFP4 source at 4.25 bits per weight. The seal and the cost reader
@@ -14985,8 +14986,8 @@ the controller verifies the bytes again.
 The existing encode worker takes a sorted expert list and a rate menu. Each packed unit has at most 16 experts
 and a predicted duration of at most 555 seconds. `pqx_dsv41_sparse.expert_rate_batch` maps one unit to one
 `EXPERT_RATE_ENCODE` batch with a descriptor for each expert and rate. The inverse checks the entire batch
-against the pinned manifest. The `codec_family` metadata describes each rung. The worker accepts only URTQ1
-encode work. The adapter uses the federation rate contract and creates no leases. The federated unit writer
+against the pinned manifest. The `codec_family` metadata describes each rung. The federated adapter
+accepts only URTQ1 work. It uses the federation rate contract and creates no leases. The federated unit writer
 checks the same pinned v6 work as the native worker before it accepts signed candidate wires. Its v1.0
 rate gate still applies.
 
@@ -16634,7 +16635,7 @@ by none.
 
 ### 5.7 PQX format families
 
-`prismaquant/lane_specs/pqx.json` declares the URTQ1 rate family.
+`prismaquant/lane_specs/pqx.json` declares the URTQ1 and MXL1 families.
 `prismaquant/urtq_spec.py` defines the codec and validates its layout.
 The 14 PQX 1.0 rates cover 1.0 through 7.0 bits per weight in half-bit steps and
 8.0 bits per weight. The encoder applies diagonal scales without channel
@@ -16645,8 +16646,8 @@ BF16 leaves. Legacy EXL3 formats serve as comparison controls.
 A PACT plan must list `urtq1_quarter_rates_v1` in `must_understand` and select each candidate explicitly.
 No profile or default menu adds these rates. Use them for selected cold experts or dense projections.
 Output heads, MTP and token embeddings cannot use them.
-Wire checks (`pact_campaign_wire.py`), rendering (`urtq_lane.py`), DSV4.1 encoding and serving checks
-(`pqx_dsv41_workers.py`), promotion (`pact_v2_promotion.py`) and gold validation (`pact_campaign_gold.py`)
+The DSV4.1 encode and parity workers use the pinned ABI 2 modules when the plan enables 1.1.
+Wire checks (`pact_campaign_wire.py`), rendering (`urtq_lane.py`), promotion (`pact_v2_promotion.py`) and gold validation (`pact_campaign_gold.py`)
 still require `pqx-1.0` and reject quarter rates.
 
 | bpw | k4 | q256 | PACT name | Shift widths |
@@ -16671,6 +16672,47 @@ Only opt-in runtime schedules add the v2 contract digest to the scope.
 For a 1.1 release, pass `rc=contract_v2()` to `census`, `resident_bytes_by_device` and `require_activation_precision_contract`.
 The default `contract()` rejects the 1.1 reader.
 Native parity, live residency, served KL, bpp and work per joule still require target measurements.
+
+**Experimental MXL1 for DSV4.1 routed MXFP4.** Use the extended PACT profile, `per_expert_mixed_k`
+and `dsv41_mxl1_v1`. The encoder uses the existing fleet DAG. In a full plan, `encode.codec_family`
+maps each routed q256 string to `MXL1` or `URTQ1`. A sparse plan takes this map from the frozen waves.
+Each rung has one family. A selected expert uses the same rung for w1, w3 and w2. Each layer can also
+have complete URTQ1 experts. The encoder keeps the original input basis and the source E8M0 exponents.
+MXL1 has no rotation, runtime de-rotation, diagonal scales, marker or codebook field.
+
+| PACT name | bpw | q256 | Shift widths |
+| --- | --- | --- | --- |
+| `MXL1_K4_10` | 2.5 | 640 | 2, 3, 2, 3 |
+| `MXL1_K4_12` | 3 | 768 | 3, 3, 3, 3 |
+| `MXL1_K4_13` | 3.25 | 832 | 4, 3, 3, 3 |
+| `MXL1_K4_14` | 3.5 | 896 | 3, 4, 3, 4 |
+| `MXL1_K4_15` | 3.75 | 960 | 4, 4, 4, 3 |
+
+For each matrix, `pqx_ext.mxfp4_plane` uses all weights with exponent e to compute
+`S_e = max(1.1 * RMS(W_e) / RMS(book), 3.53125 * 2^(e-127))` in FP64. It stores each result in FP32.
+The worker reuses this plane at each rate. It gives `mxfp4_search` FP32 targets and gains in ring order.
+The stored render rounds to E2M1 with ties to even. The B2 reader expands the exponent grid and the
+FP32 table in its existing read-ahead window. The B2 Triton kernel reads both and subtracts the source
+in FP32. This keeps the original capture wheel and the original delta strides.
+The marker records the plane digest, exponent span and exception counts for the matrix and its TP2 shards.
+
+For N rows and K columns, N must divide into groups of 16 and K into groups of 32. The two I16 tensors are
+`mxl1_trellis` with `N*K*q/32` bytes for `q = 4*bpw`, and `mxl1_plane` with
+`16 + 4*span + 72*ceil(N*K/16384) + 16*exceptions` bytes. The two most frequent exponent bytes
+share a selector bit. Each other block stores all 16 exponent bytes. TP2 computes the local pair, span
+and exceptions again and keeps the original stretches. Only the routed trellis takes a 256-byte aligned
+slab slot. MXL1 has no device expert table. URTQ1 peers pay 148 bytes per local expert and one global map
+of 8 bytes per expert in the layer. The joint PACT solver prices each option with its actual rank sizes.
+Both local widths of a routed expert must be multiples of 32, including after the TP2 split.
+Use eager execution with CUDA graphs disabled. The native plan needs 0 B of workspace.
+Budget the temporary routing tensors, activation buffers and outputs separately.
+
+The sidecar uses `quant_format=mxl1`, `bits_per_weight`, the MXL1 token and one MoE boundary token.
+Only an effective URTQ1 quarter rate selects PQX 1.1. The exporter checks stored and per-rank resident
+bytes against the solve and writes `SHA256SUMS`. MXL1 plans require the separate `PIN_MXL1` reader
+at `d2f104197ae9bfc2669d15d79e7ab1256a1afd3f` and explicit experiment export.
+Native search and serving parity, live allocation, KL, bpp and work
+per joule on the target hardware remain release gates. No default menu changes.
 
 `prismaquant/mul1_ring_encode.py` encodes untied input embeddings
 (`EMBEDDING_LOOKUP_OWNERS` in `prismaquant/pqx_spec.py`) on the CPU.

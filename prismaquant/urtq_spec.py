@@ -10,6 +10,7 @@ import math
 import re
 
 from .digests import bytes_sha256hex
+from .urtq_names import MXL1_TOKEN, is_mxl1_format_name, parse_mxl1_format_name
 from .urtq_names import (FAMILY, RATES, RATES_V11, QUARTER_RATES, URTQ1_QUARTER_RATES_TOKEN, urtq_rate, format_urtq_name,
                          is_urtq_format_name, is_v11_quarter_rate, k2_of, k4_of, parse_urtq_format_name)
 from .pqx_rates import TILE, LinearBytes, ResolvedRate, parse_exl3_format_name
@@ -99,6 +100,8 @@ def quantized_format_q256(fmt, *, allow_v11=False) -> int | None:
     """Bit-rate in ``q256`` units for a quantized leaf format, or ``None`` for ``BF16`` / unrecognized formats."""
     if not isinstance(fmt, str) or fmt == "BF16":
         return None
+    if is_mxl1_format_name(fmt):
+        return int(256 * parse_mxl1_format_name(fmt))
     if is_urtq_format_name(fmt):
         return TILE * urtq_rate(parse_urtq_format_name(fmt, allow_v11=allow_v11), allow_v11=allow_v11).words
     if fmt in ("FP8_E4M3", "FP8_E4M3_BLOCK"):
@@ -169,21 +172,57 @@ def urtq_windows(trellis, rate):
     """The 256 states of each tile in ring order, ``int64 [K/16, N/16, 256]``.
 
     Read U32 words from bit 31. The first I16 holds the low half. Zero shifts repeat the raw window."""
+    return _trellis_windows(trellis, urtq_rate(rate, allow_v11=True))
+
+
+def _trellis_windows(trellis, tile):
     import torch
 
-    tile = urtq_rate(rate, allow_v11=True)
     words_per_tile = tile.words
     _check_urtq(isinstance(trellis, torch.Tensor) and trellis.dtype == torch.int16 and trellis.ndim == 3
              and trellis.shape[2] == words_per_tile and trellis.numel() > 0, "trellis tensor")
     words = trellis.contiguous().view(torch.int32).to(torch.int64) & 0xFFFFFFFF
     p = torch.arange(256, device=trellis.device)
-    if is_v11_quarter_rate(rate):
-        end = (tile.ka + ((tile.mask >> (p % 4)) & 1)).cumsum(0)
+    if tile.mask in (0, 0xAAAA):
+        end = (p + 1) * (words_per_tile // 8) // 2
     else:
-        end = (p + 1) * k2_of(rate) // 2
+        end = (tile.ka + ((tile.mask >> (p % 4)) & 1)).cumsum(0)
     # A window takes at most 16 bits from the previous word, so the pair needs 48 bits.
     pairs = (torch.roll(words, 1, -1) & 0xFFFF) << 32 | words
     return pairs[..., (end - 1) // 32] >> ((-end) % 32) & 0xFFFF
+
+
+def mxl1_tile(rate):
+    from .urtq_names import format_mxl1_name
+
+    format_mxl1_name(rate)
+    return ResolvedRate(int(rate), {2.5: 0xAAAA, 3: 0, 3.25: 0x1111, 3.5: 0xAAAA, 3.75: 0x7777}[rate])
+
+
+def render_mxl1(trellis, plane, rate):
+    """Independent stored-wire oracle for parity. Round ties to even at each E2M1 boundary."""
+    import torch
+
+    from . import mxl1
+
+    tile = mxl1_tile(rate)
+    k, n = (16 * d for d in trellis.shape[:2])
+    raw = plane.cpu().numpy().tobytes()
+    grid, table, _ = mxl1.unpack_plane(raw, k, n)
+    dev = trellis.device
+    e = torch.from_numpy(grid).to(dev, torch.int32)
+    stretch = torch.from_numpy(table.copy()).to(dev)[(e - raw[4]).long()]
+    unit = torch.ldexp(torch.ones_like(stretch), e - 127)
+    code = codeword_values(_trellis_windows(trellis, tile))[..., ring_slots().to(dev)]
+    code = code.permute(1, 3, 0, 2).reshape(n, k // 32, 32).float(memory_format=torch.contiguous_format)
+    value = (code * stretch[..., None]) / unit[..., None]
+    levels = value.new_tensor([0, .5, 1, 1.5, 2, 3, 4, 6])
+    mid = (levels[1:] + levels[:-1]) * .5
+    magnitude = value.abs()
+    index = torch.bucketize(magnitude, mid)
+    index += (index % 2 == 1) & (magnitude == mid[index.clamp_max(6)])
+    signed = torch.where((index != 0) & (value < 0), -levels[index], levels[index])
+    return (signed * unit[..., None]).reshape(n, k)
 
 
 def urtq_decode(trellis, rate):
@@ -216,6 +255,7 @@ URTQ1_ACTIVATION_TOKEN = "per_leaf_activation_precision_v2"
 URTQ1_ACTIVATION_FORMAT_BITS = {"bf16": 16, "fp16": 16, "fp8_e4m3": 8, "int8": 8, "nvfp4": 4, "iu4": 4}
 #: Public descriptor fields per leaf format. A publisher writes only these; the validator refuses any other field.
 DESCRIPTOR_FIELDS = {
+    "mxl1": frozenset({"quant_format", "bits_per_weight", "logical_shape"}),
     MUL1_RING_FORMAT: frozenset({"quant_format", "ring_kind", "codebook", "bits_per_weight", "logical_shape",
                                  "stored_tensors", "compute_hint"}),
     QUANT_FORMAT: frozenset({"quant_format", "codebook", "bits_per_weight", "rotation", "tile_words", "logical_shape",
@@ -230,7 +270,7 @@ DESCRIPTOR_FIELDS = {
 }
 #: Where the routed experts of a model round. An artifact of a model that needs the choice declares one of them (``pqx_topology``).
 MOE_BOUNDARY_TOKENS = frozenset({"moe_reference_boundaries", "moe_tp_fp32_partial"})
-PQX_TOKENS = MOE_BOUNDARY_TOKENS | frozenset({"urtq1", "custom_rotation", "bf16_scales", "rtq1", "extended_half_rates", "period16_mask",
+PQX_TOKENS = MOE_BOUNDARY_TOKENS | frozenset({MXL1_TOKEN, "urtq1", "custom_rotation", "bf16_scales", "rtq1", "extended_half_rates", "period16_mask",
                         "arbitrary_period16_mask", "per_expert_mixed_k", "split_gate_up_k", "native_fp8_fp4",
                         URTQ1_ACTIVATION_TOKEN})
 PQX_V11_TOKENS = PQX_TOKENS | frozenset({URTQ1_QUARTER_RATES_TOKEN})
@@ -277,7 +317,7 @@ def derive_pqx_tokens(qcfg, shard_headers, markers, *, cfg=None, allow_v11=False
     Each owner dispatches on ``quant_format`` before any tensor check, so the F16/BF16 ``.su``/``.sv`` of an URTQ1
     leaf never meet the packed mul1 scale rules and a relabeled leaf fails on its tensor set or marker. Defaults apply
     to every owner, so a plain tensor needs an explicit plain override. Every plane must be expected: no unknown
-    suffix is filtered out. ``markers`` maps each ``.urtq1`` and ``.mul1`` key to its four stored bytes."""
+    suffix is filtered out. ``markers`` holds four-byte markers and the checked MXL1 planes."""
     from .pqx_spec import (EXTENDED_FORMAT, MUL1_MULTIPLIER, expand_leaf_storage, extended_leaf_tokens,
                             moe_cohort_tokens, resolve_moe_expert_role)
 
@@ -293,7 +333,10 @@ def derive_pqx_tokens(qcfg, shard_headers, markers, *, cfg=None, allow_v11=False
     else:
         default = qcfg.get("leaf_defaults")
         _check_urtq(isinstance(default, dict), "leaf_defaults")
-        if "bits_per_weight" in default:
+        if default.get("quant_format") == "mxl1":
+            from .urtq_names import format_mxl1_name
+            format_mxl1_name(default.get("bits_per_weight"))
+        elif "bits_per_weight" in default:
             if default.get("quant_format") == QUANT_FORMAT:
                 urtq_rate(default["bits_per_weight"], allow_v11=allow_v11)
             else:
@@ -310,7 +353,20 @@ def derive_pqx_tokens(qcfg, shard_headers, markers, *, cfg=None, allow_v11=False
         if "compute_hint" in meta:
             _check_urtq(isinstance(meta["compute_hint"], dict), f"{leaf} compute_hint")
         rate = None
-        if fmt == QUANT_FORMAT:
+        if fmt == "mxl1":
+            from . import mxl1
+            rate = meta.get("bits_per_weight")
+            checked = markers.get(leaf + ".mxl1_plane")
+            if isinstance(checked, bytes):
+                checked = mxl1.inspect_plane(checked)
+            _check_urtq(isinstance(checked, mxl1.CheckedPlane), f"{leaf} missing MXL1 plane")
+            mxl1.check_tensors(own, rate, checked.shape, checked.info)
+            _check_urtq(".experts." not in leaf or checked.shape[0] % 32 == 0, f"{leaf} MXL1 routed width")
+            _check_urtq("logical_shape" not in meta or meta["logical_shape"] == list(reversed(checked.shape))
+                        and all(type(d) is int for d in meta["logical_shape"]), f"{leaf} MXL1 logical shape")
+            mxl1.check_role(leaf)
+            required.add(MXL1_TOKEN)
+        elif fmt == QUANT_FORMAT:
             rate, rot = meta.get("bits_per_weight"), meta.get("rotation")
             urtq_rate(rate, allow_v11=allow_v11)
             if is_v11_quarter_rate(rate):
@@ -424,6 +480,10 @@ def derive_pqx_tokens(qcfg, shard_headers, markers, *, cfg=None, allow_v11=False
             seen_roles.add(role)
             if rate is not None:
                 experts[leaf] = role, rate
+    if MXL1_TOKEN in required:
+        _check_urtq(not codecs.intersection(_LEGACY_SUFFIX), "MXL1 with legacy trellis")
+        mxl1.check_experts({leaf: meta["quant_format"] for leaf, meta in storage.items()})
+        experts = {leaf: (role, (storage[leaf]["quant_format"], rate)) for leaf, (role, rate) in experts.items()}
     if experts:
         tokens, _, mixed = moe_cohort_tokens({role: rate for role, rate in experts.values()}, True)
         required |= set(tokens)
@@ -457,13 +517,13 @@ def _validate_release(cfg, qcfg, shard_headers, markers, v11):
     _check_urtq(isinstance(summary, dict) and profile.items() <= summary.items() and isinstance(qcfg, dict)
                 and DIRECT_ASCII_STRICT.encoded({k: v for k, v in qcfg.items() if k not in SIDECAR_ONLY_KEYS})
                 == DIRECT_ASCII_STRICT.encoded(summary), f"{profile['compat_profile']} summary or sidecar parity")
-    if v11:
-        _check_urtq(summary.keys() <= {*PQX_V11_SUMMARY, "bits", "codebook", "must_understand", "version", "head_bits",
+    if v11 or isinstance(summary.get("must_understand"), (list, tuple)) and MXL1_TOKEN in summary["must_understand"]:
+        _check_urtq(summary.keys() <= {*profile, "bits", "codebook", "must_understand", "version", "head_bits",
                        "out_scales", "mtp_bits", "rotation_defaults", "shard_alignment", "compute_hint",
                        "ngram_sidecars", "excluded_components"}, "unknown summary fields")
         _check_urtq(type(summary.get("must_understand")) is list, "must_understand list")
         bits = summary.get("bits")
-        _check_urtq(type(bits) in (float, int) and 0 < bits <= 32 and summary.get("codebook") == CODEBOOK, "bits or codebook")
+        _check_urtq(type(bits) in (float, int) and 0 < bits <= 32 and (not v11 or summary.get("codebook") == CODEBOOK), "bits or codebook")
         for key in ("head_bits", "mtp_bits"):
             _check_urtq(key not in summary or type(summary[key]) in (float, int) and 1 <= summary[key] <= 16, key)
     required, codecs = derive_pqx_tokens(qcfg, shard_headers, markers, cfg=cfg, allow_v11=v11)
@@ -477,5 +537,11 @@ def _validate_release(cfg, qcfg, shard_headers, markers, v11):
     allowed = PQX_V11_TOKENS - {"rtq1", "extended_half_rates", "period16_mask", "arbitrary_period16_mask"} if v11 else PQX_TOKENS
     _check_urtq(declared <= allowed, f"unsupported must_understand {sorted(declared - allowed)}")
     _check_urtq(not MOE_BOUNDARY_TOKENS <= declared, "two MoE boundary tokens")
+    _check_urtq((MXL1_TOKEN in declared) == (MXL1_TOKEN in required), "MXL1 token differs from effective leaves")
+    if MXL1_TOKEN in required:
+        _check_urtq(declared & MOE_BOUNDARY_TOKENS, "missing MXL1 MoE boundary")
+        _check_urtq(("custom_rotation" in declared) == ("custom_rotation" in required) == (QUANT_FORMAT in codecs)
+                    and ("urtq1" in declared) == (QUANT_FORMAT in codecs)
+                    and "rotation_defaults" not in summary, "MXL1 rotation")
     _check_urtq(set(required) <= declared, f"must_understand lacks {required}")
     return required

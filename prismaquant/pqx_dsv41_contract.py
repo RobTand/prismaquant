@@ -2,6 +2,33 @@
 from math import isfinite
 
 
+PLANES = ("ext.trellis", "urtq1", "su", "sv")
+
+
+def cell_planes(fmt):
+    if fmt.startswith("MXL1_"):
+        from .mxl1 import PLANES as lattice
+        return lattice
+    return PLANES
+
+
+def cell_layout(row, header, *, allow_v11=False):
+    """A cell binds its rate and exact plane inventory to one codec."""
+    fmt, rate = row["format"], row["rate"]
+    if fmt.startswith("MXL1_"):
+        from .mxl1 import check_tensors
+        from .urtq_names import format_mxl1_name
+        if fmt != format_mxl1_name(rate) or row["scale_dtype"] != "e8m0":
+            raise ValueError("invalid MXL1 format or exponent dtype")
+        return check_tensors(header, rate, row["shape"], row.get("mxl1"))
+    from .urtq_names import format_urtq_name
+    from .urtq_spec import check_urtq_tensors
+    kw = dict(allow_v11=True) if allow_v11 else {}
+    if "mxl1" in row or fmt != format_urtq_name(rate, **kw):
+        raise ValueError("invalid URTQ1 cell format or rate")
+    return check_urtq_tensors(header, rate, row["scale_dtype"], row["shape"], **kw)
+
+
 def measured(value):
     return type(value) in (int, float) and isfinite(value) and value >= 0
 
