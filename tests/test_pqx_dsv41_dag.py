@@ -684,6 +684,68 @@ def test_l2_default_and_explicit_depths_select_dense_experts_and_head(world):
             D.make_plan(dict(layers=3), dict(settings, depth_layers=invalid))
 
 
+@pytest.mark.parametrize("delta,omit", [(False, None), (False, 4.5), (True, None)])
+def test_depth_pilots_cover_the_routed_menu_on_both_families(world, delta, omit):
+    root = world.tmp / "depth"
+    capture = dict(root=str(world.root), sha256=world.sha, kept={})
+    shape = dict(layers=40)
+    settings = dict(experts=384, experts_per_unit=16, o_groups=2)
+    rates = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3, 3.5, 4, 4.5]
+    menus = {k: v for k, v in MENUS.items() if k != "routed"}
+    spec = dict(capture=capture, parity={}, producers={}, limits=LIMITS, routed_only=delta)
+    base = {}
+    if delta:
+        original = D.make_plan(shape, dict(settings, menus=MENUS))
+        ref = put(root / "base.json", original)
+        depth = put(root / "depth.json", dict(schema="dsv41.depth.v4", verdict="PASS", plan_sha256=ref["sha256"],
+                                              capture_manifest_sha256=world.sha))
+        pool = put(root / "pool.json", dict(bound=dict(plan_sha256=ref["sha256"], depth_receipt_sha256=depth["sha256"])))
+        spec.update(base_depth=depth, base_pool=dict(plan=ref, pool=pool))
+        base = dict(base_plan=original, base_plan_sha256=ref["sha256"], base_pool_manifest_sha256=pool["sha256"])
+        rates = menus["routed"] = [r for r in rates if r not in (1, 1.5)]
+    plan = D.make_plan(shape, dict(settings, allow_v11=True, menus=menus), **base)
+    spec.update(plan=put(root / "plan.json", plan), depth_layers=plan["depth_layers"])
+    if not delta:
+        pairs = D.read(world.encode["paired_l2"]["path"])
+        spec["paired_l2"] = put(root / "paired.json", dict(pairs, plan_sha256=spec["plan"]["sha256"], code_sha256=A))
+
+    units = {u["id"]: u for u in D.delta_units(plan)}
+    pilots = D.pilots(plan, routed_only=delta, units=units.values())
+    seen = {"spark": set(), "celestia": set()}
+    budget = D.booking(True, **bounds(16, 20))
+    for layer in [2, 10, 20, 30, 39] + ([] if delta else [-1]):
+        refs = {}
+        for (l, kind), name in pilots.items():
+            if l != layer:
+                continue
+            unit = units[name]
+            if kind == "experts":
+                assert unit["experts"] == [0, 9 if delta else 8]
+                cells = [[leaf, r, r != omit] for leaf, r in sorted(D.cells(unit, plan))]
+                refs[name] = put(root / name / "unit.json", dict(unit=unit, cells=cells, capture=capture, code_sha256=A,
+                    budget=budget, **sample(budget["booked_gib"]), peak_bytes=5 * GIB, wall_s=1.))
+            else:
+                fake_encode(dict(unit=unit, plan_doc=plan, digests=world.pins["source"], capture=capture),
+                            root / name, dict(WSC_HOST="sparky", WSC_JOB="f1"))
+                refs[name] = pin(root / name / "unit.json")
+        by = spec["parity"][str(layer)] = {}
+        for family, host in (("spark", "sparky"), ("celestia", "celestia")):
+            request = dict(layer=layer, family=family, units=refs, guard=GUARD, limits=LIMITS,
+                           policy=world.pins["fleet"], hosts=world.pins["hosts"], routed_only=delta)
+            pins = request["hosts"][family]
+            path = root / family / str(layer)
+            fake_parity(request, path, dict(WSC_HOST=host, WSC_IMAGE_ID=pins["image_id"], WSC_WHEEL_SHA=pins["wheel_sha256"]))
+            by[family] = dict(spec=request, parity=pin(path / "parity.json"))
+            if layer >= 0:
+                seen[family].update(D.read(path / "parity.json")["live"]["moe"]["rates"])
+    assert seen == {family: set(rates) - {omit} for family in ("spark", "celestia")}
+    if omit is None:
+        assert D.check_depth(spec)["verdict"] == "PASS"
+    else:
+        with pytest.raises(ValueError, match=r"did not exercise planned rates \[4\.5\]"):
+            D.check_depth(spec)
+
+
 @pytest.fixture
 def comparison():
     menus = dict(shared=[3, 4], attn=[3, 5])

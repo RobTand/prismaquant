@@ -643,11 +643,11 @@ def check_unit_files(here, unit, plan, guard, digests, bind, *, rows=None, prelo
 
 
 def picked(cell_list):
-    """The rate of each leaf that parity bundles. Mixed rates on purpose: expert ``e`` takes its admitted rate ``e mod n``."""
+    """The rate of each leaf that parity bundles. Mixed rates on purpose: expert ``e`` of layer ``l`` takes its admitted rate ``(e + l) mod n``."""
     good = {}
     for x, r, ok in sorted(cell_list):
         good.setdefault(x, []).extend([r] if ok else [])
-    return {x: v[(int(x.split(".")[4]) if ".experts." in x else 0) % len(v)] for x, v in good.items() if v}, sorted(x for x, v in good.items() if not v)
+    return {x: v[(int(x.split(".")[1]) + int(x.split(".")[4]) if ".experts." in x else 0) % len(v)] for x, v in good.items() if v}, sorted(x for x, v in good.items() if not v)
 
 
 def check_live(name, doc, cell_list, limits, *, head=False, routed_only=False):
@@ -796,12 +796,12 @@ def check_depth(spec):
              and unit["capture"] == spec["capture"] and unit["job"]["exit"] == 0, f"{name}: invalid producer pilot")
         check_unit(unit)
         proofs[name] = item["unit"]
+    planned = {r for u in delta_units(plan) for r in u["rates"]} if routed_only else set(plan["menus"]["routed"])
+    for family in FAMILIES:
+        missing_rates = sorted(planned - live_moe_rates[family])
+        need(not missing_rates, f"depth parity on {family} did not exercise planned {'delta ' if routed_only else ''}rates {missing_rates}")
     if routed_only:
         need(is_delta_plan(plan), "routed-only depth gate requires a dsv41.dag.v5 delta plan")
-        planned_delta_rates = {r for u in delta_units(plan) for r in u["rates"]}
-        for family in FAMILIES:
-            missing_rates = sorted(planned_delta_rates - live_moe_rates[family])
-            need(not missing_rates, f"depth parity on {family} did not exercise planned delta rates {missing_rates}")
         base_depth = spec.get("base_depth")
         base_pool = spec.get("base_pool")
         need(isinstance(base_depth, dict) and is_digest(base_depth.get("sha256")) and base_depth.get("path"),
