@@ -146,10 +146,53 @@ if (doc["schema"] != "prismaquant.deploy.v1" or row["oidc_identity"] != identity
 print(row["registry_ref"])
 PY
 )
+digest=${ref##*@sha256:}
+
+write_state() {
+    local file
+    file=$(mktemp "$state/.$1-XXXXXXXX")
+    printf '%s\n' "$2" > "$file"
+    mv -f -- "$file" "$state/$1"
+}
+
+reject_digest() {
+    if [[ ! -f $state/rejected-digest || $(<"$state/rejected-digest") != "$digest" ]]; then
+        write_state rejected-backoff 0
+    fi
+    write_state rejected-digest "$digest"
+    exit 76
+}
+
+clear_rejection() {
+    rm -f "$state/rejected-digest" "$state/rejected-backoff"
+}
+
+backoff() {
+    local step=0 value delays base delay
+    if [[ -f $state/rejected-backoff ]]; then
+        value=$(<"$state/rejected-backoff")
+        if [[ $value =~ ^0*([012])$ ]]; then step=${BASH_REMATCH[1]}
+        elif [[ $value =~ ^[0-9]+$ ]]; then step=3
+        fi
+    fi
+    delays=(15 30 60 300)
+    base=${delays[step]}
+    delay=$((base + RANDOM % (base / 5 + 1)))
+    write_state rejected-backoff "$((step < 3 ? step + 1 : 3))"
+    exec 9>&-
+    echo "Retrying rejected digest $digest in ${delay}s" >&2
+    sleep "$delay"
+    exec 9>"$state/lock"
+    flock 9
+}
+
+if [[ $role == worker && -z $preflight && -z $rollback && -f $state/rejected-digest ]]; then
+    if [[ $(<"$state/rejected-digest") == "$digest" ]]; then backoff; else clear_rejection; fi
+fi
+
 cosign verify "${identity[@]}" "$ref" >/dev/null
 stamp VERIFIED
 "$runtime" pull "$ref"
-digest=${ref##*@sha256:}
 if [[ $role == worker ]]; then
     args+=(-e "PQ_WORKER_IMAGE_DIGEST=$digest" -e "PQ_CLIENT_VERSION=$version")
 fi
@@ -198,6 +241,7 @@ shutdown() {
     if [[ $wait_pid ]]; then kill "$wait_pid" 2>/dev/null || true; fi
     if [[ $wait_out ]]; then rm -f "$wait_out"; fi
     if [[ $supervised ]]; then "$runtime" stop -t 60 "$supervised"; fi
+    if [[ $role == worker ]]; then clear_rejection; fi
     exit 0
 }
 supervise() {
@@ -214,6 +258,15 @@ supervise() {
         rm -f "$wait_out"
         wait_pid= wait_out=
         [[ $status =~ ^[0-9]+$ ]] || fail 'Invalid container exit status'
+        if [[ $role == worker ]]; then
+            exec 9>"$state/lock"
+            flock 9
+            if [[ $status != 76 ]]; then
+                clear_rejection
+            elif [[ $(readlink "$state/current" || true) == "$spec" ]]; then
+                reject_digest
+            fi
+        fi
         exit "$status"
     fi
 }
@@ -231,6 +284,10 @@ wait_ready() {
     local deadline=$((SECONDS + ready_timeout))
     until "$runtime" exec "$1" "${ready[@]}" 2>/dev/null; do
         if [[ $("$runtime" inspect --format '{{.State.Running}}' "$1") != true ]]; then
+            if [[ $role == worker && $1 == "$candidate" &&
+                  $("$runtime" inspect --format '{{.State.ExitCode}}' "$1") == 76 ]]; then
+                reject_digest
+            fi
             echo 'Container startup failed' >&2
             return 1
         fi
@@ -243,10 +300,11 @@ wait_ready() {
 }
 
 restore() {
+    local status=$?
     "$runtime" rm -f "$candidate"
     if [[ $saved ]]; then
         "$runtime" rename "$existing" "$name"
-        if [[ $current == true:* ]]; then
+        if [[ $current == true:* && $status != 76 ]]; then
             "$runtime" start "$existing" && wait_ready "$existing" || fail 'Rollback failed. Previous container is not ready'
             echo 'Rollback verified. Previous container is ready' >&2
         fi

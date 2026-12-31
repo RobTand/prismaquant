@@ -1,20 +1,26 @@
 """Deliver committed controller records to one HTTPS relay."""
 
-from contextlib import ExitStack, contextmanager
+import argparse
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import asdict
 import fcntl
 from http.client import HTTPException
 from itertools import islice
 import logging
+from pathlib import Path
+import re
 import secrets
+import sqlite3
 import ssl
+import sys
 import time
 from urllib.error import HTTPError
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
 from . import dag_federated_protocol as wire
-from .dag_federated_protocol import RelayPermanentError
+from .dag_federated_protocol import RelayPermanentError, check
+from .staged_manifest import read_document
 from .dag_federated_protocol_v2 import retry_after
 from .dag_federated_r2_meter import R2MeterError, R2MeteredTokenMint, R2SpendCeilingConfig
 from .dag_federated_relay import (
@@ -138,10 +144,12 @@ class RelayClient(_HTTPS):
                 wire.check.exact_mapping(message, keys=frozenset(("kind", "offer_id", "workunit_name")), where=kind)
                 message = asdict(OfferCancellation(**message).signed(self._seed))
             wire.check.require(kind in ("offer", "offer_cancel", "start_reject", "grant", "cancel",
-                                        "status", "input", "contract", "time"),
+                                        "status", "input", "contract", "time", "software"),
                                "unknown relay publication")
             reply = self._post(kind, message)
             wire.check.require(isinstance(reply, dict) and reply.get("ref"), "missing publication reference")
+            if kind == "software":
+                check.require(reply["ref"] == "policy", "wrong software policy reference")
             if kind in ("input", "contract"):
                 digest = wire.codec.sha256(message["manifest" if kind == "input" else "contract"])
                 wire.check.require(reply["ref"] == digest, "wrong publication reference")
@@ -155,6 +163,11 @@ class RelayClient(_HTTPS):
         messages = self._post("poll", dict(payload, signature=signature))
         wire.check.require(type(messages) is list and len(messages) <= 64, "invalid relay page")
         return messages
+
+    def publish_software_policy(self, policy: wire.SoftwarePolicy):
+        if not policy.signature:
+            policy = policy.signed(self._seed)
+        return self.send(self.queue, None, "software", asdict(policy))
 
     def publish_status(self, snapshot):
         if not snapshot.signature:
@@ -356,3 +369,153 @@ class RelayPump:
             schedule(lambda: self.client.flush_staging_ack(self.controller), 1, "staging-ack")
             schedule(lambda: self.tick(refresh_time=False), 2, "relay-pump")
             stack.enter_context(services.pop_all())
+
+
+_CATALOG = "https://github.com/RobTand/prismaquant/releases/latest/download/deploy-catalog.json"
+
+
+def _catalog_bytes(source, transport, timeout_s):
+    limit = 1 << 20
+    if not urlsplit(source).scheme:
+        return read_document(Path(source).absolute(), limit)[0]
+    if transport is None:
+        opener = build_opener(_NoRedirect(), HTTPSHandler(context=ssl.create_default_context()))
+
+        def transport(method, url, headers, body):
+            try:
+                return opener.open(Request(url, body, headers, method=method), timeout=timeout_s)
+            except HTTPError as exc:
+                return exc
+
+    for _ in range(6):
+        url = urlsplit(source)
+        check.require(url.scheme == "https" and url.hostname and url.username is None and not url.fragment,
+                      "expected HTTPS catalog URL")
+        with closing(transport("GET", source, {"Accept-Encoding": "identity"}, None)) as response:
+            if response.status in (301, 302, 303, 307, 308):
+                location = {k.lower(): v for k, v in response.headers.items()}.get("location")
+                source = urljoin(source, check.string(location, where="catalog redirect"))
+                continue
+            check.require(response.status == 200, f"catalog returned HTTP {response.status}")
+            raw = response.read(limit + 1)
+            check.require(len(raw) <= limit, "oversized deploy catalog")
+            return raw
+    raise ValueError("too many catalog redirects")
+
+
+def load_deploy_catalog(source: str, *, transport=None, timeout_s=15) -> dict:
+    doc = check.mapping(wire.loads(_catalog_bytes(str(source), transport, timeout_s)), where="deploy catalog")
+    check.require(doc.get("schema") == "prismaquant.deploy.v1", "invalid deploy catalog schema")
+    tag = check.string(doc.get("tag"), where="catalog tag")
+    match = re.fullmatch(r"v([0-9]+\.[0-9]+\.[0-9]+)[a-zA-Z0-9.]*", tag)
+    check.require(match, "invalid catalog tag")
+    images = doc.get("images")
+    check.require(type(images) is list and images, "missing catalog images")
+    targets = {}
+    for row in images:
+        backend = check.mapping(row, where="catalog image").get("backend")
+        if backend == "relay":
+            continue
+        platform = row.get("platform")
+        check.require(backend in ("cuda", "rocm") and platform in ("linux/amd64", "linux/arm64"),
+                      "invalid catalog worker target")
+        target = f"{platform}:{backend}"
+        digest = check.string(row.get("digest"), where="catalog digest", pattern=re.compile("sha256:[0-9a-f]{64}"))
+        check.require(row.get("registry_ref") == f"ghcr.io/robtand/pq-worker-{backend}@{digest}",
+                      "invalid or mutable catalog worker reference")
+        check.require(target not in targets, "duplicate catalog target")
+        targets[target] = digest.removeprefix("sha256:")
+    check.require(targets, "no worker targets in catalog")
+    return dict(tag=tag, version=match[1], targets=targets)
+
+
+def verify_catalog_targets(catalog_info: dict, allowed: dict[str, tuple[str, ...]]):
+    check.require(allowed, "specify --from-catalog or --allow-target for the live catalog")
+    for target, digests in allowed.items():
+        check.require(target in catalog_info["targets"], f"worker target {target} missing from live catalog")
+        check.require(digests and all(d == catalog_info["targets"][target] for d in digests),
+                      f"worker digest for {target} is not live in deploy catalog")
+
+
+def _invalidate_args(argv):
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    command = parser.add_subparsers(required=True).add_parser("invalidate-runtime", allow_abbrev=False)
+    command.add_argument("--state-dir", required=True, type=Path)
+    command.add_argument("--relay-origin", required=True)
+    command.add_argument("--controller-seed-file", required=True, type=Path)
+    command.add_argument("--queue", choices=("PUBLIC_VOLUNTEER", "TRUSTED_REMOTE_FLEET"), default="PUBLIC_VOLUNTEER")
+    command.add_argument("--catalog", default=_CATALOG)
+    command.add_argument("--from-catalog", action="store_true")
+    command.add_argument("--allow-target", action="append", default=[], metavar="TARGET=DIGEST")
+    command.add_argument("--revoke-digest", action="append", default=[], metavar="DIGEST")
+    command.add_argument("--min-client-version")
+    command.add_argument("--min-manifest-issued-utc-s", type=int, default=0)
+    command.add_argument("--invalidate-before-now", action="store_true")
+    command.add_argument("--reason", required=True)
+    command.add_argument("--allow-unlisted", action="store_true", help="Bypass live catalog checks in an emergency")
+    return parser.parse_args(argv)
+
+
+def run_invalidate_runtime(args, *, clock=time.time, transport=None, catalog_transport=None):
+    from .dag_federated_backend import invalidate_runtime_db, local_state_dir
+
+    if not isinstance(args, argparse.Namespace):
+        args = _invalidate_args(args if args and args[0] == "invalidate-runtime" else ["invalidate-runtime", *args])
+    cutoff = args.min_manifest_issued_utc_s
+    check.require(not (args.invalidate_before_now and cutoff), "specify only one manifest cutoff")
+    if args.allow_unlisted:
+        check.require(args.allow_target or args.revoke_digest or cutoff > 0 or args.invalidate_before_now
+                      or args.min_client_version, "missing emergency policy constraint")
+    allowed, version = {}, args.min_client_version
+    if args.from_catalog or not args.allow_unlisted:
+        catalog = load_deploy_catalog(args.catalog, transport=catalog_transport)
+        if args.from_catalog:
+            allowed = {target: [digest] for target, digest in catalog["targets"].items()}
+            version = catalog["version"] if version is None else version
+    check.require(version is not None, "specify --min-client-version or --from-catalog")
+    wire.parse_client_version(version)
+    for entry in args.allow_target:
+        target, _, digest = entry.partition("=")
+        allowed.setdefault(target, []).append(check.sha256(digest.removeprefix("sha256:"), where="allowed digest"))
+    if not args.allow_unlisted:
+        verify_catalog_targets(catalog, allowed)
+    revoked = [check.sha256(d.removeprefix("sha256:"), where="revoked digest") for d in args.revoke_digest]
+    seed = read_document(Path(args.controller_seed_file).absolute(), 66)[0]
+    if len(seed) != 32:
+        check.require(re.fullmatch(rb"[0-9a-fA-F]{64}(?:\r?\n)?", seed), "invalid controller seed")
+        seed = bytes.fromhex(seed.decode())
+    client = RelayClient(args.relay_origin, seed, queue=args.queue, clock=clock, transport=transport)
+    path = local_state_dir(args.state_dir) / "federated.db"
+    check.require(path.is_file() and not path.is_symlink(), "expected existing federated.db")
+    now = int(clock())
+    with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as db:
+        result = invalidate_runtime_db(db, clock=lambda: now, queue=client.queue, signing_key=seed, ttl_s=120,
+            min_client_version=version, allowed_worker_image_digests=allowed, revoked_worker_image_digests=revoked,
+            min_manifest_issued_utc_s=now + 1 if args.invalidate_before_now else cutoff,
+            reason=args.reason, relay_origin=client.origin)
+        flushed = pending = 0
+        for seq in result.pop("outbound_seqs"):
+            row = db.execute("SELECT kind,message FROM v2_outbound WHERE seq=?", (seq,)).fetchone()
+            if row:
+                check.require(client.send(client.queue, seq, row[0], wire.loads(row[1])), "relay refused publication")
+                if client.queue == wire.TrustClass.PUBLIC_VOLUNTEER and row[0] == "offer_cancel":
+                    pending += 1
+                    continue
+                with db:
+                    flushed += db.execute("DELETE FROM v2_outbound WHERE seq=?", (seq,)).rowcount
+    del result["policy"]
+    print(wire.codec.text(dict(result, queue=client.queue, flushed_outbound=flushed,
+                               pending_boinc_cancellations=pending)))
+    return 0
+
+
+def main(argv=None):
+    try:
+        return run_invalidate_runtime(_invalidate_args(argv))
+    except (ValueError, OSError, sqlite3.Error, HTTPException) as exc:
+        print(f"Runtime invalidation failed. {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

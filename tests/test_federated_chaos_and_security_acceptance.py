@@ -210,6 +210,9 @@ def serve(x, method, url, headers, body):
         x.key = receipt["object_key"]
         return response(200, wire.codec.encoded(receipt))
     assert method == "GET"
+    if url == API + "/v2/software":
+        reply = x.relay.dispatch("GET", "/v2/software")
+        return response(404) if reply is None else response(200, wire.codec.encoded(reply))
     if url == METER + "/v2/object":
         role = headers["Authorization"].removeprefix("Bearer ")
         entry = next(e for e in x.inputs.entries if e.role == role)

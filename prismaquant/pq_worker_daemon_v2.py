@@ -4,10 +4,12 @@ import argparse
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import asdict, dataclass, field, replace
+import fcntl
 from functools import partial
 import os
 from pathlib import Path
 import secrets
+import shutil
 import signal
 import stat
 import subprocess
@@ -55,6 +57,14 @@ class _InvalidLease(ValueError):
 
 class _IncompatibleAttempt(ValueError):
     pass
+
+
+def _sync_directory(path):
+    directory = open_directory(path)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
 
 
 def _initial_lease(doc):
@@ -207,10 +217,67 @@ class VolunteerSupervisorV2:
         self.launcher, self.network, self.signing_key = launcher, network, signing_key
         self.progress, self.tokens = Path(progress_dir).absolute(), meter_tokens
         self.active_path = self.progress / "active-attempt.json"
+        self._policy_lock = Lock()
+        self.policy_epoch_path = self.progress.parent / "software-policy-epoch.json"
         self.lease_poll_s = federated_number(lease_poll_s, positive=True)
         self.stop = stop_event or Event()
         self.cache = cache
         self.max_gpu_temp_c, self.max_power_watts = max_gpu_temp_c, max_power_watts
+
+    def _read_policy_epoch(self) -> tuple[int, str | None]:
+        try:
+            raw, _ = read_document(self.policy_epoch_path, MAX_RELAY_METADATA_BYTES)
+        except FileNotFoundError:
+            return 0, None
+        doc = loads(raw)
+        check.exact_mapping(doc, keys={"controller_public_key", "policy_epoch", "policy_sha256"},
+                            where="software policy state")
+        check.require(doc["controller_public_key"] == self.launcher.controller_key.hex(),
+                      "software policy belongs to a different controller")
+        epoch = check.integer(doc["policy_epoch"], where="policy_epoch", minimum=1, maximum=wire.MAX_SAFE_INTEGER)
+        return epoch, check.sha256(doc["policy_sha256"], where="policy_sha256")
+
+    def _write_policy_epoch(self, policy: wire.SoftwarePolicy):
+        replace_private_file(self.policy_epoch_path, codec.encoded(dict(
+            controller_public_key=self.launcher.controller_key.hex(), policy_epoch=policy.policy_epoch,
+            policy_sha256=policy.sha256)))
+
+    def check_software_policy(self, *, offer_issued_utc_s: int | None = None,
+                              lease_issued_utc_s: int | None = None) -> wire.SoftwarePolicy | None:
+        policy = self.network.fetch_software_policy(self.launcher.controller_key)
+        with self._policy_lock:
+            # BOINC slots can share the same private state across processes.
+            directory = open_directory(self.policy_epoch_path.parent, create=True)
+            try:
+                fcntl.flock(directory, fcntl.LOCK_EX)
+                epoch, digest = self._read_policy_epoch()
+                if policy is None:
+                    check.require(not epoch, "software policy missing after persisted policy_epoch")
+                    return None
+                check.require(type(policy) is wire.SoftwarePolicy and policy.authentic(self.launcher.controller_key),
+                              "invalid software policy signature")
+                check.require(policy.policy_epoch >= epoch, "software policy epoch rollback")
+                if policy.policy_epoch == epoch:
+                    check.require(policy.sha256 == digest, "conflicting software policy at persisted epoch")
+                else:
+                    self._write_policy_epoch(policy)
+            finally:
+                os.close(directory)
+        if reason := policy.check_runtime(self.launcher.version, self.launcher.capability):
+            raise sandbox.UpgradeRequired(f"{reason} (epoch={policy.policy_epoch}: {policy.reason})")
+        if reason := policy.check_work_freshness(offer_issued_utc_s=offer_issued_utc_s,
+                                                  lease_issued_utc_s=lease_issued_utc_s):
+            raise sandbox.StaleAttempt(f"{reason} (epoch={policy.policy_epoch}: {policy.reason})")
+        return policy
+
+    def _discard_attempt(self, attempt):
+        self.active_path.unlink(missing_ok=True)
+        if attempt and attempt.grant:
+            for name in (attempt.grant.attempt_id, attempt.grant.sha256):
+                shutil.rmtree(self.progress / name, ignore_errors=True)
+        for directory in {self.active_path.parent, self.progress}:
+            if directory.is_dir():
+                _sync_directory(directory)
 
     def _consent(self, binding, controller_utc_s):
         return VolunteerCampaignConsent(self.launcher.worker_id, binding.campaign_id, binding.campaign_leader_id,
@@ -272,6 +339,8 @@ class VolunteerSupervisorV2:
         while need_probe or now() < offer.offer_expires_utc_s:
             if self.stop.is_set():
                 raise ConnectionError("start interrupted")
+            with suppress(ConnectionError):
+                self.check_software_policy(offer_issued_utc_s=offer.offer_issued_utc_s)
             ensure_fresh_start(allow_expired=need_probe)
             try:
                 reply = attempt.post_start(self)
@@ -338,6 +407,9 @@ class VolunteerSupervisorV2:
                 attempt.save(self.active_path)
             with ThreadPoolExecutor(1, thread_name_prefix="lease") as poller:
                 result = self._run_attempt(attempt, inputs, numeric_contract, now, poller)
+        except (sandbox.UpgradeRequired, sandbox.StaleAttempt):
+            self._discard_attempt(attempt)
+            raise
         except _LeaseEnded:
             result = None
         self.active_path.unlink(missing_ok=True)
@@ -359,13 +431,18 @@ class VolunteerSupervisorV2:
         poll_lock = Lock()
         next_poll = clock()
         pending = None
+        invalidation = None
 
         def refresh():
-            nonlocal token_expiry
+            nonlocal token_expiry, invalidation
             required = needed
             # After a failed refresh, keep the old tokens out of the next lease check.
             snapshot = replace(attempt, upload_tokens={} if token_expiry == 0 else attempt.upload_tokens)
             try:
+                with suppress(ConnectionError):
+                    self.check_software_policy(
+                        offer_issued_utc_s=attempt.offer.offer_issued_utc_s if attempt.offer else None,
+                        lease_issued_utc_s=snapshot.latest_lease.issued_utc_s)
                 head = snapshot.refresh(self, now(), reporting=required is None)
                 attempt.latest_lease = head
                 if required:
@@ -373,6 +450,11 @@ class VolunteerSupervisorV2:
                     token_expiry = snapshot.ensure_tokens(self, required, now())
                 attempt.upload_tokens = snapshot.upload_tokens
                 return head
+            except (sandbox.UpgradeRequired, sandbox.StaleAttempt) as exc:
+                # Both the child watchdog and a running upload must stop.
+                with poll_lock:
+                    invalidation = exc
+                raise
             except ValueError as exc:
                 raise _InvalidLease(str(exc)) from exc
 
@@ -399,6 +481,8 @@ class VolunteerSupervisorV2:
 
             while True:
                 with poll_lock:
+                    if invalidation:
+                        raise invalidation
                     settled = None
                     if pending is not None and pending.done():
                         settled, pending = pending, None
@@ -489,11 +573,7 @@ class VolunteerSupervisorV2:
 
         def mark(path, suffix):
             target = path.rename(path.with_suffix(suffix))
-            directory = open_directory(journal)
-            try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
+            _sync_directory(journal)
             return target
 
         def submit(claim, path):
@@ -524,7 +604,10 @@ class VolunteerSupervisorV2:
             claim = wire.WorkerClaimEnvelope(worker, grant.sha256, manifest.software, upload).signed(self.signing_key)
             paths = [journal / f"{label}.put{i}" for i in range(4)]
             count = next((i for i in (3, 2, 1) if paths[i].exists()), 0)
-            publish_atomic(journal, claim.canonical_bytes(), name=paths[count].name)
+            with poll_lock:
+                if invalidation:
+                    raise invalidation
+                publish_atomic(journal, claim.canonical_bytes(), name=paths[count].name)
 
             def put():
                 nonlocal count
@@ -571,7 +654,7 @@ class VolunteerSupervisorV2:
             stamp = clock()
             details = "HOST_YIELD", stamp, stamp, stamp, tuple(completed)
             action = "yield"
-        except (ConnectionError, wire.WorkerRefused, _InvalidLease):
+        except (ConnectionError, wire.WorkerRefused, _InvalidLease, sandbox.UpgradeRequired, sandbox.StaleAttempt):
             raise
         except (ValueError, TypeError, KeyError, RuntimeError, subprocess.SubprocessError, OSError) as exc:
             code = exc.returncode if isinstance(exc, subprocess.CalledProcessError) else 1
@@ -689,8 +772,18 @@ def run_boinc_offer(bundle, api, stop, *, state=Path("/var/lib/prismaquant/volun
             saved = _Attempt.load(worker.active_path, launcher, manifest.binding.campaign_id)
             check.require(saved.offer == offer and saved.manifest == manifest, "wrong saved BOINC offer")
             consent = saved.consent
+        with suppress(ConnectionError):
+            worker.check_software_policy(
+                offer_issued_utc_s=offer.offer_issued_utc_s,
+                lease_issued_utc_s=saved.latest_lease.issued_utc_s if saved and saved.latest_lease else None)
         result = worker.execute(manifest, inputs, consent, controller_utc_s=sample["utc_s"] + int(elapsed),
                                 numeric_contract=numeric, offer=offer, recovered=saved)
+    except sandbox.UpgradeRequired:
+        worker._discard_attempt(saved)
+        return wire.EX_UPGRADE_REQUIRED
+    except sandbox.StaleAttempt:
+        worker._discard_attempt(saved)
+        return 1
     except ConnectionError:
         return 75
     if isinstance(result, tuple):
@@ -894,7 +987,8 @@ def serve_v2(config, stop):
     cache = worker.cache
     campaign, cursor, consent, binding = config["campaign"], 0, None, None
     skipped = {}
-    ready = False
+    ready = ran_in_cycle = False
+    saw_digest_mismatch = None
 
     def skip(offer):
         if offer is None:
@@ -924,16 +1018,19 @@ def serve_v2(config, stop):
 
     while not stop.is_set():
         delay = 5
+        saved = offer = None
         try:
+            now = _controller_utc(worker)
+            saved = load_saved()
+            policy = worker.check_software_policy(
+                offer_issued_utc_s=saved.offer.offer_issued_utc_s if saved and saved.offer else None,
+                lease_issued_utc_s=saved.latest_lease.issued_utc_s if saved and saved.latest_lease else None)
+            if policy and policy.allowed_worker_image_digests:
+                saw_digest_mismatch = None
             if not ready:
-                saved = load_saved()
-                _controller_utc(worker)
                 _READY.touch()
                 ready = True
-                if saved is not None:
-                    run(saved.offer, saved.manifest, saved.consent, recovered=saved)
-                    continue
-            elif (saved := load_saved()) is not None:
+            if saved is not None:
                 run(saved.offer, saved.manifest, saved.consent, recovered=saved)
                 continue
             page = network.fetch_offers(campaign, cursor)
@@ -947,12 +1044,22 @@ def serve_v2(config, stop):
                 wire._require_offer(offer, offer.offer_id, manifest, launcher.controller_key)
                 if offer.offer_id in skipped:
                     continue
+                if now is None:
+                    now = _controller_utc(worker)
+                if not offer.offer_issued_utc_s <= now < offer.offer_expires_utc_s:
+                    continue
+                if policy and offer.offer_issued_utc_s < policy.min_manifest_issued_utc_s:
+                    continue
+                mismatch = launcher.software_mismatch_reason(manifest)
+                if mismatch == sandbox.MIN_VERSION_MISMATCH:
+                    raise sandbox.UpgradeRequired(mismatch)
+                if mismatch:
+                    if not policy or not policy.allowed_worker_image_digests:
+                        saw_digest_mismatch = mismatch
+                    continue
                 try:
                     launcher.require_runtime(manifest)
                 except (ValueError, wire.WorkerRefused):
-                    continue
-                now = _controller_utc(worker)
-                if not offer.offer_issued_utc_s <= now < offer.offer_expires_utc_s:
                     continue
                 if consent is None:
                     binding = manifest.binding
@@ -960,9 +1067,29 @@ def serve_v2(config, stop):
                 check.require(binding == manifest.binding and consent.covers(binding, launcher.worker_id, launcher.worker_key),
                               "campaign consent changed")
                 run(offer, manifest, consent)
+                ran_in_cycle = True
+                now = None
             prior, cursor = cursor, page["next_cursor"] or 0
             if cursor > prior and page["offers"]:
                 continue
+            if not cursor:
+                if saw_digest_mismatch and not ran_in_cycle:
+                    raise sandbox.UpgradeRequired(saw_digest_mismatch)
+                saw_digest_mismatch, ran_in_cycle = None, False
+        except sandbox.StaleAttempt as exc:
+            worker._discard_attempt(saved)
+            skip(saved.offer if saved else offer)
+            print(f"Discarded stale attempt. {exc}", file=sys.stderr)
+            cursor, saw_digest_mismatch, ran_in_cycle = 0, None, False
+            continue
+        except sandbox.UpgradeRequired as exc:
+            _READY.unlink(missing_ok=True)
+            worker._discard_attempt(saved)
+            print(f"Worker upgrade required. {exc}", file=sys.stderr)
+            return wire.EX_UPGRADE_REQUIRED
+        except (ValueError, wire.WorkerRefused):
+            _READY.unlink(missing_ok=True)
+            raise
         except ConnectionError as exc:
             print(f"Relay unavailable. {exc}", file=sys.stderr)
             delay = getattr(exc, "retry_after_s", None) or delay

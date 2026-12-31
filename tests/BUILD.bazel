@@ -744,6 +744,16 @@ pq_py_library(
     ],
 )
 
+pq_py_test(
+    name = "test_federated_software_invalidation",
+    path = "tests/test_federated_software_invalidation.py",
+    library = ":test_federated_software_invalidation_lib",
+    deps = [
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
 pq_py_library(
     name = "test_federated_e2e_zero_r2_lib",
     srcs = [
@@ -14359,6 +14369,30 @@ pq_py_library(
         "//:prismaquant/pact_v2_schedule_builder",
         ":pact_timing_fixtures",
         ":pact_v2_fixtures",
+    ],
+)
+
+pq_py_library(
+    name = "test_federated_software_invalidation_lib",
+    srcs = [
+        "test_federated_software_invalidation.py",
+    ],
+    data = [
+        "//:deploy/pq-deploy",
+        "//:deploy/worker/pq-worker.service",
+        "test_federated_software_invalidation.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/dag_federated_backend",
+        "//:prismaquant/dag_federated_protocol",
+        "//:prismaquant/dag_federated_relay",
+        "//:prismaquant/federated_relay_client",
+        "//:prismaquant/io_engine",
+        "//:prismaquant/pq_worker_daemon_v2",
+        "//:prismaquant/pq_worker_sandbox",
+        ":test_pq_worker_sandbox_lib",
+        "@pq_pip//pytest",
     ],
 )
 

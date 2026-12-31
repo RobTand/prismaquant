@@ -2055,12 +2055,14 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/dag_boinc_adapter",
+        ":prismaquant/dag_federated_backend",
         ":prismaquant/dag_federated_prep",
         ":prismaquant/dag_federated_protocol",
         ":prismaquant/dag_federated_protocol_v2",
         ":prismaquant/dag_federated_r2_meter",
         ":prismaquant/dag_federated_relay",
         ":prismaquant/io_spans",
+        ":prismaquant/staged_manifest",
     ],
 )
 

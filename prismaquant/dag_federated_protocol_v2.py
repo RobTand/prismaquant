@@ -16,6 +16,12 @@ from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, bytes_sha512
 
 check = Contract()
 MAX_RELAY_METADATA_BYTES = 65536
+EX_UPGRADE_REQUIRED = 76
+SOFTWARE_POLICY_TYPE = "application/vnd.prismaquant.software-policy.v2+json"
+SOFTWARE_POLICY_SCHEMA = "pq.software-policy.v2"
+_SOFTWARE_TARGET_RE = re.compile(r"linux/(?:amd64|arm64):(?:cuda|rocm)")
+_CLIENT_VERSION_RE = re.compile(r"[0-9]+(?:\.[0-9]+){2}")
+_POLICY_REASON = re.compile(r"[A-Za-z0-9_ .:/+-]{1,200}")
 RELAY_LEASE_TYPE = "application/vnd.prismaquant.relay-lease-read.v2+json"
 RELAY_TOKENS_TYPE = "application/vnd.prismaquant.relay-lease-tokens.v2+json"
 ROUTED_ONLY_OPERATIONS = frozenset(("routed_moe_encode", "routed_expert_quantize", "routed_expert_cost_eval"))
@@ -596,7 +602,7 @@ class SoftwareProvenanceRef(_V2):
         _protocol_sources(None, self.cosign_oidc_issuer)
         check.require(self.cosign_oidc_issuer.startswith("https://") and "?" not in self.cosign_oidc_issuer,
                       "invalid OIDC issuer")
-        check.require(self.tuf_metadata_version and re.fullmatch(r"[0-9]+(?:\.[0-9]+){2}", self.min_client_version),
+        check.require(self.tuf_metadata_version and _CLIENT_VERSION_RE.fullmatch(self.min_client_version),
                       "invalid TUF version pin")
 
 
@@ -1072,6 +1078,106 @@ class SandboxChildResult(_V2):
 
 START_REJECTION_TYPE = "application/vnd.prismaquant.start-rejection.v2+json"
 MAX_SAFE_INTEGER = (1 << 53) - 1
+
+
+def parse_client_version(version: str | tuple[int, ...]) -> tuple[int, int, int]:
+    if type(version) is str and _CLIENT_VERSION_RE.fullmatch(version):
+        return tuple(map(int, version.split(".")))
+    check.require(type(version) is tuple and len(version) == 3
+                  and all(type(v) is int and v >= 0 for v in version), "invalid client version")
+    return version
+
+
+def worker_policy_target(capability: HardwareCapabilityRecord) -> str:
+    arch = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}.get(capability.cpu_arch)
+    isa = capability.gpu_isa
+    check.require(capability.os == "linux" and arch and isa.startswith(("gfx", "sm_")), "unsupported worker target")
+    backend = "rocm" if isa.startswith("gfx") else "cuda"
+    return f"linux/{arch}:{backend}"
+
+
+def _policy_digests(values):
+    check.require(type(values) in (tuple, list), "expected image digests")
+    digests = tuple(check.sha256(d, where="worker image digest") for d in values)
+    check.require(digests == tuple(sorted(set(digests))), "expected sorted unique image digests")
+    return digests
+
+
+@dataclass(frozen=True)
+class SoftwarePolicy(_SignedV2):
+    policy_epoch: int
+    issued_utc_s: int
+    min_client_version: str
+    allowed_worker_image_digests: dict
+    revoked_worker_image_digests: tuple[str, ...]
+    min_manifest_issued_utc_s: int
+    reason: str
+    schema_version: str = SOFTWARE_POLICY_SCHEMA
+    payload_type: str = SOFTWARE_POLICY_TYPE
+
+    def __post_init__(self):
+        super().__post_init__()
+        for name in ("policy_epoch", "issued_utc_s", "min_manifest_issued_utc_s"):
+            check.integer(getattr(self, name), where=name, minimum=int(name != "min_manifest_issued_utc_s"),
+                          maximum=MAX_SAFE_INTEGER)
+        parse_client_version(self.min_client_version)
+        check.require(_POLICY_REASON.fullmatch(self.reason), "invalid policy reason")
+        revoked = set(_policy_digests(self.revoked_worker_image_digests))
+        allowed = {}
+        for target, values in self.allowed_worker_image_digests.items():
+            check.string(target, where="worker target", pattern=_SOFTWARE_TARGET_RE)
+            digests = _policy_digests(values)
+            check.require(digests and revoked.isdisjoint(digests), "empty or revoked worker digest list")
+            allowed[target] = digests
+        object.__setattr__(self, "allowed_worker_image_digests", _Counts(allowed))
+        check.require(len(self.canonical_bytes()) <= MAX_RELAY_METADATA_BYTES, "oversized software policy")
+
+    @property
+    def etag(self) -> str:
+        return f'"{self.policy_epoch}-{self.sha256[:16]}"'
+
+    def _stale(self, offer, lease):
+        if self.min_manifest_issued_utc_s:
+            if offer is not None and offer < self.min_manifest_issued_utc_s:
+                return "offer predates policy min_manifest_issued_utc_s"
+            if lease is not None and lease < self.min_manifest_issued_utc_s:
+                return "lease predates policy min_manifest_issued_utc_s"
+        return None
+
+    def check_image(self, capability: HardwareCapabilityRecord) -> str | None:
+        digest = capability.image_or_wheel_sha256
+        if digest in self.revoked_worker_image_digests:
+            return "worker image digest revoked by software policy"
+        if self.allowed_worker_image_digests:
+            try:
+                target = worker_policy_target(capability)
+            except ValueError:
+                return "unsupported worker target for software policy"
+            if digest not in self.allowed_worker_image_digests.get(target, ()):
+                return "worker image digest not allowed by software policy"
+        return None
+
+    def check_runtime(self, client_version, capability: HardwareCapabilityRecord) -> str | None:
+        if parse_client_version(client_version) < parse_client_version(self.min_client_version):
+            return "client version below policy min_client_version"
+        return self.check_image(capability)
+
+    def check_work_freshness(self, *, offer_issued_utc_s: int | None = None,
+                             lease_issued_utc_s: int | None = None) -> str | None:
+        return self._stale(offer_issued_utc_s, lease_issued_utc_s)
+
+    def check_worker(self, client_version, capability: HardwareCapabilityRecord, *,
+                     offer_issued_utc_s: int | None = None, lease_issued_utc_s: int | None = None) -> str | None:
+        return self.check_runtime(client_version, capability) or self.check_work_freshness(
+            offer_issued_utc_s=offer_issued_utc_s, lease_issued_utc_s=lease_issued_utc_s)
+
+    def allows_manifest(self, manifest: WorkManifestV2, *, offer_issued_utc_s: int | None = None,
+                        lease_issued_utc_s: int | None = None) -> bool:
+        digest = manifest.software.image_or_wheel_sha256
+        allowed = self.allowed_worker_image_digests
+        return (digest not in self.revoked_worker_image_digests
+                and (not allowed or any(digest in values for values in allowed.values()))
+                and not self._stale(offer_issued_utc_s, lease_issued_utc_s))
 
 
 @dataclass(frozen=True)

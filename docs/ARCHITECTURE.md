@@ -20573,6 +20573,56 @@ Cosign/SLSA/TUF release pins. Non-root offline worker containers live in
 `.github/workflows/release.yml` adds the keyless Cosign/SLSA handoff job
 for `boinc`, `cuda` and `rocm` artifacts without touching offline keys.
 
+**Runtime invalidation and auto-upgrade.** The controller signs a
+`SoftwarePolicy` with schema `pq.software-policy.v2`. Workers save the highest
+`policy_epoch`, policy digest and controller key in `software-policy-epoch.json`.
+They reject a missing policy after the first publication, a lower epoch or
+different data at the same epoch. The relay serves `GET /v2/software` with
+`Cache-Control: no-store` and a strong `ETag`. A matching `If-None-Match`
+returns HTTP 304. Workers verify the signature before they cache a policy
+and again when they use a cached policy.
+
+Idle workers check the policy on each discovery cycle. Active workers check
+it before each lease refresh, every 15 seconds by default. If the runtime
+or attempt becomes invalid, the worker immediately sends `SIGTERM` to the
+child. It sends `SIGKILL` if the child exceeds the grace period. It discards
+the saved attempt and rate journals without a failure, yield or claim.
+The controller revokes affected leases without charging the volunteer failure budget.
+
+The worker exits with `EX_UPGRADE_REQUIRED` (76) if the client version is
+below `min_client_version` or the policy disallows or revokes its image digest.
+An offer that requires a newer client also causes exit 76. If the policy
+lists allowed digests, an approved worker skips offers for other images.
+Without that list, a digest mismatch causes exit 76 only if the worker
+cannot run any offer in the scan.
+
+If only the offer or lease predates `min_manifest_issued_utc_s`, the daemon
+stays ready and immediately scans for fresh offers. BOINC mode returns 1
+without an advisory completion or a call to `boinc_finish(0)`.
+
+`pq-worker.service` sets `StartLimitIntervalSec=0` so systemd can restart
+`deploy/pq-deploy` after each rejection. The installer records the rejected
+digest. While the signed catalog lists that digest, it waits 15, 30, 60,
+then 300 seconds per retry, plus up to 20% jitter. It then verifies, pulls
+and starts the image again. Readiness alone does not clear the rejection.
+A new catalog digest clears it immediately and skips the delay. A supervised
+exit with a code other than 76 or a graceful shutdown also clears it.
+
+Run `python -m prismaquant.federated_relay_client invalidate-runtime` with
+`--state-dir`, `--relay-origin`, `--controller-seed-file`, `--from-catalog`
+and `--reason`. The command checks the live deploy catalog before it opens
+the database. It commits the new policy, lease revocations and offer
+cancellations together. Each invalidated cell keeps a permanent `revoked_reason`.
+The command immediately sends `software`, `cancel` and `offer_cancel` to the
+relay. Failed deliveries stay in `v2_outbound`. The command also keeps
+`PUBLIC_VOLUNTEER` rows of type `offer_cancel` there. The live `RelayPump`
+repeats the relay cancellation and uses `dag_boinc_adapter.outbound_sender`
+to cancel the BOINC workunit before it deletes the row.
+`flushed_outbound` counts rows the command deleted. `pending_boinc_cancellations`
+counts rows it sent to the relay and kept for BOINC.
+Use `--allow-unlisted` only for an emergency revocation without a live
+catalog check. Specify `--min-client-version` and the digests to revoke.
+
 **Release evidence.** `dag_federated_prep.py` pins weight ranges and
 packed Grams. `dag_federated_verify.py` checks all three projections,
 full Gram distortion and the FP64 row guard. A candidate cannot ship.

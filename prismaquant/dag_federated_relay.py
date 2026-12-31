@@ -354,7 +354,7 @@ def _metadata_limit(kind):
 
 
 RELAY_POLL_TYPE = "application/vnd.prismaquant.relay-poll.v2+json"
-_PUBLISHED = dict(time=ControllerTime, input=ControllerInput, contract=ControllerContract,
+_PUBLISHED = dict(time=ControllerTime, software=wire.SoftwarePolicy, input=ControllerInput, contract=ControllerContract,
                   offer_cancel=OfferCancellation, start_reject=StartRejection,
                   manifest=wire.WorkManifestV2, offer=wire.BoincWorkOfferRef,
                   lease=wire.LeaseTransitionRecord, status=wire.PublicCampaignStatusSnapshot)
@@ -547,6 +547,8 @@ class KeylessRelayV2:
                 raise R2MeterError(410, "expired capability")
             ref, version = record.attempt_id, record.transition_seq
             worker, offer = record.worker_key_id, record.boinc_offer_id_or_none
+        elif kind == "software":
+            ref, version = "policy", record.policy_epoch
         elif kind == "time":
             ref, version = "clock", record.utc_s
             check.require(abs(self.clock() - version) <= 60, "stale or future time")
@@ -784,6 +786,9 @@ class KeylessRelayV2:
         if method == "GET":
             if path == "/healthz":
                 return dict(ok=True, protocol=wire.PROTOCOL_V2)
+            if path == "/v2/software":
+                record = self.read("software", "policy")
+                return asdict(record) if record else None
             if path == "/v2/time":
                 sample = self.read("time", "clock")
                 return asdict(sample) if sample and abs(self.clock() - sample.utc_s) <= 60 else None
@@ -918,6 +923,12 @@ class KeylessRelayV2:
         except (ValueError, TypeError, RecursionError, ArithmeticError):
             status = 400
         headers = [(b"content-type", b"application/json"), (b"cache-control", b"no-store")]
+        if status == 200 and scope["method"] == "GET" and scope["path"] == "/v2/software":
+            etag = f'"{result["policy_epoch"]}-{bytes_sha256hex(raw)[:16]}"'.encode()
+            headers.append((b"etag", etag))
+            if any(tag.strip() in (etag, b"*") for key, value in scope.get("headers", ())
+                   if key.lower() == b"if-none-match" for tag in value.split(b",")):
+                status, raw = 304, b""
         if retry:
             headers.append((b"retry-after", str(retry).encode()))
         await send(dict(type="http.response.start", status=status, headers=headers))

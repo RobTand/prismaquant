@@ -88,11 +88,20 @@ def write_results(request):
 class Https:
     def __init__(self, grant):
         self.grant = grant
+        self.software_policy, self.software_requests = None, []
         self.requests, self.uploads, self.posts = [], [], []
         self.range_status, self.tamper, self.disconnect = 206, None, False
         self.tokens = None
 
     def __call__(self, method, url, headers, body):
+        if method == "GET" and url == API + "/v2/software":
+            self.software_requests.append(headers)
+            policy = self.software_policy
+            if policy is None:
+                return response(404)
+            if headers.get("If-None-Match") == policy.etag:
+                return response(304, ETag=policy.etag)
+            return response(200, policy.canonical_bytes(), ETag=policy.etag)
         self.requests.append((method, url, headers))
         if method == "POST":
             doc = wire.loads(body)
@@ -1184,6 +1193,8 @@ def test_signed_discovery_cache_and_start(job, monkeypatch):
     def fetch(method, url, headers, body):
         assert method == "GET" and url.startswith(API)
         path = url.removeprefix(API)
+        if path == "/v2/software":
+            return response(404)
         return response(200, bodies.pop(path) if path.startswith(("/v2/inputs/", "/v2/contracts/")) else bodies[path])
     monkeypatch.setattr(daemon, "time", SimpleNamespace(time=lambda: 1000))
     monkeypatch.setattr(daemon, "bootstrap_worker", lambda *_: job.worker)

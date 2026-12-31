@@ -15,6 +15,8 @@ from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, bytes_sha512
 
 from .dag_federated_protocol_v2 import (
     CapabilityTier, Record, _protocol_sources,
+    EX_UPGRADE_REQUIRED, SOFTWARE_POLICY_TYPE, SOFTWARE_POLICY_SCHEMA, SoftwarePolicy,
+    parse_client_version, worker_policy_target,
     check, ROUTED_ONLY_OPERATIONS, TIER_A_ONLY_OPERATIONS, ALLOWED_OPERATIONS,
     HMAC, _ID, loads, federated_number,
     finite_rates, _P, _L, _D,

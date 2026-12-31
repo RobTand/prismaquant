@@ -172,6 +172,18 @@ class BoincAccountingHook:
             self.advisory(fraction)
 
 
+class UpgradeRequired(Exception):
+    pass
+
+
+class StaleAttempt(Exception):
+    pass
+
+
+_NOT_MODIFIED = object()
+MIN_VERSION_MISMATCH = "manifest min_client_version exceeds worker client version"
+
+
 class RetryableRelayError(ConnectionError):
     def __init__(self, status, value):
         super().__init__(f"HTTP {status}")
@@ -186,6 +198,7 @@ class OriginRedirectPolicy:
     def __init__(self, controller_origin, meter_origin, *, hf_origins=HF_ORIGINS, transport=_https,
                  accounting=None, input_origin=None, contract_origin=None, allow_private_fleet_origins=False):
         check.require(type(allow_private_fleet_origins) is bool, "expected boolean allow_private_fleet_origins")
+        self._software_cache = None
         self.controller = _origin(controller_origin, pin=True)
         self.meter = _origin(meter_origin, pin=True)
         self.contract_origin = self.controller if contract_origin is None else _origin(contract_origin, pin=True)
@@ -213,7 +226,8 @@ class OriginRedirectPolicy:
         return origin
 
     @_connection_errors()
-    def _request(self, method, url, *, limit, headers=None, body=None, entry=None, count=None, active=None):
+    def _request(self, method, url, *, limit, headers=None, body=None, entry=None, count=None, active=None,
+                 response_headers=None):
         headers = {**(headers or {}), "Accept-Encoding": "identity"}
         first = self.validate(url)
         for _ in range(6):
@@ -227,6 +241,14 @@ class OriginRedirectPolicy:
             with closing(self.transport(method, url, headers, body, **options)) as response:
                 status = response.status
                 meta = {k.lower(): v for k, v in response.headers.items()}
+                if url == self.controller + "/v2/software" and method == "GET":
+                    if status == 404:
+                        return None
+                    if status == 304:
+                        check.require("If-None-Match" in headers, "unexpected software policy 304")
+                        return _NOT_MODIFIED
+                    if response_headers is not None:
+                        response_headers.update(meta)
                 if status == 409 and url == self.controller + "/v2/enroll/register":
                     raise EnrollmentConflict("duplicate enrollment")
                 if status == 403 and origin == self.controller:
@@ -291,6 +313,25 @@ class OriginRedirectPolicy:
                                  active=active)
         check.require(len(data) == entry.byte_size and bytes_sha256hex(data) == entry.sha256, "input mismatch")
         return data
+
+    def fetch_software_policy(self, controller_key=None) -> wire.SoftwarePolicy | None:
+        cached, meta = self._software_cache, {}
+        headers = {"If-None-Match": cached[0]} if cached else {}
+        raw = self._request("GET", self.controller + "/v2/software", limit=MAX_RELAY_METADATA_BYTES,
+                            headers=headers, response_headers=meta)
+        if raw is None:
+            return None
+        if raw is _NOT_MODIFIED:
+            check.require(cached is not None, "missing cached software policy")
+            return wire.SoftwarePolicy.parse(cached[1])
+        doc = wire.loads(raw)
+        policy = wire.SoftwarePolicy.parse(doc)
+        if controller_key is not None:
+            check.require(policy.authentic(controller_key), "invalid software policy signature")
+        etag = policy.etag
+        check.require(meta.get("etag", etag) == etag, "wrong software policy ETag")
+        self._software_cache = etag, doc
+        return policy
 
     def fetch_offers(self, campaign_id, cursor=0, limit=32):
         check.string(campaign_id, where="campaign", pattern=wire._ID)
@@ -463,18 +504,24 @@ class SandboxLauncher:
                       "unsupported worker trust class")
         self.capability, self.probe, self.cancellation = capability, probe, cancellation
         self.clock, self.sleep, self.test_runner = clock, sleep, test_runner
-        check.require(re.fullmatch(r"[0-9]+(?:\.[0-9]+){2}", client_version), "invalid client version")
-        self.version = tuple(map(int, client_version.split(".")))
+        self.version = wire.parse_client_version(client_version)
         if gpu_device_num is None:
             gpu_device_num = parse_gpu_device_num(os.environ.get("GPU_DEVICE_NUM", "0"))
         self.gpu = check.integer(gpu_device_num, where="GPU_DEVICE_NUM", minimum=0, maximum=63)
         self.device_resolver = device_resolver
 
+    def software_mismatch_reason(self, manifest: wire.WorkManifestV2) -> str | None:
+        if self.version < wire.parse_client_version(manifest.software.min_client_version):
+            return MIN_VERSION_MISMATCH
+        if self.capability.image_or_wheel_sha256 != manifest.software.image_or_wheel_sha256:
+            return "manifest image_or_wheel_sha256 differs from worker digest"
+        return None
+
     def require_runtime(self, manifest):
-        check.require(self.version >= tuple(map(int, manifest.software.min_client_version.split("."))),
-                      "TUF minimum client version")
+        mismatch = self.software_mismatch_reason(manifest)
+        check.require(mismatch != MIN_VERSION_MISMATCH, "TUF minimum client version")
         cap = self.capability
-        check.require(cap.encoding and cap.image_or_wheel_sha256 == manifest.software.image_or_wheel_sha256
+        check.require(cap.encoding and mismatch is None
                       and manifest.k <= cap.shape_bounds[0] and manifest.n <= cap.shape_bounds[1]
                       and set(manifest.computation.candidate_rate_menu) <= set(cap.rate_menu), "unqualified runtime")
 
@@ -564,6 +611,7 @@ class SandboxLauncher:
         pids = {child_pid}
         pending = [format_urtq_name(r, allow_v11=True) for r in request.rate_menu]
         upload = None
+        abort = False
         try:
             while True:
                 code = proc.poll()
@@ -605,11 +653,17 @@ class SandboxLauncher:
                         raise ValueError("missing rate output")
                 if code is None:
                     self.sleep(.1)
+        except (UpgradeRequired, StaleAttempt):
+            abort = True
+            raise
         finally:
             if proc.poll() is None:
                 self._stop(proc, child_pid)
             if upload is not None:
-                upload.result()
+                if abort:
+                    upload.cancel()
+                else:
+                    upload.result()
 
     def run(self, manifest, inputs, consent, lease, *, numeric_contract, offer, controller_utc_s,
             rates, fetch, publish, stop, active_lease, max_gpu_temp_c, max_power_watts):

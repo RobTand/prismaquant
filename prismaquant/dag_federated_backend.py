@@ -193,6 +193,120 @@ def collection_node(manifest, *, after, queue=wire.TrustClass.PUBLIC_VOLUNTEER, 
                 batch_resource_req([manifest], placement="host:" + QUEUES[queue], filesystem=filesystem))
 
 
+_POLICY_TABLE = """CREATE TABLE IF NOT EXISTS v2_software_policy(
+    queue TEXT PRIMARY KEY, epoch INTEGER NOT NULL, doc TEXT NOT NULL)"""
+
+
+def _relay_signer(queue, public):
+    return f"{queue}:{public.hex()}" if queue == wire.TrustClass.TRUSTED_REMOTE_FLEET else public.hex()
+
+
+def _software_policy(db, queue, public):
+    row = db.execute("SELECT epoch,doc FROM v2_software_policy WHERE queue=?", (queue,)).fetchone()
+    if row:
+        policy = wire.SoftwarePolicy.parse(loads(row[1]))
+        check.require(public and policy.policy_epoch == row[0] and policy.authentic(public), "invalid stored software policy")
+        return policy
+
+
+def _enqueue(db, queue, kind, message):
+    return db.execute("INSERT INTO v2_outbound(queue,kind,message) VALUES(?,?,?)",
+                      (queue, kind, codec.text(message))).lastrowid
+
+
+def _store_lease(db, lease):
+    db.execute("INSERT INTO v2_leases VALUES(?,?,?,?)",
+               (lease.attempt_id, lease.transition_seq, lease.sha256, lease.canonical_bytes().decode()))
+
+
+def _lease_head(db, attempt):
+    row = db.execute("SELECT record FROM v2_leases WHERE attempt=? ORDER BY seq DESC LIMIT 1", (attempt,)).fetchone()
+    check.require(row, "unknown attempt")
+    return wire.LeaseTransitionRecord.parse(loads(row[0]))
+
+
+def _next_lease(head, action, now, ttl, key):
+    check.require(now >= head.issued_utc_s, "invalid lease predecessor")
+    return replace(head, transition=action, transition_seq=head.transition_seq + 1,
+                   prev_lease_sha256_or_none=head.sha256, issued_utc_s=now, expires_utc_s=now + ttl).signed(key)
+
+
+def _offer_cancel(offer):
+    return dict(kind="offer_cancel", offer_id=offer.offer_id, workunit_name=offer.boinc_wu_name)
+
+
+def _revoke_cell(db, row, reason):
+    db.execute("UPDATE v2_cells SET revoked_reason=?,attempt=NULL,route=? WHERE id=?",
+               (reason, VolunteerRoute.REQUEUE, row["id"]))
+
+
+def _clear_attempt(db, row):
+    db.execute("UPDATE v2_cells SET attempt=NULL WHERE id=?", (row["id"],))
+
+
+def invalidate_runtime_db(db, *, clock, queue, signing_key, ttl_s, min_client_version, reason,
+                          allowed_worker_image_digests=None, revoked_worker_image_digests=(),
+                          min_manifest_issued_utc_s=0, relay_origin=None, reoffer=None):
+    """Commit the policy and all affected lease heads before any relay I/O."""
+    check.require(queue in QUEUES, "unknown software policy queue")
+    check.require(not db.in_transaction, "cannot invalidate within an open transaction")
+    check.integer(ttl_s, where="lease TTL", minimum=1)
+    public = wire.ed25519_public_key(signing_key)
+    revoked_attempts, cancelled_offers, seqs = [], [], []
+
+    def emit(kind, message):
+        seqs.append(_enqueue(db, queue, kind, message))
+
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute(_POLICY_TABLE)
+        owner = db.execute("SELECT relay,signer FROM v2_relay_owner").fetchone()
+        if owner:
+            check.require(owner[1] == _relay_signer(queue, public) and relay_origin in (None, owner[0]),
+                          "controller state belongs to another relay or signer")
+        previous = _software_policy(db, queue, public)
+        epoch = previous.policy_epoch + 1 if previous else 1
+        now = int(clock())
+        targets = {} if allowed_worker_image_digests is None else allowed_worker_image_digests
+        allowed = {target: tuple(sorted(set(values)))
+                   for target, values in check.mapping(targets, where="allowed worker images").items()}
+        revoked = tuple(sorted(set(revoked_worker_image_digests)))
+        policy = wire.SoftwarePolicy(epoch, now, min_client_version, allowed, revoked,
+                                     min_manifest_issued_utc_s, reason).signed(signing_key)
+        db.execute("INSERT OR REPLACE INTO v2_software_policy VALUES(?,?,?)",
+                   (queue, epoch, policy.canonical_bytes().decode()))
+        emit("software", asdict(policy))
+        cells = db.cursor()
+        cells.row_factory = sqlite3.Row
+        for row in cells.execute("""SELECT * FROM v2_cells WHERE queue=? AND winner IS NULL
+                                    AND collected IS NULL ORDER BY id""", (queue,)):
+            manifest = wire.WorkManifestV2.parse(loads(row["manifest"]))
+            offer = wire.BoincWorkOfferRef.parse(loads(row["offer"]))
+            check.require(manifest.authentic(public) and manifest.sha256 == row["id"], "wrong manifest signing key")
+            wire._require_offer(offer, offer.offer_id, manifest, public)
+            invalid = not policy.allows_manifest(manifest, offer_issued_utc_s=offer.offer_issued_utc_s)
+            if row["attempt"]:
+                head = _lease_head(db, row["attempt"])
+                check.require(head.trust_class == queue and head.manifest_sha256 == row["id"]
+                              and head.attempt_id == row["attempt"] and head.authentic(public), "invalid lease head")
+                lease_invalid = invalid or head.issued_utc_s < min_manifest_issued_utc_s
+                if lease_invalid and head.transition in FederatedControllerV2.live:
+                    cancel = _next_lease(head, wire.LeaseTransition.REVOKE, now, ttl_s, signing_key)
+                    _store_lease(db, cancel)
+                    emit("cancel", asdict(cancel))
+                    revoked_attempts.append(head.attempt_id)
+                    _clear_attempt(db, row)
+                    if not invalid and reoffer:
+                        reoffer(row)
+            if invalid and row["revoked_reason"] is None:
+                _revoke_cell(db, row, f"software policy epoch {epoch}: {reason}")
+                if queue == wire.TrustClass.PUBLIC_VOLUNTEER:
+                    emit("offer_cancel", _offer_cancel(offer))
+                cancelled_offers.append(offer.offer_id)
+    return dict(policy=policy, policy_epoch=epoch, policy_sha256=policy.sha256, revoked_attempts=revoked_attempts,
+                cancelled_offers=cancelled_offers, outbound_seqs=seqs)
+
+
 class FederatedControllerV2:
     """Lease authority for jobs admitted by the fleet DAG. Share its pull backend transaction."""
 
@@ -280,6 +394,7 @@ class FederatedControllerV2:
         """)
         with self.db:
             self.sql("BEGIN IMMEDIATE")
+            self.sql(_POLICY_TABLE)
             columns = {r["name"] for r in self.sql("PRAGMA table_info(v2_cells)")}
             for column in {"revoked_reason", "sidecar_keys", "publication", "gpu_isa"} - columns:
                 self.sql(f"ALTER TABLE v2_cells ADD COLUMN {column} TEXT")
@@ -303,9 +418,7 @@ class FederatedControllerV2:
         check.require(queue in self.public, "unknown relay queue")
         check.require(self.staging_store is not None and getattr(self.staging_store, "origin", None),
                       "missing staging store")
-        signer = self.public[queue].hex()
-        if queue == wire.TrustClass.TRUSTED_REMOTE_FLEET:
-            signer = f"{queue}:{signer}"
+        signer = _relay_signer(queue, self.public[queue])
         destination = (campaign, origin, self.staging_store.origin, signer, self.project_url)
         owner = self.one("SELECT campaign,relay,staging,signer,project FROM v2_relay_owner")
         if owner:
@@ -327,8 +440,7 @@ class FederatedControllerV2:
 
     def _emit(self, queue, kind, message):
         self._check_delivery(queue)
-        self.sql("INSERT INTO v2_outbound(queue,kind,message) VALUES(?,?,?)",
-                 (queue, kind, codec.encoded(message).decode()))
+        _enqueue(self.db, queue, kind, message)
 
     def reconcile_outbound(self, send=None, *, batch_acks=True, max_offers=None):
         """Keep control messages in order. A relay pass can defer bulk uploads."""
@@ -407,10 +519,30 @@ class FederatedControllerV2:
                 self._emit(queue, "start_reject", asdict(rejection))
         self._emit(queue, "ack", dict(ack=[check.sha256(digest, where="ack")]))
 
-    def _authorize(self, queue, manifest):
+    def current_software_policy(self, queue=wire.TrustClass.PUBLIC_VOLUNTEER) -> wire.SoftwarePolicy | None:
+        with self.lock:
+            return _software_policy(self.db, queue, self.public.get(queue))
+
+    def invalidate_runtime(self, queue=wire.TrustClass.PUBLIC_VOLUNTEER, **options):
+        with self.lock:
+            check.require(queue in self.keys, "invalid policy queue")
+            self._check_delivery(queue)
+            result = invalidate_runtime_db(self.db, clock=self.clock, queue=queue, signing_key=self.keys[queue],
+                                           ttl_s=self.ttl, relay_origin=self.relay_origin, reoffer=self._reoffer, **options)
+            self.pending_restart[queue] = result.pop("outbound_seqs")[-1]
+            return result
+
+    def _authorize(self, queue, manifest, *, capability=None, offer=None, lease=None):
         check.require(queue in self.keys and manifest.authentic(self.public[queue]), "wrong manifest signing key")
         check.require(self.relay_campaign in (None, manifest.binding.campaign_id), "wrong relay campaign")
         check.require(self.relay_queue in (None, queue), "wrong relay queue")
+        policy = self.current_software_policy(queue)
+        if policy and (capability and policy.check_image(capability) or not policy.allows_manifest(
+                manifest, offer_issued_utc_s=offer.offer_issued_utc_s if offer else None,
+                lease_issued_utc_s=lease.issued_utc_s if lease else None)):
+            if capability:
+                raise WorkerRefused(f"software policy epoch {policy.policy_epoch} invalidated runtime or offer")
+            raise PermissionError(f"software policy epoch {policy.policy_epoch} disallowed runtime")
         if queue == wire.TrustClass.PUBLIC_VOLUNTEER:
             self.registry.authorize_work(manifest)
 
@@ -490,8 +622,7 @@ class FederatedControllerV2:
         return offer
 
     def _save(self, lease):
-        self.sql("INSERT INTO v2_leases VALUES(?,?,?,?)",
-                 (lease.attempt_id, lease.transition_seq, lease.sha256, lease.canonical_bytes().decode()))
+        _store_lease(self.db, lease)
         active, message = lease.transition in self.live, asdict(lease)
         if self.mint_upload_tokens and active:
             mint = self.mints[lease.trust_class]
@@ -509,9 +640,7 @@ class FederatedControllerV2:
         return lease
 
     def _head(self, attempt):
-        row = self.one("SELECT record FROM v2_leases WHERE attempt=? ORDER BY seq DESC LIMIT 1", attempt)
-        check.require(row, "unknown attempt")
-        return wire.LeaseTransitionRecord.parse(loads(row[0]))
+        return _lease_head(self.db, attempt)
 
     def _require_worker(self, worker):
         check.require(not self.one("SELECT 1 FROM v2_revoked WHERE worker=?", worker), "revoked worker")
@@ -728,17 +857,17 @@ class FederatedControllerV2:
         self._require_worker(request.worker_key_id)
         row = self._cell(request.manifest_sha256)
         queue = row["queue"]
-        self._ready(queue, start=request if from_relay else None)
         worker, public = self.workers[request.worker_key_id]
         manifest, offer = wire.WorkManifestV2.parse(loads(row["manifest"])), wire.BoincWorkOfferRef.parse(loads(row["offer"]))
         request.require_valid_start(offer, manifest, consent, capability, public, self.public[queue])
+        self._authorize(queue, manifest, capability=capability, offer=offer)
+        self._ready(queue, start=request if from_relay else None)
         check.require(worker.trust_class == queue and manifest.operation in worker.qualified_ops, "wrong worker queue")
         if queue == wire.TrustClass.PUBLIC_VOLUNTEER:
             validate_volunteer_encoder_isa(capability.gpu_isa)
         check.require(capability.encoding and capability.image_or_wheel_sha256 == manifest.software.image_or_wheel_sha256
                       and manifest.k <= capability.shape_bounds[0] and manifest.n <= capability.shape_bounds[1]
                       and set(manifest.computation.candidate_rate_menu) <= set(capability.rate_menu), "unsupported capability")
-        self._authorize(queue, manifest)
         now = int(self.clock())
         wire.require_fresh_start(request, now, self.start_age)
         check.require(consent.accepted_utc_s <= now, "future consent")
@@ -767,26 +896,27 @@ class FederatedControllerV2:
         action = wire.LeaseTransition(action)
         head, now = self._head(previous.attempt_id), int(self.clock())
         check.require(head.sha256 == previous.sha256 and head.transition in self.live
-                      and action != wire.LeaseTransition.GRANT and now >= head.issued_utc_s, "invalid lease predecessor")
+                      and action != wire.LeaseTransition.GRANT, "invalid lease predecessor")
         if action in (wire.LeaseTransition.RENEW, wire.LeaseTransition.EXPIRE):
             check.require((now >= head.expires_utc_s) == (action == wire.LeaseTransition.EXPIRE), "invalid expiry")
-        return self._save(replace(head, transition=action, transition_seq=head.transition_seq + 1,
-                                  prev_lease_sha256_or_none=head.sha256, issued_utc_s=now,
-                                  expires_utc_s=now + self.ttl).signed(self.keys[head.trust_class]))
+        return self._save(_next_lease(head, action, now, self.ttl, self.keys[head.trust_class]))
 
     @transaction
     def transition(self, previous, action):
         row = self._cell(previous.manifest_sha256)
+        if action == wire.LeaseTransition.RENEW:
+            manifest = wire.WorkManifestV2.parse(loads(row["manifest"]))
+            offer = wire.BoincWorkOfferRef.parse(loads(row["offer"]))
+            self._authorize(row["queue"], manifest, offer=offer, lease=previous)
         check.require(row["attempt"] == previous.attempt_id and row["collected"] is None, "inactive attempt")
         if action == wire.LeaseTransition.RENEW:
             self._require_worker(previous.worker_key_id)
             self._ready(row["queue"])
-            self._authorize(row["queue"], wire.WorkManifestV2.parse(loads(row["manifest"])))
         record = self._advance(previous, action)
         if record.transition == wire.LeaseTransition.EXPIRE:
             self._release(row, Event.POLL_FAILURE)
         elif record.transition != wire.LeaseTransition.RENEW:
-            self.sql("UPDATE v2_cells SET attempt=NULL WHERE id=?", (row["id"],))
+            _clear_attempt(self.db, row)
             self._reoffer(row)
         return record
 
@@ -796,16 +926,14 @@ class FederatedControllerV2:
         try:
             self._authorize(queue, manifest)
         except PermissionError as exc:
-            self.sql("UPDATE v2_cells SET revoked_reason=?,attempt=NULL,route=? WHERE id=?",
-                     (str(exc), VolunteerRoute.REQUEUE, row["id"]))
+            _revoke_cell(self.db, row, str(exc))
         else:
             if not fallback and previous.offer_generation < self.generations:
                 self._issue(manifest, queue, previous)
                 return
             self.sql("UPDATE v2_cells SET route=? WHERE id=?", (FALLBACK, row["id"]))
         if queue == wire.TrustClass.PUBLIC_VOLUNTEER:
-            self._emit(queue, "offer_cancel", dict(kind="offer_cancel", offer_id=previous.offer_id,
-                                                   workunit_name=previous.boinc_wu_name))
+            self._emit(queue, "offer_cancel", _offer_cancel(previous))
 
     def _active(self, lease, *, upload=False):
         head = self._head(lease.attempt_id)

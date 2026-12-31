@@ -756,6 +756,7 @@ def test_relay_start_supplies_supervisor_gram_reads_and_rate_uploads(registry, g
                                    gpu_device_num=0, clock=registry.clock, test_runner=run_child)
         network = SimpleNamespace(fetch=fetch, upload=put, accounting=SimpleNamespace(progress=lambda value: None),
                                   fetch_lease_status=worker_network(app).fetch_lease_status,
+                                  fetch_software_policy=worker_network(app).fetch_software_policy,
                                   post=lambda kind, record: app.dispatch("POST", "/v2/" + kind, asdict(record)))
         supervisor = VolunteerSupervisorV2(launcher, network, WORKER, progress_dir=tmp_path, meter_tokens=None)
         claims = supervisor.execute(manifest, inputs, request.consent, controller_utc_s=NOW,
@@ -770,7 +771,10 @@ def worker_network(app, meter=None):
 
     def transport(method, url, headers, body):
         status, meta = 200, {}
-        if method == "POST":
+        if method == "GET" and url == network.controller + "/v2/software":
+            policy = app.dispatch("GET", "/v2/software")
+            status, raw = (404, b"") if policy is None else (200, wire.codec.encoded(policy))
+        elif method == "POST":
             assert headers["Content-Type"] == "application/json"
             raw = wire.codec.encoded(app.dispatch(method, url.removeprefix(network.controller), wire.loads(body), IP))
         elif url.startswith("https://huggingface.co/"):
@@ -1458,7 +1462,9 @@ def test_stale_start_can_retry_same_offer(pump_case, clock, expert, tmp_path, of
 
     launcher = SimpleNamespace(worker_key=PUBLIC, worker_id=WORKER_ID, capability=cap, controller_key=MINT.public_key,
                                trust_class=case.queue, preflight=lambda *_: None, clock=case.app.clock, sleep=pause)
-    supervisor = VolunteerSupervisorV2(launcher, SimpleNamespace(post=post), WORKER, progress_dir=tmp_path)
+    network = worker_network(case.app)
+    network.post = post
+    supervisor = VolunteerSupervisorV2(launcher, network, WORKER, progress_dir=tmp_path)
     with pytest.raises(ConnectionError, match="start interrupted"):
         supervisor.execute(case.manifest, expert[1], consent, controller_utc_s=NOW, numeric_contract=expert[2],
                            offer=case.offer)
