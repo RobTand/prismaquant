@@ -1,8 +1,8 @@
-"""PACT over a PQX campaign: exact joint allocation across routed experts and dense units.
+"""PACT over a PQX campaign. Joint allocation across routed experts and dense units.
 
 PACT controls every admitted unit from measured B2 sensitivity; no dense rate is hard-locked. A ``pact-cap`` or ``pact-<bytes>``
-arm jointly optimizes routed experts and dense/lookup units simultaneously against its per-rank resident byte cap via exact
-per-owner routed DP tables coupled with ``solve_pact_v2``. A ``tier-<q256>`` arm fixes a target routed mean on each rank via
+arm combines routed curves with dense and lookup options under each rank cap. Affine prices use exact DP.
+Large non-affine menus report a bound on the loss gap. A ``tier-<q256>`` arm fixes a target routed mean on each rank via
 ``solve_owner_tiers`` and lets ``solve_pact_v2`` optimize dense units within the remaining cap. A ``uniform-<q256>`` arm is a
 control, and a repaired one is a separate arm that the spec asks for. An arm that selects an escaped cell, or that does not fit,
 is recorded and has no result. Prices come only from a pool that a pinned decision record approves (``pqx_b2_pool``). A topology
@@ -13,7 +13,6 @@ from fractions import Fraction
 from functools import partial
 import math
 
-from . import pqx_runtime
 from .digests import DIRECT_ASCII_STRICT as codec
 from .io_engine import ordered_process_map
 from .model_profiles import detect_profile
@@ -29,10 +28,10 @@ from .pact_routed_tiered_dp import (
 from .pact_v2_binder import WorkloadCaps, decode_workload, replay_pareto_v2, solve_and_publish_v2
 from .pact_v2_cli import replay_proposal_bytes
 from .pqx_b2_pool import POOL_GATE_ESTIMATOR, pool_prices
-from .pqx_schedule import PQX_RUNTIME, _mixed_native_layers, pqx_schedule_info, urtq1_moe_plan_tables
+from .pqx_schedule import PQX_RUNTIME, _mixed_native_layers, pqx_schedule_info, schedule_identity, urtq1_moe_plan_tables
 from .pqx_spec import EMBEDDING_LOOKUP_OWNERS, HOST_BF16_FORMAT, LOOKUP_STRUCTURES, pqx_lookup_bytes, pqx_owner_ranks
 from .pqx_topology import TOPOLOGIES, check_roster
-from .urtq_names import allows_v11, format_urtq_name
+from .urtq_names import MXL1_TOKEN, allows_v11, format_mxl1_name, format_urtq_name, is_mxl1_format_name
 
 SUMMARY_SCHEMA = "prismaquant.pqx_tiered_frontier.v2"
 _MEMORY = {"mem_available_bytes", "context_tokens", "sequences", "kv_cache_bytes"}
@@ -42,7 +41,14 @@ _FIELDS = {"lane", "plan_inputs", "topology", "b2_pool", "tier_rungs", "min_rung
 
 
 def _format(rung, schedule):
-    return format_urtq_name(rung // 256 if rung % 256 == 0 else rung / 256, allow_v11=allows_v11(schedule))
+    rate = rung // 256 if rung % 256 == 0 else rung / 256
+    if "codec_family" in schedule:
+        family = schedule["codec_family"].get(str(rung))
+        require(MXL1_TOKEN in schedule.get("must_understand", ()) and family in ("URTQ1", "MXL1"),
+                f"invalid codec family for R{rung}")
+        if family == "MXL1":
+            return format_mxl1_name(rate)
+    return format_urtq_name(rate, allow_v11=allows_v11(schedule))
 
 
 def _joint_arm_name(target):
@@ -132,6 +138,14 @@ def price_campaign(spec, base, output, plan):
     require(plan.get("quantizable_params") == expected_params,
             f"quantizable_params {plan.get('quantizable_params')} differs from untied scheduled units {expected_params}")
     costs = pool_prices(base, spec["b2_pool"], plan | dict(units=decoder), spec["plan_inputs"]["sha256"], spec.get("workers"))
+    if MXL1_TOKEN in plan.get("must_understand", ()):
+        units = dict(plan["units"])
+        for name, menu in costs["per_unit"].items():
+            planes = [row["mxl1"] for fmt, row in menu.items() if is_mxl1_format_name(fmt)]
+            if planes:
+                require(all(p == planes[0] for p in planes), f"{name}: MXL1 rungs have different source planes")
+                units[name] = units[name] | dict(mxl1=planes[0])
+        plan = plan | dict(units=units)
     if lookups or "lookup_prices" in plan:
         lookup = plan.get("lookup_prices", {})
         require(lookups and lookup.get("per_unit", {}).keys() == lookups
@@ -188,22 +202,34 @@ def check_owner_slot_affine(owner, by_slot, degree):
 
 
 def _owner_rung_bytes(owner, rows, experts, menus, rungs, costs, schedule, degree):
-    """Verify uniform affine ``(base_res, step_res)`` per slot across every admitted rung of one owner."""
-    by_slot, names = {}, {q: _format(q, schedule) for q in rungs}
+    """Each expert can have its own intercept. Only the slope has to be common."""
+    slots = {_format(q, schedule): cost for q, cost in zip(rungs, costs)}
+    lattice = MXL1_TOKEN in schedule.get("must_understand", ())
+    first, step, uniform = [], None, {}
     for e in rows:
-        expert_menus = menus[experts[e]]
-        for k, q in enumerate(rungs):
-            fmt = names[q]
-            matched = [next((o for o in menu if set(o["assignment"].values()) == {fmt}), None) for _, menu in expert_menus]
-            if any(o is None for o in matched):
+        options = [{slots[fmt]: o["resident_bytes"] for o in menu
+                    if len(set(o["assignment"].values())) == 1 and (fmt := next(iter(o["assignment"].values()))) in slots}
+                   for _, menu in menus[experts[e]]]
+        by_slot = {s: tuple(map(sum, zip(*(part[s] for part in options)))) for s in set.intersection(*(set(m) for m in options))}
+        require(by_slot, f"owner {owner}: no admitted routed option")
+        if not lattice:
+            for slot, res in by_slot.items():
+                require(uniform.setdefault(slot, res) == res, f"owner {owner}: routed experts differ in resident bytes at slot {slot}")
+            continue
+        a = min(by_slot)
+        first.append((a, by_slot[a]))
+        for s, res in by_slot.items():
+            if s == a:
                 continue
-            res = tuple(sum(o["resident_bytes"][r] for o in matched) for r in range(degree))
-            slot = costs[k]
-            if slot in by_slot:
-                require(by_slot[slot] == res, f"owner {owner}: routed experts differ in resident bytes at rung R{q}")
-            else:
-                by_slot[slot] = res
-    return check_owner_slot_affine(owner, by_slot, degree)
+            if step is None:
+                step = tuple((x-y)//(s-a) for x, y in zip(res, by_slot[a]))
+            if min(step) < 0 or any(x-y != (s-a)*d for x, y, d in zip(res, by_slot[a], step)):
+                return None
+    if not lattice:
+        base, step = check_owner_slot_affine(owner, uniform, degree)
+        return tuple(n * len(rows) for n in base), step
+    step = step or (0,) * degree
+    return tuple(sum(res[r] - s*step[r] for s, res in first) for r in range(degree)), step
 
 
 def _solve_joint_subproblem(dense_blocks, routed_blocks, fixed_res, arm_caps, scope_digest, *, limits=None):
@@ -341,8 +367,43 @@ def solve_joint_from_curves(owner_list, curves, dense_blocks, fixed_res, arm_cap
     )
 
 
-def _plan_joint_arms(joint_specs, schedule, info, experts, owners, menus, losses, available, config):
-    """Exact joint dense+routed allocations ``{arm_name: expert_rungs}`` sharing one per-owner routed DP pass."""
+def _variable_arms(joint_specs, schedule, info, experts, menus, rungs, tables, dense, low, high, certificates):
+    from .pact_v2_binder import solve_pqx_schedule
+    from .pqx_routed_curve import RoutedCurve
+
+    formats = {_format(q, schedule): q for q in rungs}
+    owner = tuple(range(info.degree))
+    # TP1 and TP2 place every expert on every rank. Each active layer has the same map charge on each rank.
+    fees = {layer: sum(v[1][0] for v in entries.values()) for layer, entries in tables.items()}
+    require(all(len(menus[e]) == 1 and all(len(set(o["assignment"].values())) == 1 for o in menus[e][0][1])
+                for e in experts), "MXL1 requires one common rung per expert")
+    curve, results = None, {}
+    for name, caps in joint_specs:
+        # Small instances retain the full discrete optimum, including non-hull choices.
+        if len(experts) <= 32:
+            result = solve_pqx_schedule(schedule, WorkloadCaps(None, tuple(caps), None, None))
+            if result.complete and result.status == "complete":
+                point, = result.points
+                chosen = dict(point.assignment)
+                results[name] = tuple(formats[chosen[menus[e][0][0][0]]] for e in experts)
+                continue
+            require(result.complete and result.status == "infeasible", f"{name}: incomplete MXL1 allocation")
+        if curve is None:
+            curve = RoutedCurve(experts, menus, formats, fees)
+        budget = [caps[r] - info.fixed_resident[r] for r in owner]
+        options = curve.window(budget, low, high)
+        solved = options and solve_joint_from_curves([owner], {owner: options}, dense, info.fixed_resident,
+                                                     caps, info.scope_digest, low, info.degree)
+        if solved:
+            results[name], certificates[name] = curve.pack(solved[0][owner], budget, dense, solved[1])
+        else:
+            # The pinned solve still has to prove or refuse this concrete assignment.
+            results[name] = tuple(curve.paths[0][1])
+    return results
+
+
+def _plan_joint_arms(joint_specs, schedule, info, experts, owners, menus, losses, available, config, *, certificates=None):
+    """Joint dense and routed allocations, sharing the routed curves across caps."""
     require(not _mixed_native_layers(info.menus, info.roles), "joint PACT requires pure-trellis routed MoE layers")
     rungs, degree = config.tier_rungs, info.degree
     _, costs = _tier_slots(rungs)
@@ -351,17 +412,23 @@ def _plan_joint_arms(joint_specs, schedule, info, experts, owners, menus, losses
     dense_min = [sum(min(o["resident_bytes"][r] for o in m) for m in dense_blocks) for r in range(degree)]
     dense_max = [sum(max(o["resident_bytes"][r] for o in m) for m in dense_blocks) for r in range(degree)]
     tables = urtq1_moe_plan_tables(info.units, info.roles, info.gated, degree, info.runtime, must_understand=info.must_understand)
-    table_res = [sum(v[1][r] for t in tables.values() for v in t.values()) for r in range(degree)]
+    lattice = MXL1_TOKEN in info.must_understand
+    mixed = lattice and "URTQ1" in schedule["codec_family"].values()
+    table_res = [0] * degree if lattice else [sum(v[1][r] for t in tables.values() for v in t.values()) for r in range(degree)]
     fixed_res = tuple(info.fixed_resident[r] + table_res[r] for r in range(degree))
 
     owner_list = sorted(set(owners))
     owner_meta = {}
     for owner in owner_list:
         rows = [e for e, o in enumerate(owners) if o == owner]
-        base_res, step_res = _owner_rung_bytes(owner, rows, experts, menus, rungs, costs, schedule, degree)
+        affine = None if mixed else _owner_rung_bytes(owner, rows, experts, menus, rungs, costs, schedule, degree)
+        if affine is None:
+            require(owner_list == [tuple(range(degree))], "MXL1 needs TP1 or TP2")
+            return _variable_arms(joint_specs, schedule, info, experts, menus, rungs, tables, dense_blocks, dense_min, dense_max,
+                                  certificates if certificates is not None else {})
+        base_total, step_res = affine
         min_u = sum(min(costs[k] for k in range(len(costs)) if available[e, k]) for e in rows)
         max_u = sum(max(costs[k] for k in range(len(costs)) if available[e, k]) for e in rows)
-        base_total = tuple(len(rows) * base_res[r] for r in range(degree))
         owner_meta[owner] = dict(rows=rows, base_total=base_total, step_res=step_res, min_u=min_u, max_u=max_u)
 
     min_picks = tuple(rungs[next(k for k in range(len(rungs)) if available[e, k])] for e in range(len(experts)))
@@ -477,6 +544,12 @@ def planned_arms(spec, plan, memory, schedule):
     info, envelope = pqx_schedule_info(schedule, verify_options=True), memory["envelopes"].get(topology)
     require(allows_v11(plan) == allows_v11(schedule), "quarter-rate capability differs from the plan")
     require(info.runtime == spec.get("runtime"), "schedule runtime differs from solve inputs")
+    if MXL1_TOKEN in info.must_understand or "codec_family" in plan:
+        require(plan.get("codec_family") == schedule.get("codec_family") and MXL1_TOKEN in plan["must_understand"]
+                and MXL1_TOKEN in info.must_understand and set(plan["codec_family"]) == set(map(str, config.tier_rungs)),
+                "MXL1 rungs differ from the plan")
+        require(all(plan["units"][n].get("mxl1") == u.get("mxl1") for n, u in info.units.items()
+                    if "mxl1" in plan["units"][n]), "MXL1 schedule plane differs from price inputs")
     expected_beta = float(spec.get("routing_prior_beta", DEFAULT_ROUTING_PRIOR_BETA))
     prior = schedule.get("routing_prior")
     routed_stacks = {stack for stack, _, _ in info.roles.values()}
@@ -509,7 +582,7 @@ def planned_arms(spec, plan, memory, schedule):
                 and type(srec["w"]) in (int, float) and math.isfinite(srec["w"]) and srec["w"] >= 0
                 and type(srec["t"]) in (int, float) and math.isfinite(srec["t"]),
                 f"{stack}: invalid schedule routing_prior stack summary")
-    runtime = (pqx_runtime.identity_v2() if allows_v11(plan) else pqx_runtime.identity()) if spec.get("runtime") else None
+    runtime = schedule_identity(plan) if spec.get("runtime") else None
     if row is None:
         # No two-Spark measurement exists. Charge at least the corresponding TP1 reserve and runtime buffers per rank.
         tp1 = memory["envelopes"]["tp1"]
@@ -521,14 +594,16 @@ def planned_arms(spec, plan, memory, schedule):
     has_lookups = any(u["structure"] in LOOKUP_STRUCTURES for u in info.units.values())
     losses, available = tier_table(cells, len(experts), config.tier_rungs, ("gate", "up", "down") if info.gated else ("up", "down"))
     arms = {f"tier-{t}": picks for t, (picks, _) in zip(targets, solve_owner_tiers(losses, available, owners, targets, config))} if targets else {}
+    certificates = {}
     if joint:
         joint_specs = [(_joint_arm_name(entry), _arm_caps(_joint_arm_name(entry), caps)) for entry in joint]
-        arms |= _plan_joint_arms(joint_specs, schedule, info, experts, owners, menus, losses, available, config)
+        arms |= _plan_joint_arms(joint_specs, schedule, info, experts, owners, menus, losses, available, config, certificates=certificates)
     summary = dict(schema=SUMMARY_SCHEMA, inputs={k: v for k, v in spec.items() if k != "workers"}, runtime=runtime, resident_caps=list(caps), experts=len(experts),
                    common_rung="gate, up and down of an expert", bytes_outside_weights=[n + memory["free_floor_bytes"] for n in outside],
                    envelope=row and envelope | dict(contexts=[row]), deployment=deployment(spec, topology, memory),
                    escaped_expert_rungs={str(q): int(n) for q, n in zip(config.tier_rungs, (~available).sum(0))}, arms={})
-    facts, refused, escapes = {}, summary["arms"], schedule.get("row_collapse_escapes", {})
+    facts = {name: dict(routed_search=cert) for name, cert in certificates.items()}
+    refused, escapes = summary["arms"], schedule.get("row_collapse_escapes", {})
     for q in uniform:
         column, name = config.tier_rungs.index(q), f"uniform-{q}"
         escaped = (~available[:, column]).nonzero()[0].tolist()
@@ -547,7 +622,7 @@ def planned_arms(spec, plan, memory, schedule):
     rows, limit = {}, row and row.get("control_q256", row["max_routed_q256"])
     for name, picks in arms.items():
         mean = Fraction(sum(picks), len(picks))
-        rows[name] = dict(use=arm_use(name, mean, row, experimental=has_lookups, runtime=runtime), routed_mean_bpw=str(mean / 256),
+        rows[name] = dict(use=arm_use(name, mean, row, experimental=has_lookups or MXL1_TOKEN in info.must_understand, runtime=runtime), routed_mean_bpw=str(mean / 256),
                           tier_counts={str(q): n for q, n in sorted(Counter(picks).items())}, **facts.get(name, {}))
         if row is None:
             rows[name].update(memory_basis="UNMEASURED", reserve_bytes=spec["reserve_bytes"], reserve_floor_bytes=floor,
@@ -657,6 +732,14 @@ def verify_arm(summary, root, plan, name):
             and isinstance(spec_inputs["topology"].get("sha256"), str)
             and prices_inputs["topology"].get("sha256") == spec_inputs["topology"]["sha256"],
             "summary topology differs from priced topology")
+    # Stage 0 publishes canonical JSON. Reverse only the additions made in price_campaign.
+    approved = {k: v for k, v in prices_inputs.items() if k not in ("sensitivity", "topology", "runtime", "routing_prior_beta")}
+    if MXL1_TOKEN in approved.get("must_understand", ()):
+        approved["units"] = {n: {k: v for k, v in unit.items() if k != "mxl1"} if unit["structure"] == "routed_moe" else unit
+                             for n, unit in approved["units"].items()}
+    require(codec.sha256(approved) == spec_inputs["plan_inputs"]["sha256"] and (plan == prices_inputs or plan == approved),
+            "priced inputs differ from the decision-approved plan")
+    plan = prices_inputs
     verify_pqx_routing_prior(schedule, prices_inputs, root)
     want, rows, arm_schedule = planned_arms(spec_inputs, plan, release_memory(plan), schedule)
     plain = lambda doc: campaign_json(codec.encoded(doc))

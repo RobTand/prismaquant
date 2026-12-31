@@ -26,6 +26,8 @@ def pqx_codec(fmt):
     measurement keys, dominance pruning buckets, or fused group residuals (P1-14)."""
     if is_mul1_ring_ple_format_name(fmt):
         return "mul1_ring"
+    if fmt.startswith("MXL1_"):
+        return "mxl1"
     if fmt.startswith("URTQ1_"):
         return "urtq1"
     if fmt.startswith("EXL3_EXT_"):

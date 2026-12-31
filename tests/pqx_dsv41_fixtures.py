@@ -150,7 +150,7 @@ def pool_unit(unit):
     return ("head", "head") if len(part) == 1 else (f"L{part[1]}_dense", f"layer_{part[1]}/{'_'.join(part[2:])}")
 
 
-def write_pool(root, plan, topology, escaped=(), seed=11):
+def write_pool(root, plan, topology, escaped=(), seed=11, encoder=None):
     """Publish one file for each group of leaves, its marker, a record for each work unit and the manifest. Returns ``(bound, manifest digest, {(unit, format): (file, digest)})``."""
     g, files = torch.Generator().manual_seed(seed), {}
     menus = {m: [f for _, f in b["candidate_formats"]] for b in topology["blocks"] for m in b["members"]}
@@ -163,6 +163,11 @@ def write_pool(root, plan, topology, escaped=(), seed=11):
     for (part, local), units in files.items():
         tensors, rows, bind = {}, [], bound | dict(unit=part, claim=f"claim-{part}")
         for unit, fmt in ((u, f) for u in units for f in menus[u]):
+            if encoder and fmt.startswith("MXL1_"):
+                row, planes = encoder(names[unit], fmt, plan["units"][unit])
+                rows.append(row)
+                tensors |= {f"{names[unit]}|{fmt}.{suffix}": raw(t) for suffix, t in planes.items()}
+                continue
             n, k, rate, bad = plan["units"][unit]["out_features"], plan["units"][unit]["in_features"], parse_urtq_format_name(fmt, allow_v11=allows_v11(plan)), (unit, fmt) in escaped
             layout, reasons = urtq_linear_bytes(k, n, rate, allow_v11=allows_v11(plan)), ["max_row_rel_frob"] * (bad and rate >= 2)
             tensors |= {f"{names[unit]}|{fmt}.{s}": t for s, t in urtq1(g, k, n, rate).items()}
@@ -205,7 +210,7 @@ def recommit(root, docs=()):
 ACTIVE, SPANS = (8, 8, 7, 7, 5, 5), ((0, 4), (4, 6))
 
 
-def campaign(root, topology="tp1", escaped=(), spans=SPANS, text=None, weights=None, **change):
+def campaign(root, topology="tp1", escaped=(), spans=SPANS, text=None, weights=None, encoder=None, **change):
     """``(plan, B2 receipts)`` of a published campaign below ``root``."""
     text = text or text_config()
     write_source(root / "source", text, source_tensors(text))
@@ -220,7 +225,7 @@ def campaign(root, topology="tp1", escaped=(), spans=SPANS, text=None, weights=N
     sums = {p.relative_to(root / "source").as_posix(): sha(p.read_bytes()) for p in files}
     (root / "source_sha256.json").write_text(json.dumps(sums))
     (root / "source_tensors.json").write_text(json.dumps(dict(schema="dsv41.source_tensors.v1", shards=dict(list(sums.items())[1:3]), tensors={})))  # As in the campaign, one shard is not in it.
-    bound, manifest, cells = write_pool(root, plan, topo, escaped)
+    bound, manifest, cells = write_pool(root, plan, topo, escaped, encoder=encoder)
     evidence = dict({k: plan[k] for k in ("config_sha256", "index_sha256", "roster_sha256")}, source_tensors_sha256=sha((root / "source_tensors.json").read_bytes()), pool_manifest_sha256=manifest,
                     identity_sha256=sha(b"identity"), bound=bound, guard=GUARD, b2=dict(
                         contract="fp32_render_and_delta", writer_sha256=sha(b"writer"), draw_sha256=sha((root / "draw.safetensors").read_bytes()), mask_sha256=sha(raw(mask)[2]),
@@ -234,7 +239,7 @@ def campaign(root, topology="tp1", escaped=(), spans=SPANS, text=None, weights=N
             doc["contributing"][names[unit]] = 3
             menu = doc["b2"].setdefault(names[unit], {})
             if (unit, fmt) not in escaped:
-                doc["renders"][file], menu[fmt] = digest, weights[unit] * 4.0 ** -parse_urtq_format_name(fmt, allow_v11=allows_v11(plan)) * (1 + j)
+                doc["renders"][file], menu[fmt] = digest, weights[unit] * 4.0 ** (-plan["format_entries"][fmt]["q256"] / 256) * (1 + j)
     return plan, docs
 
 

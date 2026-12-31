@@ -112,3 +112,35 @@ def artifact_contract(sizes, pairs, scales, release, topology):
             names[key] = dict(name=name, dtype="BF16") if key in pairs else dict(name=name)
     return dict(config=dict(architectures=[release.architecture], tie_word_embeddings=False, text_config=dict(tie_word_embeddings=False)),
                 fixed_tensors=dict(sorted(names.items())), moe_boundary=dict(release.moe_boundaries)[topology])
+
+
+def mxl1_rank_bytes(unit, rate, ranks, *, runtime=None):
+    """Charge the actual local exception count. Only a routed trellis occupies a slab slot."""
+    from .mxl1 import layout_for, linear_bytes
+
+    k, n = unit["in_features"], unit["out_features"]
+    info = unit.get("mxl1")
+    full = layout_for(k, n, rate, info)
+    axis = unit.get("tp_axis", "replicated")
+    routed = unit["structure"] == "routed_moe"
+    if runtime:
+        wire = runtime.mxl1_leaf_bytes(k, n, rate, span=info["span"], exceptions=info["exceptions"], routed=routed, wire=True)
+        check.require(wire == full.disk_bytes, "MXL1 wire price differs from runtime")
+    check.require(axis in ("row", "column", "replicated") and len(ranks) in (1, 2), "MXL1 placement")
+    if axis == "replicated":
+        inventory = [dict(span=info["span"], exceptions=info["exceptions"])] * len(ranks)
+    else:
+        check.require(len(ranks) == 2 and len(info.get(axis, ())) == 2 and k % 2 == n % 2 == 0, "MXL1 shard inventory")
+        k, n = (k // 2, n) if axis == "row" else (k, n // 2)
+        inventory = info[axis]
+    check.require(not routed or n % 32 == 0, "MXL1 routed widths must be multiples of 32 on each rank")
+    held = []
+    for part in inventory:
+        check.require(isinstance(part, dict) and part.keys() == {"span", "exceptions"} and type(part["span"]) is int
+                      and part["span"] <= info["span"], "MXL1 rank plane")
+        local = linear_bytes(k, n, rate, **part)
+        size = local.resident_bytes + (-local.trellis_bytes % 256 if routed else 0)
+        if runtime:
+            check.require(size == runtime.mxl1_leaf_bytes(k, n, rate, routed=routed, **part), "MXL1 resident price differs from runtime")
+        held.append(size)
+    return full.disk_bytes, held

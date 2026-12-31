@@ -15,6 +15,9 @@
     "requires_production_render": true, "rate_axis": true,
     "uniform_control_schema": "pqx.uniform_control.v1"
   }, {
+    "id": "mxl1", "label": "MXL1", "name_prefix": "MXL1_",
+    "requires_production_render": true
+  }, {
     "id": "exl3", "label": "EXL3", "name_prefix": "EXL3_", "plugin": "prismaquant.exl3_lane",
     "requires_production_render": true, "rate_axis": true,
     "uniform_control_schema": "pqx.uniform_control.v1"
@@ -39,7 +42,7 @@
     "rationale": "The URTQ1 and EXL3 names price 16-bit activations. The vllm-pqx contract that prismaquant.pqx_runtime pins states what runs: decode is A16; an output head and a routed expert are A16; a URTQ1 leaf is A16 unless it declares fewer prefill bits under per_leaf_activation_precision_v2; an undeclared native FP8 leaf can use A8 prefill with channel scales and is A16 with block scales."
   },
   "notes": [
-    "The pqx-1.0 wire has URTQ1 at 14 rates (1 to 8 bits in half steps, without 7.5), native FP8 E4M3 with channel or 128 x 128 block scales, and BF16. It has no FP4 or MX weight format.",
+    "The pqx-1.0 wire has URTQ1 at 14 rates (1 to 8 bits in half steps, without 7.5), native FP8 E4M3 with channel or 128 x 128 block scales, and BF16. The experimental dsv41_mxl1_v1 token admits unrotated MXL1 for routed MXFP4 experts.",
     "Legacy: exllamav3-1.7-strict uses mul1 at K in {1, 1.5, 2, 2.5, 3, 3.5, 4, 5, 6, 7, 8}. DSV4 attention requires q_half_bits=False.",
     "Legacy: only strict MoE requires one K per layer and projection and K_gate == K_up. K_down is independent. The extended profile declares exceptions in must_understand."
   ]

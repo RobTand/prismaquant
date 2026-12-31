@@ -9,7 +9,7 @@ import numpy as np
 from . import pact_sparse_select as select, pact_routed_tiered_dp as dp, pqx_dsv41_sparse as layout
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
 from .pact_campaign_io import campaign_label
-from .pqx_dsv41_pool import _fmt_name, check, encode_dsv41_json, load_dsv41_json, menu_of, need, plan_allows_v11
+from .pqx_dsv41_pool import check, encode_dsv41_json, load_dsv41_json, menu_of, need, plan_allows_v11, routed_format
 from .pqx_sparse_fit import fit_sparse_pool
 
 POLICY = "prismaquant.dsv41_sparse_policy.v1"
@@ -63,7 +63,7 @@ def check_release(release, plan, evidence):
         block = block + ".experts" if routed else name
         if block not in menus:
             rates = menu_of("head" if name == "lm_head" else name, plan["menus"])
-            menus[block] = [_fmt_name(r, allow_v11=plan_allows_v11(plan)) for r in sorted(rates)]
+            menus[block] = [routed_format(plan if routed else {}, r, allow_v11=plan_allows_v11(plan)) for r in sorted(rates)]
     roster = pool_roster_sha256(
         *(release[k] for k in ("config_sha256", "index_sha256", "units", "source_keys", "source_rows", "expert_units")), menus)
     need(roster == release["roster_sha256"] == evidence["roster_sha256"]
@@ -109,8 +109,11 @@ def _sparse_rate_menu(doc, prices, policy, planning, *, research=False):
     plan = doc["sparse_evidence"]["seal"]["plan"]
     rungs, families = surface.tier_rungs, plan["waves"][0]["codec_family"]
     objective = dp.pooled_objective(policy["solve"])
-    distortion = np.array([dp.rate_distortion(layout.rate(q)) if families[str(q)] == URTQ else 0. for q in rungs])
-    formats = {i: _fmt_name(layout.rate(q), allow_v11=plan_allows_v11(plan)) for i, q in enumerate(rungs) if distortion[i]}
+    encoded = {q: f for q, f in families.items() if f != layout.NATIVE_MXFP4}
+    need(encoded == plan.get("codec_family", dict.fromkeys(encoded, URTQ)), "unsupported sparse encoder family")
+    distortion = np.array([dp.rate_distortion(layout.rate(q)) if str(q) in encoded else 0. for q in rungs])
+    formats = {i: routed_format(plan, layout.rate(q), allow_v11=plan_allows_v11(plan))
+               for i, q in enumerate(rungs) if distortion[i]}
     skip = {(u["layer"], e, q) for wave in plan["waves"] for u in wave["units"] for e, q in u["fill_cells"]}
     rows, masks, codecs, exposures = [], [], [], []
     for layer in surface.layers:
@@ -135,7 +138,7 @@ def _sparse_rate_menu(doc, prices, policy, planning, *, research=False):
             if objective or research:
                 paired = {}
                 for i, fmt in formats.items():
-                    if prices.available_mask[layer][e, i] and (layer, e, rungs[i]) not in skip:
+                    if labels[i] == URTQ and prices.available_mask[layer][e, i] and (layer, e, rungs[i]) not in skip:
                         spans = (doc["per_unit"][f"{stack}.{e}.w{w}"][fmt]["span_b2"] for w in (2, 1, 3))
                         paired[i] = tuple(map(fsum, zip(*spans, strict=True)))
                 # Each projection pools its own admitted observations. A rejected peer cannot erase those observations.
@@ -253,7 +256,7 @@ def _boundary(prices, plan, policy, losses, mask, codecs, exposure, targets, lim
             pos = live.index(rungs.index(q))
             for i in live[max(0, pos - 1):pos + 2]:
                 rate = rungs[i]
-                if plan["cell_states"][str(layer)][e][i] != layout.MISSING or codecs[row][i] != URTQ:
+                if plan["cell_states"][str(layer)][e][i] != layout.MISSING or codecs[row][i] not in (URTQ, "MXL1"):
                     continue
                 variance = float(surface.var_log_s[layer][:, i].max())
                 sampled = surface.sampled_ok[layer][:, i].all()

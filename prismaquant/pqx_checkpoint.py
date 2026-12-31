@@ -12,7 +12,7 @@ OPEN_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXE
 def read_checkpoint_headers(directory):
     """``(shard_headers, marker_bytes_map, data_starts_by_file, file_sizes)`` of one checkpoint directory.
 
-    Only header bytes and the four bytes of each ``.mul1`` or ``.urtq1`` marker are read. ``shard_headers`` has the form
+    Read headers, four-byte markers and validated MXL1 exponent planes. ``shard_headers`` has the form
     ``validate_strict_exllamav3_1_7`` takes. Ring sidecars are not model shards. Symlinks, other files, gaps in the
     shard series and keys in two shards are refused.
     """
@@ -37,6 +37,9 @@ def read_checkpoint_headers(directory):
                 for key, record in header.items():
                     if owner.setdefault(key, name) != name:
                         raise ValueError(f"tensor {key} is in both {owner[key]} and {name}")
+                    if key.endswith(".mxl1_plane"):
+                        from .mxl1 import read_plane
+                        markers[key] = read_plane(fd, start, record)
                     if key.endswith((".mul1", ".urtq1")):
                         begin, end = record["data_offsets"]
                         markers[key] = os.pread(fd, min(end - begin, MUL1_MARKER_BYTES), start + begin)

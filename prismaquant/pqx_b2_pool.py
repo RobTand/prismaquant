@@ -1,10 +1,10 @@
-"""Turn the B2 receipts of a published URTQ1 pool into the one Stage 1 cost document that ``assemble_pqx_prices`` reads.
+"""Turn the B2 receipts of a published DSV4.1 pool into the one Stage 1 cost document that ``assemble_pqx_prices`` reads.
 
 The chain of proof starts at a decision record, which the solve spec pins. It names the approved plan of each topology and the ``evidence``: the
 checkpoint, the roster, the capture, the encode jobs and their pool manifest, the guard, the draw and the B2 method. ``POOL_MANIFEST.json`` has the digest of
 each unit record, the record has the digest of each marker, and the marker has the tensor digest of its file. A receipt repeats the evidence
-that its job found, and names the tensor digest of each file that it scored. This reader hashes every record and reads every tensor header, but
-no payload. The exporter hashes the payload that it copies. The spec also pins the map ``source_sha256`` of every source file that a release copies.
+that its job found, and names the tensor digest of each file that it scored. This reader hashes every record and reads every tensor header and
+checks the MXL1 exponent planes. The exporter hashes the payload that it copies. The spec also pins the map ``source_sha256`` of every source file that a release copies.
 It must agree with the shard digests of the tensor record that the decision approves, and the approval of the solve covers the other files."""
 import os
 import stat

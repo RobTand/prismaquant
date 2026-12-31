@@ -42,6 +42,11 @@ def _pqx_format_entry(fmt, **policy):
         if native_meta is not None:
             entry["scale_strategy"] = native_meta[1]["scale_strategy"]
         return entry
+    if urtq_spec.is_mxl1_format_name(fmt):
+        require(policy.get("compat_profile") == "extended" and urtq_spec.MXL1_TOKEN in policy.get("must_understand", ()),
+                f"{fmt} requires the extended profile and MXL1 token")
+        rung = urtq_spec.quantized_format_q256(fmt)
+        return dict(grid="mxl1", q256=rung, quant_format="mxl1", tile_words=rung // 16)
     if urtq_spec.is_urtq_format_name(fmt):
         require(policy.get("compat_profile", "extended") == "extended", f"{fmt} requires the extended profile")
         v11 = urtq_spec.URTQ1_QUARTER_RATES_TOKEN in policy.get("must_understand", ())
@@ -522,7 +527,7 @@ def _pqx_plan(spec, model, config, config_bytes, profile, structure, lane):
         _MOE_PROJ_ALIAS, COMPAT_STRICT, EXTENDED_SUPPORTED_TOKENS, PLE_MAX_DIM, VALID_COMPAT_PROFILES, pqx_fixed_bytes,
         pqx_stage_owners, resolve_cohort_capabilities, unit_allows_half_bits,
     )
-    from .urtq_names import URTQ1_QUARTER_RATES_TOKEN, QUARTER_RATES
+    from .urtq_names import MXL1_TOKEN, URTQ1_QUARTER_RATES_TOKEN, QUARTER_RATES
     from .pqx_topology import (
         TOPOLOGIES, artifact_contract, kv_layout, pipeline_stages, place_units, pool_roster_sha256, served_fixed_bytes, unit_shard_shape,
     )
@@ -535,7 +540,7 @@ def _pqx_plan(spec, model, config, config_bytes, profile, structure, lane):
     require(compat_profile != COMPAT_STRICT or must_understand == [], "strict PQX requires empty must_understand")
     resolve_cohort_capabilities(compat_profile, must_understand)
     require(type(must_understand) is list and len(must_understand) == len(set(must_understand))
-            and set(must_understand) <= EXTENDED_SUPPORTED_TOKENS | {URTQ1_QUARTER_RATES_TOKEN}, "invalid or unsupported PQX must_understand")
+            and set(must_understand) <= EXTENDED_SUPPORTED_TOKENS | {URTQ1_QUARTER_RATES_TOKEN, MXL1_TOKEN}, "invalid or unsupported PQX must_understand")
     allowed = {"lane", "model", "tensor_parallel", "candidate_formats", "fixed_bf16", "packed_source_layout",
                "compat_profile", "must_understand", "experts", "output_head_formats", "q_half_bits", "excluded_components",
                "partition", "table_placements", "unified_memory", "release_topology"}
@@ -557,6 +562,18 @@ def _pqx_plan(spec, model, config, config_bytes, profile, structure, lane):
                 "empty, invalid or duplicate PQX candidates")
         for fmt in menu:
             entries[fmt] = _pqx_format_entry(fmt, compat_profile=compat_profile, must_understand=must_understand)
+    lattice = {f for f, row in entries.items() if row.get("quant_format") == "mxl1"}
+    family = {}
+    if lattice:
+        routed_menu = menus.get("routed_moe", ())
+        require(spec.get("release_topology") in ("tp1", "tp2") and "per_expert_mixed_k" in must_understand
+                and not any(lattice.intersection(menu) for role, menu in menus.items() if role != "routed_moe")
+                and all(entries[f].get("quant_format") in ("urtq1", "mxl1") for f in routed_menu),
+                "MXL1 requires a DSV4.1 TP1 or TP2 routed menu")
+        families = {str(entries[f]["q256"]): entries[f]["quant_format"].upper() for f in routed_menu}
+        require(len(families) == len(routed_menu), "ambiguous routed codec at one tier rung")
+        family = dict(codec_family=families)
+    require(bool(lattice) == (MXL1_TOKEN in must_understand), "MXL1 menu and token disagree")
     require(all(entries[f].get("quant_format") != "urtq1" or entries[f]["q256"] / 256 not in QUARTER_RATES
                 for f in menus.get("lm_head", ())), "the output head cannot use quarter rates")
     count = profile.pact_layer_count(config)
@@ -743,10 +760,16 @@ def _pqx_plan(spec, model, config, config_bytes, profile, structure, lane):
             require(len(members) == 3 * experts, f"incomplete PQX stack {module}")
             members = [f"{module}.{e}.{leaves[module].get(p)}" for e in range(experts) for p in ("gate", "up", "down")]
             require(all(u in routed for u in members), f"missing expert projections at {module}")
+        if lattice and role == "routed_moe":
+            for m in members:
+                key = routed[m]["tensor"]
+                k, n = unit_shard_shape(units[m], layout_name)
+                require(k % 32 == n % 32 == 0 and header.get(key, {}).get("dtype") in ("I8", "U8")
+                        and header.get(bound.get(m), {}).get("dtype") == "F8_E8M0", f"{m}: MXL1 requires aligned source MXFP4")
         # An URTQ1 cell needs 16-aligned dimensions on each rank (urtq1_unaligned_shard).
         aligned = all(d % 16 == 0 for m in members for d in unit_shard_shape(units[m], layout_name or "tp1"))
         halves = {native: unit_allows_half_bits(units[members[0]], module, native=native) for native in (True, False)}
-        formats = tuple((f, f) for f in menus[role] for native in (entries[f]["grid"] == "urtq1_cubic",)
+        formats = tuple((f, f) for f in menus[role] for native in (entries[f]["grid"] in ("urtq1_cubic", "mxl1"),)
                         if (halves[native] or entries[f]["q256"] % 256 == 0) and (aligned or not native))
         require(formats, f"no eligible PQX candidates at {module}")
         layers[layer].append(BlockTopology(layer, module, module, tuple(members), module, module, candidate_formats=formats))
@@ -816,7 +839,7 @@ def _pqx_plan(spec, model, config, config_bytes, profile, structure, lane):
                 experts=spec.get("experts", NEW_CAMPAIGN_EXPERTS), stacks=stacks, expert_units=routed, units=units,
                 rank_shapes={n: [u["out_features"], u["in_features"]] for n, u in units.items()},
                 producer_modules={n: k.removesuffix(".weight") for n, k in sources.items()},
-                output_head_tensor=head, source_keys=sources, format_entries=entries, passthrough=fixed,
+                output_head_tensor=head, source_keys=sources, format_entries=entries, passthrough=fixed, **family,
                 fixed_members={}, fixed_entries={}, shared_files={}, fixed_source_bytes=sizes,
                 quantizable_params=params, total_unique_params=total, unquantizable_unique_params=total - params,
                 **_checkpoint_components(model, config, structure, parameters),

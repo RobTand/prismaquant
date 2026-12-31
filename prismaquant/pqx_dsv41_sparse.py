@@ -9,7 +9,7 @@ from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
 from .pact_selective_manifest import NATIVE_MXFP4, manifest_sha256
 from .pqx_dsv41_pool import (
     _fmt_name, check, check_shared, dsv41_header, encode_dsv41_json, is_digest, is_sparse_plan,
-    load_dsv41_json, make_plan, need, parse_dsv41_json, plan_allows_v11,
+    load_dsv41_json, make_plan, need, parse_dsv41_json, plan_allows_v11, routed_format,
 )
 
 PLAN = "dsv41.dag.v6"
@@ -58,13 +58,17 @@ def routed_layout(waves, layers, experts, source_tensors_sha256):
 
 
 def make_sparse_plan(capture_plan, encode, waves, *, source_tensors_sha256):
-    """Build a static v6 pool plan. Only packed URTQ1 cells need encoder work."""
+    """Build a static v6 pool plan. Only packed URTQ1 and MXL1 cells need encoder work."""
     need(is_digest(source_tensors_sha256), "sparse plan requires the source tensor digest")
     layers, experts = check.integer(capture_plan["layers"], where="layers", minimum=1), encode["experts"]
     need(encode["menus"].keys() == {"head", "attn", "shared", "routed"}, "invalid sparse menus")
-    fixed = make_plan(capture_plan, dict(encode, experts_per_unit=experts))
     units, states = routed_layout(waves, layers, experts, source_tensors_sha256)
     wave = waves[0]
+    families = {q: f for q, f in wave["codec_family"].items() if f != NATIVE_MXFP4}
+    need("codec_family" not in encode or encode["codec_family"] == families, "codec_family differs from sparse wave")
+    if "MXL1" in families.values():
+        encode = dict(encode, codec_family=families)
+    fixed = make_plan(capture_plan, dict(encode, experts_per_unit=experts))
     routed = [rate(q) for q in wave["tier_rungs"] if wave["codec_family"][str(q)] != NATIVE_MXFP4]
     need(routed == fixed["menus"]["routed"], "sparse routed menu differs from the encoded rungs")
     for menu in ("head", "shared", "attn"):
@@ -85,9 +89,9 @@ def rebuild_sparse_plan(plan, waves, capture_plan=None):
 def check_sparse_plan(plan, capture_plan):
     expected = rebuild_sparse_plan(plan, plan.get("waves"), capture_plan)
     need(codec.encoded(plan) == codec.encoded(expected), "sparse pool plan differs from selective manifests")
-    need(set(plan["waves"][0]["codec_family"].values()) <= {"URTQ1", NATIVE_MXFP4}, "unsupported sparse encoder family")
+    need(set(plan["waves"][0]["codec_family"].values()) <= {"URTQ1", "MXL1", NATIVE_MXFP4}, "unsupported sparse encoder family")
     for r in plan["menus"]["routed"]:
-        _fmt_name(r, allow_v11=plan_allows_v11(plan))
+        routed_format(plan, r, allow_v11=plan_allows_v11(plan))
 
 
 def check_sparse_manifest(m, plan):
@@ -169,19 +173,20 @@ def _validated_manifest(sha256, raw):
     return _index(parse_dsv41_json(raw, "selective manifest"))
 
 
-def pinned_rate_batch(ref, unit_id, *, allow_v11):
+def pinned_rate_batch(ref, unit_id, *, allow_v11, plan=None):
     """A cache hit needs both the file pin and byte equality with the previously validated read."""
     raw = Path(ref["path"]).read_bytes()
-    return _rate_batch(*_validated_manifest(ref["sha256"], raw), unit_id, allow_v11)
+    return _rate_batch(*_validated_manifest(ref["sha256"], raw), unit_id, allow_v11, plan)
 
 
-def _rate_batch(pin, families, units, unit_id, allow_v11):
+def _rate_batch(pin, families, units, unit_id, allow_v11, plan=None):
     unit = units.get(unit_id)
     require(unit, "missing unit")
     rates = unit["rates_q256"]
-    require(all(families.get(str(q)) == "URTQ1" for q in rates),
+    codecs = (plan or {}).get("codec_family", {})
+    require(all(families.get(str(q)) == codecs.get(str(q), "URTQ1") for q in rates),
             "unsupported sparse encoder family or unsupported federated codec family")
-    labels = {q: _fmt_name(rate(q), allow_v11=allow_v11) for q in rates}
+    labels = {q: routed_format(plan or {}, rate(q), allow_v11=allow_v11) for q in rates}
     kinds = {tuple(cell): kind for kind, pairs in unit["cells_by_kind"].items() for cell in pairs}
     jobs = [dict(layer=unit["layer"], expert=e, rate_q256=q, rate_label=labels[q], provenance=kinds[e, q])
             for e, q in product(unit["experts"], rates)]
