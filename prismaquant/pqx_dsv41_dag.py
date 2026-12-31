@@ -2060,8 +2060,6 @@ def accept_dsv41(stage, spec, output):
             need(item["sha256"] == bytes_sha256hex(encode_dsv41_json(doc)), f"another wave {role}")
             outputs[role] = item
         return outputs
-
-
     if op == QM:
         path = output / "measurement.json"
         doc, sha = load_dsv41_json(path)
@@ -2170,8 +2168,6 @@ def accept_dsv41(stage, spec, output):
 def _check_target(docs, until):
     if until in ("dsv41_select", "dsv41_solve"):
         need("sparse_policy" in docs, "sparse target needs a sparse_policy")
-
-
     if until == QM:
         need("qm" in docs and not {"pool", "capture", "encode", "b2"} & docs.keys(), "QM needs a separate pinned recipe")
         return

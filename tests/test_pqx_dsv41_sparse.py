@@ -1298,12 +1298,26 @@ def test_release_sources_and_supported_topology_are_mandatory(lane, tmp_path):
     assert "dsv41_b2" not in refused["attempts"]
 
 
+def test_qm_recipe_has_only_the_independent_validation_target(tmp_path, monkeypatch):
+    pins = put(tmp_path / "pins.json", {})
+    monkeypatch.setattr(dag, "QM_PINS", pins["sha256"])
+    execution = put(tmp_path / "execution.json", dict(io_gate_path="gate", admission_path="admission"))
+    qm = put(tmp_path / "qm.json", dict(hosts=["sparky"]))
+    path = tmp_path / "recipe.json"
+    put(path, dict(schema=dag.SCHEMA, pins=pins, qm=qm, execution=execution))
+    assert controller._family(path, "dsv41_qm")[3:] == ("dsv41_qm", ("dsv41_qm",))
+    with pytest.raises(ValueError, match="not a target"):
+        controller._family(path, "dsv41_b2")
+
+
 def test_native_controller_preflight_recovery_and_follow_up_plan(lane, tmp_path, monkeypatch):
     backend = controller.dag_flux_backend.FluxBackend
     init = backend.__init__
     preview = lambda: controller.run_campaign(lane.recipe, lane.out, dry_run=True)
     pending = preview()
     assert pending["target"] == "dsv41_solve" and pending["expansion_pending"] == "dsv41_select"
+    assert pending["targets"] == ["dsv41_capture", "dsv41_depth_gate", "dsv41_encode", "dsv41_b2_pilot",
+                                  "dsv41_b2", "dsv41_select", "dsv41_solve"]
     assert "dsv41_solve" in pending["missing"] and pending["deferred"]["dsv41_solve"] == ["dsv41_select"]
     with monkeypatch.context() as patch:
         patch.setattr(backend, "__init__", lambda self, *a, **kw: init(self, *a, clock=lambda: lane.broker.now, **kw))

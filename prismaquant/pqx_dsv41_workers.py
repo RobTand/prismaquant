@@ -152,8 +152,6 @@ def _container(spec, output, scratch, name, image, state):
     other_ro = {checkout, *(Path(runtime[k]) for k in D.RUNTIME_MOUNTS), model, Path(spec["capture"]["root"])}
     if spec["op"] == "encode" and "selective_manifest" in spec:
         other_ro.add(Path(spec["selective_manifest"]["path"]))
-
-
     if spec["op"] == "encode" and "plan_doc" not in spec and "plan" in spec:
         other_ro.add(Path(spec["plan"]["path"]))
     if spec["op"] == "parity":

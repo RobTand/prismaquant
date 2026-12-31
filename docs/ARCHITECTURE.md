@@ -14875,7 +14875,8 @@ g3_preflight[arm] --> g3_preflight --------------------------------+
   in `comparisons` names a `pick` and a `baseline` on the same 25 teacher windows.
 - The ship gate maps `offline.g3` to `prismaquant.g3_v2`. This is the offline screen
   for PACT, URTQ1 and PQX candidates with a supported G3 input binding. The DeepSeek
-  graph ends at B2. It does not start G3 or establish a binding to exported PQX bytes.
+  graph ends at B2 unless a sparse policy adds selection and a research solve. Neither path starts G3
+  or establishes a binding to exported PQX bytes.
   Offline measurements do not qualify served KL or bypass the aggregate artifact gate.
 - `execution` accepts an object or a file pin. Use `cpu_resources` for CPU checks and manifest joins.
   Set `cores`, `memory_gib` and `walltime_s` in `execution.resources` or in each arm's `resources`.
@@ -14890,7 +14891,8 @@ g3_preflight[arm] --> g3_preflight --------------------------------+
 
 **DeepSeek-V4.1.** A recipe with the schema `prismaquant.dsv41_campaign.v1` builds the graph of
 `prismaquant/pqx_dsv41_dag.py` on the same controller. Its targets are `dsv41_capture`, `dsv41_depth_gate`,
-`dsv41_encode`, `dsv41_b2_pilot`, `dsv41_b2` and the independent validation target `dsv41_qm`.
+`dsv41_encode`, `dsv41_b2_pilot` and `dsv41_b2`. A recipe with `sparse_policy` adds `dsv41_select` and
+`dsv41_solve`. The independent QuantMark recipe has only the validation target `dsv41_qm`.
 
 ```mermaid
 flowchart TD
@@ -14930,7 +14932,6 @@ flowchart TD
     M --> N[Selective B2 and receipt union]
     N --> O[dsv41_solve]
     Y -->|No missing pairs| O
-
 
     QQ[Pinned source and public teacher pack] --> AQ[Six product and KV controls]
     AQ --> JQ[Paired floor on the last source arm]

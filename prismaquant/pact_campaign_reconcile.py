@@ -2098,8 +2098,10 @@ def _family(spec, until):
     schema = doc.get("schema")
     family = FAMILIES.get(schema)
     targets = family.TARGETS if family else TARGETS
-    if family is pqx_dsv41_dag and not until and "sparse_policy" not in doc:
-        until = "dsv41_b2"
+    if family is pqx_dsv41_dag:
+        targets = tuple(t for t in targets if (t == family.QM) == ("qm" in doc))
+        if not until and not {"qm", "sparse_policy"} & doc.keys():
+            until = "dsv41_b2"
     until = until or ("g3_measure" if family is g3_dag and not doc.get("comparisons") else targets[-1])
     require(until in targets, f"{until} is not a target of {schema}")
     raw, docs = (g3_dag.g3_recipe if family is g3_dag else family.recipe if family else _recipe)(spec, until)
