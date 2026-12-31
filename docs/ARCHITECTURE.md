@@ -16847,10 +16847,10 @@ MXL1 has no rotation, runtime de-rotation, diagonal scales, marker or codebook f
 For each matrix, `pqx_ext.mxfp4_plane` uses all weights with exponent e to compute
 `S_e = max(1.1 * RMS(W_e) / RMS(book), 3.53125 * 2^(e-127))` in FP64. It stores each result in FP32.
 The worker reuses this plane at each rate. `encode_mxl1_linear` searches the 16-input blocks in the reverse
-order of `encode_urtq_batch` with the same LDL error feedback. For a routed expert `routed_schedule` gives
-`beta=1` for w1 and w3 and `beta=0.5` for w2, as for URTQ1, and the marker records it. The reader refuses
-an MXL1 cell with another `beta`. The search gets FP32 targets and gains in ring order. The gains use the
-search weights of that feedback.
+order of `encode_urtq_batch` with the same LDL error feedback. The marker records its `beta`. Under
+`urtq1-2` both codecs use `routed_schedule`: `beta=1` for w1 and w3 and `beta=0.5` for w2. The reader
+refuses a cell with another `beta`. The search gets FP32 targets and gains in ring order. The gains use
+the search weights of that feedback.
 The stored render rounds to E2M1 with ties to even. The B2 reader expands the exponent grid and the
 FP32 table in its existing read-ahead window. The B2 Triton kernel reads both and subtracts the source
 in FP32. This keeps the original capture wheel and the original delta strides.
