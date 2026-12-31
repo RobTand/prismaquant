@@ -12,9 +12,9 @@ MXFP4_Q256 = 1088  # Two 4-bit codes per byte and one scale byte per 32 weights.
 PRICE_MODE_POST_THETA = "post_theta"
 PRICE_MODE_FROZEN_RANK1 = "frozen_rank1"
 PRICE_MODES = (PRICE_MODE_POST_THETA, PRICE_MODE_FROZEN_RANK1)
-CELL_KINDS = ("anchor", "panel_certainty", "panel_random", "winner", "guard_fallback", "fill")
+CELL_KINDS = ("anchor", "panel_certainty", "panel_random", "winner", "boundary", "guard_fallback", "fill")
 WAVE0_NON_FILL_KINDS = frozenset({"anchor", "panel_certainty", "panel_random"})
-WAVE1_NON_FILL_KINDS = frozenset({"winner", "guard_fallback"})
+WAVE1_NON_FILL_KINDS = frozenset({"winner", "boundary", "guard_fallback"})
 
 MAX_UNIT_SECONDS_CEILING = 555.0
 MAX_EXPERTS_PER_UNIT_CEILING = 16
@@ -335,6 +335,8 @@ def validate_selective_encode_manifest(manifest: Mapping) -> None:
 
     cs = manifest["cost_summary"]
     check.require(isinstance(cs, Mapping) and set(cs.keys()) == _COST_SUMMARY_KEYS, "invalid manifest.cost_summary keys")
+    if not agg_kinds["boundary"]:
+        del agg_kinds["boundary"]
     fill_er = agg_kinds["fill"]
     sel_er = sum(v for k, v in agg_kinds.items() if k != "fill")
     charged_er = sel_er + fill_er

@@ -48,11 +48,7 @@ def routed_layout(waves, layers, experts, source_tensors_sha256):
                 states[layer] = [initial.copy() for _ in panel["expert_ids"]]
         for box in manifest["units"]:
             name, layer = box["unit_id"], box["layer"]
-            pairs = product(box["experts"], box["rates_q256"])
-            if wave and all(manifest["codec_family"][str(q)] == "URTQ1" for q in box["rates_q256"]):
-                batch = expert_rate_batch(manifest, name, validated=(pin, box))
-                pairs = ((j["expert"], j["rate_q256"]) for j in batch["jobs"])
-            for e, q in pairs:
+            for e, q in product(box["experts"], box["rates_q256"]):
                 row = states[str(layer)][e]
                 require(row[cols[q]] == MISSING, f"{name}: duplicate or native cell {(e, q)}")
                 row[cols[q]] = ENCODED
@@ -154,14 +150,15 @@ def has_native(plan):
     return NATIVE_MXFP4 in plan["waves"][0]["codec_family"].values()
 
 
-def expert_rate_batch(manifest, unit_id, *, validated=None):
-    """Expand a packed unit once. The planner already verified the enclosing manifest."""
-    pin, unit = validated or (manifest_sha256(manifest), next((u for u in manifest["units"] if u["unit_id"] == unit_id), None))
+def expert_rate_batch(manifest, unit_id, *, allow_v11=False):
+    """Verify a dispatch and recover the exact expert and rate pairs."""
+    pin = manifest_sha256(manifest)
+    unit = next((u for u in manifest["units"] if u["unit_id"] == unit_id), None)
     require(unit and manifest["projections_per_expert"] == 3, "missing unit or wrong projection count")
     rates = unit["rates_q256"]
     require(all(manifest.get("codec_family", {}).get(str(q), "URTQ1") == "URTQ1" for q in rates),
-            "unsupported federated codec family")
-    labels = {q: _fmt_name(rate(q), allow_v11=True) for q in rates}
+            "unsupported sparse encoder family or unsupported federated codec family")
+    labels = {q: _fmt_name(rate(q), allow_v11=allow_v11) for q in rates}
     kinds = {tuple(cell): kind for kind, pairs in unit["cells_by_kind"].items() for cell in pairs}
     jobs = [dict(layer=unit["layer"], expert=e, rate_q256=q, rate_label=labels[q], provenance=kinds[e, q])
             for e, q in product(unit["experts"], rates)]

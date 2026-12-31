@@ -864,3 +864,223 @@ def test_paired_plan_binds_only_exact_panel_or_complete_plan():
         assert not dag.paired_plan_matches(plan, pin(plan), pin(source))
     for v11 in (False, True):
         assert dag.b2_writer_files(allow_v11=v11).count("pqx_dsv41_pool.py") == 1
+
+
+def _dynamic_recipe(world, monkeypatch, target=512):
+    from tests.dag_fixtures import pqx_dsv41_dag as lab
+    from prismaquant.pqx_sparse_wave import POLICY
+
+    root, layers = world.tmp, (0, 1, 2)
+    panel = select.Wave0Panel(layers, dict.fromkeys(layers, tuple(range(6))), dict.fromkeys(layers, (0,)),
+                              dict.fromkeys(layers, (1,)), (256, 384, 512), (256,), 17)
+    w0 = select.build_selective_encode_manifest(wave=0, panel=panel, packer=select.PackerConfig(),
+                                                price_mode=select.PRICE_MODE_FROZEN_RANK1 if target == 256 else select.PRICE_MODE_POST_THETA,
+                                                requested_cells_by_layer={l: panel.cell_kind_map(l) for l in layers})
+    enc = dict(menus=dict(lab.MENUS, routed=[1, 1.5, 2]), experts=6, o_groups=2, depth_layers=[0, 2],
+               selective_manifests=[put(root / "panel.json", w0)])
+    plan = sparse.make_sparse_plan(world.pins["capture"], enc, [w0], source_tensors_sha256=world.pins["source_tensors_sha256"])
+    units, rows, shapes = {}, {}, {}
+    for u in plan["units"]:
+        for leaf in dag.leaves_of(u, plan):
+            n, k = shapes[leaf] = shape_of(leaf)
+            units[leaf] = dict(in_features=k, out_features=n, structure="routed_moe" if ".experts." in leaf else "dense")
+            rows[leaf] = {r: dict(rate=r, shape=[n, k]) for r in dag.menu_of(leaf, plan["menus"])}
+    roster = dag.dsv41_roster_sha256([rows], world.pins["source"], plan=plan)
+    release = dict(units=units, expert_units={x: dict(tensor=x + ".weight") for x in units if ".experts." in x},
+                   source_keys={x: x + ".weight" for x in units if ".experts." not in x},
+                   release_topology="tp1", roster_sha256=roster, **world.pins["source"])
+
+    def renderer():
+        generator = torch.Generator().manual_seed(14)
+        return SimpleNamespace(planes=lambda k, n, r: tensors.urtq1(generator, k, n, r),
+                               write_shard=tensors.write_shard, tensors_sha256=tensors.tensors_sha256)
+
+    monkeypatch.setattr(lab, "fake_encode", lambda *a: fake_encode(*a, shapes=shapes, renderer=renderer))
+    dense = next(u for u in plan["units"] if u["id"] == "L02-dense")
+    here = root / "paired"
+    here.mkdir()
+    lab.unit_files(here, dense, plan, {}, dict(unit="L02-dense"), shapes=shapes, renderer=renderer)
+    pairs = dag.read(Path(world.encode["paired_l2"]["path"]))
+    for item in pairs["pairs"]:
+        file = "part1" if item["leaf"] == lab.SHARED else "part0"
+        item["fisher"]["tensors_sha256"] = dag.read(here / f"{file}.json")["files"][f"{file}.safetensors"]["tensors_sha256"]
+    pairs.update(plan_sha256=tensors.sha(dag.encode_dsv41_json(plan)),
+                 code_sha256=dag.encode_code_sha256(NUMERICS, world.pins["harness"], plan=plan))
+    enc["paired_l2"] = put(root / "paired.json", pairs)
+    solve = dict(lane="pqx", plan_inputs=put(root / "release.json", release), target_rungs=[target],
+                 tier_rungs=w0["tier_rungs"], min_rung_q256=256, admission_limit_bytes=10**7, flip_mu=0.)
+    replay = dict(schema="prismaquant.pqx_replay.v1", execution=dict(resources=world.execution["resources"]), solve=dict(fit=put(root / "solve.json", solve)))
+    policy = dict(schema=POLICY, plan_sha256=pairs["plan_sha256"], replay=put(root / "replay.json", replay), max_pairs=5)
+    return Path(world.recipe(dict(world.tuning, roster_sha256=roster), encode=enc, sparse_policy=policy))
+
+
+def test_sparse_campaign_expands_recovers_and_solves_the_sealed_union(tmp_path, monkeypatch):
+    from tests.dag_fixtures.pqx_dsv41_dag import campaign, make_broker
+    from prismaquant import dag_telemetry as tel
+
+    world, broker = make_world(tmp_path), make_broker(tmp_path, monkeypatch)
+    recipe = _dynamic_recipe(world, monkeypatch)
+    run = lambda: campaign(world, broker, "dsv41_solve", recipe=recipe)
+    out = tmp_path / "out"
+    checkpoint = {}
+
+    def interrupt(backend, watched, *args):
+        snap = controller.campaign_status(out)
+        if any("-w1-" in name and a["pin"] for name, a in snap["attempts"].items()):
+            checkpoint.update(snap)
+            raise InterruptedError("simulated controller stop")
+        return wait(backend, watched, *args)
+
+    wait = controller._await_change
+    with monkeypatch.context() as patch:
+        patch.setattr(controller, "_await_change", interrupt)
+        with pytest.raises(InterruptedError, match="controller stop"):
+            status = run()
+            pytest.fail(str([a["detail"] for a in status["attempts"].values() if a.get("detail")]))
+    end = run()
+    assert end["exit_code"] == 0, [a["detail"] for a in end["attempts"].values() if a.get("detail")]
+    assert checkpoint["expanded_from"] == end["expanded_from"]
+    assert dag.digest(checkpoint["nodes"]) == dag.digest(end["nodes"])
+    for name, before in checkpoint["attempts"].items():
+        assert before["key"] == end["attempts"][name]["key"] and before["id"] == end["attempts"][name]["id"]
+
+    def output(node, role):
+        outputs = dag.read(end["attempts"][node]["pin"]["path"])["outputs"]
+        return dag.load_dsv41_json(**outputs[role])[0]
+
+    wave = output("dsv41_select", "wave")
+    assert wave["cost_summary"]["charged_leaf_cells"] == 15 and not wave["cost_summary"]["fill_expert_rungs"]
+    assert [(b["layer"], b["experts"], b["rates_q256"]) for b in wave["units"]] == [(0, [2, 3, 4, 5], [512]), (1, [2], [512])]
+    assert output("dsv41_depth_gate[refine]", "depth")["paired_l2"] == output("dsv41_depth_gate", "depth")["paired_l2"]
+    assert output("dsv41_wave_decision[refine]", "decision")["selection_sha256"] is not None
+    delta = output("dsv41_b2_decision[refine]", "expected")
+    assert sum(len(r["renders"]) for r in delta.values()) == 5
+    assert delta["0"]["menu"][f"{STACK}.2.w1"] == [R2]
+    union = output("dsv41_b2[refine]", "receipt/000_002")
+    assert union["b2"][f"{STACK}.2.w1"] == {R1: 0., R2: 0.}
+    assert union["b2"]["layers.2.ffn.experts.5.w1"] == {R1: 0.}
+    solved = output("dsv41_solve", "solve")
+    assert solved["plan_sha256"] == output("dsv41_select", "selection")["expanded_plan_sha256"]
+    assert solved["arms"]["tier-512"]["assignments"] == [["URTQ1", r] for r in (
+        512, 512, 512, 512, 512, 512, 512, 512, 512, 256, 256, 256, 512, 512, 256, 256, 256, 256)]
+    summary = dag.read(out / tel.SUMMARY_FILE)
+    assert summary["expanded_from"] == end["expanded_from"] and summary["nodes"] == len(end["nodes"])
+    assert "dsv41_solve" in summary["stages"] and summary["failed"] == 0
+    again = run()
+    assert again["attempts"] == end["attempts"] and again["expanded_from"] == end["expanded_from"]
+    _, docs, build, *_ = controller._family(recipe, None)
+    docs["sparse_policy"]["plan_sha256"] = A
+    with pytest.raises(ValueError, match="policy plan digest"):
+        build(docs, out, "dsv41_solve")
+
+
+def test_anchor_target_reuses_prior_scores_and_cannot_approve_export(tmp_path, monkeypatch):
+    from tests.dag_fixtures.pqx_dsv41_dag import campaign, make_broker
+
+    world, broker = make_world(tmp_path), make_broker(tmp_path, monkeypatch)
+    recipe = _dynamic_recipe(world, monkeypatch, target=256)
+    assert controller._family(recipe, None)[3] == "dsv41_solve"
+    status = campaign(world, broker, "dsv41_solve", recipe=recipe)
+    assert status["exit_code"] == 0
+    assert not any("refine" in n or "-w1-" in n for n in status["nodes"])
+    preview = controller.run_campaign(recipe, tmp_path / "out", dry_run=True)
+    assert not preview["missing"] and preview["expanded_from"] == status["expanded_from"]
+    assert preview["nodes"].keys() == status["nodes"].keys()
+    decision = dag.read(status["attempts"]["dsv41_wave_decision"]["pin"]["path"])["outputs"]["decision"]
+    with pytest.raises(ValueError, match="not a release decision"):
+        dag.read_dsv41_decision(**decision)
+
+
+@pytest.mark.parametrize("topology,reserve,payload", [("tp1", 930_000_000, 19584), ("tp2", 590_000_000, 9792)])
+def test_native_workspace_is_reserved_once_per_rank_and_native_never_encodes(scored, topology, reserve, payload):
+    from prismaquant.pqx_sparse_wave import sparse_frontier
+
+    doc = scored[1]()
+    solve = dict(tier_rungs=[256, 384, 512, 640, 1088], min_rung_q256=256, target_rungs=[1088],
+                 admission_limit_bytes=reserve + payload, flip_mu=.97)
+    policy = dict(solve=solve, max_pairs=1)
+    arm = sparse_frontier(doc, policy, topology, planning=False)["arms"]["tier-1088"]
+    assert arm["assignments"] == [["MXFP4_NATIVE", 1088]] * 6
+    assert arm["mx_workspace_bytes"] == reserve and arm["payload_bytes"] == arm["payload_cap_bytes"] == payload
+    assert arm["loss"] == "0"
+    solve["admission_limit_bytes"] -= 1
+    limited = sparse_frontier(doc, policy, topology, planning=False)["arms"]["tier-1088"]
+    assert limited["payload_bytes"] < payload and any(family == "URTQ1" for family, _ in limited["assignments"])
+    solve["admission_limit_bytes"] = reserve
+    with pytest.raises(ValueError, match="workspace"):
+        sparse_frontier(doc, policy, topology, planning=True)
+
+
+@pytest.mark.parametrize("sealed", [dict(second=False, native=False)], indirect=True)
+def test_mxl1_competes_at_the_same_rate_without_claiming_an_urtq1_wire(sealed, scored):
+    from prismaquant.pqx_sparse_wave import sparse_frontier, validate_policy
+
+    doc = scored[1]()
+    solve = dict(tier_rungs=[256, 384, 512, 640], min_rung_q256=256, target_rungs=[256],
+                 admission_limit_bytes=10**6, flip_mu=0)
+    policy = dict(solve=solve, max_pairs=2, mxl1={"256": .0001}, plan_sha256=sealed.spec["plan"]["sha256"])
+    validate_policy(policy, sealed.plan)
+    selected = sparse_frontier(doc, policy, "tp1", planning=True)
+    assert selected["arms"]["tier-256"]["assignments"] == [["MXL1", 256]] * 6
+    final = sparse_frontier(doc, policy, "tp1", planning=False)
+    assert final["arms"]["tier-256"]["assignments"] == [["URTQ1", 256]] * 6
+    assert final["objective"]["mu"] == 0.
+    for invalid in (-1., True, float("inf"), float("nan")):
+        with pytest.raises(ValueError, match="flip_mu"):
+            validate_policy(dict(policy, solve=dict(solve, flip_mu=invalid)), sealed.plan)
+        with pytest.raises(ValueError, match="MXL1"):
+            validate_policy(dict(policy, mxl1={"256": invalid}), sealed.plan)
+
+
+def test_flip_priority_uses_exposure_in_the_first_seven_layers_only():
+    from prismaquant.pqx_sparse_wave import _boundary
+
+    layers = range(8)
+    plan = dict(experts=2, cell_states={str(l): [["encoded", "not_encoded"]] * 2 for l in layers})
+    surface = SimpleNamespace(tier_rungs=(256, 512), var_log_s={l: np.zeros((3, 2)) for l in layers})
+    prices = SimpleNamespace(surface=surface, available_mask={l: np.array([[True, False]] * 2) for l in layers},
+                             planned_b2={l: np.array([[1., np.nan]] * 2) for l in layers})
+    losses = np.array([[1., .5]] * 16)
+    exposure = [.01, .01] * 6 + [.01, .1, .3, .01]
+    targets = [(512, [512] * 16, {})]
+    def selected(mu):
+        return _boundary(prices, plan, dict(max_pairs=1, solve=dict(flip_mu=mu)), losses,
+                         np.ones_like(losses, dtype=bool), [["URTQ1"] * 2] * 16, exposure, targets)
+    assert selected(0) == {0: {(0, 512): "winner"}}
+    assert selected(.97) == {6: {(1, 512): "winner"}}
+    prices.available_mask[7][0, 0] = False
+    assert selected(.97) == {7: {(0, 512): "guard_fallback"}}
+    prices.available_mask[7][1, 0] = False
+    with pytest.raises(ValueError, match="too few pairs"):
+        selected(.97)
+
+
+def test_reverse_and_preload_read_only_new_files_including_guard_escapes(tmp_path, sealed, scored, monkeypatch):
+    request = dict(sealed.spec, refinement={}, layers=[0, 1])
+    unit = sealed.plan["units"][-1]["id"]
+    expected = {f"{unit}/e{e:03d}-R{q}.safetensors" for e in (1, 2) for q in (384, 512)}
+    warm = dag._preload_receipt(request, warm=True)
+    assert warm["files_count"] == 4 and warm["bytes_warmed"] == sum(
+        sum(v.numel() * v.element_size() for v in load_file(sealed.pool.root / f).values()) for f in expected)
+    reads = set()
+    original = sys.modules["dsv41_common"].read_tensors
+    def read(path, sha):
+        reads.add(str(path.relative_to(sealed.pool.root)))
+        return original(path, sha)
+    monkeypatch.setattr(sys.modules["dsv41_common"], "read_tensors", read)
+    path = put(tmp_path / "refine.json", request)["path"]
+    with worker.PoolDeltas(path, SimpleNamespace(model=None, rows={}), {}, "cpu", [-1, 0]) as delta:
+        assert delta.cells(-1) == ({"head": []}, {})
+        menu, files = delta.cells(0)
+    assert reads == files.keys() == expected
+    assert {k: sorted(v) for k, v in menu.items() if v} == {
+        f"{STACK}.{e}.w{p}": sorted([R15] if (e, p) == (2, 2) else [R15, R2]) for e in (1, 2) for p in (1, 2, 3)}
+
+
+def test_discount_needs_a_complete_strict_win_in_every_span():
+    from prismaquant.pqx_sparse_wave import _paired_distortion
+
+    curve = np.array([1., .25, .125])
+    assert _paired_distortion({0: (1., 3.), 1: (4., 4.)}, [1, 2, 3], curve).tolist() == [.1875, .25, .125]
+    for high in ((4., 2.), (4., 3.), (4., 0.)):
+        assert np.array_equal(_paired_distortion({0: (1., 3.), 1: high}, [1, 2, 3], curve), curve)

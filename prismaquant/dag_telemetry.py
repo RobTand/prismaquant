@@ -127,17 +127,22 @@ class DagTelemetryCollector:
         self.events, bad = read_events(self.directory / EVENTS_FILE)
         self.seen = {_identity(e) for e in self.events}
         meta = _run_meta(self.events)
-        self.parents = {n: list(graph.parents[n]) for n in sorted(graph.parents)} if graph is not None else meta.get("parents", {})
         self.host_yield_threshold = host_yield_threshold
-        if self.parents != meta.get("parents") or host_yield_threshold != meta.get("host_yield_threshold"):
-            self.emit("run_meta", parents=self.parents, host_yield_threshold=host_yield_threshold)
+        self.done = {e.get("node"): e["utc"] for e in self.events if e["event"] == "completed"}
+        self.expanded(graph, meta)
+        if bad:
+            self.emit("telemetry_invalid", file=EVENTS_FILE, lines=bad)
+
+    def expanded(self, graph, meta=None):
+        """Refresh the dependency map and reopen stages with new work."""
+        self.parents = {n: list(graph.parents[n]) for n in sorted(graph.parents)} if graph is not None else meta.get("parents", {})
+        if not meta or self.parents != meta.get("parents") or self.host_yield_threshold != meta.get("host_yield_threshold"):
+            self.emit("run_meta", parents=self.parents, host_yield_threshold=self.host_yield_threshold,
+                      expanded_from=getattr(graph, "expanded_from", None))
         self.roster = defaultdict(set)
         for name in self.parents:
             self.roster[_stage(name)].add(name)
-        self.done = {e.get("node"): e["utc"] for e in self.events if e["event"] == "completed"}
-        self.finished = {s for s, names in self.roster.items() if names <= self.done.keys()}  # An earlier controller logged these.
-        if bad:
-            self.emit("telemetry_invalid", file=EVENTS_FILE, lines=bad)
+        self.finished = {s for s, names in self.roster.items() if names <= self.done.keys()}
 
     def emit(self, event, *, at=None, once=False, **facts):
         """Keep one event. ``at`` is the UTC time of an event that another clock measured."""
@@ -592,7 +597,8 @@ def efficiency(events, parents=None, *, host_yield_threshold=None):
     slow = [dict(node=a.node, host=(a.hosts or [None])[0], seconds=a.wall, stage_median_s=m, ratio=a.wall / m, excess_s=a.wall - m)
             for a in attempts if a.outcome == "completed" and (m := stages[_stage(a.node)]["median_s"]) and a.wall > m]
     busy = [h["busy_s"] for h in hosts.values()]
-    return dict(schema=SUMMARY_SCHEMA, run_meta_present=bool(meta), thresholds=thresholds, attempts=len(attempts), events=len(events),
+    return dict(schema=SUMMARY_SCHEMA, run_meta_present=bool(meta), nodes=len(parents or {}),
+                **({"expanded_from": meta["expanded_from"]} if "expanded_from" in meta else {}), thresholds=thresholds, attempts=len(attempts), events=len(events),
                 failed=sum(a.outcome == "failed" for a in attempts), host_lab_yields=len({(a.key, a.number) for a in attempts if a.outcome == "host_lab_yield"}),
                 hosts=hosts, load_balance_ratio=max(busy) / (sum(busy) / len(busy)) if busy and sum(busy) else 1.0, stages=stages,
                 critical_path=_critical_path(attempts, parents or {}), stragglers=sorted(slow, key=lambda s: -s["excess_s"])[:5],

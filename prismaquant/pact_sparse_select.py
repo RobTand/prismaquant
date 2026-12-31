@@ -1214,6 +1214,8 @@ def build_selective_encode_manifest(
     units.sort(key=lambda u: (u["wave"], u["layer"], u["rates_q256"], u["experts"]))
     fill_total_er = counts_by_kind_er["fill"]
     selected_total_er = sum(counts_by_kind_er[k] for k in CELL_KINDS if k != "fill")
+    if not counts_by_kind_er["boundary"]:
+        del counts_by_kind_er["boundary"]
     charged_total_er = selected_total_er + fill_total_er
     total_pred_sec = round(sum(u["predicted_seconds"] for u in units), 6)
     max_pred_sec = max((u["predicted_seconds"] for u in units), default=0.0)

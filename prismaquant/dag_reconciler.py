@@ -604,7 +604,7 @@ class Reconciler:
     def _reconcile(self):
         saved = self._owned_attempts()
         result = CampaignStatus()
-        for name, node in self.graph.nodes.items():
+        for name, node in self.graph.walk(result.accepted, self.telemetry.expanded):
             missing = next((p for p in node.after if p not in result.accepted), None)
             if missing:
                 result.waiting[name] = f"waiting for {missing}"

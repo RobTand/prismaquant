@@ -384,7 +384,10 @@ def pool_cost_document(plan, plan_sha256, root, receipts, evidence, targets, wor
     for (unit, fmt), (row, name, digest) in sorted(pool.items()):
         cell = dict(guard=row["guard"] | dict(reasons=row["rejected"]), shape=row["shape"], render=dict(file=name, tensors_sha256=digest))
         if row["admitted"]:
-            cell["b2"] = float(sum(Fraction(b2) * weights[s] for s, b2 in scores[unit, fmt].items()) / total)
+            series = scores[unit, fmt]
+            cell["b2"] = float(sum(Fraction(b2) * weights[s] for s, b2 in series.items()) / total)
+            if sparse and ".experts." in unit:
+                cell["span_b2"] = [series[s] for s in sorted(series)]
         per_unit[unit][fmt] = cell
     check.require(per_unit.keys() == plan["units"].keys(), f"the pool lacks {len(plan['units'].keys() - per_unit.keys())} planned units")
     # Sparse receipts retain the exposure even if every encoded rate failed the guard.

@@ -135,12 +135,17 @@ def unit_files(output, unit, plan, digests, bind, refuse=(), shapes=None, render
     v11 = bool(allow_v11 or D.plan_allows_v11(plan))
     v11_kw = dict(allow_v11=True) if v11 else {}
     groups = {}
+    sparse = "expert_ids" in unit
     for x in D.leaves_of(unit, plan):
-        groups.setdefault((x.endswith("w2"), ".shared_experts." in x), []).append(x)
-    for i, leaves in enumerate(groups.values()):
+        if sparse:
+            for r in unit["rates"]:
+                groups.setdefault((int(x.split(".")[4]), r), []).append(x)
+        else:
+            groups.setdefault((x.endswith("w2"), ".shared_experts." in x), []).append(x)
+    for i, ((expert, rung), leaves) in enumerate(groups.items()):
         rows, tensors = [], {}
         for x in leaves:
-            for rate in D.unit_rates(x, unit, plan["menus"]):
+            for rate in ([rung] if sparse else D.unit_rates(x, unit, plan["menus"])):
                 n, k = shapes[x] if shapes else shape_of(x)
                 lay, name = urtq_linear_bytes(k, n, rate, **v11_kw), format_urtq_name(rate, **v11_kw)
                 if render:
@@ -153,10 +158,10 @@ def unit_files(output, unit, plan, digests, bind, refuse=(), shapes=None, render
                 routed = ".ffn.experts." in x
                 price = "unit (routed policy)" if routed else "exact completion diagonal" if x == "head" else "completion-masked Rademacher estimate"
                 rows.append(dict(leaf=x, format=name, rate=rate, shape=[n, k], scale_dtype="fp16", guard=guard, guard_version=GUARD["version"], admitted=not why, rejected=why, proxy_error=0.5, unit_price=routed, price=price, wire_bytes=lay.disk_bytes, resident_bytes=lay.resident_bytes))
-        file = f"part{i}.safetensors"
+        file = f"e{expert:03d}-R{int(rung * 256)}.safetensors" if sparse else f"part{i}.safetensors"
         size = (render.write_shard if render else tensor_file)(output / file, tensors)
         sha = render.tensors_sha256(tensors) if render else hashlib.sha256(json.dumps([bind["unit"], i]).encode()).hexdigest()
-        put(output / f"part{i}.json", dict(rows=rows, digests=digests, inputs=[], guard=GUARD, bind=bind, files={file: dict(bytes=size, tensors_sha256=sha)}))
+        put((output / file).with_suffix(".json"), dict(rows=rows, digests=digests, inputs=[], guard=GUARD, bind=bind, files={file: dict(bytes=size, tensors_sha256=sha)}))
 
 
 def fake_encode(spec, output, env, refuse=(), shapes=None, renderer=None):
@@ -171,8 +176,8 @@ def fake_encode(spec, output, env, refuse=(), shapes=None, renderer=None):
                                    timings=dict(setup_s=20.0, io_read_s=15.0, io_wait_s=2.0, compute_s=70.0, write_s=5.0, cells=len(got["cells"]), units=1, peak_vram_bytes=4 << 30)))
 
 
-def live_result(cell_list):
-    rates, _ = D.picked(cell_list)
+def live_result(cell_list, *, sparse=False):
+    rates, _ = D.picked(cell_list, sparse=sparse)
     routed = [x for x in rates if ".experts." in x]
     moe = dict(experts=len({x.rpartition(".")[0] for x in routed}), rates=sorted({rates[x] for x in routed}), resident_delta=0, **{m: dict(rel_post_down=0.002, rel_teacher_pre_down=0.003) for m in ("m6", "m64")}) if routed else None
     return rates, dict(linear={x: dict(rate=r, resident_delta=0, rel_m1=0.001, rel_m32=0.0015) for x, r in rates.items() if ".experts." not in x}, moe=moe)
@@ -181,7 +186,7 @@ def live_result(cell_list):
 def fake_parity(spec, output, env):
     units = D._units(spec["units"])
     listed = sorted(c for u in units.values() for c in u["cells"])
-    rates, live = live_result(listed)
+    rates, live = live_result(listed, sparse=any("expert_ids" in u["unit"] for u in units.values()))
     spark = env["WSC_HOST"] in SPARKS
     budget = spec.get("budget", D.booking(spark, **(bounds(12, 16) if spark else bounds(18, 12))))
     put(output / "parity.json", dict(budget=budget, **sample(budget["booked_gib"], spark), schema="dsv41.parity.v6", layer=spec["layer"], guard=spec["guard"], units={n: D.digest(u) for n, u in units.items()}, cell_list=listed, stored_guard_checked=sum(ok for *_, ok in listed), native_fallback=[], rates=rates, live=live, env=env,

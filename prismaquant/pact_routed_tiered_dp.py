@@ -494,6 +494,36 @@ def apply_buhlmann_straub_rate_shape_prior(
     return theta, s_pool, planned
 
 
+def pooled_objective(spec):
+    """An explicit zero selects pooled B2. Omission preserves the recorded per-rate estimator."""
+    if "flip_mu" not in spec:
+        return None
+    mu = spec["flip_mu"]
+    check.require(type(mu) in (float, int) and 0 <= mu <= np.finfo(float).max, "flip_mu must be finite and nonnegative")
+    return dict(schema="prismaquant.pqx_pooled_objective.v1", mu=float(mu),
+                exposure="unit_visits / stack_unit_visits / stack_count",
+                distortion="(1.145 if R <= 1 else 1.17) * 4^-R",
+                sensitivity="mean(EB_B2 / D) over admitted rates", paired="strict win in every span")
+
+
+def rate_distortion(rate):
+    """Common URTQ1 distortion curve in relative squared error units."""
+    return (1.145 if rate <= 1 else 1.17) * 4.0 ** -rate
+
+
+def pareto_rungs(losses, available):
+    """Keep the first attainable loss and each strict improvement in increasing byte order."""
+    keep = available.copy()
+    for row, mask in zip(losses, keep, strict=True):
+        best = None
+        for j in np.flatnonzero(mask):
+            if best is None or row[j] < best:
+                best = row[j]
+            else:
+                mask[j] = False
+    return keep
+
+
 def tier_table(cells, experts, tier_rungs, roles):
     """``(losses, available)``, both experts x rungs, from ``(expert, projections, rung, loss)`` cells. A loss of ``None`` is a
     guard escape. Each expert states each of ``roles`` once at every rung. A missing, repeated or nonfinite cell is refused. The losses

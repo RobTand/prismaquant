@@ -1995,9 +1995,13 @@ def campaign_snapshot(plan, result, records):
                        waiting=result.waiting, coverage=result.coverage, reason=reason, exit_code=code)
 
 
+def _status_nodes(graph):
+    return {n: dict(after=node.after, resources=asdict(node.resource_req)) for n, node in graph.nodes.items()}
+
+
 def _preview_campaign(graph, plan, saved, gate):
     bound, accepted, missing = {}, {}, []
-    for name, node in graph.nodes.items():
+    for name, node in graph.walk(accepted, lambda g: plan.update(nodes=_status_nodes(g), expanded_from=g.expanded_from)):
         if all(p in accepted for p in node.after):
             job = bound[name] = graph.bind(name, bound, accepted)
             attempt = saved.get(name, {})
@@ -2055,6 +2059,8 @@ def _family(spec, until):
     schema = doc.get("schema")
     family = FAMILIES.get(schema)
     targets = family.TARGETS if family else TARGETS
+    if family is pqx_dsv41_dag and not until and "sparse_policy" not in doc:
+        until = "dsv41_b2"
     until = until or ("g3_measure" if family is g3_dag and not doc.get("comparisons") else targets[-1])
     require(until in targets, f"{until} is not a target of {schema}")
     raw, docs = (g3_dag.g3_recipe if family is g3_dag else family.recipe if family else _recipe)(spec, until)
@@ -2200,7 +2206,7 @@ def _run_campaign(stack, spec, out, until, dry_run, backend, ledger, records, fe
             max_failures=profile.get("federated", {}).get("max_unit_failures", 3))
     if native and any(node.resource_req.gpus for node in graph.nodes.values()):
         require(admission is not None, "live GPU campaigns require io_gate_path and admission_path in execution.json")
-    nodes = {n: dict(after=node.after, resources=asdict(node.resource_req)) for n, node in graph.nodes.items()}
+    nodes = _status_nodes(graph)
     plan = dict(schema="prismaquant.pact_status.v1", recipe=bytes_sha256hex(raw), target=until, source=source,
                 targets=list(targets[:targets.index(until) + 1]), nodes=nodes, limits=limits)
     if "host_eligibility" in profile:
@@ -2242,6 +2248,8 @@ def _run_campaign(stack, spec, out, until, dry_run, backend, ledger, records, fe
         try:
             while True:
                 result = controller.reconcile()
+                if len(graph.nodes) != len(plan["nodes"]):
+                    plan.update(nodes=_status_nodes(graph), expanded_from=graph.expanded_from)
                 snapshot = campaign_snapshot(plan, result, records)
                 atomic_write_bytes(out / "status.json", codec.encoded(snapshot))
                 if snapshot["exit_code"] != 4:

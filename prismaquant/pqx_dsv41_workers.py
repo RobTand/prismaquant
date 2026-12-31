@@ -1339,6 +1339,7 @@ class PoolDeltas:
         self.plan, self.pool = D.open_pool(spec)
         self.allow_v11 = bool(self.plan and self.plan.get("allow_v11")) or bool(getattr(self.pool, "allow_v11", False))
         b2_cfg = spec.get("b2", {})
+        self.refinement = D.refinement_units(self.plan) if "refinement" in spec else None
         routed_filter = b2_cfg.get("routed_formats_filter")
         if routed_filter is not None:
             allowed = set(routed_filter)
@@ -1365,9 +1366,10 @@ class PoolDeltas:
 
     def sized(self, rows, at, sha):
         """The index of one layer with the bytes that each file takes on the device: its pool tensors and its source tensors."""
-        if self.routed_formats_filter is not None:
-            rows = {leaf: {fmt: row for fmt, row in by.items() if self._keep_cell(leaf, fmt)} for leaf, by in rows.items()}
-            at = {(leaf, fmt): f for (leaf, fmt), f in at.items() if self._keep_cell(leaf, fmt)}
+        if self.routed_formats_filter is not None or self.refinement is not None:
+            at = {cell: f for cell, f in at.items() if self._keep_cell(*cell)
+                  and (self.refinement is None or f.partition("/")[0] in self.refinement)}
+            rows = {leaf: {fmt: row for fmt, row in by.items() if (leaf, fmt) in at} for leaf, by in rows.items()}
             used = set(at.values())
             sha = {f: d for f, d in sha.items() if f in used}
         names = {}
@@ -1582,7 +1584,7 @@ def b2(spec, output, telemetry, device="cuda:0", request=Path("/scratch/request.
     common, sweep = _attach(spec)
     part, runtime, method, model = spec["part"], spec["runtime"], spec["pins"]["method"], _model(spec)
     # The facts of the release decision, from the bytes that this job opens, before any forward work.
-    decision = D.read_dsv41_decision(spec["decision"]["path"], spec["decision"]["sha256"])
+    decision = D.read_dsv41_decision(**spec["decision"], wave="wave_policy" in spec)
     plan, pool = D.open_pool(spec)
     facts = D.b2_facts(spec, plan, pool, D.generation(Path(spec["capture"]["root"]) / "GENERATION.json")["identity_sha256"], spec["b2"]["roster_sha256"])
     D.decided(decision["evidence"], facts)

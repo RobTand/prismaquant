@@ -14924,6 +14924,14 @@ flowchart TD
     R --> X[Drop local state per shard]
     R --> T[dsv41_b2 joins reverse receipts]
     X --> T
+    S -->|Sparse policy| V[dsv41_wave_decision]
+    V --> B
+    T -->|Sparse policy| Y[dsv41_select]
+    Y -->|Selected pairs| Z[Refined depth gate and encode units]
+    Z --> M[Reseal union and derive wave decision]
+    M --> N[Selective B2 and receipt union]
+    N --> O[dsv41_solve]
+    Y -->|No missing pairs| O
 ```
 
 For a B2-only run, use a fresh output directory. Add the optional `pool` file pin to the recipe.
@@ -14967,7 +14975,7 @@ The capture node publishes the full plan. A routed encode node pins its own sele
 Capture acceptance gates the pilots. Depth acceptance gates bulk work. The encode keys exclude both receipts,
 so adding a wave keeps the accepted Wave-0 jobs. The depth pilots use full-menu Wave-0 units. Both host families
 must exercise each planned routed rate on each depth layer. Parity checks the stored guard of each admitted
-projection and sends only complete expert triples to the live MoE plan. Paired L2 evidence can name the exact Wave-0 plan or the full plan. The depth verdict binds the full
+projection and sends only complete expert triples to the live MoE plan. Paired L2 evidence can name the full plan or an exact prefix of its waves. The depth verdict binds the full
 plan. Every B2 writer identity includes the shared pool reader, also for v4 and v5. Each wave must retain the Wave-0 panel
 (`panel[L].expert_ids`, certainty and random strata, and seed), anchor rungs, codec families, probes and price mode.
 Rows of `cell_states[L]` follow the expert IDs. Columns follow `tier_rungs` in units of 1/256 bit per weight.
@@ -14999,7 +15007,41 @@ active draw. `pqx_sparse_prices.sparse_pool_prices` verifies the in-memory cost 
 To reload costs, use `pool_prices` with the pinned inputs. A serialized cost document alone cannot authorize
 a cell. Under `post_theta`, a later observation can change
 the expert estimate. Padding cells marked `fill` cannot change it. Full-grid pricing refuses sparse evidence.
-These contracts add no campaign stages or serving formats.
+
+**Dynamic sparse refinement (#6635).** The optional `sparse_policy` file pin selects `dsv41_solve` as the
+default target. Without it the default remains `dsv41_b2`. Use `dsv41_select` to stop at the selection receipt.
+Use selective manifests and omit `b2.decision` in this mode. The policy authorizes research only.
+The first wave contains the frozen panel (manifest index zero), coarse anchors and any pinned acquisitions.
+The second wave appends one manifest at the next index.
+
+* Set `schema` to `prismaquant.dsv41_sparse_policy.v1`. Pin the exact initial pool plan in `plan_sha256`.
+  Set a positive integer `max_pairs` and supply the `replay` file pin. The `prismaquant.pqx_replay.v1` document
+  has one named `solve` file pin. Its `execution.resources` and any other execution settings must match
+  the fleet recipe.
+* Use the routed subset of the PQX solve inputs. Set `lane` to `pqx`. Supply the `plan_inputs` pin,
+  `tier_rungs`, `min_rung_q256`, `target_rungs` and `admission_limit_bytes`. Each target caps the mean
+  rate in units of 1/256 bit per weight. Give the per-rank budget left for routed payloads and MX workspace
+  after all other costs, including fixed weights, tables, scale overhead for URTQ1, buffers and KV.
+  The exact tier DP uses equal-size expert triples. MXFP4 includes its scale bytes at 4.25 bits per weight.
+  With an MX anchor the solver reserves 930,000,000 bytes per TP1 rank or 590,000,000 per TP2 rank once.
+  The reserve covers MX passes of up to 2,048 tokens. The payload estimate cannot certify serving residency.
+* Optional `routing_prior_beta` controls the exposure prior. Omit `flip_mu` for the sparse empirical prices.
+  Explicit zero selects pooled distortion. A positive value also charges the exposure share of each stack
+  times the distortion and `flip_mu` (#6650). A paired discount requires a strict win in every span.
+  The optional `mxl1` map supplies positive relative distortion by decimal rung string. This research
+  curve competes during selection. No MXL1 writer exists in this checkout. Only URTQ1 goes to the encoder.
+  Native MXFP4 uses the verified source. A predicted MXL1 cell cannot appear in the final assignment.
+* The derived `dsv41.wave_decision.v1` binds each seal and the policy. The selector fits the verified B2
+  receipts. It gives experts without an admitted rate first priority. It then ranks missing Pareto winners
+  and uncertain neighbors. Frozen rank-one pricing uses only winners and guard fallbacks. Layers 0 through 6 receive extra
+  priority proportional to flip exposure. Refinement disables padding. The controller accepts the
+  exact selected manifest and plan before `CampaignGraph.expand` appends their descendants.
+  Recovery repeats this operation from the same accepted pins. The controller records the expanded
+  parents and digest in status and telemetry. The existing preloads and reverse cuts score only new
+  cells. The join requires identical contributions and disjoint scores.
+* `dsv41_solve` uses only admitted triples. It emits a `prismaquant.dsv41_sparse_solve.v1` research
+  proposal in layer and expert order. Each pair records the family and rate. Keep export separate.
+  The release gate still requires human `approved_solve_sha256`. This path changes no serving default.
 
 Each encode unit uses `cache_group=dsv41_source:L<layer>` with a two-digit layer number, or `dsv41_source:head`.
 The scheduler can send ready units of the same layer to several eligible GPUs in one tick.

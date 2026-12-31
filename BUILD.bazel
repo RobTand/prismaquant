@@ -10105,6 +10105,25 @@ pq_py_library(
     ],
 )
 
+pq_py_library(
+    name = "prismaquant/pqx_sparse_wave",
+    srcs = [
+        "prismaquant/pqx_sparse_wave.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+        ":prismaquant/pact_campaign_io",
+        ":prismaquant/pact_routed_tiered_dp",
+        ":prismaquant/pact_sparse_select",
+        ":prismaquant/pqx_b2_pool",
+        ":prismaquant/pqx_dsv41_pool",
+        ":prismaquant/pqx_dsv41_sparse",
+        ":prismaquant/pqx_sparse_prices",
+        "@pq_pip//numpy",
+    ],
+)
+
 filegroup(
     name = "files/archive",
     srcs = glob(["archive/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
@@ -11677,7 +11696,6 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/contract_checks",
-        ":prismaquant/dag_federated_contracts",
         ":prismaquant/digests",
         ":prismaquant/pact_selective_manifest",
         ":prismaquant/pqx_dsv41_pool",
@@ -13332,15 +13350,19 @@ pq_py_library(
         "prismaquant/pqx_dsv41_dag.py",
     ],
     data = [
+        "prismaquant/pact_campaign_prices.py",
         "prismaquant/pact_routed_tiered_dp.py",
         "prismaquant/pact_selective_manifest.py",
         "prismaquant/pact_sparse_select.py",
+        "prismaquant/pqx_b2_pool.py",
         "prismaquant/pqx_dsv41_contract.py",
         "prismaquant/pqx_dsv41_dag.py",
         "prismaquant/pqx_dsv41_pool.py",
         "prismaquant/pqx_dsv41_sparse.py",
         "prismaquant/pqx_dsv41_workers.py",
         "prismaquant/pqx_rates.py",
+        "prismaquant/pqx_sparse_prices.py",
+        "prismaquant/pqx_sparse_wave.py",
         "prismaquant/pqx_spec.py",
         "prismaquant/urtq_encode_fast.py",
         "prismaquant/urtq_names.py",
@@ -13360,6 +13382,7 @@ pq_py_library(
         ":prismaquant/pqx_dsv41_mode_a",
         ":prismaquant/pqx_dsv41_pool",
         ":prismaquant/pqx_dsv41_sparse",
+        ":prismaquant/pqx_sparse_wave",
         ":prismaquant/urtq_names",
         ":prismaquant/urtq_spec",
     ],
