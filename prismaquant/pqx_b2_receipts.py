@@ -163,8 +163,9 @@ def _read_pool(root, plan, evidence, workers):
         encoded = manifest["plan"]
         layout.check_sparse_manifest(manifest, encoded)
         check.require(encoded["source_tensors_sha256"] == evidence["source_tensors_sha256"]
-                      and encoded["waves"][0]["b2_probes"] == evidence["b2"]["probes"], "sparse source or probes changed")
-        check.require(manifest.get("numeric_contract") == encoded.get("numeric_contract"), "sparse encoder contract differs")
+                      and encoded["waves"][0]["b2_probes"] == evidence["b2"]["probes"]
+                      and manifest.get("numeric_contract") == encoded.get("numeric_contract"),
+                      "sparse source, probes or numeric contract changed")
         # The frozen encoder can support more rates than this serving menu needs.
         for key, rates in encoded["menus"].items():
             for rate in rates:

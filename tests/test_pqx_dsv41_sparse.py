@@ -1220,7 +1220,7 @@ def test_sparse_quarter_rate_requires_serving_token(lane, tmp_path):
 def test_sparse_b2_refuses_numeric_contract_absent_from_embedded_plan(sealed):
     path = sealed.pool.root / "POOL_MANIFEST.json"
     manifest = put(path, dict(dag.read(path), numeric_contract="urtq1-2"))
-    with pytest.raises(ValueError, match="sparse encoder contract differs"):
+    with pytest.raises(ValueError, match="numeric contract changed"):
         b2.read_pool(sealed.pool.root, sealed.release, dict(sealed.evidence, pool_manifest_sha256=manifest["sha256"]), workers=1)
 
 
