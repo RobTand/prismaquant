@@ -12,20 +12,23 @@ from collections import Counter, defaultdict
 from fractions import Fraction
 from functools import partial
 import math
+from pathlib import Path
 
 from .digests import DIRECT_ASCII_STRICT as codec
 from .io_engine import ordered_process_map
 from .model_profiles import detect_profile
 from .pact_campaign_io import campaign_json, pin, pinned_bytes, read_pin, require, write
-from .pact_campaign_prices import assemble_pqx_prices, verify_pqx_routing_prior
+from .pact_campaign_prices import SparseReleaseCosts, assemble_pqx_prices, verify_pqx_routing_prior
 from .pact_exact_v2 import solve_additive_blocks, solve_pact_v2
 from .pact_routed_tiered_dp import (
     DEFAULT_ROUTING_PRIOR_BETA, ROUTING_EVIDENCE_KIND, ROUTING_PRIOR_SCHEMA, ROUTING_PRIOR_SOURCE,
-    TieredDPConfig, _tier_slots, build_owner_tier_tables, solve_owner_tiers, tier_table,
+    TieredDPConfig, _tier_slots, build_owner_tier_tables, pooled_objective, solve_owner_tiers, tier_table,
 )
 from .pact_v2_binder import WorkloadCaps, decode_workload, replay_pareto_v2, solve_and_publish_v2
 from .pact_v2_cli import replay_proposal_bytes
 from .pqx_b2_pool import POOL_GATE_ESTIMATOR, pool_prices
+from .pqx_b2_receipts import _VerifiedSparseCost
+from .pqx_sparse_costs import sparse_release_costs
 from .pqx_schedule import PQX_RUNTIME, _mixed_native_layers, pqx_schedule_info, schedule_identity, urtq1_moe_plan_tables
 from .pqx_spec import EMBEDDING_LOOKUP_OWNERS, HOST_BF16_FORMAT, LOOKUP_STRUCTURES, pqx_lookup_bytes, pqx_owner_ranks
 from .pqx_topology import TOPOLOGIES, check_roster, v1_cache_bytes
@@ -33,9 +36,10 @@ from .urtq_names import MXL1_TOKEN, allows_v11, format_mxl1_name, format_urtq_na
 
 SUMMARY_SCHEMA = "prismaquant.pqx_tiered_frontier.v2"
 _MEMORY = {"mem_available_bytes", "admission_limit_bytes", "context_tokens", "sequences", "kv_cache_bytes"}
+_PRICING = ("runtime", "routing_prior_beta", "flip_mu")
 _FIELDS = {"lane", "plan_inputs", "topology", "b2_pool", "tier_rungs", "min_rung_q256", "target_rungs", "target_resident_bytes",
-           "uniform_rungs", "uniform_repair_next_rung", "routing_prior_beta",
-           "reserve_bytes", "max_model_len", "free_floor_bytes", "runtime", "workers", *_MEMORY}
+           "uniform_rungs", "uniform_repair_next_rung",
+           "reserve_bytes", "max_model_len", "free_floor_bytes", "workers", *_PRICING, *_MEMORY}
 
 
 def _format(rung, schedule):
@@ -146,10 +150,7 @@ def arm_use(name, mean_q256, row, *, experimental, runtime):
     return "release" if name.startswith("tier-") and (row is None or mean_q256 <= row["max_routed_q256"]) else "control"
 
 
-def price_campaign(spec, base, output, plan):
-    """``(pin of prices.json, schedule)``. The output gets the topology and the costs, so the price inputs have one root."""
-    menus = pinned_bytes(base, spec["topology"])
-    check_roster(plan, campaign_json(menus))
+def _campaign_costs(spec, base, plan):
     # The decision pins the whole plan. Only decoder units have URTQ1 renders in the pool.
     lookups = {n for n, u in plan["units"].items() if u["structure"] in LOOKUP_STRUCTURES}
     decoder = {n: u for n, u in plan["units"].items() if n not in lookups}
@@ -167,6 +168,23 @@ def price_campaign(spec, base, output, plan):
     require(plan.get("quantizable_params") == expected_params,
             f"quantizable_params {plan.get('quantizable_params')} differs from untied scheduled units {expected_params}")
     costs = pool_prices(base, spec["b2_pool"], plan | dict(units=decoder), spec["plan_inputs"]["sha256"], spec.get("workers"))
+    if isinstance(costs, _VerifiedSparseCost):
+        costs = sparse_release_costs(costs, spec)
+    if lookups or "lookup_prices" in plan:
+        lookup = plan.get("lookup_prices", {})
+        require(lookups and lookup.get("per_unit", {}).keys() == lookups
+                and lookup.get("fit_ids_sha256") == costs["fit_ids_sha256"]
+                and lookup.get("completion_mask_sha256") == costs["completion_mask_sha256"],
+                "lookup prices differ from the planned units, draw or completion mask")
+        costs["per_unit"].update(lookup["per_unit"])
+    return costs
+
+
+def price_campaign(spec, base, output, plan):
+    """``(pin of prices.json, schedule)``. The output gets the topology and the costs, so the price inputs have one root."""
+    menus = pinned_bytes(base, spec["topology"])
+    check_roster(plan, campaign_json(menus))
+    costs = _campaign_costs(spec, base, plan)
     if MXL1_TOKEN in plan.get("must_understand", ()):
         units = dict(plan["units"])
         for name, menu in costs["per_unit"].items():
@@ -175,22 +193,19 @@ def price_campaign(spec, base, output, plan):
                 require(all(p == planes[0] for p in planes), f"{name}: MXL1 rungs have different source planes")
                 units[name] = units[name] | dict(mxl1=planes[0])
         plan = plan | dict(units=units)
-    if lookups or "lookup_prices" in plan:
-        lookup = plan.get("lookup_prices", {})
-        require(lookups and lookup.get("per_unit", {}).keys() == lookups
-                and lookup.get("fit_ids_sha256") == costs["fit_ids_sha256"]
-                and lookup.get("completion_mask_sha256") == costs["completion_mask_sha256"],
-                "lookup prices differ from the planned units, draw or completion mask")
-        costs["per_unit"].update(lookup["per_unit"])
     refs = dict(topology=write(output, "topology.json", menus), sensitivity=[write(output, "sensitivity.json", codec.encoded(costs))])
-    forwarded = {k: spec[k] for k in ("runtime", "routing_prior_beta") if k in spec}
-    ref = assemble_pqx_prices(plan | refs | forwarded, output, output, gate_estimator=POOL_GATE_ESTIMATOR)
+    sparse = costs if isinstance(costs, SparseReleaseCosts) else None
+    if sparse:
+        refs["sparse_pool"] = dict(base=str(base.absolute()), sha256=codec.sha256(spec["b2_pool"]))
+    forwarded = {k: spec[k] for k in _PRICING if k in spec}
+    ref = assemble_pqx_prices(plan | refs | forwarded, output, output, gate_estimator=POOL_GATE_ESTIMATOR, sparse=sparse)
     return ref, read_pin(output, read_pin(output, ref)["schedule"])
 
 
 def routed_menus(schedule, info, rungs):
     """``(experts, owners, menus, cells)``: the price cells of every routed expert at the tier rungs, for ``tier_table``."""
     escapes, menus, rung_of = schedule.get("row_collapse_escapes", {}), defaultdict(list), {_format(q, schedule): q for q in rungs}
+    missing = schedule.get("not_encoded", {})
     for menu in schedule["blocks"]:
         members = list(menu[0]["assignment"])
         if members[0] in info.roles:
@@ -204,7 +219,8 @@ def routed_menus(schedule, info, rungs):
             roles = tuple(info.roles[m][2] for m in members)
             priced = [(rung_of.get(next(iter(o["assignment"].values()))), Fraction(o["loss"])) for o in menu]
             cells += [(i, roles, q, loss) for q, loss in priced if q is not None]
-            cells += [(i, roles, q, None) for fmt, q in rung_of.items() if any(fmt in escapes.get(m, ()) for m in members)]
+            cells += [(i, roles, q, None) for fmt, q in rung_of.items()
+                      if any(fmt in escapes.get(m, ()) or fmt in missing.get(m, ()) for m in members)]
     owners = [pqx_owner_ranks(info.units[menus[e][0][0][0]], info.degree, e) or tuple(range(info.degree)) for e in experts]
     return experts, owners, menus, cells
 
@@ -506,6 +522,7 @@ def repair_uniform(available, column, rungs):
 def check_inputs(spec, plan, memory):
     """``(DP config, budget of each rank)`` of a solve spec, before anything is priced."""
     require(spec.keys() <= _FIELDS, f"unsupported PQX solve fields {sorted(spec.keys() - _FIELDS)}")
+    pooled_objective(spec)
     require(type(spec.get("uniform_repair_next_rung", False)) is bool, "uniform_repair_next_rung is true or false")
     require(spec.get("runtime") in (None, PQX_RUNTIME), f"unknown PQX runtime {spec.get('runtime')!r}")
     if "routing_prior_beta" in spec:
@@ -550,9 +567,11 @@ def planned_arms(spec, plan, memory, schedule):
                     if "mxl1" in plan["units"][n]), "MXL1 schedule plane differs from price inputs")
     expected_beta = float(spec.get("routing_prior_beta", DEFAULT_ROUTING_PRIOR_BETA))
     prior = schedule.get("routing_prior")
+    objective = pooled_objective(spec, sparse="not_encoded" in schedule)
     routed_stacks = {stack for stack, _, _ in info.roles.values()}
     require(isinstance(prior, dict)
-            and prior.keys() == {"schema", "source", "evidence_kind", "beta", "stacks"}
+            and prior.keys() == {"schema", "source", "evidence_kind", "beta", "stacks"} | ({"objective"} if objective else set())
+            and prior.get("objective") == objective
             and prior["schema"] == ROUTING_PRIOR_SCHEMA
             and prior["source"] == ROUTING_PRIOR_SOURCE
             and prior["evidence_kind"] == ROUTING_EVIDENCE_KIND
@@ -621,9 +640,10 @@ def planned_arms(spec, plan, memory, schedule):
             facts[f"{name}-repaired"] = dict(repaired_expert_count=len(escaped), repaired_experts=[dict(expert=list(experts[e]), rung=picks[e]) for e in escaped],
                                              repaired_cells=[[m, _format(q, schedule)] for e in escaped for members, _ in menus[experts[e]] for m in members if _format(q, schedule) in escapes.get(m, ())])
     rows, limit = {}, row and row.get("control_q256", row["max_routed_q256"])
+    experimental = has_lookups or MXL1_TOKEN in info.must_understand or free != memory["free_floor_bytes"] or "flip_mu" in spec
     for name, picks in arms.items():
         mean = Fraction(sum(picks), len(picks))
-        rows[name] = dict(use=arm_use(name, mean, row, experimental=has_lookups or MXL1_TOKEN in info.must_understand or free != memory["free_floor_bytes"], runtime=runtime), routed_mean_bpw=str(mean / 256),
+        rows[name] = dict(use=arm_use(name, mean, row, experimental=experimental, runtime=runtime), routed_mean_bpw=str(mean / 256),
                           tier_counts={str(q): n for q, n in sorted(Counter(picks).items())}, **facts.get(name, {}))
         if row is None:
             rows[name].update(memory_basis="UNMEASURED", reserve_bytes=spec["reserve_bytes"], reserve_floor_bytes=floor,
@@ -726,7 +746,7 @@ def verify_arm(summary, root, plan, name):
     prices = read_pin(root, summary["prices"])
     prices_inputs, schedule = prices["inputs"], read_pin(root, prices["schedule"])
     spec_inputs = summary["inputs"]
-    for key in ("runtime", "routing_prior_beta"):
+    for key in _PRICING:
         require((key in prices_inputs) == (key in spec_inputs) and prices_inputs.get(key) == spec_inputs.get(key),
                 f"summary inputs[{key!r}] differs from priced inputs")
     require(isinstance(spec_inputs.get("topology"), dict) and isinstance(prices_inputs.get("topology"), dict)
@@ -734,14 +754,22 @@ def verify_arm(summary, root, plan, name):
             and prices_inputs["topology"].get("sha256") == spec_inputs["topology"]["sha256"],
             "summary topology differs from priced topology")
     # Stage 0 publishes canonical JSON. Reverse only the additions made in price_campaign.
-    approved = {k: v for k, v in prices_inputs.items() if k not in ("sensitivity", "topology", "runtime", "routing_prior_beta")}
+    approved = {k: v for k, v in prices_inputs.items() if k not in ("sensitivity", "topology", "sparse_pool", *_PRICING)}
     if MXL1_TOKEN in approved.get("must_understand", ()):
         approved["units"] = {n: {k: v for k, v in unit.items() if k != "mxl1"} if unit["structure"] == "routed_moe" else unit
                              for n, unit in approved["units"].items()}
     require(codec.sha256(approved) == spec_inputs["plan_inputs"]["sha256"] and (plan == prices_inputs or plan == approved),
             "priced inputs differ from the decision-approved plan")
+    sparse = None
+    if "sparse_pool" in prices_inputs:
+        pool = prices_inputs["sparse_pool"]
+        require(pool["sha256"] == codec.sha256(spec_inputs["b2_pool"])
+                and summary["decision"]["sha256"] == spec_inputs["b2_pool"]["decision"]["sha256"], "sparse pool pin changed")
+        pinned_bytes(root, summary["decision"])
+        sparse = _campaign_costs(spec_inputs, Path(pool["base"]), approved)
+        require(isinstance(sparse, SparseReleaseCosts), "expected a verified sparse pool")
     plan = prices_inputs
-    verify_pqx_routing_prior(schedule, prices_inputs, root)
+    verify_pqx_routing_prior(schedule, prices_inputs, root, sparse=sparse)
     want, rows, arm_schedule = planned_arms(spec_inputs, plan, release_memory(plan), schedule)
     plain = lambda doc: campaign_json(codec.encoded(doc))
     require(all(summary.get(k) == v for k, v in plain(want).items() if k != "arms"), "the summary differs from the arms that its inputs plan")

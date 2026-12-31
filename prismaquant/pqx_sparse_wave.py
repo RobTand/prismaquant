@@ -352,7 +352,7 @@ def sparse_frontier(doc, policy, topology, *, planning, experts_per_token=None):
 
     targets = list(_targets(losses, mask, solve, bounds))
     result = dict(schema="prismaquant.dsv41_sparse_selection.v1" if planning else "prismaquant.dsv41_sparse_solve.v1",
-                  objective=dp.pooled_objective(solve), arms=arms(targets, codecs), topology=topology, policy_sha256=codec.sha256(policy),
+                  objective=dp.pooled_objective(solve, sparse=True), arms=arms(targets, codecs), topology=topology, policy_sha256=codec.sha256(policy),
                   plan_sha256=doc["evidence"]["bound"]["plan_sha256"], costs_sha256=doc.verified_sha256)
     if planning:
         requested, result["acquisitions"] = _boundary(prices, plan, policy, losses, mask, codecs, exposure, targets,

@@ -836,3 +836,41 @@ def test_v11_quarter_rate_routed_pricing_and_replay(tmp_path):
     assert ["down", q125] in st["cells"] and ["down", q175] in st["cells"]
     solved = solve_pqx_schedule(schedule, WorkloadCaps(None, None, None, None)).points[0]
     assert set(dict(solved.assignment).values()) == {R2}
+
+
+def test_pooled_prices_charge_each_visit_once_and_keep_the_lower_envelope(tmp_path):
+    units = _moe_units(2)
+    visits = {u: [2, 2] for u in units}
+    # The common R2 scores give full pooling. R3 costs 2 on average. R4 cannot raise that price.
+    spans = {u: {R2: [6, 6], R3: [3, 3] if units[u]["moe_role"][1] == 0 else [1, 1], R4: [4, 4]} for u in units}
+    ref = write(tmp_path, "raw.json", codec.encoded(_build_sensitivity_doc(units, visits, spans, [10, 10], extra_bf16=True)))
+    for mu in (0, 2):
+        spec = dict(units=units, sensitivity=[ref], flip_mu=mu, **POLICY)
+        output = tmp_path / str(mu)
+        assemble_pqx_prices(spec, tmp_path, output)
+        schedule = json.loads((output / "schedule.json").read_bytes())
+        verify_pqx_routing_prior(schedule, spec, tmp_path)
+        for menu in schedule["blocks"]:
+            # Each projection owns one sixth of the visits. The R4 penalty still uses R4 distortion.
+            losses = {next(iter(o["assignment"].values())): Fraction(o["loss"]) for o in menu}
+            assert losses == {"BF16": 0, R2: 6 + mu * (1 / 6) * .073125,
+                              R3: 2 + mu * (1 / 6) * .01828125, R4: 2 + mu * (1 / 6) * .0045703125}
+
+
+def test_pqx_menu_is_an_exact_disjoint_partition(tmp_path):
+    from prismaquant.pact_campaign_prices import _check_pqx_roster
+
+    topology = dict(blocks=[dict(members=["u"], candidate_formats=[[0, R1], [1, R2], [2, R3]])])
+    spec = dict(units={"u": {}}, topology=write(tmp_path, "menu.json", codec.encoded(topology)), topology_sha256=codec.sha256(topology))
+
+    def check(costs, escapes, absent):
+        _check_pqx_roster(spec, tmp_path, {"u": dict.fromkeys(costs)}, {"u": dict.fromkeys(escapes)}, {"u": absent})
+
+    check([R1], [R2], [R3])
+    for extra in ([R1], [R2], [R3]):
+        with pytest.raises(ValueError, match="planned menu"):
+            check([R1], [R2], [R3] + extra)
+    with pytest.raises(ValueError, match="planned menu"):
+        check([R1, R2], [R2], [R3])
+    with pytest.raises(ValueError, match="planned menu"):
+        check([R1], [R2], [])

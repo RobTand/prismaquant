@@ -1,12 +1,12 @@
 """Fit receipt-verified sparse pool costs and price routed triples for planning and release."""
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from math import fsum
 
 import numpy as np
 
 from . import pact_routed_tiered_dp as dp, pact_sparse_surface as select, pqx_dsv41_sparse as layout
 from .digests import DIRECT_ASCII_STRICT, bytes_sha256hex
-from .pact_campaign_prices import _validate_doc_routing_evidence
+from .pact_campaign_prices import SparseReleaseCosts, _validate_doc_routing_evidence
 from .pqx_b2_receipts import _VerifiedSparseCost, check
 from .pqx_dsv41_contract import measured
 from .pqx_dsv41_pool import encode_dsv41_json, need, plan_allows_v11, routed_format
@@ -178,3 +178,45 @@ def _sparse_rate_menu(doc, prices, policy, planning, *, research=False):
             codecs.append(labels)
             exposures.append(weight)
     return np.array(rows), np.array(masks), codecs, exposures
+
+
+def sparse_release_costs(doc, solve):
+    """Price complete triples once. The release solver always binds all three projections to one rung."""
+    beta = solve.get("routing_prior_beta", dp.DEFAULT_ROUTING_PRIOR_BETA)
+    prices = fit_sparse_pool(doc, select.build_executable_sparse_prices, beta)
+    plan = doc["sparse_evidence"]["seal"]["plan"]
+    need(not layout.has_native(plan), "MXFP4_NATIVE is unsupported in a release solve")
+    surface = prices.surface
+    need(tuple(solve["tier_rungs"]) == surface.tier_rungs, "release rungs differ from the sealed sparse menu")
+    result = SparseReleaseCosts(doc, per_unit=dict(doc["per_unit"]), not_encoded={})
+    del result["sparse_evidence"]
+    if not ("codec_family" in plan and "flip_mu" in solve) and all(
+            layout.MISSING not in row for rows in plan["cell_states"].values() for row in rows):
+        # A census has every raw span. The dense estimator can use all common cells.
+        return result
+
+    losses, mask, _, _ = _sparse_rate_menu(doc, prices, {"solve": solve}, False)
+    formats = [routed_format(plan, layout.rate(q), allow_v11=plan_allows_v11(plan)) for q in surface.tier_rungs]
+    routing = result.pop("routing_evidence")
+    stacks, row = {}, 0
+    for layer in surface.layers:
+        stack = f"layers.{layer}.ffn.experts"
+        stacks[stack] = dict(asdict(surface.moments_by_layer[layer]), cells=routing["stacks"][stack]["cells"],
+                             monotonicity_inversions=int((np.diff(surface.s_tilde[layer]) > 0).sum()))
+        for e, states in enumerate(plan["cell_states"][str(layer)]):
+            missing = [f for f, state in zip(formats, states, strict=True) if state == layout.MISSING]
+            for w in (1, 2, 3):
+                name = f"{stack}.{e}.w{w}"
+                if missing:
+                    result["not_encoded"][name] = missing
+                menu = result["per_unit"][name] = dict(doc["per_unit"][name])
+                # Charge the joint loss on down. Gate and up add bytes only.
+                for i in np.flatnonzero(mask[row]):
+                    fmt = formats[i]
+                    menu[fmt] = dict(menu[fmt], b2=float(losses[row, i]) if w == 2 else 0.)
+            row += 1
+    prior = result["routing_prior"] = dict(schema=dp.ROUTING_PRIOR_SCHEMA, source=dp.ROUTING_PRIOR_SOURCE,
+                                          evidence_kind=dp.ROUTING_EVIDENCE_KIND, beta=beta, stacks=stacks)
+    if objective := dp.pooled_objective(solve, sparse=True):
+        prior["objective"] = objective
+    return result

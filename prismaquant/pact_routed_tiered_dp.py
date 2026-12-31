@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from fractions import Fraction
 import math
+import sys
 
 import numpy as np
 
@@ -494,21 +495,67 @@ def apply_buhlmann_straub_rate_shape_prior(
     return theta, s_pool, planned
 
 
-def pooled_objective(spec):
+def pooled_objective(spec, *, sparse=False):
     """An explicit zero selects pooled B2. Omission preserves the recorded per-rate estimator."""
     if "flip_mu" not in spec:
         return None
     mu = spec["flip_mu"]
-    check.require(type(mu) in (float, int) and 0 <= mu <= np.finfo(float).max, "flip_mu must be finite and nonnegative")
-    return dict(schema="prismaquant.pqx_pooled_objective.v1", mu=float(mu),
+    check.require(type(mu) in (float, int) and 0 <= mu <= sys.float_info.max, "flip_mu must be finite and nonnegative")
+    return dict(schema="prismaquant.pqx_pooled_objective.v2", mu=float(mu),
                 exposure="unit_visits / stack_unit_visits / stack_count",
-                distortion="(1.145 if R <= 1 else 1.17) * 4^-R",
-                sensitivity="mean(EB_B2 / D) over admitted rates", paired="strict win in every span")
+                weight_error="(1.145 if R <= 1 else 1.17) * 4^-R" + (" for URTQ1, fitted cost / sensitivity for MXL1" if sparse else ""),
+                sensitivity="frozen anchors and panel, URTQ1 normalization" if sparse else "EB of common positive B2 ratios with reference-format k",
+                rate_shape=("paired URTQ1 span gains and fitted MXL1 costs" if sparse else
+                            "B2 / theta-weighted visits of offering experts, cumulative minimum over admitted rates"),
+                loss="dense B2 + pooled routed B2 + mu * sum(exposure * weight_error)")
 
 
 def rate_distortion(rate):
     """Common URTQ1 distortion curve in relative squared error units."""
     return (1.145 if rate <= 1 else 1.17) * 4.0 ** -rate
+
+
+def reference_moments(exposure, scores, weights):
+    """Use the mean visits and the sum of projection losses at the common reference rate (#6650)."""
+    v = np.sum(exposure, axis=0)
+    b = [[float(sum(map(Fraction, col))) for col in zip(*rows, strict=True)] for rows in zip(*scores, strict=True)]
+
+    def exact(*counts):
+        visits = [[Fraction(int(x), len(exposure)) for x in row] for row in v]
+        totals = [[Fraction(w, sum(weights)) * Fraction(x) for x in row] for w, row in zip(weights, b)]
+        return _moments_from_exact_fractions(visits, totals, *counts)
+
+    return _buhlmann_straub_moments_impl(v, _numeric_array(b, 2, "reference B2"), np.asarray(weights), len(exposure), exact)
+
+
+def pooled_rate_prices(exposure, raw_cells, mask_cells, projections, rates, *, k, beta, mu, stacks):
+    """Fit in projection, expert, rate order. Keep the arithmetic order of the Wave 1 estimator."""
+    v = _numeric_array(exposure, 2, "projection exposure")
+    rungs, columns = np.unique(rates, return_inverse=True)
+    raw = np.zeros((*v.shape, len(rungs)))
+    mask = np.zeros_like(raw, dtype=bool)
+    raw[projections, :, columns] = raw_cells
+    mask[projections, :, columns] = mask_cells
+    visits = v[..., None]
+    active = visits > 0
+    check.require(np.all((active & mask).any(1) | ~mask.any(1)), "rate without an active offering expert")
+    totals = raw.sum(1)
+    p, j = np.nonzero((mask | ~active).all(1) & (totals > 0))
+    check.require(len(p) and np.isfinite(totals).all(), "need common positive finite B2 to fit a rate shape")
+    y = (raw[p, :, j] / totals[p, j, None] * v[p].sum(1, keepdims=True)).mean(0)
+    v_bar = v[p].mean(0)
+    check.require(np.array_equal(v_bar > 0, active.any(0)[:, 0]), "active expert absent from common rates")
+    theta = apply_buhlmann_straub_prior(v_bar, y[:, None], k=k, beta=beta)[2][:, 0]
+    denom = (mask * visits * theta[None, :, None]).sum(1)
+    check.require(np.isfinite(denom).all() and np.all((totals == 0) | (denom > 0)), "invalid theta-weighted exposure")
+    shape = np.divide(totals, denom, out=np.zeros_like(totals), where=denom > 0)
+    curve = np.minimum.accumulate(np.where(mask, shape[:, None, :], np.inf), axis=2)
+    check.require(not np.any(mask & ~active & (curve == 0)), "cannot derive nonzero routing prior for unseen expert")
+    planned = ((1 - beta) * v + beta * v.mean(1, keepdims=True)) * theta
+    penalty = mu * (visits / v.sum() / stacks) * np.array([rate_distortion(float(r)) for r in rungs])
+    prices = planned[..., None] * np.where(mask, curve, 0) + np.where(mask, penalty, 0)
+    check.require(np.isfinite(prices).all(), "pooled objective overflow")
+    return shape[projections, columns], prices[projections, :, columns]
 
 
 def pareto_rungs(losses, available):

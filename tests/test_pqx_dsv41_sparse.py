@@ -1622,3 +1622,17 @@ def test_feasibility_breaks_equal_byte_savings_by_loss_increase():
     losses = np.array([[9., 1.], [10., 9.]])
     assert _reserve_sparse_rates(prices, dict(experts=2), losses, np.ones((2, 2), bool), 768, 1) == (
         {(0, 1, 256): "feasibility"}, 768)
+
+
+def test_sparse_release_rejects_native_mx_and_unverified_documents(sealed, scored):
+    from prismaquant.pqx_sparse_costs import sparse_release_costs
+
+    doc = scored[1]()
+    solve = dict(tier_rungs=sealed.plan["waves"][0]["tier_rungs"])
+    with pytest.raises(ValueError, match="MXFP4_NATIVE"):
+        sparse_release_costs(doc, solve)
+    with pytest.raises(ValueError, match="unbound sparse costs"):
+        sparse_release_costs(dict(doc), solve)
+    doc["evidence"]["pool_manifest_sha256"] = "c" * 64
+    with pytest.raises(ValueError, match="unbound sparse costs"):
+        sparse_release_costs(doc, solve)

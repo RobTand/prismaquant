@@ -15141,8 +15141,20 @@ The second wave appends one manifest at the next index.
   cache keys, so a later plan can reuse the selected encodes. Preloads and reverse cuts score
   only new cells. The join requires identical contributions and disjoint scores.
 * `dsv41_solve` uses only admitted triples. It emits a `prismaquant.dsv41_sparse_solve.v1` research
-  proposal in layer and expert order. Each pair records the family and rate. Keep export separate.
-  The release gate still requires human `approved_solve_sha256`. This path changes no serving default.
+  proposal in layer and expert order. Each pair records the family and rate.
+* The release solver reads the approved pool and B2 receipts directly. It writes `tiered_frontier.json`.
+  For a complete URTQ1 grid, it rebuilds all common span cells and uses the dense estimator.
+  For a partial grid, it fits the verified pool with the requested `routing_prior_beta` and the executable sparse price function.
+  It uses the same fitted triple losses and `flip_mu` rule as the sparse solve. The down projection carries the joint loss once.
+  The other projections contribute bytes. A missing or rejected projection makes the whole triple unavailable.
+  Prices, guard refusals and `not_encoded` entries must partition each planned menu exactly.
+  The schedule keeps `not_encoded` separate from guard refusals. The tier table receives no loss for either case.
+  The release solver rejects `MXFP4_NATIVE`. On a sparse menu, the fitted panel and anchors set the rate curve.
+  A lower URTQ1 rate gets a discount only if it beats the higher rate in every paired span.
+  A sparse MXL1 flip uses only URTQ1 rates to estimate sensitivity and scales the fitted MXL1 cost by the flip penalty.
+  The price inputs bind the pool pins and their base directory. Keep these inputs available for `verify_arm`.
+  It reopens the pool, checks the receipts and repeats the fit before replay. A saved price file alone cannot authorize a sparse solve.
+  Export still requires human `approved_solve_sha256`. This path changes no serving default.
 
 Each encode unit uses `cache_group=dsv41_source:L<layer>` with a two-digit layer number, or `dsv41_source:head`.
 The scheduler can send ready units of the same layer to several eligible GPUs in one tick.
@@ -19711,6 +19723,14 @@ backend that enforces the ABI checks of the C++ entry points;
 `tests/verify_m3_parity.py` runs the real one on a GPU. The CUDA encoder exists
 for `sm_120` and `sm_121a` only.
 
+**PQX routed objective.** Omit `flip_mu` for the standard B2 estimator below.
+An explicit finite, nonnegative `flip_mu` selects `prismaquant.pqx_pooled_objective.v2`.
+On a full URTQ1 menu, the lowest common admitted rate of at least 2 bpw supplies the shrinkage constant.
+The solver fits one expert sensitivity across common positive cells. It takes the cumulative minimum of each projection's admitted rate curve.
+Zero selects this pooled loss alone. A positive value adds `flip_mu` times the projection's share of stack visits times the URTQ1 weight error, divided by the stack count.
+The relative squared error at rate R is `(1.145 if R <= 1 else 1.17) * 4^-R`.
+The prices and solve inputs pin the weight. Replay checks the objective, prices and assignment.
+
 **PQX tiers and solve.** `pact_campaign solve` with `lane: "pqx"` prices a campaign and
 solves its arms (`prismaquant/pqx_tiered_solve.py`). Its decoder costs come from a published
 encoder pool that a pinned decision record approves (`prismaquant/pqx_b2_pool.py`). The
@@ -19757,9 +19777,9 @@ can specify a 3 GiB `free_floor_bytes`. Its basis is `PROJECTED`. It exceeds a 1
 The solve and export record `reserve_bytes`, `reserve_floor_bytes`, `reserve_basis` and `mem_available_basis`.
 The exporter repeats the check from the pinned inputs.
 The use of an arm follows from its kind and this policy (`pqx_tiered_solve.arm_use`). A `pact-*` joint-budget arm (bounded directly by the exact per-rank `resident_caps` derived from the measured envelope's non-weight bytes and verified to `0 B` resident delta at export) or an envelope-admitted `tier-*` arm (`routed_mean_q256 <= max_routed_q256`) is a
-`release` only when it is priced with `runtime: "vllm-pqx"`, has the release floor and has no lookup-component plan.
-Other priced arms are a `control` unless the floor is reduced or a lookup-component plan is present.
-Either case is an `experiment`. An arm without the bytes of the runtime is an `estimate`. Each arm also records its exact `bpp`, the
+`release` only with `runtime: "vllm-pqx"`, the release floor, the standard B2 objective and no lookup component or MXL1.
+An explicit `flip_mu`, a reduced floor, a lookup component or MXL1 makes a priced arm an `experiment`.
+Other priced arms are a `control`. An arm without the bytes of the runtime is an `estimate`. Each arm also records its exact `bpp`, the
 available memory that it needs, `dense_mix: "pact"`, and whether the non-weight envelope context was measured at or above its routed mean
 (`memory_basis`). The summary records the identity of the runtime and the `deployment`: the engine arguments and the allocator setting that the
 budget assumes. The work units of the pool and the arms run on `workers` spawned

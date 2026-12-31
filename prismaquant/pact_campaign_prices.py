@@ -1,5 +1,6 @@
 """Bind measured B2, isolated latency, resident storage and actual wire frames to one schedule."""
 from collections import defaultdict
+from dataclasses import asdict
 from fractions import Fraction
 from math import isfinite
 
@@ -8,6 +9,7 @@ from .pact_campaign_io import (
     GATE_ESTIMATOR, wire_health, campaign_experts, cell_attests_launch, read_pin, recorded_wave2c, require, sensitivity_shards_digest, write,
 )
 from .pact_campaign_mixed import pqx_block_options
+from .pact_routed_tiered_dp import DEFAULT_ROUTING_PRIOR_BETA, pooled_objective
 from .pqx_runtime import pricing_scope
 from .pact_campaign_roles import EMBEDDING_OWNERS, modeled_roles_digest
 from .pact_checkpoint_files import frame_identity, frame_price_identity
@@ -434,7 +436,7 @@ def _parse_pqx_unit_menu(name, unit, menu, *, compat_profile, tokens, v11, unifi
     return unit_costs, unit_escapes
 
 
-def _apply_pqx_routing_prior(units, costs, routing_evidence, beta, *, allow_v11=False):
+def _apply_pqx_routing_prior(units, costs, routing_evidence, beta, *, allow_v11=False, objective=None, census=False):
     """Apply the closed-form 2-level rate-shape Bühlmann–Straub Empirical-Bayes routing prior to every routed MoE stack.
 
     Reconciles per-projection span exposures and per-cell span B2 totals against pinned unit prices, derives one
@@ -444,10 +446,11 @@ def _apply_pqx_routing_prior(units, costs, routing_evidence, beta, *, allow_v11=
     non-monotone steps, leaves ``BF16`` untouched, and returns compact per-stack provenance.
     """
     from .pqx_spec import resolve_moe_expert_role
-    from .urtq_spec import quantized_format_q256
+    from .urtq_spec import parse_urtq_format_name, quantized_format_q256
     from .pact_routed_tiered_dp import (
-        ROUTING_EVIDENCE_KIND, ROUTING_PRIOR_SCHEMA, ROUTING_PRIOR_SOURCE,
+        DEFAULT_MIN_RUNG_Q256, ROUTING_EVIDENCE_KIND, ROUTING_PRIOR_SCHEMA, ROUTING_PRIOR_SOURCE,
         apply_buhlmann_straub_rate_shape_prior, buhlmann_straub_rate_shape_moments,
+        pooled_rate_prices, reference_moments,
     )
 
     require(type(beta) in (int, float) and isfinite(beta) and 0.0 < beta < 1.0,
@@ -531,10 +534,14 @@ def _apply_pqx_routing_prior(units, costs, routing_evidence, beta, *, allow_v11=
                 if any(float(costs[by_expert[e][proj]][fmt]["b2"]) > 0.0 for e in active_e):
                     expected_cells.append([proj, fmt])
         require(bool(expected_cells), f"{stack}: no common admitted positive-B2 quantized cell")
-        require(srec["cells"] == expected_cells,
-                f"{stack}: routing_evidence cells differ from expected common positive-B2 cells")
-
-        span_cell_b2 = srec["span_cell_b2"]
+        if census:
+            span_cell_b2 = [[[costs[u][fmt]["span_b2"][r] if unit_exposure[u] else 0.
+                              for u in (by_expert[e][proj] for e in experts)] for r in range(n_spans)]
+                            for proj, fmt in expected_cells]
+        else:
+            require(srec["cells"] == expected_cells,
+                    f"{stack}: routing_evidence cells differ from expected common positive-B2 cells")
+            span_cell_b2 = srec["span_cell_b2"]
         require(isinstance(span_cell_b2, list) and len(span_cell_b2) == len(expected_cells)
                 and all(isinstance(c_rows, list) and len(c_rows) == n_spans
                         and all(isinstance(row, list) and len(row) == n_experts
@@ -560,9 +567,6 @@ def _apply_pqx_routing_prior(units, costs, routing_evidence, beta, *, allow_v11=
                 require(reconciled_b2 == cost_b2,
                         f"{stack}.{proj}/{fmt} expert {e}: weighted span_cell_b2 ({reconciled_b2}) disagrees with b2 ({cost_b2})")
 
-        cell_span_exposure = [exp_mat[proj_idx[proj]] for proj, _ in expected_cells]
-        moments = buhlmann_straub_rate_shape_moments(cell_span_exposure, span_cell_b2, span_weights)
-
         all_cells, cell_proj_index, cell_b2_raw, avail_mask = [], [], [], []
         for pi, proj in enumerate(projections):
             members = [by_expert[e][proj] for e in experts]
@@ -576,11 +580,24 @@ def _apply_pqx_routing_prior(units, costs, routing_evidence, beta, *, allow_v11=
 
         proj_exposure = [[unit_exposure[by_expert[e][proj]] for e in experts] for proj in projections]
         cell_to_idx = {cell: ci for ci, cell in enumerate(all_cells)}
-        common_indices = [cell_to_idx[(proj, fmt)] for proj, fmt in expected_cells]
-        _, s_pool, planned = apply_buhlmann_straub_rate_shape_prior(
-            proj_exposure, cell_b2_raw, cell_proj_index, common_indices,
-            k=moments.k, beta=beta, available_mask=avail_mask,
-        )
+        if objective:
+            rates = [parse_urtq_format_name(f, allow_v11=allow_v11) for _, f in all_cells]
+            common = set.intersection(*(set(costs[u]) for group in by_expert.values() for u in group.values()))
+            refs = [(r, f) for r, (_, f) in zip(rates, all_cells) if f in common and r * 256 >= DEFAULT_MIN_RUNG_Q256]
+            require(refs, f"{stack}: flip_mu requires a common reference at or above R{DEFAULT_MIN_RUNG_Q256}")
+            ref = min(refs)[1]
+            reference = dict(zip(map(tuple, expected_cells), span_cell_b2))
+            moments = reference_moments(exp_mat, [reference.get((p, ref), [[0] * n_experts] * n_spans) for p in projections], span_weights)
+            s_pool, planned = pooled_rate_prices(proj_exposure, cell_b2_raw, avail_mask, cell_proj_index, rates,
+                                                 k=moments.k, beta=beta, mu=objective["mu"], stacks=len(stack_units))
+        else:
+            cell_span_exposure = [exp_mat[proj_idx[proj]] for proj, _ in expected_cells]
+            moments = buhlmann_straub_rate_shape_moments(cell_span_exposure, span_cell_b2, span_weights)
+            common_indices = [cell_to_idx[(proj, fmt)] for proj, fmt in expected_cells]
+            _, s_pool, planned = apply_buhlmann_straub_rate_shape_prior(
+                proj_exposure, cell_b2_raw, cell_proj_index, common_indices,
+                k=moments.k, beta=beta, available_mask=avail_mask,
+            )
 
         monotonicity_inversions = 0
         for proj in projections:
@@ -596,20 +613,7 @@ def _apply_pqx_routing_prior(units, costs, routing_evidence, beta, *, allow_v11=
                 if any(sb > sa for sa in by_q[qa] for sb in by_q[qb]):
                     monotonicity_inversions += 1
 
-        stacks_provenance[stack] = dict(
-            cells=expected_cells,
-            experts=moments.experts,
-            active_experts=moments.active_experts,
-            zero_exposure_experts=moments.zero_exposure_experts,
-            spans=moments.spans,
-            df_w=moments.df_w,
-            total_exposure=moments.total_exposure,
-            mode=moments.mode,
-            k=moments.k,
-            w=moments.w,
-            t=moments.t,
-            monotonicity_inversions=monotonicity_inversions,
-        )
+        stacks_provenance[stack] = dict(asdict(moments), cells=expected_cells, monotonicity_inversions=monotonicity_inversions)
 
         for ci, (proj, fmt) in enumerate(all_cells):
             for ei, e in enumerate(experts):
@@ -623,19 +627,60 @@ def _apply_pqx_routing_prior(units, costs, routing_evidence, beta, *, allow_v11=
         evidence_kind=ROUTING_EVIDENCE_KIND,
         beta=beta,
         stacks=stacks_provenance,
+        **({"objective": objective} if objective else {}),
     )
 
 
-def _full_grid_sensitivity(root, ref):
+class SparseReleaseCosts(dict):
+    """Only the in-memory result of the verified sparse fit can authorize a sparse sensitivity pin."""
+
+
+def _sensitivity(root, ref, sparse):
     doc = read_pin(root, ref)
-    require("sparse_evidence" not in doc, "sparse pool evidence requires executable sparse pricing")
+    valid = (not {"not_encoded", "routing_prior"} & doc.keys() if sparse is None
+             else isinstance(sparse, SparseReleaseCosts) and codec.sha256(sparse) == ref["sha256"])
+    require("sparse_evidence" not in doc and valid,
+            "sparse pool evidence requires executable sparse pricing from the pinned pool")
     return doc
 
 
-def verify_pqx_routing_prior(schedule, prices_inputs, root):
+def _check_pqx_roster(spec, base, costs, escapes, missing):
+    require(isinstance(missing, dict) and (not missing or "topology" in spec and missing.keys() <= costs.keys()),
+            "unknown not_encoded units")
+    if "topology" not in spec:
+        return
+    planned = read_pin(base, spec["topology"])
+    require(codec.sha256(planned) == spec["topology_sha256"], "the PQX topology is not that of the plan")
+    members = [name for block in planned["blocks"] for name in block["members"]]
+    require(len(members) == len(spec["units"]) and set(members) == spec["units"].keys(), "invalid planned PQX unit roster")
+    for block in planned["blocks"]:
+        menu = {fmt for _, fmt in block["candidate_formats"]}
+        for name in block["members"]:
+            if name not in costs:  # Replay checks the routed units.
+                continue
+            offered, rejected, absent = costs[name].keys(), escapes.get(name, {}).keys(), missing.get(name, ())
+            require(isinstance(absent, (list, tuple)) and all(isinstance(f, str) for f in absent)
+                    and len(offered) + len(rejected) + len(absent) == len(menu) and offered | rejected | set(absent) == menu,
+                    f"{name}: B2 cells differ from the planned menu")
+
+
+def _routing_prior(spec, costs, evidence_docs, unrouted, v11, sparse):
+    beta = spec.get("routing_prior_beta", DEFAULT_ROUTING_PRIOR_BETA)
+    if sparse and "routing_prior" in sparse:
+        prior = sparse["routing_prior"]
+        require(not evidence_docs, "cannot apply a second routing prior to sparse prices")
+        require(prior["beta"] == beta and prior.get("objective") == pooled_objective(spec, sparse=True), "sparse pricing inputs changed")
+        return prior
+    merged = _merge_routing_evidence(evidence_docs)
+    for name in sorted(unrouted & merged["unit_exposure"].keys()):
+        require(merged["unit_exposure"][name] == 0,
+                f"{name}: unrouted expert cannot have positive routing_evidence.unit_exposure")
+    return _apply_pqx_routing_prior(spec["units"], costs, merged, beta, allow_v11=v11, objective=pooled_objective(spec), census=sparse is not None)
+
+
+def verify_pqx_routing_prior(schedule, prices_inputs, root, *, sparse=None):
     """Recompute and verify ``schedule['routing_prior']``, routed admitted menus, escapes and losses against pinned sensitivity."""
     from .pact_campaign_io import campaign_json
-    from .pact_routed_tiered_dp import DEFAULT_ROUTING_PRIOR_BETA
     from .pact_v2_binder import pqx_cohorts, pqx_schedule_policy
     from .urtq_spec import URTQ1_QUARTER_RATES_TOKEN
 
@@ -652,14 +697,14 @@ def verify_pqx_routing_prior(schedule, prices_inputs, root):
 
     raw_costs, expected_escapes, evidence_docs, unrouted = {}, {}, [], set()
     for ref in prices_inputs["sensitivity"]:
-        doc = _full_grid_sensitivity(root, ref)
+        doc = _sensitivity(root, ref, sparse)
         doc_unrouted = doc.get("unrouted_units")
         if doc_unrouted is not None:
             require(isinstance(doc_unrouted, list) and all(isinstance(n, str) for n in doc_unrouted),
                     "invalid unrouted_units")
             unrouted.update(doc_unrouted)
         doc_routed = [n for n in doc["per_unit"] if n in routed_units]
-        if doc_routed:
+        if doc_routed and "routing_prior" not in doc:
             require("routing_evidence" in doc, "pinned sensitivity document lacks routing_evidence")
             evidence_docs.append(_validate_doc_routing_evidence(doc, doc_routed, units))
         else:
@@ -675,21 +720,11 @@ def verify_pqx_routing_prior(schedule, prices_inputs, root):
             if unit_escapes:
                 expected_escapes[name] = unit_escapes
     require(raw_costs.keys() == routed_units, "pinned sensitivity documents do not cover all routed_moe units")
-    if "topology" in prices_inputs:
-        planned = read_pin(root, prices_inputs["topology"])
-        require(codec.sha256(planned) == prices_inputs["topology_sha256"], "the PQX topology is not that of the plan")
-        for block in planned["blocks"]:
-            menu = {fmt for _, fmt in block["candidate_formats"]}
-            for name in block["members"]:
-                if name in routed_units:
-                    require(raw_costs[name].keys() | expected_escapes.get(name, {}).keys() == menu,
-                            f"{name}: pinned B2 cells differ from the planned menu")
-    merged = _merge_routing_evidence(evidence_docs)
-    for name in sorted(unrouted & routed_units):
-        require(merged["unit_exposure"].get(name) == 0,
-                f"{name}: unrouted expert cannot have positive routing_evidence.unit_exposure")
-    beta = prices_inputs.get("routing_prior_beta", DEFAULT_ROUTING_PRIOR_BETA)
-    expected_prior = _apply_pqx_routing_prior(units, raw_costs, merged, beta, allow_v11=v11)
+    missing = sparse["not_encoded"] if sparse else {}
+    require(schedule.get("not_encoded") == (missing if sparse and "routing_prior" in sparse else None),
+            "schedule not_encoded differs from the pinned pool")
+    _check_pqx_roster(prices_inputs, root, raw_costs, expected_escapes, missing)
+    expected_prior = _routing_prior(prices_inputs, raw_costs, evidence_docs, unrouted, v11, sparse)
     require(schedule.get("routing_prior") == campaign_json(codec.encoded(expected_prior)),
             "schedule routing_prior differs from recomputed pinned sensitivity moments")
 
@@ -736,7 +771,7 @@ def verify_pqx_routing_prior(schedule, prices_inputs, root):
 
 
 @pricing_scope()
-def assemble_pqx_prices(spec, base, output, *, gate_estimator=GATE_ESTIMATOR):
+def assemble_pqx_prices(spec, base, output, *, gate_estimator=GATE_ESTIMATOR, sparse=None):
     """The PQX lane: URTQ1, native FP8, BF16 and legacy EXL3 (mul1/RTQ1) rows, all priced by measured B2."""
     from .urtq_spec import URTQ1_QUARTER_RATES_TOKEN
     from .pqx_spec import LOOKUP_STRUCTURES, pqx_check_partition
@@ -760,7 +795,7 @@ def assemble_pqx_prices(spec, base, output, *, gate_estimator=GATE_ESTIMATOR):
             "q_half_bits is false, but a unit allows half rates")
     unrouted, escapes, evidence_docs, recorded_visits, routed_docs_without_evidence = set(), {}, [], {}, False
     for ref in spec["sensitivity"]:
-        doc = _full_grid_sensitivity(base, ref)
+        doc = _sensitivity(base, ref, sparse)
         scope = doc.get("token_scope", "all")
         require(scope in ("all", "completion") and scope == spec.get("token_scope", scope), "different B2 token_scope")
         if "decode_always_a16" in doc:
@@ -809,15 +844,11 @@ def assemble_pqx_prices(spec, base, output, *, gate_estimator=GATE_ESTIMATOR):
             if unit_escapes:
                 escapes[name] = unit_escapes
     require(costs.keys() == units.keys() and costs, "incomplete PQX B2 unit roster")
-    if "topology" in spec:  # Every cell that Stage 0 planned has a price or a recorded escape, and there is no other cell.
-        planned = read_pin(base, spec["topology"])
-        require(codec.sha256(planned) == spec["topology_sha256"], "the PQX topology is not that of the plan")
-        for block in planned["blocks"]:
-            menu = {fmt for _, fmt in block["candidate_formats"]}
-            for name in block["members"]:
-                require(costs[name].keys() | escapes.get(name, {}).keys() == menu,
-                        f"{name}: B2 cells differ from the planned menu: {sorted((costs[name].keys() | escapes.get(name, {}).keys()) ^ menu)}")
+    missing = sparse["not_encoded"] if sparse else {}
+    _check_pqx_roster(spec, base, costs, escapes, missing)
     routed_names = {n for n, u in units.items() if u.get("structure") == "routed_moe"}
+    objective = pooled_objective(spec)
+    require(not objective or routed_names, "flip_mu requires routed MoE units")
     routing_prior = None
     if routed_names:
         any_zero_b2 = any(
@@ -826,19 +857,13 @@ def assemble_pqx_prices(spec, base, output, *, gate_estimator=GATE_ESTIMATOR):
         )
         any_zero_visit = any(recorded_visits.get(n) == 0 for n in routed_names)
         needs_routing_prior = (
-            bool(evidence_docs) or ("routing_prior_beta" in spec)
+            bool(evidence_docs) or ("routing_prior_beta" in spec) or objective
             or any_zero_b2 or any_zero_visit or bool(unrouted & routed_names)
         )
-        if needs_routing_prior:
-            require(bool(evidence_docs) and not routed_docs_without_evidence,
+        if needs_routing_prior or sparse:
+            require(sparse or (bool(evidence_docs) and not routed_docs_without_evidence),
                     "routed_moe pricing requires complete multi-span routing_evidence")
-            from .pact_routed_tiered_dp import DEFAULT_ROUTING_PRIOR_BETA
-            merged_evidence = _merge_routing_evidence(evidence_docs)
-            for name in sorted(unrouted & routed_names):
-                require(merged_evidence["unit_exposure"].get(name) == 0,
-                        f"{name}: unrouted expert cannot have positive routing_evidence.unit_exposure")
-            beta = spec.get("routing_prior_beta", DEFAULT_ROUTING_PRIOR_BETA)
-            routing_prior = _apply_pqx_routing_prior(units, costs, merged_evidence, beta, allow_v11=v11)
+            routing_prior = _routing_prior(spec, costs, evidence_docs, unrouted, v11, sparse)
     else:
         require(not evidence_docs, "routing_evidence supplied without routed_moe units")
     gated = spec.get("gated", True)
@@ -861,6 +886,8 @@ def assemble_pqx_prices(spec, base, output, *, gate_estimator=GATE_ESTIMATOR):
         schedule["routing_prior"] = routing_prior
     if escapes:
         schedule["row_collapse_escapes"] = escapes
+    if sparse and "routing_prior" in sparse:
+        schedule["not_encoded"] = missing
     if compat_profile != PQX_COMPAT_STRICT or must_understand:
         schedule.update(compat_profile=compat_profile, must_understand=must_understand)
     if max_buckets is not None:

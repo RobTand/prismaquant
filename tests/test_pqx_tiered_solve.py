@@ -1222,3 +1222,28 @@ def test_engine_generation_slot_is_budgeted_before_export(memory):
     del spec["admission_limit_bytes"]
     with pytest.raises(ValueError, match="admission_limit_bytes"):
         rank_budget(spec, PLANS["tp1"], memory)
+
+
+@pytest.mark.parametrize("mu", [True, -0.1, None, "0", 10**400, float("inf"), float("-inf"), float("nan")])
+def test_invalid_flip_weight_fails_before_pricing(mu):
+    from prismaquant.pqx_tiered_solve import check_inputs
+
+    with pytest.raises(ValueError, match="flip_mu"):
+        check_inputs(dict(flip_mu=mu), {}, {})
+
+
+@pytest.mark.parametrize("mu", [0, .97])
+def test_flip_arm_pins_the_weight_and_replays_as_an_experiment(tmp_path, mu):
+    from prismaquant.pqx_tiered_solve import verify_arm
+
+    plan, docs = campaign(tmp_path, escaped=[(UNIT, MENU[2])])
+    summary = solve(tmp_path, docs, flip_mu=mu, target_rungs=[], uniform_rungs=[], target_resident_bytes=["cap"])
+    root = tmp_path / "solved"
+    row, assignment = verify_arm(summary, root, plan, "pact-cap")
+    assert row["use"] == "experiment" and assignment[UNIT] == MENU[-1]
+    prior = read_pin(root, row["schedule"])["routing_prior"]
+    assert prior["objective"]["schema"] == "prismaquant.pqx_pooled_objective.v2" and prior["objective"]["mu"] == mu
+    for change in ({"flip_mu": 3}, {}):
+        inputs = {k: v for k, v in summary["inputs"].items() if k != "flip_mu"}
+        with pytest.raises(ValueError, match="flip_mu"):
+            verify_arm(dict(summary, inputs=inputs | change), root, plan, "pact-cap")
