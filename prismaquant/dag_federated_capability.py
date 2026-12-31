@@ -93,4 +93,3 @@ class R2MeteredTokenMint:
         """Bind a read or controller operation to one key. LIST and REAP have no key."""
         _access_scope(op, expires_utc_s, object_key)
         return self._sign(dict(op=op, object_key=object_key, expires_utc_s=expires_utc_s))
-
