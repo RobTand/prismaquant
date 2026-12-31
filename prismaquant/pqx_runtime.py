@@ -26,8 +26,8 @@ PIN_V2 = dict(package="vllm_pqx", commit="39edcd79de9c6373bccb65e5df397e74da799c
               schema="vllm_pqx.urtq1_runtime_contract.v2",
               contract_sha256="0bf23998b4fc32adcb8609b4a31d81b01c2eba523241a9371b4a5d8b0aa9ae55",
               source_sha256="1b64214ba74be81b398e50a9db10bbd1850dbfb39bfce8ac9f52f585c601bd3c")
-PIN_MXL1 = dict(package="vllm_pqx", commit="fd6aa344135bd2fe9f789541da1ad76fa01fc694", schema="vllm_pqx.mxl1.v1",
-                contract_sha256="7bc917e4891d2c1f2533702fd8be7fd59904956ad0e90a7df045762cf0edc776", source_sha256="3753fbf8fedee1ef5f6a8db44dd83b9c9c015716822969eff3ee4b28ff96ced6")
+PIN_MXL1 = dict(package="vllm_pqx", commit="412a4f3cddc8b80dd621ae5ad24f651208125576", schema="vllm_pqx.mxl1.v1",
+                contract_sha256="7bc917e4891d2c1f2533702fd8be7fd59904956ad0e90a7df045762cf0edc776", source_sha256="ef77323ca3053f70986515653b11288f127a638992a70d78ea3065f9c31bd0ec")
 GATE_SCOPE, ROUTE_CENSUS_API = "bind_time_static_route_census", "vllm_pqx.ops.urtq1_route_census"
 ACTIVATION_CONTRACT = "per_leaf_prefill_activation_v2"
 ACTIVATION_CAPABILITY_TOKEN = "per_leaf_activation_precision_v2"

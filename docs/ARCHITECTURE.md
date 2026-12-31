@@ -16867,7 +16867,7 @@ Replay removes only pricing inputs and per-expert plane inventories to check the
 Both export paths derive the boundary from the pinned model profile and release topology.
 Only an effective URTQ1 quarter rate selects PQX 1.1. The exporter checks stored and per-rank resident
 bytes against the solve and writes `SHA256SUMS`. MXL1 plans require the separate `PIN_MXL1` reader
-at `fd6aa344135bd2fe9f789541da1ad76fa01fc694` and explicit experiment export.
+at `412a4f3cddc8b80dd621ae5ad24f651208125576` and explicit experiment export.
 Native search and serving parity, live allocation, KL, bpp and work
 per joule on the target hardware remain release gates. No default menu changes.
 
