@@ -3242,7 +3242,11 @@ def test_federated_unit_uses_the_plan_menu(world, sealed_tensors):
 
     rates = [0.5, 0.75, 1, 1.25, 1.5, 1.75]
     encode = dict(world.encode, experts=1, experts_per_unit=1, menus=dict(MENUS, routed=rates))
-    plan = D.make_plan(world.pins["capture"], dict(encode, allow_v11=True))
+    legacy = D.make_plan(world.pins["capture"], dict(encode, menus=MENUS))
+    # The original v5 volunteer menu predates the native encoder contract.
+    plan = dict(legacy, schema="dsv41.dag.v5", allow_v11=True, menus=encode["menus"])
+    native = D.make_plan(world.pins["capture"], dict(encode, allow_v11=True))
+    assert native == dict(plan, numeric_contract="urtq1-2")
     unit = next(u for u in plan["units"] if u["kind"] == "experts")
     out, bind = world.tmp / "federated", dict(unit=unit["id"])
     fixtures.unit_files(out, unit, plan, {}, bind)
@@ -3257,7 +3261,8 @@ def test_federated_unit_uses_the_plan_menu(world, sealed_tensors):
         leaf, label = key.split("|")
         receipts.append(wire.ServerVerifiedReceipt("2" * 64, A, unit["id"], leaf, leaf.rsplit(".", 1)[1],
             1, label, digest, 0.5, True, "CANDIDATE", runtime).signed(seed))
-    legacy = D.make_plan(world.pins["capture"], dict(encode, menus=MENUS))
+    with pytest.raises(ValueError, match="numeric_contract"):
+        fed.write_federated_unit(out, dict(spec, plan_doc=native), receipts, verifier_key=public)
     for doc, flag in ((plan, False), (legacy, True), (plan, 1)):
         with pytest.raises(ValueError, match="allow_v11 differs"):
             fed.write_federated_unit(out, dict(spec, plan_doc=doc, allow_v11=flag), receipts, verifier_key=public)
