@@ -2,7 +2,7 @@
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from fractions import Fraction
-from math import ceil, fsum, isfinite, sqrt
+from math import ceil, isfinite, sqrt
 from pathlib import Path
 
 import numpy as np
@@ -11,11 +11,10 @@ from . import pact_sparse_select as select, pact_routed_tiered_dp as dp, pqx_dsv
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
 from .pact_campaign_io import campaign_label
 from .pqx_dsv41_pool import check, encode_dsv41_json, load_dsv41_json, menu_of, need, plan_allows_v11, routed_format
-from .pqx_sparse_fit import fit_sparse_pool
+from .pqx_sparse_costs import URTQ, _sparse_rate_menu, fit_sparse_pool
 
 POLICY = "prismaquant.dsv41_sparse_policy.v1"
 MX_MOE_PASS_ROWS = 2048  # vllm-pqx e0754af82, runtime_contract.py
-URTQ = "URTQ1"
 
 
 def read_policy(ref, file_pin, execution):
@@ -92,87 +91,6 @@ def validate_policy(policy, plan):
         curve = check.mapping(policy["mxl1"], where="MXL1 distortion curve")
         need(curve and all(plan["waves"][0]["codec_family"].get(q) == URTQ and type(d) in (float, int) and isfinite(d) and d > 0
                            for q, d in curve.items()), "invalid MXL1 distortion curve")
-
-
-def _paired_distortion(menu, rates, distortion):
-    """Keep the least favorable span ratio. Compare only complete measured URTQ1 triples."""
-    adjusted = distortion.copy()
-    for i, low in menu.items():
-        for j, high in menu.items():
-            if rates[j] > rates[i] and all(a < b for a, b in zip(low, high, strict=True)):
-                adjusted[i] = min(adjusted[i], distortion[j] * max(a / b for a, b in zip(low, high, strict=True)))
-    return adjusted
-
-
-def _sparse_rate_menu(doc, prices, policy, planning, *, research=False):
-    """Pool URTQ1 sensitivity across rates. Preserve fitted MXL1 prices and separate research arms."""
-    surface = prices.surface
-    plan = doc["sparse_evidence"]["seal"]["plan"]
-    rungs, families = surface.tier_rungs, plan["waves"][0]["codec_family"]
-    objective = dp.pooled_objective(policy["solve"])
-    encoded = {q: f for q, f in families.items() if f != layout.NATIVE_MXFP4}
-    need(encoded == plan.get("codec_family", dict.fromkeys(encoded, URTQ)), "unsupported sparse encoder family")
-    distortion = np.array([dp.rate_distortion(layout.rate(q)) if str(q) in encoded else 0. for q in rungs])
-    formats = {i: routed_format(plan, layout.rate(q), allow_v11=plan_allows_v11(plan))
-               for i, q in enumerate(rungs) if distortion[i]}
-    family = np.array([families[str(q)] for q in rungs])
-    cubic = [i for i in formats if family[i] == URTQ]
-    lattice = family == "MXL1"
-    need(cubic or not objective, "flip_mu needs a URTQ1 rung")
-    skip = {(u["layer"], e, q) for wave in plan["waves"] for u in wave["units"] for e, q in u["fill_cells"]}
-    rows, masks, codecs, exposures = [], [], [], []
-    for layer in surface.layers:
-        stack = f"layers.{layer}.ffn.experts"
-        per_projection = np.asarray(doc["routing_evidence"]["stacks"][stack]["span_exposure"]).sum(axis=1)
-        visits = per_projection.sum(axis=0)
-        visits = visits / (visits.sum() * len(surface.layers))
-        beta = surface.routing_prior_beta
-        adjusted = (1 - beta) * per_projection + beta * per_projection.mean(axis=1, keepdims=True)
-        states = np.asarray(plan["cell_states"][str(layer)])
-        for e, weight in enumerate(visits):
-            allowed = prices.available_mask[layer][e].copy()
-            if planning:
-                missing = states[e] == layout.MISSING
-                for i in np.flatnonzero(~missing & ~allowed):
-                    missing[:i] &= family[:i] != family[i]
-                allowed |= missing
-            costs = sum((v[e] * prices.theta[layer][e]) * shape
-                        for v, shape in zip(adjusted, surface.s_tilde[layer], strict=True))
-            labels = family.tolist()
-            if objective or research:
-                paired = {}
-                for i, fmt in formats.items():
-                    if labels[i] == URTQ and prices.available_mask[layer][e, i] and (layer, e, rungs[i]) not in skip:
-                        spans = (doc["per_unit"][f"{stack}.{e}.w{w}"][fmt]["span_b2"] for w in (2, 1, 3))
-                        paired[i] = tuple(map(fsum, zip(*spans, strict=True)))
-                # Each projection pools its own admitted observations. A rejected peer cannot erase those observations.
-                levels = []
-                for p in range(len(surface.projections)):
-                    valid = [i for i in cubic if np.isfinite(prices.observed_b2[layer][p, e, i])
-                             and (layer, e, rungs[i]) not in skip] or cubic
-                    shapes = surface.s_tilde[layer][p]
-                    sensitivity = adjusted[p, e] * prices.theta[layer][e]
-                    levels.append(fsum(sensitivity * shapes[i] / distortion[i] for i in valid) / len(valid))
-                level = fsum(levels)
-                flip = objective["mu"] * weight if objective else 0.
-                if objective:
-                    pooled = level * _paired_distortion(paired, rungs, distortion) + flip * distortion
-                    if lattice.any():
-                        need(not flip or level > 0, "MXL1 flip cost needs positive URTQ1 sensitivity")
-                        pooled[lattice] = costs[lattice] * (1 + flip / level if flip else 1)
-                    costs = pooled
-                if research and prices.available_mask[layer][e].any():
-                    for q, d in policy.get("mxl1", {}).items():
-                        i = rungs.index(int(q))
-                        alternative = (level + flip) * d
-                        if alternative < costs[i] or not allowed[i]:
-                            costs[i], labels[i], allowed[i] = alternative, "MXL1", True
-            need(np.isfinite(costs).all() and (costs >= 0).all(), "invalid sparse objective")
-            rows.append(costs)
-            masks.append(allowed)
-            codecs.append(labels)
-            exposures.append(weight)
-    return np.array(rows), np.array(masks), codecs, exposures
 
 
 def _mx_workspace(hidden, width, top_k, ranks):

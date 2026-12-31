@@ -137,7 +137,7 @@ def b2_writer_files(*, allow_v11=False, plan=None):
     """Checkout Python modules hashed into the B2 writer identity."""
     base = ("pqx_dsv41_dag.py", "pqx_dsv41_workers.py", "pqx_dsv41_contract.py", "pqx_dsv41_pool.py")
     if is_sparse_plan(plan):
-        base += (*SPARSE_FILES, "pact_sparse_select.py", "pact_routed_tiered_dp.py")
+        base += (*SPARSE_FILES, "pact_sparse_select.py", "pact_sparse_surface.py", "pact_routed_tiered_dp.py")
     if plan and "codec_family" in plan:
         return tuple(dict.fromkeys((*base, "pqx_dsv41_pool.py", "mxl1.py", *V11_B2_FILES)))
     return (*base, *V11_B2_FILES) if allow_v11 else base
@@ -2408,8 +2408,8 @@ def graph(docs, out, until, fleet, documents, launcher, store):
     worker_sha = tree_sha(Path(__file__).parent, worker_files(allow_v11=plan_allows_v11(plan), plan=plan))
 
     if "sparse_policy" in docs:
-        price_sha = tree_sha(Path(__file__).parent, ("pqx_sparse_wave.py", "pqx_sparse_fit.py", "pqx_b2_receipts.py",
-                             "pact_sparse_select.py", "pact_routed_tiered_dp.py", "pact_campaign_prices.py",
+        price_sha = tree_sha(Path(__file__).parent, ("pqx_sparse_wave.py", "pqx_sparse_costs.py", "pqx_b2_receipts.py",
+                             "pact_sparse_select.py", "pact_sparse_surface.py", "pact_routed_tiered_dp.py", "pact_campaign_prices.py",
                              "pqx_topology.py", "mxl1.py", "pact_exact_v2.py"))
 
     shared = dict(capture={k: capture[k] for k in ("root", "sha256")} | dict(kept=pins["continuation"]["parts"]),

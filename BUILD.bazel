@@ -1007,6 +1007,19 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/pact_sparse_surface",
+    srcs = [
+        "prismaquant/pact_sparse_surface.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/pact_routed_tiered_dp",
+        ":prismaquant/pact_selective_manifest",
+        "@pq_pip//numpy",
+    ],
+)
+
+pq_py_library(
     name = "prismaquant/priced_cell",
     srcs = [
         "prismaquant/priced_cell.py",
@@ -6471,24 +6484,6 @@ pq_py_library(
 )
 
 pq_py_library(
-    name = "prismaquant/pqx_sparse_fit",
-    srcs = [
-        "prismaquant/pqx_sparse_fit.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/digests",
-        ":prismaquant/pact_campaign_prices",
-        ":prismaquant/pact_sparse_select",
-        ":prismaquant/pqx_b2_receipts",
-        ":prismaquant/pqx_dsv41_contract",
-        ":prismaquant/pqx_dsv41_pool",
-        ":prismaquant/pqx_dsv41_sparse",
-        "@pq_pip//numpy",
-    ],
-)
-
-pq_py_library(
     name = "experiments/allocator_endpoint_validation",
     srcs = [
         "experiments/allocator_endpoint_validation.py",
@@ -8006,8 +8001,8 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/pact_routed_tiered_dp",
-        ":prismaquant/pact_sparse_select",
-        ":prismaquant/pqx_sparse_fit",
+        ":prismaquant/pact_sparse_surface",
+        ":prismaquant/pqx_sparse_costs",
     ],
 )
 
@@ -8803,8 +8798,8 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
-        ":prismaquant/pact_routed_tiered_dp",
         ":prismaquant/pact_selective_manifest",
+        ":prismaquant/pact_sparse_surface",
         "@pq_pip//numpy",
     ],
 )
@@ -9392,6 +9387,25 @@ pq_py_library(
     name = "archive/union_cache_2026-07-30/tools/patch_union_from_pareto",
     srcs = [
         "archive/union_cache_2026-07-30/tools/patch_union_from_pareto.py",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/pqx_sparse_costs",
+    srcs = [
+        "prismaquant/pqx_sparse_costs.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+        ":prismaquant/pact_campaign_prices",
+        ":prismaquant/pact_routed_tiered_dp",
+        ":prismaquant/pact_sparse_surface",
+        ":prismaquant/pqx_b2_receipts",
+        ":prismaquant/pqx_dsv41_contract",
+        ":prismaquant/pqx_dsv41_pool",
+        ":prismaquant/pqx_dsv41_sparse",
+        "@pq_pip//numpy",
     ],
 )
 
@@ -10382,7 +10396,7 @@ pq_py_library(
         ":prismaquant/pqx_b2_receipts",
         ":prismaquant/pqx_dsv41_pool",
         ":prismaquant/pqx_dsv41_sparse",
-        ":prismaquant/pqx_sparse_fit",
+        ":prismaquant/pqx_sparse_costs",
         ":prismaquant/pqx_topology",
         "@pq_pip//numpy",
     ],
@@ -13644,6 +13658,7 @@ pq_py_library(
         "prismaquant/pact_routed_tiered_dp.py",
         "prismaquant/pact_selective_manifest.py",
         "prismaquant/pact_sparse_select.py",
+        "prismaquant/pact_sparse_surface.py",
         "prismaquant/pqx_b2_receipts.py",
         "prismaquant/pqx_dsv41_contract.py",
         "prismaquant/pqx_dsv41_dag.py",
@@ -13651,7 +13666,7 @@ pq_py_library(
         "prismaquant/pqx_dsv41_sparse.py",
         "prismaquant/pqx_dsv41_workers.py",
         "prismaquant/pqx_rates.py",
-        "prismaquant/pqx_sparse_fit.py",
+        "prismaquant/pqx_sparse_costs.py",
         "prismaquant/pqx_sparse_wave.py",
         "prismaquant/pqx_spec.py",
         "prismaquant/pqx_topology.py",

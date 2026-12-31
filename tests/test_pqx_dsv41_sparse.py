@@ -818,7 +818,7 @@ def test_pricing_changes_only_b2_identity(monkeypatch):
 
     def changed(path):
         files.add(path.name)
-        return A if path.name in {"pact_sparse_select.py", "pact_routed_tiered_dp.py"} else sha(path)
+        return A if path.name in {"pact_sparse_select.py", "pact_sparse_surface.py", "pact_routed_tiered_dp.py"} else sha(path)
 
     encoder = dag.encode_code_sha256(NUMERICS, {}, plan=plan)
     writer = dag.writer_sha256(plan=plan)
@@ -827,6 +827,7 @@ def test_pricing_changes_only_b2_identity(monkeypatch):
     assert {"pqx_dsv41_sparse.py", "pqx_dsv41_pool.py", "pact_selective_manifest.py",
             "pqx_dsv41_dag.py", "pqx_dsv41_workers.py"} <= files
     assert dag.writer_sha256(plan=plan) != writer
+    assert "pact_sparse_surface.py" in files
 
 
 def test_paired_plan_binds_only_exact_panel_or_complete_plan():
@@ -1096,7 +1097,7 @@ def test_sparse_reservation_can_save_rank_bytes_by_raising_the_rate():
 
 
 def test_mixed_flip_uses_only_urtq1_to_normalize_the_fitted_lattice_cost():
-    from prismaquant.pqx_sparse_wave import _sparse_rate_menu
+    from prismaquant.pqx_sparse_costs import _sparse_rate_menu
 
     families = {"256": "URTQ1", "640": "MXL1"}
     plan = dict(codec_family=families, waves=[dict(codec_family=families, units=[])],
@@ -1170,7 +1171,7 @@ def test_reverse_and_preload_read_only_new_files_including_guard_escapes(tmp_pat
 
 
 def test_discount_needs_a_complete_strict_win_in_every_span():
-    from prismaquant.pqx_sparse_wave import _paired_distortion
+    from prismaquant.pqx_sparse_costs import _paired_distortion
 
     curve = np.array([1., .25, .125])
     assert _paired_distortion({0: (1., 3.), 1: (4., 4.)}, [1, 2, 3], curve).tolist() == [.1875, .25, .125]
@@ -1571,7 +1572,7 @@ def test_tightest_target_requires_cheapest_real_acquisitions(anchor, budget):
 
 @pytest.mark.parametrize("refused", [192, 512])
 def test_guard_floor_and_common_expert_estimator(refused):
-    from prismaquant.pqx_sparse_wave import _sparse_rate_menu
+    from prismaquant.pqx_sparse_costs import _sparse_rate_menu
 
     rungs = (128, 192, 256, 512, 640)
     family = {str(q): "URTQ1" for q in rungs}
