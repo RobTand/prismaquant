@@ -18,17 +18,51 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     python3 -m venv /opt/prismaquant && install -d -o 65532 -g 65532 /cache /var/lib/prismaquant/volunteer
 # The NVIDIA container runtime supplies libnvidia-ml and nvidia-smi.
 ARG TARGETARCH
+ARG PQX_EXT_VERSION=0.4.1
+ARG PQX_EXT_SHA256_AMD64=e3ec9b662234fdd4b147414ad53ac78ff5aa17cd9286762d8257b92418f5d4e9
+ARG PQX_EXT_SHA256_ARM64=3b14005dace6178e6481e7930bcbf38890889d87e53a4f9afe137c75c19fff63
+ARG PQX_EXT_WHEEL_URL=
+ARG PQX_EXT_WHEEL_FILE=
+ARG PQX_EXT_WHEEL_SHA256=
 RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
+    --mount=type=bind,source=.,target=/src,readonly \
+    set -eu; \
     case "$TARGETARCH" in \
-      amd64) sha=e3ec9b662234fdd4b147414ad53ac78ff5aa17cd9286762d8257b92418f5d4e9 ;; \
-      arm64) sha=3b14005dace6178e6481e7930bcbf38890889d87e53a4f9afe137c75c19fff63 ;; \
+      amd64) default_sha="$PQX_EXT_SHA256_AMD64" ;; \
+      arm64) default_sha="$PQX_EXT_SHA256_ARM64" ;; \
       *) exit 1 ;; \
-    esac && \
-    pip install --only-binary=:all: --index-url https://download.pytorch.org/whl/cu130 torch==2.14.1+cu130 && \
+    esac; \
+    [ -z "$PQX_EXT_WHEEL_URL" ] || [ -z "$PQX_EXT_WHEEL_FILE" ] || exit 1; \
+    if [ -n "$PQX_EXT_WHEEL_URL$PQX_EXT_WHEEL_FILE" ]; then \
+        : "${PQX_EXT_WHEEL_SHA256:?custom wheel requires SHA-256}"; \
+        sha="$PQX_EXT_WHEEL_SHA256"; \
+    else \
+        sha="${PQX_EXT_WHEEL_SHA256:-$default_sha}"; \
+    fi; \
+    printf '%s' "$sha" | LC_ALL=C grep -zEq '^[0-9a-f]{64}$'; \
+    pip install --only-binary=:all: --index-url https://download.pytorch.org/whl/cu130 torch==2.14.1+cu130; \
     pip install --only-binary=:all: numpy==2.3.5 urllib3==2.6.3 packaging==25.0 cryptography==46.0.5 \
-    nvidia-ml-py==13.580.82 && \
-    echo "pqx-ext==0.4.1 --hash=sha256:$sha" | \
-    pip install --only-binary=:all: --no-deps --require-hashes -r /dev/stdin
+        nvidia-ml-py==13.580.82; \
+    if [ -n "$PQX_EXT_WHEEL_FILE" ]; then \
+        printf '%s' "$PQX_EXT_WHEEL_FILE" | LC_ALL=C grep -zEq '^[A-Za-z0-9._+][A-Za-z0-9._/+-]*\.whl$'; \
+        case "/$PQX_EXT_WHEEL_FILE" in */../*|*/./*) exit 1 ;; esac; \
+        real=$(realpath -e "/src/$PQX_EXT_WHEEL_FILE"); \
+        case "$real" in /src/*) [ -f "$real" ] ;; *) exit 1 ;; esac; \
+        printf '%s' "$real" | LC_ALL=C grep -zEq '^/[A-Za-z0-9._/+-]+\.whl$'; \
+        case "${real##*/}" in pqx_ext-*.whl) ;; *) exit 1 ;; esac; \
+        printf '%s  %s\n' "$sha" "$real" | sha256sum --check; \
+        pip install --only-binary=:all: --no-deps --no-index "$real"; \
+    elif [ -n "$PQX_EXT_WHEEL_URL" ]; then \
+        printf '%s' "$PQX_EXT_WHEEL_URL" | LC_ALL=C grep -zEq '^https://[A-Za-z0-9._~:/@!$&()*+,;=%-]+\.whl$'; \
+        case "${PQX_EXT_WHEEL_URL##*/}" in pqx_ext-*.whl) ;; *) exit 1 ;; esac; \
+        pip install --only-binary=:all: --no-deps "${PQX_EXT_WHEEL_URL}#sha256=${sha}"; \
+    else \
+        printf '%s' "$PQX_EXT_VERSION" | LC_ALL=C grep -zEq '^[0-9][0-9A-Za-z.+!-]*$'; \
+        printf 'pqx-ext==%s --hash=sha256:%s\n' "$PQX_EXT_VERSION" "$sha" | \
+        pip install --only-binary=:all: --no-deps --require-hashes -r /dev/stdin; \
+    fi; \
+    printf '%s\n' "$sha" > /opt/prismaquant/pqx-ext-wheel.sha256 && \
+    chmod 0444 /opt/prismaquant/pqx-ext-wheel.sha256
 WORKDIR /opt/prismaquant
 COPY prismaquant/__init__.py prismaquant/contract_checks.py prismaquant/digests.py \
      prismaquant/file_identity.py prismaquant/io_buffers.py prismaquant/io_rs.py prismaquant/io_engine.py \

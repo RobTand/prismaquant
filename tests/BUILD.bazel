@@ -2530,9 +2530,7 @@ pq_py_library(
     ],
     data = [
         "//:.github/workflows/release.yml",
-        "//:docker/Dockerfile.pq-relay",
-        "//:docker/Dockerfile.pq-worker",
-        "//:docker/Dockerfile.pq-worker-rocm",
+        "//:files/docker",
         "//:files/prismaquant",
         "test_volunteer_runtime_signing.py",
     ],
@@ -2542,6 +2540,8 @@ pq_py_library(
         "//:prismaquant/dag_federated_protocol",
         "//:prismaquant/digests",
         "//:prismaquant/wire_producer_contract",
+        "//:tools/__init__",
+        "//:tools/pqx_wheel_handoff",
         "@pq_pip//pytest",
         "@pq_pip//pyyaml",
     ],
@@ -8100,6 +8100,26 @@ pq_py_library(
         "//:prismaquant/memory_management",
         "@pq_pip//pytest",
         "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
+    name = "test_pqx_wheel_handoff_lib",
+    srcs = [
+        "test_pqx_wheel_handoff.py",
+    ],
+    data = [
+        "//:.github/workflows/release.yml",
+        "//:docker/Dockerfile.pq-worker",
+        "//:docker/Dockerfile.pq-worker-rocm",
+        "//:docker/docker-bake.hcl",
+        "//:tools/pqx_wheel_handoff.py",
+        "test_pqx_wheel_handoff.py",
+    ],
+    deps = [
+        "//:tools/__init__",
+        "//:tools/pqx_wheel_handoff",
+        "@pq_pip//pytest",
     ],
 )
 
@@ -16646,6 +16666,7 @@ pq_py_library(
     ],
     deps = [
         "//:prismaquant/__init__",
+        "//:prismaquant/dag_federated_contracts",
         "//:prismaquant/dag_federated_protocol",
         "//:prismaquant/dag_federated_r2_meter",
         "//:prismaquant/dag_federated_relay",
@@ -28052,6 +28073,7 @@ pq_py_test(
         "//:tools/pq_profile_child",
         "//:tools/pq_profile_records",
         "//:tools/pq_row_profile_observer",
+        "//:tools/pqx_wheel_handoff",
         "//:tools/prepare_dsv4_wikitext_inputs",
         "//:tools/prismaquant_runtime_snapshot",
         "//:tools/prismaquant_source_bootstrap",
@@ -28582,6 +28604,19 @@ filegroup(
 )
 
 pq_py_test(
+    name = "test_pqx_wheel_handoff",
+    path = "tests/test_pqx_wheel_handoff.py",
+    library = ":test_pqx_wheel_handoff_lib",
+    deps = [
+        "//:prismaquant/__init__",
+        "//:tools/build_platform_wheel",
+        "//:tools/build_rust_engines",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
     name = "test_json_profile_route_2651_cli_status_reports",
     path = "tests/test_json_profile_route_2651_cli_status_reports.py",
     library = ":test_json_profile_route_2651_cli_status_reports_lib",
@@ -29101,6 +29136,7 @@ pq_py_test(
         "//:tools/pq_profile_artifact.py",
         "//:tools/pq_profile_child.py",
         "//:tools/pq_row_profile_observer.py",
+        "//:tools/pqx_wheel_handoff.py",
         "//:tools/publish_artifact.py",
         "//:tools/qualify_fleet_host.py",
         "//:tools/quality_cpu_parity.py",

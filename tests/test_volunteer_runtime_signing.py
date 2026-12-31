@@ -462,14 +462,36 @@ def test_release_job_and_keyless_handoff():
 
 
 def test_native_image_pins():
+    from tools.pqx_wheel_handoff import check_repo_pins
+
+    pins = check_repo_pins(ROOT)
     images = ROOT / "docker"
+    bake = (images / "docker-bake.hcl").read_text()
+    for target in pins["sha256"]:
+        _, backend, arch = target.upper().split("-")
+        block = bake.split(f'target "{target}" {{', 1)[1].split("\n}", 1)[0]
+        assert "inherits" not in block and f'platforms = ["linux/{arch.lower()}"]' in block
+        prefix = f"PQX_EXT_{backend}_{arch}"
+        sha_arg = arch if backend == "CUDA" else "ROCM_AMD64"
+        assert dict(re.findall(r"(PQX_EXT_\w+)\s*=\s*(PQX_EXT_\w+)", block)) == {
+            "PQX_EXT_VERSION": f"PQX_EXT_{backend}_VERSION",
+            f"PQX_EXT_SHA256_{sha_arg}": f"{prefix}_SHA256",
+            **{f"PQX_EXT_WHEEL_{k}": f"{prefix}_WHEEL_{k}" for k in ("URL", "FILE", "SHA256")},
+        }
     cuda = (images / "Dockerfile.pq-worker").read_text()
     assert "ARG TARGETARCH" in cuda and "--require-hashes" in cuda
     for arch, sha in (("amd64", "e3ec9b662234fdd4b147414ad53ac78ff5aa17cd9286762d8257b92418f5d4e9"),
                       ("arm64", "3b14005dace6178e6481e7930bcbf38890889d87e53a4f9afe137c75c19fff63")):
-        assert f"{arch}) sha={sha}" in cuda
+        assert f"ARG PQX_EXT_SHA256_{arch.upper()}={sha}" in cuda
     rocm = (images / "Dockerfile.pq-worker-rocm").read_text()
-    assert "#sha256=126f00ae5c014c4ec919e30ab08dd59a934f0686ffd16ee2eedcc71c1c83e6ee" in rocm
+    assert "ARG PQX_EXT_SHA256_ROCM_AMD64=126f00ae5c014c4ec919e30ab08dd59a934f0686ffd16ee2eedcc71c1c83e6ee" in rocm
+    assert "ARG PQX_EXT_DEFAULT_WHEEL_URL=https://github.com/RobTand/pqx-ext/releases/download/v0.4.1/" in rocm
+    for image in (cuda, rocm):
+        for arg in ("VERSION=0.4.1", "WHEEL_FILE=", "WHEEL_URL=", "WHEEL_SHA256="):
+            assert f"ARG PQX_EXT_{arg}" in image.splitlines()
+        for token in ("--mount=type=bind,source=.,target=/src,readonly", "sha256sum --check",
+                      "chmod 0444 /opt/prismaquant/pqx-ext-wheel.sha256"):
+            assert token in image
     relay = (images / "Dockerfile.pq-relay").read_text()
     for token in ("USER 65532:65532", "HEALTHCHECK", "8443/healthz", '"--host", "0.0.0.0", "--port", "8443"',
                   "prismaquant.dag_federated_relay", "/var/lib/prismaquant/relay"):

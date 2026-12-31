@@ -4,7 +4,7 @@ import { DurableObject } from "cloudflare:workers";
 
 const DOMAIN = "application/vnd.prismaquant.r2-capability.v2+json";
 const ID = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/;
-const RATE = /^URTQ1_KA(?:[1-8]_M0000|[1-6]_MAAAA)$/;
+const RATE = /^URTQ1_KA(?:0_M(?:5555|7777)|1_M(?:1111|7777)|[1-8]_M0000|[1-6]_MAAAA)$/;
 const now = () => Math.floor(Date.now() / 1000);
 const hexBytes = hex => Uint8Array.from(hex.match(/../g), pair => parseInt(pair, 16));
 const hex = buffer => Array.from(new Uint8Array(buffer), b => b.toString(16).padStart(2, "0")).join("");

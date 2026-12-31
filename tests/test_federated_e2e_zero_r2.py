@@ -320,30 +320,25 @@ def status(x):
     return record
 
 
-def collect(x, *, expected_refused=0, dsv41=False):
-    x.now += 1
-    result = x.pump.tick()
-    menu = x.manifest.expected_rate_bytes_map
-    assert len(result["refused"]) == expected_refused and len(result["collected"]) == 3 * len(menu)
-    assert len(result["claims"]) == len(menu) and not x.client.poll()
-    assert {c.upload.rate_label for c in result["claims"]} == menu.keys()
-    keys = x.controller.pending_staging_acks(x.client.queue)
-    assert len(keys) == len(menu) and set(keys) <= set(x.store.list_keys()["keys"])
+def verify_cell(x, manifest, grant, claims, *, dsv41):
+    assert grant.manifest_sha256 == manifest.sha256
+    assert len(claims) == len(manifest.expected_rate_bytes_map)
+    assert {c.upload.rate_label for c in claims} == manifest.expected_rate_bytes_map.keys()
     weights = {role: np.full((16, 16), 2**i, dtype=np.float32) for i, role in enumerate(wire.EXPERT_ROLE_ORDER)}
-    verifier = ExpertVerifier(manifest=x.manifest, controller_public_key=MINT.public_key, leaf_ids=LEAVES,
+    verifier = ExpertVerifier(manifest=manifest, controller_public_key=MINT.public_key, leaf_ids=LEAVES,
                               weights=weights, h13=x.data["GRAM_H13"], h2=x.data["GRAM_H2"],
                               dsv41=dsv41, max_row_rel_frob=2.0 if dsv41 else None,
-                              verifier_seed=VERIFIER, trusted_producer_runtime=x.manifest.software, clock=lambda: x.now)
-    for claim in result["claims"]:
-        assert claim.lease_sha256 == x.grant.sha256
+                              verifier_seed=VERIFIER, trusted_producer_runtime=manifest.software, clock=lambda: x.now)
+    for claim in claims:
+        assert claim.lease_sha256 == grant.sha256
         row = x.controller.one("SELECT path,record_sha256 FROM v2_uploads WHERE token=? AND rate=?",
-                               x.grant.upload_token_id, claim.upload.rate_label)
+                               grant.upload_token_id, claim.upload.rate_label)
         raw = Path(row["path"]).read_bytes()
         assert bytes_sha256hex(raw) == row["record_sha256"]
         doc = wire.loads(raw)
-        assert wire.WorkerClaimEnvelope.parse(doc["claim"]) == claim and doc["lease"] == asdict(x.grant)
+        assert wire.WorkerClaimEnvelope.parse(doc["claim"]) == claim and doc["lease"] == asdict(grant)
         data = (Path(row["path"]).parent / claim.upload.wire_sha256).read_bytes()
-        receipts = verify_expert_wire_v2(verifier, claim, data, lease=x.grant,
+        receipts = verify_expert_wire_v2(verifier, claim, data, lease=grant,
                                          worker_public_key=wire.ed25519_public_key(WORKER))
         assert len(receipts) == 3 and all(r.worker_claim_sha256 == claim.sha256
                                           and r.authentic(wire.ed25519_public_key(VERIFIER)) for r in receipts)
@@ -354,13 +349,28 @@ def collect(x, *, expected_refused=0, dsv41=False):
                 assert receipt.fp64_row_collapse_guard_passed is not role.guard_rejected
         else:
             assert all(r.fp64_row_collapse_guard_passed for r in receipts)
-    assert x.controller.commit(x.manifest.sha256, x.grant.attempt_id, trusted_verification_passed=True)
+    assert x.controller.commit(manifest.sha256, grant.attempt_id, trusted_verification_passed=True)
+
+
+def ack_candidates(x, keys):
     for key in keys:
         assert x.store._path(key).exists()
         x.client.flush_staging_ack(x.controller)
         assert not x.store._path(key).exists()
     assert not x.controller.pending_staging_acks(x.client.queue)
     assert not set(keys) & set(x.store.list_keys()["keys"])
+
+
+def collect(x, *, expected_refused=0, dsv41=False):
+    x.now += 1
+    result = x.pump.tick()
+    menu = x.manifest.expected_rate_bytes_map
+    assert len(result["refused"]) == expected_refused and len(result["collected"]) == 3 * len(menu)
+    assert len(result["claims"]) == len(menu) and not x.client.poll()
+    keys = x.controller.pending_staging_acks(x.client.queue)
+    assert len(keys) == len(menu) and set(keys) <= set(x.store.list_keys()["keys"])
+    verify_cell(x, x.manifest, x.grant, result["claims"], dsv41=dsv41)
+    ack_candidates(x, keys)
     token = MINT.authorize("REAP", x.now + 30)
     assert read_json(x.meter + "/v2/reap", method="POST", data=b"", headers={"Authorization": "Bearer " + token}) == []
     x.now += 1
@@ -404,6 +414,52 @@ def test_dsv41_quarter_rate_worker_uploads_and_verification(fleet):
     assert x.serve() == [5] and x.menus == [(0.5, 0.75, 1, 1.25, 1.5, 1.75)]
     assert x.grant.binding_mode == "DIRECT" and not x.worker.active_path.exists()
     collect(x, dsv41=True)
+
+
+@pytest.mark.parametrize("fleet", [REMOTE], indirect=True)
+@pytest.mark.parametrize("expert", [(0.5, 0.75, 1, 1.25, 1.5, 1.75)], indirect=True)
+def test_dsv41_sparse_heterogeneous_per_expert_rate_menus(fleet):
+    x = fleet
+    menus = {"expert-a": (0.75,), "expert-b": (0.5, 1.25, 1.75)}
+    jobs = [x.prepare(replace(x.manifest, computation=replace(x.manifest.computation, candidate_rate_menu=menu)), cell)
+            for cell, menu in menus.items()]
+    manifests = [job["manifest"] for job in jobs]
+    x.pump = RelayPump(x.controller, x.client, manifests)
+    for job in jobs:
+        x.controller.offer(queue=REMOTE, **job)
+        assert not x.pump.tick()["refused"]
+    sidecars = {key for job in jobs for key in job["sidecar_keys"].values()}
+    assert set(x.store.list_keys()["keys"]) == sidecars
+
+    # Starting the second cell can collect claims from the first.
+    batches, tick = [], x.pump.tick
+
+    def record():
+        result = tick()
+        assert not result["refused"]
+        batches.append(result)
+        return result
+
+    x.pump.tick = record
+    assert x.serve() == [5] and not x.worker.active_path.exists()
+    x.now += 1
+    record()
+    grants = [g for batch in batches for g in batch["grants"]]
+    claims = [c for batch in batches for c in batch["claims"]]
+    assert len(grants) == len(x.menus) == 2
+    assert {g.cell_id: menu for g, menu in zip(grants, x.menus, strict=True)} == menus
+    assert len(claims) == 4 and sum(len(batch["collected"]) for batch in batches) == 12
+    for manifest in manifests:
+        grant, = [g for g in grants if g.cell_id == manifest.cell_id]
+        assert grant.trust_class == REMOTE and grant.binding_mode == "DIRECT"
+        verify_cell(x, manifest, grant, [c for c in claims if c.lease_sha256 == grant.sha256], dsv41=True)
+    keys = x.controller.pending_staging_acks(REMOTE)
+    assert len(keys) == 4 and set(x.store.list_keys()["keys"]) == sidecars | set(keys)
+    ack_candidates(x, keys)
+    for key in sidecars:
+        x.controller.staging_store.access("ACK", MINT.authorize("ACK", x.now + 60, key))
+        assert not x.store._path(key).exists()
+    assert not x.store.list_keys()["keys"] and not x.client.poll()
 
 
 def test_signed_zero_r2_lifecycle(fleet):

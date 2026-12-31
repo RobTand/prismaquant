@@ -3627,6 +3627,20 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "tools/pqx_wheel_handoff",
+    srcs = [
+        "tools/pqx_wheel_handoff.py",
+    ],
+    data = [
+        ".github/workflows/release.yml",
+        "docker/Dockerfile.pq-worker",
+        "docker/Dockerfile.pq-worker-rocm",
+        "docker/docker-bake.hcl",
+        "tools/pqx_wheel_handoff.py",
+    ],
+)
+
+pq_py_library(
     name = "prismaquant/pact_checkpoint_files",
     srcs = [
         "prismaquant/pact_checkpoint_files.py",

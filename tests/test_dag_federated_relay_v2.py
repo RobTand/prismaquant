@@ -6,6 +6,7 @@ from dataclasses import asdict, replace
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
+import re
 from threading import get_ident
 import tomllib
 
@@ -30,6 +31,18 @@ RATE = "URTQ1_KA2_MAAAA"
 SHA_ABC = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
 KEY = f"candidate/campaign/cell/{TOKEN_ID}/{RATE}"
 NOW = 1800000000
+
+
+def test_r2_worker_accepts_exact_v11_rate_names():
+    from prismaquant.dag_federated_contracts import _FED_RATE_NAMES
+
+    worker = (ROOT / "deploy/cloudflare/r2_upload_meter_worker.js").read_text()
+    pattern, = re.findall(r"^const RATE = /(.+)/;$", worker, re.MULTILINE)
+    rate = re.compile(pattern)
+    names = set(_FED_RATE_NAMES.values())
+    assert len(names) == 18 and all(rate.fullmatch(name) for name in names)
+    candidates = (f"URTQ1_KA{k}_M{mask:04X}" for k in range(10) for mask in range(65536))
+    assert set(filter(rate.fullmatch, candidates)) == names
 
 
 @pytest.fixture
