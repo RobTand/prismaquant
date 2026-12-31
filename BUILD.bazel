@@ -4990,6 +4990,10 @@ pq_py_library(
     srcs = [
         "prismaquant/pqx_dsv41_contract.py",
     ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+    ],
 )
 
 pq_py_library(
@@ -9367,6 +9371,7 @@ pq_py_library(
         ":prismaquant/dag_worker_telemetry",
         ":prismaquant/digests",
         ":prismaquant/io_engine",
+        ":prismaquant/pqx_dsv41_contract",
         ":prismaquant/pqx_dsv41_dag",
         ":prismaquant/urtq_names",
         ":prismaquant/urtq_spec",

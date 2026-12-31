@@ -244,12 +244,9 @@ def factor_gram(hess, n_samples, *, is_moe_expert=False, prior=None, max_beta=1.
     return _factor_metric(hess, min(beta, float(max_beta)), sigma)
 
 
-def factor_dsv41_gram(hess, n_samples, prior, role) -> GramFactor:
-    """Gate and up share the layer prior. Only an unvisited down projection needs a near-miss Gram."""
-    from .pqx_dsv41_contract import routed_schedule
-
-    _check_encode(type(n_samples) is int and n_samples >= 0 and role in ("w1", "w2", "w3"), "routed Gram inputs")
-    _check_encode((prior is not None) == (role != "w2" or not n_samples), "routed Gram prior")
+def factor_routed_gram(hess, n_samples, prior, beta, sigma_reg) -> GramFactor:
+    """Factor a routed metric with the caller's feedback and damping schedule."""
+    _check_encode(0 <= beta <= 1 and math.isfinite(sigma_reg) and sigma_reg > 0, "routed Gram schedule")
     if prior is not None:
         blended = shrink_cold_expert_gram(hess, prior, n_samples)
         _check_encode((prior.diagonal() > 0).any() and (n_samples or not hess.any()), "routed Gram signal")
@@ -258,7 +255,7 @@ def factor_dsv41_gram(hess, n_samples, prior, role) -> GramFactor:
         _check_gram(hess, "routed Gram")
         _check_encode((hess.diagonal() > 0).any(), "routed Gram signal")
     _check_encode(len(hess) % 16 == 0, "routed Gram width")
-    return _factor_metric(hess, *routed_schedule(n_samples, len(hess), role))
+    return _factor_metric(hess, beta, sigma_reg)
 
 
 def _factor_metric(hess, beta, sigma):
@@ -444,6 +441,16 @@ def store_scales(u, v, live_in=None, live_out=None):
     _check_encode(_check_stored(su, u, live_in, "bf16") and _check_stored(sv, v, live_out, "bf16"),
              "a live scale leaves the BF16 range")
     return su, sv, "bf16"
+
+
+def shrink_routed_price(raw, samples):
+    """Shrink the mean-one SwiGLU price toward one. Reserve one visit per calibration sequence for noise."""
+    _check_encode(type(samples) is int and samples > 0 and raw.ndim == 1 and raw.numel()
+                  and torch.isfinite(raw).all() and (raw >= 0).all(), "routed output price")
+    p = raw.double()
+    mean = p.mean()
+    alpha = max(0., 1. - 256 / samples)
+    return torch.where(mean == 0, 1., 1. + alpha * (p / mean - 1.)).float()
 
 
 def output_price(p_out, n, device, floor_ratio=FISHER_FLOOR_RATIO):

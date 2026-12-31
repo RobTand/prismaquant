@@ -22,7 +22,9 @@ from .digests import DIRECT_ASCII_STRICT, IncrementalSha256, bytes_sha256hex, is
 from .io_engine import ordered_process_map
 from .pact_campaign_io import pinned_bytes, read_pin
 from .pact_routed_tiered_dp import DEFAULT_MIN_RUNG_Q256, ROUTING_EVIDENCE_KIND, ROUTING_EVIDENCE_SCHEMA
-from .pqx_dsv41_contract import DECISION_SCHEMA_V2, check_decision_v2_agreement, check_method, measured, rejections
+from .pqx_dsv41_contract import (
+    DECISION_SCHEMA_V2, ROUTED_ENCODER, RoutedInputs, check_decision_v2_agreement, check_method, measured, rejections, valid_routed_price,
+)
 from .pqx_release_compiler import STREAM_BLOCK_BYTES, _OPEN, _disk_gate_for, _hash_pipeline
 from .pqx_spec import TORCH_TO_WIRE_DTYPE, resolve_moe_expert_role
 from .safetensors_header import read_descriptor_header, safetensors_header_spans
@@ -126,7 +128,7 @@ def pool_file_header(path):
     return header, start
 
 
-def _check_b2_row(row, header, guard, where, *, allow_v11=False):
+def _check_b2_row(row, header, guard, where, *, allow_v11=False, numeric_contract=None):
     """One marker row against the tensor records of its file and the campaign guard."""
     rate, names = parse_urtq_format_name(row["format"], allow_v11=allow_v11), [f"{row['leaf']}|{row['format']}.{p}" for p in PLANES]
     check.require(all(n in header for n in names), f"{where}: the file lacks a tensor of the cell")
@@ -135,8 +137,10 @@ def _check_b2_row(row, header, guard, where, *, allow_v11=False):
                   f"{where}: rate or wire bytes differ from the tensors")
     check.require(row["guard_version"] == guard["version"] and row["guard"].keys() == {"rel_frob", "max_row_rel_frob", "reasons"}, f"{where}: guard record")
     if ".ffn.experts." in row["leaf"]:
-        from .pqx_dsv41_contract import valid_routed_price
-        check.require(valid_routed_price(row, allow_v11=allow_v11), f"{where}: routed experts require unit prices or verified SwiGLU prices")
+        check.require(valid_routed_price(row, numeric_contract=numeric_contract),
+                      f"{where}: routed experts require unit prices or verified SwiGLU prices")
+    else:
+        check.require("numeric_contract" not in row and "price_sha256" not in row, f"{where}: routed price on a dense leaf")
     g = row["guard"]
     why = rejections(row["proxy_error"], g, guard["max_row_rel_frob"])
     rel, worst = g["rel_frob"], g["max_row_rel_frob"]
@@ -236,7 +240,7 @@ def pool_tensor_digests(path, tensors_sha256, names, stage8=None, *, observed_ce
     return out
 
 
-def read_unit(root, evidence, part, digest, *, federated=False, allow_v11=False, base_pool=None):
+def read_unit(root, evidence, part, digest, *, federated=False, allow_v11=False, base_pool=None, numeric_contract=None):
     """``[(marker row, file, tensor digest)]`` of one work unit. ``file`` is relative to the pool."""
     here, cells, seen = Path(root) / part, [], []
     held = sorted(here.rglob("*"))
@@ -251,6 +255,7 @@ def read_unit(root, evidence, part, digest, *, federated=False, allow_v11=False,
                   and bind == evidence["bound"] | dict(unit=part, claim=bind["claim"]), f"{part}: another decision, or no claim")
     check.require({p.relative_to(here).as_posix() for p in held if not p.is_dir()} == {RECORD, *files, *record["markers"]}
                   and {str(Path(m).with_suffix(".safetensors")) for m in record["markers"]} == files.keys(), f"{part}: missing or extra files")
+    unit_prices = set()
     for name, sha in sorted(record["markers"].items()):
         marker, file = read_pin(here, dict(path=name, sha256=sha)), str(Path(name).with_suffix(".safetensors"))
         where, data = f"{part}/{name}", f"{part}/{file}"
@@ -259,16 +264,26 @@ def read_unit(root, evidence, part, digest, *, federated=False, allow_v11=False,
         check.require(marker["digests"] == {k: evidence[k] for k in ("config_sha256", "index_sha256")}, f"{where}: another checkpoint")
         header, _ = pool_file_header(here / file)
         check.require(sum(h["data_offsets"][1] - h["data_offsets"][0] for h in header.values()) == files[file]["bytes"], f"{where}: payload bytes")
-        own = [n for row in marker["rows"] for n in _check_b2_row(row, header, evidence["guard"], f"{where}: {row['leaf']}|{row['format']}", allow_v11=allow_v11)]
+        own = []
+        for row in marker["rows"]:
+            own.extend(_check_b2_row(row, header, evidence["guard"], f"{where}: {row['leaf']}|{row['format']}",
+                                     allow_v11=allow_v11, numeric_contract=numeric_contract))
+            if row.get("unit_price"):
+                unit_prices.add(row["leaf"])
+            cell = {k: row[k] for k in ("leaf", "format", "shape", "scale_dtype", "admitted", "guard", "rejected")}
+            if "numeric_contract" in row:
+                cell.update(samples=row["samples"], price_sha256=row.get("price_sha256"), floored_rows=row["floored_rows"])
+            cells.append((cell, data, files[file]["tensors_sha256"]))
         check.require(len(own) == len(header) and set(own) == header.keys(), f"{where}: a tensor without a cell, or a duplicate cell")
-        cells += [({k: row[k] for k in ("leaf", "format", "shape", "scale_dtype", "admitted", "guard", "rejected")}, data, files[file]["tensors_sha256"]) for row in marker["rows"]]
         seen += [[row["leaf"], row["rate"], row["admitted"]] for row in marker["rows"]]
+    if numeric_contract is not None:
+        check.require(sorted(unit_prices) == record.get("unit_price_leaves"), f"{part}: inconsistent unit price leaves")
     check.require(sorted(seen) == record["cells"], f"{part}: the cells differ from the unit record")
     return cells
 
 
-def _read_item(root, evidence, federated, allow_v11, base_pool, item):
-    return read_unit(root, evidence, *item, federated=federated, allow_v11=allow_v11, base_pool=base_pool)
+def _read_item(root, evidence, item, **policy):
+    return read_unit(root, evidence, *item, **policy)
 
 
 def read_pool(root, plan, evidence, workers=None):
@@ -290,8 +305,16 @@ def read_pool(root, plan, evidence, workers=None):
                       "invalid merged pool base_pool provenance")
     check.require({p.name for p in root.iterdir()} == manifest["units"].keys() | {MANIFEST}, "missing or extra pool units")
     federated = manifest.get("federated_candidate") is True
-    for part in ordered_process_map(partial(_read_item, str(root), evidence, federated, allows_v11(plan), base_pool), sorted(manifest["units"].items()), max_workers=workers):
+    contract = manifest.get("numeric_contract")
+    check.require("numeric_contract" not in manifest or contract == ROUTED_ENCODER and not federated and base_pool is None,
+                  "unsupported pool encoder contract")
+    inputs = RoutedInputs()
+    read = partial(_read_item, str(root), evidence, federated=federated, allow_v11=allows_v11(plan),
+                   base_pool=base_pool, numeric_contract=contract)
+    for part in ordered_process_map(read, sorted(manifest["units"].items()), max_workers=workers):
         for row, data, digest in part:
+            if "samples" in row:
+                check.require(inputs.consistent(row), f"{row['leaf']}: inconsistent encoder inputs")
             unit, fmt = leaves.get(row["leaf"]), row["format"]
             check.require(unit is not None and (unit, fmt) not in cells, f"{data}: unknown or duplicate cell {row['leaf']}|{fmt}")
             check.require(row["shape"] == [units[unit]["out_features"], units[unit]["in_features"]], f"{unit}|{fmt}: the shape differs from the plan")

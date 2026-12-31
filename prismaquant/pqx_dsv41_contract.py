@@ -18,22 +18,43 @@ def routed_schedule(samples, width, role):
     return 1.0, 0.3
 
 
-def valid_routed_price(row, *, allow_v11):
+def factor_dsv41_gram(encoder, hess, samples, prior, role):
+    """Select the prior and schedule for the pinned encoder shared by the workers."""
+    if (type(samples) is not int or samples < 0 or role not in (*PRICE_ROLES, "w2")
+            or (prior is not None) != (role != "w2" or samples == 0)):
+        raise ValueError("invalid routed Gram inputs or prior")
+    return encoder.factor_routed_gram(hess, samples, prior, *routed_schedule(samples, len(hess), role))
+
+
+def valid_routed_price(row, *, numeric_contract):
     """Check a routed marker after its wire shape has been verified. Old B2 rows can lack a price label."""
     unit, label = row.get("unit_price"), row.get("price", "unit (routed policy)")
-    if "numeric_contract" not in row:
-        return unit is True and "price_sha256" not in row and (label == "unit (routed policy)" or
+    if numeric_contract is None:
+        return "numeric_contract" not in row and unit is True and "price_sha256" not in row and (label == "unit (routed policy)" or
             isinstance(label, str) and re.fullmatch(r"unit \(verified: (?:0|[1-9][0-9]*) visits, 0 completion cotangents\)", label) is not None)
     role, n, floors = row["leaf"].rsplit(".", 1)[-1], row.get("samples"), row.get("floored_rows")
-    if not (allow_v11 and row["numeric_contract"] == ROUTED_ENCODER and role in (*PRICE_ROLES, "w2")
+    if not (row.get("numeric_contract") == numeric_contract == ROUTED_ENCODER and role in (*PRICE_ROLES, "w2")
             and type(n) is int and n >= 0 and type(floors) is int and 0 <= floors < row["shape"][0]):
         return False
     priced = role in PRICE_ROLES and n > 0
     return (unit is (not priced) and row.get("price") == (SWIGLU_PRICE if priced else "unit (routed policy)")
             and (is_sha256hex(row.get("price_sha256")) if priced else "price_sha256" not in row and floors == 0)
             and row.get("near_miss_prior") is (role == "w2" and n == 0)
-            and type(row.get("beta")) in (int, float)
+            and type(row.get("beta")) in (int, float) and type(row.get("sigma_reg")) in (int, float)
             and (row.get("beta"), row.get("sigma_reg")) == routed_schedule(n, row["shape"][1], role))
+
+
+class RoutedInputs:
+    """All projections of an expert share one visit count. Each leaf shares its prices across rates."""
+
+    def __init__(self):
+        self.samples, self.prices = {}, {}
+
+    def consistent(self, row):
+        leaf, n = row["leaf"], row["samples"]
+        price = row.get("price_sha256"), row["floored_rows"]
+        return (self.samples.setdefault(leaf.rsplit(".", 1)[0], n) == n
+                and self.prices.setdefault(leaf, price) == price)
 
 
 def measured(value):

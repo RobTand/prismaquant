@@ -63,7 +63,7 @@ if __name__ == "__main__":  # In the container. The name of this module is then 
     sys.exit(_main(sys.argv[1:]))
 
 from . import pqx_dsv41_dag as D  # noqa: E402
-from .pqx_dsv41_contract import POOL_ROWS, PRICE_ROLES, ROUTED_ENCODER, SWIGLU_PRICE  # noqa: E402
+from .pqx_dsv41_contract import POOL_ROWS, PRICE_ROLES, ROUTED_ENCODER, SWIGLU_PRICE, factor_dsv41_gram  # noqa: E402
 from .dag_protocol import HostYield  # noqa: E402
 from .dag_worker_telemetry import WorkerTelemetry, cgroup_dir  # noqa: E402
 from .digests import IncrementalSha256, bytes_sha256hex  # noqa: E402
@@ -149,6 +149,8 @@ def _container(spec, output, scratch, name, image, state):
     gpu = dict(spark=["--device", "nvidia.com/gpu=all", "--userns=keep-id", "--user=1000:1000"], trixie=["--device", "nvidia.com/gpu=all"],
                celestia=["--device=/dev/kfd", "--device=/dev/dri", "--group-add=keep-groups", "--security-opt=seccomp=unconfined"])[host["kind"]]
     other_ro = {checkout, *(Path(runtime[k]) for k in D.RUNTIME_MOUNTS), model, Path(spec["capture"]["root"])}
+    if spec["op"] == "encode" and "plan_doc" not in spec and "plan" in spec:
+        other_ro.add(Path(spec["plan"]["path"]))
     if spec["op"] == "parity":
         other_ro |= {Path(ref["path"]).parent for ref in spec["units"].values()}
     if spec["op"] == "b2":
@@ -543,12 +545,12 @@ class StreamBank(ExpertBank):
 class Inputs:
     """Weights, Grams, sample counts and output Fishers of one layer, from the approved capture only."""
 
-    def __init__(self, spec, common, sweep, t, reader, digests, production, device, telemetry):
+    def __init__(self, spec, plan, common, sweep, t, reader, digests, production, device, telemetry):
         self.spec, self.common, self.sweep, self.t, self.reader, self.dev, self.telemetry, self.checked = spec, common, sweep, t, reader, device, telemetry, []
         unit = spec["unit"]
-        self.contract = spec["plan_doc"].get("numeric_contract") if unit["kind"] == "experts" else None
+        self.contract = plan.get("numeric_contract") if unit["kind"] == "experts" else None
         if unit["kind"] == "experts":
-            expected = ROUTED_ENCODER if D.spec_allows_v11(spec) and not unit.get("delta") else None
+            expected = ROUTED_ENCODER if (spec.get("allow_v11") or D.plan_allows_v11(plan)) and not unit.get("delta") else None
             need(self.contract == expected, "wrong routed encoder contract")
         self.unit, self.layer, self.digests, self.production = unit, unit["layer"], digests, production
         stem, self.kind = ("head", "head") if unit["kind"] == "head" else (f"layer_{self.layer:02d}", "bank" if unit["kind"] == "experts" else "dense")
@@ -679,9 +681,10 @@ class Inputs:
                 if self.contract:
                     for role in ("w1", "w3", "w2"):
                         name, p = f"{stem}.{role}", prices.get(role)
-                        out["price"][name] = (p, SWIGLU_PRICE if p is not None else "unit (routed policy)")
+                        out["price"][name] = (None, "unit (routed policy)")
                         out["provenance"][name] = dict(numeric_contract=self.contract)
                         if p is not None:
+                            out["price"][name] = self.common.Q.shrink_routed_price(p, grams["w1"][1]), SWIGLU_PRICE
                             out["provenance"][name]["price_sha256"] = bytes_sha256hex(p.cpu().numpy().astype("<f4", copy=False).tobytes())
             else:
                 out["gram"][owner] = *self.gram(owner), None
@@ -694,7 +697,7 @@ class Inputs:
     def factor(self, owner, gram):
         Q = self.common.Q
         if self.contract == ROUTED_ENCODER:
-            return Q.factor_dsv41_gram(*gram, owner.rsplit(".", 1)[1])
+            return factor_dsv41_gram(Q, *gram, owner.rsplit(".", 1)[1])
         h, n, prior = gram
         return Q.factor_gram(h, n, is_moe_expert=self.kind == "bank", prior=prior, max_beta=Q.HEAD_MAX_BETA if self.kind == "head" else 1.0)
 
@@ -729,8 +732,8 @@ def encode(spec, output, telemetry, device="cuda:0"):
 
     t_start = time.perf_counter()
     common, sweep = _attach(spec)
-    C, Q, unit, host, guard, plan = common.C, common.Q, spec["unit"], spec["host"], spec["guard"], spec["plan_doc"]
-    allow_v11 = bool(spec.get("allow_v11"))
+    C, Q, unit, host, guard, plan = common.C, common.Q, spec["unit"], spec["host"], spec["guard"], D.encode_plan(spec)
+    allow_v11 = bool(spec.get("allow_v11") or D.plan_allows_v11(plan))
     need([guard["base"][k] for k in ("rel_frob", "row_rel_frob", "row_min_rel_frob")] == [Q.COLLAPSE_REL_FROB, Q.COLLAPSE_ROW_REL_FROB, Q.COLLAPSE_ROW_MIN_REL_FROB], "the encoder has another base guard")
     D.admits(spec["policy"], os.environ["WSC_HOST"], "encode", unit["kind"], unit["experts"])
     budget, peak = spec["budget"], 0
@@ -746,7 +749,7 @@ def encode(spec, output, telemetry, device="cuda:0"):
         t, reader, digests, production = _open_source(spec, common, unit["layer"])
         ph, store = common.Phases(device), common.Store(output, workers=2, limit=2 << 30)
         ctx_kwargs = dict(allow_v11=True) if allow_v11 else {}
-        ctx, inputs = Q.DeviceEncoderContext(device, max_tiles=host["max_tiles"], **ctx_kwargs), Inputs(spec, common, sweep, t, reader, digests, production, device, telemetry)
+        ctx, inputs = Q.DeviceEncoderContext(device, max_tiles=host["max_tiles"], **ctx_kwargs), Inputs(spec, plan, common, sweep, t, reader, digests, production, device, telemetry)
         work, bind = _steps(common, unit, t, host["batch"]), dict(unit=unit["id"], claim=f"{output.parent.parent.name}.{output.parent.name}")
         records, files, cells, waited, col_chunk, turn = [], [], 0, 0.0, 8192 if unit["kind"] == "experts" else 32768, threading.Lock()
         if unit["kind"] == "experts":

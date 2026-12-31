@@ -33,10 +33,10 @@ from .dag_graph import CampaignGraph, Node, stage_of
 from .dag_protocol import ResourceReq
 from .digests import DIRECT_ASCII_INDENT1_STRICT, DIRECT_ASCII_STRICT as codec, IncrementalSha256, bytes_sha256hex, file_sha256hex
 from .pqx_dsv41_contract import (
-    DECISION_SCHEMA_V2, ROUTED_ENCODER, ROUTED_RATES, check_decision_v2_agreement, check_method, rejections, valid_routed_price,
+    DECISION_SCHEMA_V2, ROUTED_ENCODER, ROUTED_RATES, RoutedInputs, check_decision_v2_agreement, check_method, rejections, valid_routed_price,
 )
 from .urtq_names import format_urtq_name, parse_urtq_format_name
-from .urtq_spec import check_urtq_tensors
+from .urtq_spec import check_urtq_tensors, urtq_linear_bytes
 
 SCHEMA = "prismaquant.dsv41_campaign.v1"
 TARGETS = ("dsv41_capture", "dsv41_depth_gate", "dsv41_encode", "dsv41_b2_pilot", "dsv41_b2")
@@ -64,8 +64,9 @@ _POOL_DTYPES = {"I16": "int16", "I32": "int32", "F16": "float16", "BF16": "bfloa
 KINDS = {"spark": dict(cores=10, batch=8, max_tiles=2048, unified=True, bank_cache=False),
          "celestia": dict(cores=6, batch=4, max_tiles=1024, unified=False, bank_cache=True),
          "trixie": dict(cores=4, batch=4, max_tiles=1024, unified=False, bank_cache=True, lab=True)}
-#: Measured seconds of one unit on a Spark: 16 experts at 23.6 s, a dense unit and the head, each with 30 s to start.
-ESTIMATE_S = dict(experts=410, dense=175, head=230, parity=200, b2=500)
+# 23.6 s for six rates and 593 s for 16 experts at ten rates on Spark. Keep the qualified 16 × 6 workload.
+ESTIMATE_S = dict(expert_rate=4, setup=30, dense=175, head=230, parity=200, b2=500)
+EXPERT_RATE_LIMIT = 16 * 6
 _HEX = re.compile(r"[0-9a-f]{64}")
 NVME = Path("/nvme")
 
@@ -165,6 +166,16 @@ def plan_allows_v11(plan):
 
 def spec_allows_v11(spec):
     return bool(spec.get("allow_v11") or plan_allows_v11(spec.get("plan_doc")))
+
+
+def encode_plan(spec):
+    """Resolve the worker plan once. A file pin must bind this unit and codec capability."""
+    if "plan_doc" in spec:
+        return spec["plan_doc"]
+    plan, _ = load_dsv41_json(**_file_pin(spec.get("plan"), "encode plan"))
+    unit = next((u for u in plan["units"] if u["id"] == spec["unit"]["id"]), None)
+    need(codec.encoded(unit) == codec.encoded(spec["unit"]) and spec_allows_v11(spec) == plan_allows_v11(plan), "another encode plan")
+    return plan
 
 
 def is_delta_plan(plan):
@@ -343,6 +354,17 @@ def encode_shape(unit, memory_bounds=None):
     return "encode"
 
 
+def encode_resources(unit, plan):
+    """Estimate compute and reserve the three routed projections, headers and marker records."""
+    if unit["kind"] != "experts":
+        return ESTIMATE_S[unit["kind"]], 4 << 30
+    rates = unit["rates"] if "rates" in unit else plan["menus"]["routed"]
+    n = len(unit["expert_ids"]) if "expert_ids" in unit else unit["experts"][1] - unit["experts"][0]
+    # Both orientations have the same wire length. Allow 4 KiB per cell and 1 MiB for unit metadata.
+    wire = sum(urtq_linear_bytes(5120, 2304, r, allow_v11=plan_allows_v11(plan)).disk_bytes for r in rates)
+    return ESTIMATE_S["setup"] + n * len(rates) * ESTIMATE_S["expert_rate"], 3 * n * (wire + 4096 * len(rates)) + (1 << 20)
+
+
 def b2_shape(part):
     return "b2_forward" if part["layers"] is None else "b2_reverse"
 
@@ -401,6 +423,14 @@ def make_plan(capture_plan, encode, *, base_plan=None, base_plan_sha256=None, ba
     depths = encode.get("depth_layers", DEPTH_LAYERS)
     check_depth_layers(layers, depths)
     allow_v11 = bool(encode.get("allow_v11", False))
+    menus = check.mapping(encode["menus"], where="encode menus")
+    need(menus.keys() <= {"head", "attn", "shared", "routed"}, "unknown encode menu key")
+    if allow_v11 and base_plan is None:
+        menus = {"routed": list(ROUTED_RATES), **menus}
+    rates = menus.get("routed")
+    need(isinstance(rates, list) and rates, "missing or invalid routed rates")
+    size = min(size, EXPERT_RATE_LIMIT // len(rates))
+    need(size > 0, "too many routed rates for one expert")
     if base_plan is None:
         units = [dict(id="head", kind="head", layer=-1, experts=None)]
         for l in range(layers - 1, -1, -1):
@@ -408,7 +438,6 @@ def make_plan(capture_plan, encode, *, base_plan=None, base_plan_sha256=None, ba
             units += [dict(id=f"L{l:02d}-e{lo:03d}-{min(lo + size, experts):03d}", kind="experts", layer=l, experts=[lo, min(lo + size, experts)]) for lo in range(0, experts, size)]
         if not allow_v11:
             return dict(schema="dsv41.dag.v4", units=units, menus=encode["menus"], native_fallback=[], layers=layers, experts=experts, groups=groups, depth_layers=list(depths))
-        menus = {"routed": list(ROUTED_RATES), **encode["menus"]}
         for key in ("head", "attn", "shared", "routed"):
             rates = menus.get(key)
             need(isinstance(rates, list) and rates and len({_fmt_name(r, allow_v11=True) for r in rates}) == len(rates), f"invalid v1.1 menu for {key}")
@@ -417,12 +446,10 @@ def make_plan(capture_plan, encode, *, base_plan=None, base_plan_sha256=None, ba
     need(is_digest(base_plan_sha256) and is_digest(base_pool_manifest_sha256), "delta plan requires base_plan_sha256 and base_pool_manifest_sha256")
     need(isinstance(base_plan, dict) and base_plan.get("schema") == "dsv41.dag.v4", "delta plan requires a dsv41.dag.v4 base plan")
     need((base_plan["layers"], base_plan["experts"], base_plan["groups"]) == (layers, experts, groups), "delta plan dimensions differ from base plan")
-    menus_in = encode["menus"]
-    need(isinstance(menus_in, dict) and "routed" in menus_in, "delta encode menus must specify routed rates")
     for fixed in ("head", "attn", "shared"):
-        if fixed in menus_in:
-            need(menus_in[fixed] == base_plan["menus"][fixed], f"delta encode may not change {fixed} menu")
-    delta_routed = list(menus_in["routed"])
+        if fixed in menus:
+            need(menus[fixed] == base_plan["menus"][fixed], f"delta encode may not change {fixed} menu")
+    delta_routed = list(rates)
     need(delta_routed and len({_fmt_name(r, allow_v11=allow_v11) for r in delta_routed}) == len(delta_routed), "invalid delta routed menu")
     base_routed = list(base_plan["menus"]["routed"])
     base_names = {_fmt_name(r, allow_v11=allow_v11) for r in base_routed}
@@ -562,9 +589,10 @@ def check_rows(name, rows, head, guard, *, allow_v11=False, numeric_contract=Non
         layout = check_urtq_tensors({k: head[v] for k, v in mine.items()}, r["rate"], r["scale_dtype"], r["shape"], **v11_kw)
         need((r["wire_bytes"], r["resident_bytes"]) == (layout.disk_bytes, layout.resident_bytes), f"{where}: bytes")
         if ".ffn.experts." in r["leaf"]:
-            valid = "price" in r and r.get("numeric_contract") == numeric_contract and valid_routed_price(r, allow_v11=allow_v11)
+            valid = "price" in r and valid_routed_price(r, numeric_contract=numeric_contract)
         else:
-            valid = "numeric_contract" not in r and r.get("unit_price") is False and r.get("price") == fisher_label(r["leaf"])
+            valid = ("numeric_contract" not in r and "price_sha256" not in r
+                     and r.get("unit_price") is False and r.get("price") == fisher_label(r["leaf"]))
         need(valid, f"{where}: wrong price policy")
         need(r["guard_version"] == guard["version"] and set(g) == {"rel_frob", "max_row_rel_frob", "reasons"} and type(r["admitted"]) is bool
              and r["rejected"] == rejections(r["proxy_error"], g, guard["max_row_rel_frob"]) and g["reasons"] == reasons(g, r["rate"], guard["base"]) and r["admitted"] == (not r["rejected"]), f"{where}: guard")
@@ -584,7 +612,7 @@ def check_unit_files(here, unit, plan, guard, digests, bind, *, rows=None, prelo
     have = {str(p.relative_to(here)) for p in here.rglob("*") if p.is_file()} - {"unit.json", "COMPLETE.json"}
     out, want = dict(files={}, markers={}, cells=[]), cells(unit, plan)
     v11 = bool(allow_v11 or plan_allows_v11(plan))
-    unit_prices, samples, price_pins = set(), {}, {}
+    unit_prices, inputs = set(), RoutedInputs()
     for name in sorted(n for n in have if n.endswith(".json")):
         (m, out["markers"][name]), file = load_dsv41_json(here / name), name.removesuffix(".json") + ".safetensors"
         need(m["bind"] == bind and m["guard"] == guard and m["digests"] == digests and set(m["files"]) == {file} <= have and is_digest(m["files"][file]["tensors_sha256"]), f"{unit['id']}/{name}: another job, guard, checkpoint or file")
@@ -596,8 +624,7 @@ def check_unit_files(here, unit, plan, guard, digests, bind, *, rows=None, prelo
             if r["unit_price"]:
                 unit_prices.add(leaf)
             if "numeric_contract" in r:
-                need(samples.setdefault(leaf.rsplit(".", 1)[0], r["samples"]) == r["samples"]
-                     and price_pins.setdefault(leaf, r.get("price_sha256")) == r.get("price_sha256"), f"{leaf}: inconsistent encoder inputs")
+                need(inputs.consistent(r), f"{leaf}: inconsistent encoder inputs")
         out["files"][file] = m["files"][file]
         if rows is not None:
             rows[file] = m["rows"]
@@ -863,6 +890,9 @@ def seal_pool(spec, output):
 
         federated = spec.get("fallback_receipts") or any(r.get("schema") == "dsv41.federated_unit.v2" for r in records.values())
         origin = dict(federated_candidate=True) if federated else {}
+        if "numeric_contract" in plan:
+            need(not federated and plan["numeric_contract"] == ROUTED_ENCODER, "unsupported pool encoder contract")
+            origin["numeric_contract"] = plan["numeric_contract"]
         write_dsv41_json(pool / "POOL_MANIFEST.json", dict(schema="dsv41.pool_manifest.v1", bound=bound, native_fallback=[], **origin, units=dict(ordered_thread_map(seal, records.items(), max_workers=8))))
         return
 
@@ -998,6 +1028,9 @@ class Pool:
              f"{root}: the pool is of another place, or has a native fallback without a B2")
         self.bound, self.records, self.units = m["bound"], m["units"], {u["id"]: u for u in plan["units"]}
         self.federated = m.get("federated_candidate") is True
+        need(m.get("numeric_contract") == plan.get("numeric_contract") and
+             ("numeric_contract" not in m or m["numeric_contract"] == ROUTED_ENCODER and not self.federated and "base_pool" not in m),
+             "pool encoder contract differs from the plan")
         self.allow_v11 = plan_allows_v11(plan)
         self.base_pool = m.get("base_pool")
         if self.base_pool is not None:
@@ -1850,7 +1883,7 @@ def accept_dsv41(stage, spec, output):
         host = spec["policy"].get(doc["host"], {})
         admits(spec["policy"], doc["host"], "encode", unit["kind"], unit["experts"])
         check_unit(doc)
-        got = check_unit_files(output, unit, spec["plan_doc"], spec["guard"], spec["digests"], doc["bind"], allow_v11=spec_allows_v11(spec))
+        got = check_unit_files(output, unit, encode_plan(spec), spec["guard"], spec["digests"], doc["bind"], allow_v11=spec_allows_v11(spec))
         need(doc["schema"] == "dsv41.encode_unit.v1" and doc["unit"] == unit and doc["bind"]["unit"] == unit["id"] and all(doc[k] == v for k, v in got.items()) and doc["read_back"] == len(got["files"]), f"{unit['id']}: the record is not that of its files")
         need(doc["capture"] == spec["capture"] and doc["job"]["exit"] == 0 and [doc["env"]["WSC_IMAGE_ID"], doc["env"]["WSC_WHEEL_SHA"]] == [spec["host_pins"][host["kind"]][k] for k in ("image_id", "wheel_sha256")], f"{unit['id']}: another capture, image or wheel")
         need(doc["host"] == doc["env"]["WSC_HOST"] == spec["host"]["name"] == spec.get("pilot_host", doc["host"]) and doc["code_sha256"] == spec["code_sha256"], "another encode host or worker")
@@ -1864,16 +1897,19 @@ def accept_dsv41(stage, spec, output):
         need(doc == check_depth(spec), "another depth gate")
         return dict(depth=ref("depth_gate.json"))
     if op == "seal":
-        m = read(output / "pool/POOL_MANIFEST.json")
+        path = output / "pool/POOL_MANIFEST.json"
+        m, sha = load_dsv41_json(path)
+        plan_doc, plan_sha = load_dsv41_json(spec["plan"]["path"], spec["plan"]["sha256"])
+        need(m["bound"]["plan_sha256"] == plan_sha and m.get("numeric_contract") == plan_doc.get("numeric_contract"),
+             "pool encoder contract or plan mismatch")
         if spec.get("base_pool") is not None:
-            plan_doc, _ = load_dsv41_json(spec["plan"]["path"], spec["plan"]["sha256"])
             want_units = {u["id"] for u in plan_doc["units"]}
             need(m["units"].keys() == want_units and "base_pool" in m
                  and m["bound"]["pool"] == str(output / "pool") and m["bound"]["depth_receipt_sha256"] == spec["depth"]["sha256"],
                  "another merged pool")
         else:
             need(m["units"].keys() == spec["units"].keys() and m["bound"]["pool"] == str(output / "pool") and m["bound"]["depth_receipt_sha256"] == spec["depth"]["sha256"], "another pool")
-        return dict(pool=ref("pool/POOL_MANIFEST.json"))
+        return dict(pool=dict(path=str(path), sha256=sha))
     if op == "decision":
         need(read(output / "evidence.json") == read_dsv41_decision(spec["decision"]["path"], spec["decision"]["sha256"])["evidence"], "another decision")
         return dict(evidence=ref("evidence.json"), expected=ref("expected.json"))
@@ -2134,7 +2170,7 @@ def _encode_nodes(docs, plan, add, gpu, shared, fleet, worker_sha, base):
         need(hosts, f"no host may encode {name}")
         gate = () if name in first.values() or name in producers else ("dsv41_depth_gate",)
         make = encode(u, pilot_host=hosts[0]) if name in producers else encode(u)
-        request = gpu(hosts, encode_shape(u, execution.get("memory_bounds")), ESTIMATE_S[u["kind"]], 2 << 30 if u["kind"] == "experts" else 4 << 30)
+        request = gpu(hosts, encode_shape(u, execution.get("memory_bounds")), *encode_resources(u, plan))
         add(unit_name(name), ("dsv41_capture", *gate), make, *request, cache_group=f"dsv41_source:{label(u['layer'])}")
 
     def parity(layer, family, ids):
