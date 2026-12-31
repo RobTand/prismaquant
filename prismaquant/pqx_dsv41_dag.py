@@ -2410,7 +2410,7 @@ def graph(docs, out, until, fleet, documents, launcher, store):
     if "sparse_policy" in docs:
         price_sha = tree_sha(Path(__file__).parent, ("pqx_sparse_wave.py", "pqx_sparse_fit.py", "pqx_b2_receipts.py",
                              "pact_sparse_select.py", "pact_routed_tiered_dp.py", "pact_campaign_prices.py",
-                             "pqx_topology.py", "pqx_tiered_solve.py"))
+                             "pqx_topology.py", "mxl1.py", "pact_exact_v2.py"))
 
     shared = dict(capture={k: capture[k] for k in ("root", "sha256")} | dict(kept=pins["continuation"]["parts"]),
                   runtime={k: runtime[k] for k in sorted(set(runtime) - {"images", "wheels", "producer_images", "producer_wheels"})},

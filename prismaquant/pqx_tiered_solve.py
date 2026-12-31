@@ -18,9 +18,7 @@ from .io_engine import ordered_process_map
 from .model_profiles import detect_profile
 from .pact_campaign_io import campaign_json, pin, pinned_bytes, read_pin, require, write
 from .pact_campaign_prices import assemble_pqx_prices, verify_pqx_routing_prior
-from .pact_exact_v2 import (
-    Caps, EdgeFactor, Limits, PactV2Problem, PlacementRule, PricedBlockOption, PricedExecutionPlan, exact_column, solve_pact_v2,
-)
+from .pact_exact_v2 import solve_additive_blocks, solve_pact_v2
 from .pact_routed_tiered_dp import (
     DEFAULT_ROUTING_PRIOR_BETA, ROUTING_EVIDENCE_KIND, ROUTING_PRIOR_SCHEMA, ROUTING_PRIOR_SOURCE,
     TieredDPConfig, _tier_slots, build_owner_tier_tables, solve_owner_tiers, tier_table,
@@ -265,41 +263,10 @@ def _owner_rung_bytes(owner, rows, experts, menus, rungs, costs, schedule, degre
 
 def _solve_joint_subproblem(dense_blocks, routed_blocks, fixed_res, arm_caps, scope_digest, *, limits=None):
     """Solve exact minimum-loss joint dense+routed assignment under ``arm_caps`` via Rust ``solve_pact_v2``."""
-    degree = len(arm_caps)
-    all_losses = [Fraction(o["loss"]) for m in dense_blocks for o in m] + [loss_f for _, opts in routed_blocks for _, loss_f, _ in opts]
-    scaled, loss_scale = exact_column(all_losses)
-    it, launches, zero_rank = iter(scaled), (("pqx", "leaf"),), (0,) * degree
-    pblocks = [
-        tuple(
-            PricedBlockOption(tuple(sorted(o["assignment"].items())), next(it), 0, tuple(o["resident_bytes"]),
-                              zero_rank, zero_rank, frozenset(), (0,), launches, launches)
-            for o in m
-        )
-        for m in dense_blocks
-    ]
-    for key, opts in routed_blocks:
-        pblocks.append(tuple(
-            PricedBlockOption(((key, tag),), next(it), 0, tuple(res),
-                              zero_rank, zero_rank, frozenset(), (0,), launches, launches)
-            for tag, _, res in opts
-        ))
-    edges = tuple(EdgeFactor(0, str(i), i, i + 1, {}, True) for i in range(len(pblocks) - 1))
-    plan = PricedExecutionPlan(tuple(pblocks), edges, frozenset(), {}, {frozenset(): (0,)}, 0, tuple(fixed_res),
-                               PlacementRule(zero_rank), (Fraction(1),), scope_digest)
-    result = solve_pact_v2(
-        PactV2Problem(plan, Caps(0, tuple(arm_caps), None, 0), loss_scale, 1),
-        goal="optimum",
-        limits=Limits() if limits is None else limits,
-        backend="rust",
-    )
-    if result.status == "infeasible":
-        require(result.complete and not result.points,
-                f"inconsistent infeasible joint PACT result: complete={result.complete} points={len(result.points)}")
-        return None
-    require(result.status == "complete" and result.complete and len(result.points) == 1,
-            f"joint PACT subproblem did not complete cleanly: status={result.status!r} complete={result.complete} "
-            f"points={len(result.points)} refusal={result.first_refusal!r}")
-    return dict(result.points[0].assignment)
+    blocks = [[(tuple(sorted(o["assignment"].items())), Fraction(o["loss"]), o["resident_bytes"]) for o in menu]
+              for menu in dense_blocks]
+    blocks.extend([(((key, tag),), loss, res) for tag, loss, res in options] for key, options in routed_blocks)
+    return solve_additive_blocks(blocks, fixed_res, arm_caps, scope_digest, solver=solve_pact_v2, limits=limits)
 
 
 def solve_joint_from_curves(owner_list, curves, dense_blocks, fixed_res, arm_caps, scope_digest, dense_min, degree):

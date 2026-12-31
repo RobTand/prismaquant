@@ -197,7 +197,7 @@ class _RankBudget:
 
     def fit(self, losses, mask, limit, *, available=None):
         """The rate optimum exceeded a rank cap. Solve all independent constraints with exact PACT."""
-        from .pqx_tiered_solve import _solve_joint_subproblem
+        from .pact_exact_v2 import solve_additive_blocks
 
         # The first additive coordinate is total Q256. The others are local bytes.
         caps = (limit, *([self.cap] * self.payload.shape[-1]))
@@ -211,11 +211,11 @@ class _RankBudget:
                 if available is not None and not available[row, j]:
                     loss += charge
                 q = self.rungs[j]
-                options.append((str(q), loss, (q, *self.payload[row, j].tolist())))
-            blocks.append((str(row), options))
-        solution = _solve_joint_subproblem([], blocks, (0,) * len(caps), caps, "dsv41_sparse_rank_budget")
+                options.append((((str(row), str(q)),), loss, (q, *self.payload[row, j].tolist())))
+            blocks.append(options)
+        solution = solve_additive_blocks(blocks, (0,) * len(caps), caps, "dsv41_sparse_rank_budget")
         need(solution, "no sparse assignment fits the mean rate and each rank budget")
-        picks = tuple(int(solution[key]) for key, _ in blocks)
+        picks = tuple(int(solution[str(row)]) for row in range(len(blocks)))
         need(sum(picks) <= limit and max(self.used(picks)) <= self.cap, "sparse assignment exceeds budget")
         return picks
 

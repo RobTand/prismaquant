@@ -549,6 +549,28 @@ def solve_pact_v2(problem: PactV2Problem, *, goal: Literal["optimum", "frontier"
     return solve_pact_v2_batch(((problem, goal, limits, baseline),), backend=backend)[0]
 
 
+def solve_additive_blocks(blocks, fixed, caps, scope_digest, *, solver=solve_pact_v2, limits=None):
+    """Minimize exact loss over menus of (assignment, loss, additive costs). Each coordinate has its own cap."""
+    scaled, loss_scale = exact_column(loss for menu in blocks for _, loss, _ in menu)
+    prices, launches, zeros = iter(scaled), (("pqx", "leaf"),), (0,) * len(caps)
+    options = tuple(tuple(
+        PricedBlockOption(assignment, next(prices), 0, tuple(costs), zeros, zeros, frozenset(), (0,), launches, launches)
+        for assignment, _, costs in menu) for menu in blocks)
+    edges = tuple(EdgeFactor(0, str(i), i, i + 1, {}, True) for i in range(len(options) - 1))
+    plan = PricedExecutionPlan(options, edges, frozenset(), {}, {frozenset(): (0,)}, 0, tuple(fixed),
+                               PlacementRule(zeros), (Fraction(1),), scope_digest)
+    result = solver(PactV2Problem(plan, Caps(0, tuple(caps), None, 0), loss_scale, 1),
+                    goal="optimum", limits=Limits() if limits is None else limits, backend="rust")
+    if result.status == "infeasible":
+        if not result.complete or result.points:
+            raise ValueError(f"inconsistent infeasible joint PACT result: complete={result.complete} points={len(result.points)}")
+        return None
+    if result.status != "complete" or not result.complete or len(result.points) != 1:
+        raise ValueError(f"joint PACT subproblem did not complete cleanly: status={result.status!r} complete={result.complete} "
+                         f"points={len(result.points)} refusal={result.first_refusal!r}")
+    return dict(result.points[0].assignment)
+
+
 def validate_problem(problem: PactV2Problem) -> None:
     """Check the integer scales, the full rank width of each cap, and all prices. Raise CoverageError."""
     plan, caps = problem.plan, problem.caps
