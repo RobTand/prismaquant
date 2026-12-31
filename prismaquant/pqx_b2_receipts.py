@@ -15,7 +15,7 @@ from .pact_routed_tiered_dp import ROUTING_EVIDENCE_KIND, ROUTING_EVIDENCE_SCHEM
 from .pqx_dsv41_contract import (
     PLANES, ROUTED_ENCODER, RoutedInputs, cell_layout, cell_planes, check_method, measured, rejections, valid_routed_price,
 )
-from .pqx_dsv41_pool import cells as plan_cells, plan_allows_v11, routed_format
+from .pqx_dsv41_pool import cells as plan_cells, routed_format
 from .pqx_spec import resolve_moe_expert_role
 from .safetensors_header import read_descriptor_header, safetensors_header_spans
 from .urtq_names import MXL1_TOKEN, allows_v11, is_mxl1_format_name, parse_mxl1_format_name
@@ -163,8 +163,12 @@ def _read_pool(root, plan, evidence, workers):
         encoded = manifest["plan"]
         layout.check_sparse_manifest(manifest, encoded)
         check.require(encoded["source_tensors_sha256"] == evidence["source_tensors_sha256"]
-                      and encoded["waves"][0]["b2_probes"] == evidence["b2"]["probes"]
-                      and plan_allows_v11(encoded) == allows_v11(plan), "sparse source, probes or rate capability changed")
+                      and encoded["waves"][0]["b2_probes"] == evidence["b2"]["probes"], "sparse source or probes changed")
+        check.require(manifest.get("numeric_contract") == encoded.get("numeric_contract"), "sparse encoder contract differs")
+        # The frozen encoder can support more rates than this serving menu needs.
+        for key, rates in encoded["menus"].items():
+            for rate in rates:
+                routed_format(encoded if key == "routed" else {}, rate, allow_v11=allows_v11(plan))
         parts = {u["id"]: u for u in encoded["units"]}
         if layout.has_native(encoded):
             native = layout.native_shapes(encoded, manifest["native_source"], evidence["index_sha256"])

@@ -843,7 +843,7 @@ def _dynamic_recipe(world, monkeypatch, target=512, *, anchor=256, mixed=False):
     from prismaquant.pqx_sparse_wave import POLICY
 
     root, layers = world.tmp, (0, 1, 2)
-    rungs = (256, 640) if mixed else (256, 384, 512)
+    rungs = (anchor, 640) if mixed else (256, 384, 512)
     panel = select.Wave0Panel(layers, dict.fromkeys(layers, tuple(range(6))), dict.fromkeys(layers, (0,)),
                               dict.fromkeys(layers, (1,)), rungs, (anchor,), 17)
     w0 = select.build_selective_encode_manifest(wave=0, panel=panel, packer=select.PackerConfig(),
@@ -874,8 +874,8 @@ def _dynamic_recipe(world, monkeypatch, target=512, *, anchor=256, mixed=False):
                    source_keys=sources, source_rows=slices, release_topology="tp1", roster_sha256=roster, **world.pins["source"])
 
     if mixed:
-        from prismaquant.urtq_names import MXL1_TOKEN, URTQ1_QUARTER_RATES_TOKEN
-        release.update(codec_family=plan["codec_family"], must_understand=[MXL1_TOKEN, URTQ1_QUARTER_RATES_TOKEN])
+        from prismaquant.urtq_names import MXL1_TOKEN
+        release.update(codec_family=plan["codec_family"], must_understand=["per_expert_mixed_k", MXL1_TOKEN])
 
     def renderer():
         generator = torch.Generator().manual_seed(14)
@@ -1107,6 +1107,28 @@ def lane(tmp_path, monkeypatch, request):
     return SimpleNamespace(run=run, recipe=recipe, out=tmp_path / "out", broker=broker, change=change, solve=solve)
 
 
+@pytest.mark.parametrize("lane", [dict(mixed=True, anchor=320, target=640)], indirect=True)
+def test_sparse_quarter_rate_requires_serving_token(lane, tmp_path):
+    end = lane.run("dsv41_select")
+    assert end["reason"] == "CONTRACT_FAILURE" and end["first_unmet"] == "dsv41_select"
+    ref = dag.read(end["attempts"]["dsv41_wave_decision"]["pin"]["path"])["outputs"]["decision"]
+    evidence = dag.load_dsv41_json(**ref)[0]["evidence"]
+    root, release = Path(evidence["bound"]["pool"]), dag.read(tmp_path / "release.json")
+    token = urtq_spec.URTQ1_QUARTER_RATES_TOKEN
+    with pytest.raises(ValueError, match=token):
+        b2.read_pool(root, release, evidence, workers=1)
+    release["must_understand"].append(token)
+    cells = b2.read_pool(root, release, evidence, workers=1)
+    assert (f"{STACK}.0.w1", "URTQ1_KA1_M1111") in cells
+
+
+def test_sparse_b2_refuses_numeric_contract_absent_from_embedded_plan(sealed):
+    path = sealed.pool.root / "POOL_MANIFEST.json"
+    manifest = put(path, dict(dag.read(path), numeric_contract="urtq1-2"))
+    with pytest.raises(ValueError, match="sparse encoder contract differs"):
+        b2.read_pool(sealed.pool.root, sealed.release, dict(sealed.evidence, pool_manifest_sha256=manifest["sha256"]), workers=1)
+
+
 @pytest.mark.parametrize("lane", [dict(mixed=True, target=640)], indirect=True)
 def test_wave_b_mixed_expansion_prices_and_signed_handoff(lane, tmp_path):
     from prismaquant import pqx_dsv41_federated_unit as fed
@@ -1120,6 +1142,7 @@ def test_wave_b_mixed_expansion_prices_and_signed_handoff(lane, tmp_path):
     plan = dag.load_dsv41_json(**output("dsv41_select", "plan"))[0]
     pool = dag.load_dsv41_json(**output("dsv41_encode[refine]", "pool"))[0]
     assert pool["plan"] == plan and pool["numeric_contract"] == "urtq1-2"
+    assert dag.read(tmp_path / "release.json")["must_understand"] == ["per_expert_mixed_k", "dsv41_mxl1_v1"]
     assert pool["mxl1_b2"]["rates"] == [2.5, 3, 3.25, 3.5, 3.75]
     first, wave = plan["waves"]
     assert wave["codec_family"] == {"256": "URTQ1", "640": "MXL1"}
