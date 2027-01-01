@@ -9701,6 +9701,7 @@ pq_py_test(
         "//:prismaquant/pqx_checkpoint_stage.py",
         "//:prismaquant/pqx_compile.py",
         "//:prismaquant/pqx_crossterm_damping.py",
+        "//:prismaquant/pqx_dsv41_pareto.py",
         "//:prismaquant/pqx_embed_ple_pricing.py",
         "//:prismaquant/pqx_export.py",
         "//:prismaquant/pqx_qad.py",
@@ -17041,6 +17042,7 @@ pq_py_test(
         "//:prismaquant/pqx_checkpoint_stage.py",
         "//:prismaquant/pqx_compile.py",
         "//:prismaquant/pqx_crossterm_damping.py",
+        "//:prismaquant/pqx_dsv41_pareto.py",
         "//:prismaquant/pqx_embed_ple_pricing.py",
         "//:prismaquant/pqx_export.py",
         "//:prismaquant/pqx_qad.py",
@@ -18613,6 +18615,24 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "test_pqx_dsv41_pareto_lib",
+    srcs = [
+        "test_pqx_dsv41_pareto.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/pqx_dsv41_dag",
+        "//:prismaquant/pqx_dsv41_pareto",
+        "//:prismaquant/pqx_dsv41_probe_select",
+        ":dag_fixtures/__init__",
+        ":dag_fixtures/pqx_dsv41_dag",
+        ":dag_fixtures/pqx_dsv41_v6",
+        "@pq_pip//numpy",
+        "@pq_pip//pytest",
+    ],
+)
+
+pq_py_library(
     name = "test_shared_pass_state_threading_lib",
     srcs = [
         "test_shared_pass_state_threading.py",
@@ -18628,6 +18648,25 @@ pq_py_library(
         "@pq_pip//pytest",
         "@pq_pip//torch",
     ],
+)
+
+pq_py_test(
+    name = "test_pqx_dsv41_pareto",
+    path = "tests/test_pqx_dsv41_pareto.py",
+    library = ":test_pqx_dsv41_pareto_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:prismaquant/pact_campaign_container",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_host_stage",
+        "//:tools/pact_runtime_measure",
+        "//:tools/pact_runtime_prices",
+        ":conftest",
+    ],
+    timeout = "moderate",
 )
 
 pq_py_library(
@@ -23774,6 +23813,7 @@ pq_py_test(
         "//:prismaquant/pqx_checkpoint_stage.py",
         "//:prismaquant/pqx_compile.py",
         "//:prismaquant/pqx_crossterm_damping.py",
+        "//:prismaquant/pqx_dsv41_pareto.py",
         "//:prismaquant/pqx_embed_ple_pricing.py",
         "//:prismaquant/pqx_qad.py",
         "//:prismaquant/pqx_stage4_qual.py",
@@ -28681,6 +28721,7 @@ pq_py_test(
         "//:prismaquant/pqx_checkpoint_stage.py",
         "//:prismaquant/pqx_compile.py",
         "//:prismaquant/pqx_crossterm_damping.py",
+        "//:prismaquant/pqx_dsv41_pareto.py",
         "//:prismaquant/pqx_embed_ple_pricing.py",
         "//:prismaquant/pqx_qad.py",
         "//:prismaquant/pqx_sparse_prices.py",
@@ -30226,6 +30267,7 @@ pq_py_test(
         "//:prismaquant/pqx_compile.py",
         "//:prismaquant/pqx_crossterm_damping.py",
         "//:prismaquant/pqx_dsv41_federated_unit.py",
+        "//:prismaquant/pqx_dsv41_pareto.py",
         "//:prismaquant/pqx_embed_ple_pricing.py",
         "//:prismaquant/pqx_export.py",
         "//:prismaquant/pqx_qad.py",
@@ -32704,6 +32746,7 @@ pq_py_test(
         "//:prismaquant/pqx_compile.py",
         "//:prismaquant/pqx_crossterm_damping.py",
         "//:prismaquant/pqx_dsv41_federated_unit.py",
+        "//:prismaquant/pqx_dsv41_pareto.py",
         "//:prismaquant/pqx_embed_ple_pricing.py",
         "//:prismaquant/pqx_export.py",
         "//:prismaquant/pqx_qad.py",
@@ -32964,6 +33007,7 @@ pq_py_test(
         "//:prismaquant/pqx_checkpoint_stage.py",
         "//:prismaquant/pqx_compile.py",
         "//:prismaquant/pqx_crossterm_damping.py",
+        "//:prismaquant/pqx_dsv41_pareto.py",
         "//:prismaquant/pqx_embed_ple_pricing.py",
         "//:prismaquant/pqx_qad.py",
         "//:prismaquant/pqx_sparse_prices.py",

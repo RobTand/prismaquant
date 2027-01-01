@@ -3410,6 +3410,21 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/pqx_dsv41_pareto",
+    srcs = [
+        "prismaquant/pqx_dsv41_pareto.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+        ":prismaquant/pqx_dsv41_dag",
+        ":prismaquant/pqx_dsv41_pool",
+        ":prismaquant/pqx_dsv41_probe_select",
+        "@pq_pip//numpy",
+    ],
+)
+
+pq_py_library(
     name = "prismaquant/pqx_qad",
     srcs = [
         "prismaquant/pqx_qad.py",

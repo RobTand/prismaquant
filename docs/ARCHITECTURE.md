@@ -15217,6 +15217,12 @@ It pins the winners of each byte cap. Only the winners that no prior seed holds 
 * Set `skip_refine_b2` to false to score the sealed pool before the solve. The recipe then needs a `b2` section. If the pool has an MXL1 cell, this B2 needs the MXL1 bit parity. Without a new
   MXL1 unit, one pass on a seeded unit gives it. `solve.json` adds the measured `b2_kl` of each
   target to its `predicted_kl`. The scores do not change the choice.
+* `python -m prismaquant.pqx_dsv41_pareto` reads the frontier of KL against resident bytes from a sealed `selection.json`, or from a recipe and the folder of its
+  finished probes (`--probes-dir`). It only reads the campaign, and it is not a stage of the DAG. `--at-lambda`, `--at-elasticity` and `--at-cap-bytes` each give one point, and
+  `--ladder-gb` gives the vertices around each size. `--plan-inputs` prices another Stage 0 plan with the same probes. The frontier has each vertex of the lower convex
+  hull of all allocations, over the bytes of all ranks together. Only `--at-cap-bytes` has a cap for each rank, and it is the solve of `dsv41_select`. `dual_bound` is a lower bound of the
+  KL for the largest rank of a point, also when the ranks differ. `bpp` has the resident bits without the fixed tensors, so it is not the wire `bpp` of a release solve.
+  The command writes one new file (`--json-out`), and refuses a path in the output of a campaign or beside its inputs.
 
 Each encode unit uses `cache_group=dsv41_source:L<layer>` with a two-digit layer number, or `dsv41_source:head`.
 The scheduler can send ready units of the same layer to several eligible GPUs in one tick.
