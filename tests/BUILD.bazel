@@ -5096,22 +5096,18 @@ pq_py_library(
         "//:prismaquant/mxl1",
         "//:prismaquant/pact_campaign_reconcile",
         "//:prismaquant/pact_selective_manifest",
-        "//:prismaquant/pqx_b2_pool",
         "//:prismaquant/pqx_dsv41_contract",
         "//:prismaquant/pqx_dsv41_dag",
         "//:prismaquant/pqx_dsv41_probe_select",
         "//:prismaquant/pqx_dsv41_sparse",
         "//:prismaquant/pqx_runtime",
         "//:prismaquant/pqx_tiered_solve",
-        "//:prismaquant/urtq_names",
-        "//:prismaquant/urtq_spec",
         ":dag_fixtures/__init__",
         ":dag_fixtures/pqx_dsv41_dag",
+        ":dag_fixtures/pqx_dsv41_v6",
         ":pqx_dsv41_fixtures",
         "@pq_pip//numpy",
         "@pq_pip//pytest",
-        "@pq_pip//safetensors",
-        "@pq_pip//torch",
     ],
 )
 
@@ -18926,6 +18922,32 @@ pq_py_library(
     name = "stage_a_source_wait_fixtures",
     srcs = [
         "stage_a_source_wait_fixtures.py",
+    ],
+)
+
+pq_py_library(
+    name = "dag_fixtures/pqx_dsv41_v6",
+    srcs = [
+        "dag_fixtures/pqx_dsv41_v6.py",
+    ],
+    data = [
+        ":files/dag_fixtures",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/pqx_b2_pool",
+        "//:prismaquant/pqx_dsv41_contract",
+        "//:prismaquant/pqx_dsv41_dag",
+        "//:prismaquant/pqx_dsv41_probe_select",
+        "//:prismaquant/pqx_runtime",
+        "//:prismaquant/urtq_names",
+        "//:prismaquant/urtq_spec",
+        ":dag_fixtures/__init__",
+        ":dag_fixtures/pqx_dsv41_dag",
+        ":pqx_dsv41_fixtures",
+        "@pq_pip//pytest",
+        "@pq_pip//safetensors",
+        "@pq_pip//torch",
     ],
 )
 
