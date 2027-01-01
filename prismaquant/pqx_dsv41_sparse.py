@@ -62,6 +62,20 @@ def winner_unit(box, manifest_pin, source_pin):
     return unit | (dict(seed=dict(path=box["path"], sha256=box["sha256"])) if "sha256" in box else dict(predicted_seconds=box["predicted_seconds"]))
 
 
+def seed_record(unit, codes, capture_sha256):
+    """The record behind the seed of ``unit``, from its job or from a sealed pool. A routed unit has the digest of its source tensors, and the record must
+    name the same one. A dense unit has none, because the prior B2 binds the source of its pool."""
+    pin, source = unit["seed"], unit.get("source_tensors_sha256")
+    r, _ = load_dsv41_json(**pin)
+    pooled = r.get("schema") == "dsv41.pool_unit.v2"
+    need(pooled or r.get("schema") == "dsv41.encode_unit.v1", f"{pin['path']}: not a unit record")
+    code = r["code_sha256"] if "code_sha256" in r else r["bind"]["manifest_sha256"]  # A pool of one encoder names it only in the bind.
+    need(code in codes and "verified" not in r and r["job"]["exit"] == 0
+         and (r["bind"]["capture_manifest_sha256"] if pooled else r["capture"]["sha256"]) == capture_sha256, f"{pin['path']}: another encoder, capture or job")
+    need(source is None or r.get("unit", {}).get("source_tensors_sha256") == source, f"{pin['path']}: the seed does not name the source tensors of this campaign")
+    return dict(r, code_sha256=code)
+
+
 def make_probe_plan(capture_plan, encode, dense_seeds, manifest=None, *, source_tensors_sha256):
     """The v6 pool plan of a probe campaign (#6661). The prior seed supplies the head and the dense units.
 

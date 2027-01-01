@@ -888,10 +888,9 @@ def _prior_seed(spec):
 
 def _seed_part(unit, plan, codes, capture_sha256):
     """The record of a seeded unit, cut to the cells that the plan takes from it. The seal then reads and hashes each of its files as for a new unit."""
-    from .pqx_dsv41_probe_select import seed_record
-    from .pqx_dsv41_sparse import expert_file
+    from .pqx_dsv41_sparse import expert_file, seed_record
 
-    r = seed_record(unit["seed"], codes, capture_sha256)
+    r = seed_record(unit, codes, capture_sha256)
     want = cells(unit, plan)
     held = [c for c in r["cells"] if (c[0], c[1]) in want]
     need({(x, q) for x, q, _ in held} == want and (unit["kind"] != "experts" or all(ok for *_, ok in held)), f"{unit['id']}: the prior seed has no admitted cell for each winner")

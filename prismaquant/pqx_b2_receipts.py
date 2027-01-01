@@ -89,15 +89,15 @@ def _check_b2_row(row, header, guard, where, *, allow_v11=False, numeric_contrac
 
 
 def read_unit(root, evidence, part, digest, *, federated=False, allow_v11=False, base_pool=None, sparse=False, seeded=(), numeric_contract=None):
-    """``[(marker row, file, tensor digest)]`` of one work unit. ``file`` is relative to the pool. ``seeded`` = ``{unit: [encoder identities]}``."""
+    """``[(marker row, file, tensor digest)]`` of one work unit. ``file`` is relative to the pool. ``seeded`` = ``{unit: (encoder identity, digest)}`` of the original records."""
     here, cells, seen = Path(root) / part, [], []
     held = sorted(here.rglob("*"))
     check.require(not any(p.is_symlink() for p in (here, *held)), f"{part}: a symbolic link in the pool")
     record = read_pin(here, dict(path=RECORD, sha256=digest))
     check.require(federated or "verified" not in record, f"{part}: volunteer candidate in a release unit")
     if sparse:
-        codes = seeded[part] if part in seeded else (evidence["bound"]["manifest_sha256"],)
-        check.require(record.get("code_sha256") in codes, f"{part}: sparse encoder identity mismatch")
+        found = (record.get("code_sha256"), record.get("unit_record_sha256"))
+        check.require(found == seeded[part] if part in seeded else found[0] == evidence["bound"]["manifest_sha256"], f"{part}: sparse encoder identity mismatch")
     if base_pool is not None:
         expected_code = base_pool["delta_code_sha256"] if part.endswith("-v11") else base_pool["code_sha256"]
         check.require(record.get("code_sha256") == expected_code, f"{part}: merged pool unit code_sha256 mismatch")
@@ -172,7 +172,8 @@ def _read_pool(root, plan, evidence, workers):
             for rate in rates:
                 routed_format(encoded if key == "routed" else {}, rate, allow_v11=allows_v11(plan))
         parts = {u["id"]: u for u in encoded["units"]}
-        seeded = {n: layout.unit_codes(manifest, u) for n, u in parts.items() if "seed" in u}
+        seeded = {n: (layout.seed_record(u, layout.unit_codes(manifest, u), evidence["bound"]["capture_manifest_sha256"])["code_sha256"], u["seed"]["sha256"])
+                  for n, u in parts.items() if "seed" in u}
         if layout.has_native(encoded):
             native = layout.native_shapes(encoded, manifest["native_source"], evidence["index_sha256"])
         sparse = manifest

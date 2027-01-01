@@ -511,25 +511,14 @@ def dense_seeds(doc):
 def check_dense_prices(plan, dense, doc):
     """The prior B2 has a price for each dense cell that the guard admitted in the seeded units, and for no other. These units have the menu of ``plan``."""
     for unit in (u for u in plan["units"] if u["kind"] != "experts"):
-        held, admitted = seed_record(unit["seed"], doc["code_sha256"], doc["capture_manifest_sha256"])["cells"], {x: set() for x in leaves_of(unit, plan)}
+        held, admitted = layout.seed_record(unit, doc["code_sha256"], doc["capture_manifest_sha256"])["cells"], {x: set() for x in leaves_of(unit, plan)}
         need({(x, r) for x, r, _ in held} == cells(unit, plan), f"{unit['id']}: the prior seed has another menu")
         for x, r, ok in held:
             admitted[x] |= {routed_format({}, r, allow_v11=True)} if ok else set()
         need(all(dense[x].keys() == formats for x, formats in admitted.items()), f"{unit['id']}: the prior B2 did not score the cells that the guard admitted")
 
 
-def seed_record(pin, codes, capture_sha256):
-    """The record of a finished unit, from its job or from a sealed pool."""
-    r, _ = load_dsv41_json(**pin)
-    pooled = r.get("schema") == "dsv41.pool_unit.v2"
-    need(pooled or r.get("schema") == "dsv41.encode_unit.v1", f"{pin['path']}: not a unit record")
-    code = r["code_sha256"] if "code_sha256" in r else r["bind"]["manifest_sha256"]  # A pool of one encoder names it only in the bind.
-    need(code in codes and "verified" not in r and r["job"]["exit"] == 0
-         and (r["bind"]["capture_manifest_sha256"] if pooled else r["capture"]["sha256"]) == capture_sha256, f"{pin['path']}: another encoder, capture or job")
-    return dict(r, code_sha256=code)
-
-
-def index_prior_seed(ref, capture_sha256, winners):
+def index_prior_seed(ref, capture_sha256, source_sha256, winners):
     """``(document, SHA-256, {(leaf, canonical format): (unit, pin, file)})`` of the admitted routed cells that have the expert and the rate of a winner.
 
     The format names the codec. A rate does not: 2.5 and 3 bpw were URTQ1 in Wave B and are MXL1 now. The units of one campaign have 24,000 markers, so
@@ -541,7 +530,7 @@ def index_prior_seed(ref, capture_sha256, winners):
         wanted[layer].add(layout.expert_file(f"{STACK(layer)}.{expert}.w1", rate(q)).removesuffix(".safetensors") + ".json")
 
     def rows(pin):
-        r, out = seed_record(pin, doc["code_sha256"], capture_sha256), []
+        r, out = layout.seed_record(dict(seed=pin, source_tensors_sha256=source_sha256), doc["code_sha256"], capture_sha256), []
         need(r["unit"]["kind"] == "experts" and "expert_ids" in r["unit"], f"{pin['path']}: not a routed unit with one file for each expert and rate")
         for marker in sorted(r["markers"].keys() & wanted.get(r["unit"]["layer"], set())):
             m, _ = load_dsv41_json(Path(pin["path"]).parent / marker, r["markers"][marker])
@@ -620,7 +609,7 @@ def probe_select(spec):
     need(prices.wave1.evidence["pool_manifest_sha256"] == seed["dense_head_pool"]["sha256"], "the Wave 1 B2 did not score the dense bytes of the prior seed")
     check_dense_prices(plan, prices.wave1.dense, seed)
     targets, winners = solve_probe_targets(prices, plan, policy)
-    *_, index = index_prior_seed(policy["prior_seed"], capture["sha256"], winners)
+    *_, index = index_prior_seed(policy["prior_seed"], capture["sha256"], plan["source_tensors_sha256"], winners)
     wave = build_probe_wave1_manifest(winners, plan, policy["packer"], index)
     expanded = layout.rebuild_probe_plan(plan, wave)
     counts = {name: sum(len(q) for box in boxes for q in box["expert_rates"].values()) for name, boxes in (("seeded", wave["seeds"]), ("to_encode", wave["units"]))}
