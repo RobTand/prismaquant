@@ -352,6 +352,35 @@ def test_ladder_brackets_each_size(name):
         frontier.point_at_bytes(size[0] - 1)
 
 
+def on_an_edge():
+    """Vertices of 18 and 28 B. The allocation of 23 B has a KL of 1 and is on their edge."""
+    return P.pareto_frontier(make([[[2., 1., 0.]]], [[[10, 15, 20]]], [URTQ1] * 3), **SCOPE, fixed_resident=[0])
+
+
+def both_ladders(frontier, target):
+    return frontier.point_at_bytes(target), *frontier.summary_ladder([target])
+
+
+@pytest.mark.parametrize("kind", [int, np.int64, np.uint64, np.uint32])
+def test_a_numpy_byte_target_has_the_bound_of_the_python_integer(kind):
+    for row in both_ladders(on_an_edge(), kind(23)):
+        assert row["total_bytes"] == 18 and row["kl_lower_bound"] == 1 and row["dual_gap"] == 1 and type(row["target_bytes"]) is int and row["target_bytes"] == 23
+
+
+@pytest.mark.parametrize("target", [np.uint64(2 ** 63), 10 ** 20])
+def test_a_byte_target_above_int64_gives_the_last_vertex(target):
+    for row in both_ladders(on_an_edge(), target):
+        assert row["total_bytes"] == 28 and row["next"] is None and row["dual_gap"] >= 0 and type(row["target_bytes"]) is int and row["target_bytes"] == int(target)
+
+
+@pytest.mark.parametrize("target", [33., np.float64(33), True, np.True_])
+def test_a_byte_target_that_is_not_an_integer_is_refused(target):
+    frontier = on_an_edge()
+    for run in (frontier.point_at_bytes, lambda n: frontier.summary_ladder([n]), lambda n: P.pareto_point_at_cap(frontier.problem, n, **SCOPE, fixed_resident=[0])):
+        with pytest.raises(TypeError):
+            run(target)
+
+
 def test_invalid_problems_and_requests_are_refused():
     q = drawn(0)
     everything = (P.pareto_frontier, lambda q, **k: P.pareto_point_at_lambda(q, 1e-3, **k), lambda q, **k: P.pareto_point_at_cap(q, 10 ** 6, **k))

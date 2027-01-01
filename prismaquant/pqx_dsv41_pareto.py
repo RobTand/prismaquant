@@ -38,7 +38,8 @@ REPORT = "dsv41.pareto_report.v1"
 @dataclass(frozen=True)
 class ParetoPoint:
     """One allocation. ``lam`` is the KL in nats that one more byte saves, and ``lam_high`` is the KL that the last byte saved. Both are prices of the convex
-    relaxation, for each byte of all ranks. They are equal between two kinks. At a kink, as at each vertex of the frontier, ``lam_high`` is larger."""
+    relaxation, for each byte of all ranks. They are equal between two kinks. At a kink, as at each vertex of the frontier, ``lam_high`` is larger.
+    ``pareto_point_at_lambda`` does not give the two prices of a kink: it puts the requested price in both ``lam`` and ``lam_high``."""
     lam: float
     lam_high: float
     resident_by_rank: tuple  # With the fixed tensors.
@@ -81,9 +82,16 @@ def _scope(q, fixed_resident, quantizable_params):
     return fixed.astype(np.int64)
 
 
+def _byte_target(n):
+    """``n`` bytes as a Python integer. Arithmetic with an unsigned NumPy integer can wrap."""
+    if isinstance(n, (bool, np.bool_)):
+        raise TypeError(f"a byte target is an integer, not {n}")
+    return index(n)
+
+
 def _dual_bound(q, fixed, lam, size):
     """A lower bound of the KL of each allocation that has at most ``size`` bytes on all ranks together, from the exact price ``lam``."""
-    lam, (routed, dense) = Fraction(lam), _relax(q, [lam] * len(fixed), reduced=False)
+    lam, size, (routed, dense) = Fraction(lam), _byte_target(size), _relax(q, [lam] * len(fixed), reduced=False)
     return round_down(q.lagrangian(routed, dense) + lam * (int((q.used(routed, dense) + fixed).sum()) - size))
 
 
@@ -111,7 +119,7 @@ def pareto_point_at_cap(problem, cap_bytes, *, fixed_resident, quantizable_param
     ``lam`` is the KL that the relaxation saves for the next byte of all ranks: the cap of each rank grows by the same part of it. ``lam_high`` is that of the
     last byte. It is larger at a cap that is a kink, and infinite if no smaller cap has a solution."""
     fixed = _scope(problem, fixed_resident, quantizable_params)
-    q = replace(problem, room=index(cap_bytes) - fixed)
+    q = replace(problem, room=_byte_target(cap_bytes) - fixed)
     routed, dense, proof = allocate_winners(q)
     need(proof["optimal"] or not require_optimal, f"no proof of the least KL at {cap_bytes} B: {proof['refusal']}. The relative gap is {proof['relative_gap']:.3g}")
     mean, last = lambda lam: math.fsum(map(float, lam)) / len(fixed), _multipliers(q, side=-1)[0]
@@ -321,8 +329,9 @@ class ParetoFrontier:
     def point_at_bytes(self, total_bytes):
         """The vertices on both sides of ``total_bytes``, by one binary search. No allocation with at most ``total_bytes`` on all ranks together has a KL below
         ``kl_lower_bound``, and ``dual_gap`` is the distance of the lower vertex to it. ``cap_basis`` names this cap, because that of a ``ParetoPoint`` is for each rank."""
-        m = int(np.searchsorted(self.total_bytes, total_bytes, side="right")) - 1
-        need(m >= 0, f"the smallest allocation has {self.total_bytes[0]} B, more than {total_bytes} B")
+        total_bytes, least, most = _byte_target(total_bytes), int(self.total_bytes[0]), int(self.total_bytes[-1])
+        need(total_bytes >= least, f"the smallest allocation has {least} B, more than {total_bytes} B")
+        m = len(self) - 1 if total_bytes >= most else int(np.searchsorted(self.total_bytes, total_bytes, side="right")) - 1  # A larger target can be outside int64.
         below, bound = self.row(m), _dual_bound(self.problem, self.fixed_resident, self._price(m), total_bytes)
         return dict(target_bytes=total_bytes, **below, kl_lower_bound=bound, dual_gap=below["predicted_kl"] - bound, cap_basis="total_bytes", next=self.row(m + 1) if m + 1 < len(self) else None)
 
