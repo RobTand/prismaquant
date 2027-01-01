@@ -40,11 +40,16 @@ def moe_plan_table(codec, layer):
     return f"{codec.partition('_')[0].lower()}_moe_plan:{layer}"
 
 
+def schedule_pin(tokens):
+    """The pin of the one reader that serves these tokens."""
+    return (pqx_runtime.PIN_MXL1 if MXL1_TOKEN in tokens else
+            pqx_runtime.PIN_V2 if URTQ1_QUARTER_RATES_TOKEN in tokens else pqx_runtime.PIN)
+
+
 def schedule_identity(plan):
     tokens = plan.get("must_understand", ())
     runtime_reader(tokens)
-    return dict(pqx_runtime.PIN_MXL1 if MXL1_TOKEN in tokens else
-                pqx_runtime.PIN_V2 if URTQ1_QUARTER_RATES_TOKEN in tokens else pqx_runtime.PIN)
+    return dict(schedule_pin(tokens))
 
 
 @dataclass(frozen=True)

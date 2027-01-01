@@ -15943,11 +15943,14 @@ Replay writes a new research-only layer config. It refuses an existing file or s
 
 The existing commands in `allocator.py` and `prefill_frontier.py` keep their legacy defaults. The shape-table path uses the v1 hull by default.
 
-**PACT v2 served validation (PQ #5575).** `prismaquant/pact_v2_promotion.py:448`
+**PACT v2 served validation (PQ #5575).** `prismaquant/pact_v2_promotion.py:450`
 checks the `pqx` block in a `prismaquant.pact_v2_served_validation.pqx.v1`
 receipt. Supply the proposal, served receipt, frontier and schedule with their
 SHA-256 digests. Bind the teacher and the exported wire to independent digests.
-The runtime package, commit and contract digest must match the PQX pin.
+The runtime package, commit and contract digest must match the pin that the
+`must_understand` tokens of the schedule select (`pqx_schedule.schedule_pin`):
+`PIN_MXL1` for `dsv41_mxl1_v1`, `PIN_V2` for `urtq1_quarter_rates_v1` alone, and `PIN` without both.
+A receipt of another pinned reader fails. A selected URTQ1 or MXL1 format needs a native route of its codec.
 The receipt must also name the wheel digest. Each measured rank must match
 its solver resident bytes exactly (`--max-resident-delta-bytes 0`).
 Check the allocator's reserved and allocated bytes separately in the same
