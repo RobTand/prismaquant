@@ -2736,25 +2736,35 @@ def _encode_nodes(docs, plan, add, gpu, shared, fleet, worker_sha, base):
 
 
 def _probe_nodes(docs, plan, add, gpu, shared, fleet, worker_sha, base):
-    """One probe for each layer and codec, and the selection that reads them. A Spark takes MXL1 first, because those jobs are longer and no other host runs them."""
+    """One probe for each layer and codec, and the selection that reads them. A Spark takes MXL1 first, because those jobs are longer and no other host runs them.
+
+    A policy with ``prior_probes`` has no probe job. The selection reads the pinned documents and their code identity in place of them."""
     from .pqx_dsv41_probe import codec_rates
 
-    pins, policy, names = docs["pins"], docs["probe"], []
-    common, host_pins, _ = _producer(docs, plan, shared, worker_sha)
-    code = probe_code_sha256(pins["numerics_sha256"], pins["harness"], plan)
-    for part, settings in policy["probe"].items():
-        for layer in range(plan["layers"]):
-            unit = dict(id=f"{_label(layer)}-{part}", kind="experts", layer=layer, expert_ids=list(range(plan["experts"])), rates=codec_rates(plan, part))
+    policy = docs["probe"]
+    work = [(part, settings, dict(id=f"{_label(layer)}-{part}", kind="experts", layer=layer, expert_ids=list(range(plan["experts"])), rates=codec_rates(plan, part)))
+            for part, settings in policy["probe"].items() for layer in range(plan["layers"])]
+    if "prior_probes" in policy:
+        from .pqx_dsv41_probe_select import read_prior_probes
+
+        prior, _ = read_prior_probes(policy["prior_probes"], shared["capture"]["sha256"])
+        need(prior["probes"].keys() == {u["id"] for *_, u in work}, "prior_probes must cover each layer and codec of the plan")
+        code, names = prior["probe_code_sha256"], ()
+        probes = lambda p: prior["probes"]
+    else:
+        pins, (common, host_pins, _) = docs["pins"], _producer(docs, plan, shared, worker_sha)
+        code, names = probe_code_sha256(pins["numerics_sha256"], pins["harness"], plan), [f"dsv41_probe[{u['id']}]" for *_, u in work]
+        for name, (part, settings, unit) in zip(names, work):
             hosts = [h for h in encode_hosts(docs, fleet, unit, plan=plan) if pins["fleet"][h]["kind"] in settings["batch"]]
             need(hosts, f"no host may probe {unit['id']}")
-            names.append(unit["id"])
-            add(f"dsv41_probe[{unit['id']}]", ("dsv41_capture",), lambda p, part=part, unit=unit, settings=settings: dict(
+            add(name, ("dsv41_capture",), lambda p, part=part, unit=unit, settings=settings: dict(
                 common, op="probe", codec=part, unit=unit, settings=settings, generation_id=docs["capture"]["generation_id"], plan_doc=_plan_doc(plan), host_pins=host_pins, code_sha256=code),
                 *gpu(hosts, f"probe_{part}", ESTIMATE_S[f"probe_{part}"], 4 << 20))
+        probes = lambda p: {u["id"]: p[name]["probe"] for (*_, u), name in zip(work, names)}
     draw = _fit_draw(docs)
     for name, op in (("dsv41_probe", "probe_index"), ("dsv41_select", "probe_select")):
-        add(name, ("dsv41_capture", *map("dsv41_probe[{}]".format, names)), lambda p, op=op: dict(
-            op=op, policy=policy, draw=draw, capture=shared["capture"], probe_code_sha256=code, plan=p["dsv41_capture"]["plan"], probes={n: p[f"dsv41_probe[{n}]"]["probe"] for n in names}))
+        add(name, ("dsv41_capture", *names), lambda p, op=op: dict(
+            op=op, policy=policy, draw=draw, capture=shared["capture"], probe_code_sha256=code, plan=p["dsv41_capture"]["plan"], probes=probes(p)))
 
 
 def _fit_draw(docs):

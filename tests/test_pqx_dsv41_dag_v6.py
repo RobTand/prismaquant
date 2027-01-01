@@ -291,6 +291,66 @@ def test_a_parity_wheel_keeps_the_capture_the_probes_and_the_units(v6, monkeypat
         D.check_parity("old", old, spec, D._units(spec["units"]))
 
 
+def prior_probes(v6, index, **changes):
+    """The pin of a ``dsv41.prior_probes.v1`` of the probe index of a finished campaign."""
+    doc = dict(schema=S.PRIOR_PROBES, capture_manifest_sha256=v6.capture["sha256"], probe_code_sha256=index["code_sha256"], probes=index["probes"])
+    return put(v6.root / f"prior_probes_{D.digest(changes)[:8]}.json", doc | changes)
+
+
+def test_prior_probes_take_the_place_of_the_probe_jobs(v6, monkeypatch):
+    """A new parity wheel and another probe code identity: the campaign reads the pinned documents and gives the same choice and the same solve."""
+    probed_only = v6.run("dsv41_probe")
+    assert probed_only["reason"] == "VERIFIED", details(probed_only)
+    ref = prior_probes(v6, v6.output(probed_only, "dsv41_probe", "probes"))
+    first = v6.run()
+    assert first["reason"] == "VERIFIED", details(first)
+    split_parity(v6.world)
+    monkeypatch.setattr(D, "probe_code_sha256", lambda *a: "9" * 64)
+
+    def probed(*a):
+        raise AssertionError("a probe ran")
+    monkeypatch.setattr(lab, "fake_probe", probed)
+    end = v6.run(prior_probes=ref, out="again")
+    assert end["reason"] == "VERIFIED", details(end)
+    assert not any(n.startswith("dsv41_probe[") for n in end["nodes"]) and list(end["nodes"]["dsv41_select"]["after"]) == ["dsv41_capture"]
+
+    old, new = (v6.output(s, "dsv41_select", "selection") for s in (first, end))
+    assert new["inputs"]["probe_code_sha256"] == old["inputs"]["probe_code_sha256"] != "9" * 64 and new["inputs"]["probes"] == old["inputs"]["probes"]
+    for key in ("targets", "routed_prices_sha256", "winners", "wave_sha256", "expanded_plan_sha256"):
+        assert new[key] == old[key], key
+    old, new = (v6.output(s, "dsv41_solve", "solve")["targets"] for s in (first, end))
+    assert new.keys() == old.keys()
+    for name in old:
+        assert all(new[name][k] == old[name][k] for k in ("resident_by_rank", "predicted_kl", "bpp", "use"))
+        sidecar = lambda t: {k: v for k, v in D.load_dsv41_json(**t[name]["assignment"])[0].items() if k != LAYER_CONFIG_META_KEY}
+        assert sidecar(new) == sidecar(old)
+
+
+def test_prior_probes_fail_closed(v6, capsys):
+    first = v6.run("dsv41_probe")
+    assert first["reason"] == "VERIFIED", details(first)
+    index = v6.output(first, "dsv41_probe", "probes")
+    name, probes = "L01-mxl1", index["probes"]
+    for changes, message in ((dict(capture_manifest_sha256="b" * 64), "of another capture"), (dict(probe_code_sha256="x"), "identity of their probe code"),
+                             (dict(probes={k: v for k, v in probes.items() if k != name}), "each layer and codec"),
+                             (dict(probes=probes | {name: dict(probes[name], path="probe.json")}), "one absolute path")):
+        with pytest.raises(ValueError, match=message):
+            v6.run("dsv41_probe", prior_probes=prior_probes(v6, index, **changes), out="bad")
+
+    tampered = v6.root / "tampered_probe.json"  # Other bytes under the pin of the accepted document.
+    tampered.write_bytes(Path(probes[name]["path"]).read_bytes() + b" ")
+    changed = probes | {name: dict(probes[name], path=str(tampered))}
+    for i, changes in enumerate((dict(probes=changed), dict(probe_code_sha256="9" * 64))):
+        capsys.readouterr()
+        end = v6.run("dsv41_probe", prior_probes=prior_probes(v6, index, **changes), out=f"bad{i}")
+        assert (end["reason"], end["first_unmet"]) == ("CONTRACT_FAILURE", "dsv41_probe"), details(end)
+        assert ("another code_sha256" if i else str(tampered)) in "".join([*capsys.readouterr(), *details(end)])
+    plan = v6.output(first, "dsv41_capture", "plan")
+    for refs, code, message in ((changed, index["code_sha256"], "tampered_probe"), (probes, "9" * 64, "another code_sha256")):
+        with pytest.raises(ValueError, match=message):
+            S.read_probes(refs, plan, PROBE, v6.capture["sha256"], code)
+
+
 def test_refused_winner_stops_before_the_release_solve(v6, capsys):
     """The pool keeps a cell that the guard refused. The solve lists it and publishes nothing."""
     changes = dict(packer=dict(PACKER, max_experts_per_unit=1))

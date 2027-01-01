@@ -31,6 +31,7 @@ from .pqx_dsv41_pool import (
 from .pqx_dsv41_probe import ROLES, codec_rates, validate_probe_doc
 
 POLICY, PRIOR_SEED, INDEX = "dsv41.probe_policy.v1", "dsv41.prior_seed.v1", "dsv41.probe_index.v1"
+PRIOR_PROBES = "dsv41.prior_probes.v1"
 SELECTION, RELEASE_PRICES, SOLVE = "dsv41.probe_selection.v1", "dsv41.probe_release_prices.v1", "dsv41.probe_solve.v1"
 #: MXL1 and URTQ1 share one price scale. 128 experts and 57,828 active targets gave no stable correction (#6661).
 PRICE = dict(routing_prior_beta=0.15, fisher_prior_visits=200, alpha_mxl1=1.0)
@@ -46,7 +47,7 @@ def read_probe_policy(ref, file_pin):
     path = file_pin(ref, "probe", Path())
     doc, base = load_dsv41_json(**path)[0], Path(path["path"]).parent
     need(isinstance(doc, dict) and doc.get("schema") == POLICY, "unknown probe policy")
-    check.exact_mapping(doc, keys={"schema", "probe", "wave1_b2", "prior_seed", "source_sha256", "packer", "targets", "skip_refine_b2"} | (doc.keys() & {"price", "vllm_pqx_src"}),
+    check.exact_mapping(doc, keys={"schema", "probe", "wave1_b2", "prior_seed", "source_sha256", "packer", "targets", "skip_refine_b2"} | (doc.keys() & {"price", "vllm_pqx_src", "prior_probes"}),
                         where="probe policy")
     need(type(doc["skip_refine_b2"]) is bool, "skip_refine_b2 is true or false")
     price = PRICE | check.mapping(doc.get("price", {}), where="probe price")
@@ -68,7 +69,7 @@ def read_probe_policy(ref, file_pin):
         need(check.mapping(target["solve"], where=f"{name} solve").get("runtime") == PQX_RUNTIME, f"target {name}: the solve needs runtime {PQX_RUNTIME!r}, because an estimate never exports")
         check.integer(target["cap_bytes"], where=f"{name} cap_bytes", minimum=1)
         targets[campaign_label(name)] = dict(target, **{k: file_pin(target[k], f"{name} {k}", base) for k in ("plan_inputs", "topology")})
-    return dict(doc, price=price, targets=targets, **{k: file_pin(doc[k], k, base) for k in ("wave1_b2", "prior_seed", "source_sha256")})
+    return dict(doc, price=price, targets=targets, **{k: file_pin(doc[k], k, base) for k in ("wave1_b2", "prior_seed", "source_sha256", "prior_probes") if k in doc})
 
 
 def file_pins(value):
@@ -581,6 +582,17 @@ def read_prior_seed(ref, capture_sha256):
 def check_list(value):
     need(isinstance(value, list), "the routed units of a prior seed are a list")
     return value
+
+
+def read_prior_probes(ref, capture_sha256):
+    """``(document, SHA-256)`` of a pinned ``dsv41.prior_probes.v1``: the probe documents of an earlier campaign on the same capture, and their code identity."""
+    doc, sha = load_dsv41_json(**ref)
+    check.exact_mapping(doc, keys={"schema", "capture_manifest_sha256", "probe_code_sha256", "probes"}, where="prior probes")
+    need(doc["schema"] == PRIOR_PROBES and doc["capture_manifest_sha256"] == capture_sha256, "the prior probes are of another capture")
+    need(is_digest(doc["probe_code_sha256"]), "the prior probes need the identity of their probe code")
+    need(isinstance(doc["probes"], dict) and doc["probes"] and all(isinstance(p, dict) and p.keys() == {"path", "sha256"} and is_digest(p["sha256"]) and str(p["path"]).startswith("/")
+         for p in doc["probes"].values()), "the prior probes need one absolute path and one SHA-256 for each document")
+    return doc, sha
 
 
 def dense_seeds(doc):

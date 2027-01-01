@@ -15200,6 +15200,11 @@ It pins the winners of each byte cap. Only the winners that no prior seed holds 
   bytes that the selection charged. Each codec that a layer uses adds one map of 8 bytes for each expert. A Lagrange relaxation gives a bound. The PACT engine then solves the options of low
   reduced cost, until no other option can be in a better solution. The certificate has the bound. If the engine reaches its limits first, `optimal` is false
   and `relative_gap` is the largest possible excess of the loss. A gap above 0.01% stops the campaign.
+* The optional `prior_probes` pins a `dsv41.prior_probes.v1` document: `capture_manifest_sha256`, `probe_code_sha256` and `probes`, with the absolute path and
+  the SHA-256 of each `probe.json`. With it, the campaign has no `dsv41_probe[...]` job, also when a change of the DAG or a wheel gives the probe code another
+  identity. The documents must be of the same capture and must cover each layer and codec of the plan. `dsv41_probe` and `dsv41_select` check each document
+  against its pin and the recorded code identity, as for new probes. The host, image, wheel and budget checks of a probe attempt do not run again. The person who
+  writes the pin asserts that the probe code of that identity is still valid.
 * The prior seed has the schema `dsv41.prior_seed.v1`: a sealed pool for the head and the dense units, the accepted `unit.json` records of other campaigns, and
   the encoder identities that it allows. All are of the same capture. Each routed record must name the `source_tensors_sha256` of the campaign. The index, the seal and
   each replay of the release prices check it. `dsv41_encode[refine]` hashes each file again and links it. `POOL_MANIFEST.json` records
