@@ -61,6 +61,19 @@ def pool_file_header(path, *, lattice=None, verifier=None):
     return header, start
 
 
+def check_verdict(row, guard, where):
+    """A marker row has the guard record of the campaign, and its verdict follows from its measurements."""
+    g = row.get("guard")
+    check.require({"guard_version", "proxy_error", "rejected", "admitted"} <= row.keys() and row["guard_version"] == guard["version"] and isinstance(g, dict)
+                  and g.keys() == {"rel_frob", "max_row_rel_frob", "reasons"}, f"{where}: guard record")
+    why = rejections(row["proxy_error"], g, guard["max_row_rel_frob"])
+    rel, worst = g["rel_frob"], g["max_row_rel_frob"]
+    reasons = list(collapse_reasons(inf if rel is None else rel, inf if worst is None else worst, row["rate"], leak=worst is None))
+    if rel is None and g["reasons"] == ["nonfinite_render"]:
+        reasons = ["nonfinite_render"]
+    check.require(row["rejected"] == why and g["reasons"] == reasons and row["admitted"] is (not why), f"{where}: contradictory guard verdict")
+
+
 def _check_b2_row(row, header, guard, where, *, allow_v11=False, numeric_contract=None):
     """One marker row against the tensor records of its file and the campaign guard."""
     fmt = row["format"]
@@ -72,19 +85,12 @@ def _check_b2_row(row, header, guard, where, *, allow_v11=False, numeric_contrac
     check.require(type(row["rate"]) is type(rate) and row["rate"] == rate, mismatch)
     layout = cell_layout(row, dict(zip(planes, (header[n] for n in names))), allow_v11=allow_v11)
     check.require((row["wire_bytes"], row["resident_bytes"]) == (layout.disk_bytes, layout.resident_bytes), mismatch)
-    check.require(row["guard_version"] == guard["version"] and row["guard"].keys() == {"rel_frob", "max_row_rel_frob", "reasons"}, f"{where}: guard record")
     if ".ffn.experts." in row["leaf"]:
         check.require(valid_routed_price(row, numeric_contract=numeric_contract),
                       f"{where}: routed experts require unit prices or verified SwiGLU prices")
     else:
         check.require("numeric_contract" not in row and "price_sha256" not in row, f"{where}: routed price on a dense leaf")
-    g = row["guard"]
-    why = rejections(row["proxy_error"], g, guard["max_row_rel_frob"])
-    rel, worst = g["rel_frob"], g["max_row_rel_frob"]
-    reasons = list(collapse_reasons(inf if rel is None else rel, inf if worst is None else worst, rate, leak=worst is None))
-    if rel is None and g["reasons"] == ["nonfinite_render"]:
-        reasons = ["nonfinite_render"]
-    check.require(row["rejected"] == why and row["guard"]["reasons"] == reasons and row["admitted"] is (not why), f"{where}: contradictory guard verdict")
+    check_verdict(row, guard, where)
     return names
 
 

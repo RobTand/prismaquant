@@ -335,7 +335,7 @@ def price_routed(samples, loss, fisher, visits, outputs, *, lattice, routing_pri
 
 @dataclass(frozen=True)
 class Prices:
-    routed: np.ndarray  # [L, E, R], infinite where the guard of Wave 1 refused the format.
+    routed: np.ndarray  # [L, E, R], infinite where the guard of Wave 1 or of the prior seed refused the format.
     factor: np.ndarray  # [L, E]
     planes: dict
     shapes: dict
@@ -360,8 +360,102 @@ def price_from_probes(spec, plan):
     factor = expert_factor(ratio, wave1.visits)
     routed = base * factor[..., None]
     routed[:, :, wave1.columns] = np.where(np.isfinite(wave1.joint), routed[:, :, wave1.columns], np.inf)
+    for cell in _prior_seed_refused(seed, spec["capture"]["sha256"], plan, wave1.evidence["guard"]):
+        routed[cell] = np.inf
     need(np.isfinite(routed).any(2).all() and not np.isnan(routed).any() and (factor > 0).all(), "an expert without a price")
     return Prices(routed, factor, planes, shapes, wave1)
+
+
+def _formats_of_rate(q):
+    """The routed format of each codec that has the rate ``q``."""
+    for family in ("URTQ1", "MXL1"):
+        try:
+            yield routed_format(dict(codec_family={str(int(256 * q)): family}), q, allow_v11=True)
+        except ValueError:  # This codec does not have the rate.
+            pass
+
+
+def _marker_of(layer, expert, q):
+    return layout.expert_file(f"{STACK(layer)}.{expert}.w1", q).removesuffix(".safetensors") + ".json"
+
+
+def _seed_cells(pin, r, experts=None):
+    """``({(leaf, q): admitted}, {marker: (expert, q)})`` of a routed unit record. Each expert and rate has its three projections, and the markers of the
+    record are those of its cells. So a lost marker cannot change which unit supplies a cell."""
+    unit, cells, held, markers = r["unit"], r["cells"], {}, {}
+    need(unit.get("kind") == "experts" and "expert_ids" in unit and type(unit.get("layer")) is int and unit["layer"] >= 0,
+         f"{pin['path']}: not a routed unit with one file for each expert and rate")
+    need(isinstance(cells, list) and cells and all(isinstance(c, (list, tuple)) and len(c) == 3 and isinstance(c[0], str) and type(c[1]) in (int, float)
+                                                   and math.isfinite(c[1]) and type(c[2]) is bool for c in cells), f"{pin['path']}: a cell without a guard verdict")
+    for leaf, q, ok in cells:
+        stem, _, role = leaf.rpartition(".")
+        stack, _, expert = stem.rpartition(".")
+        need(stack == STACK(unit["layer"]) and role in ROLES and expert.isdecimal() and str(int(expert)) == expert and (experts is None or int(expert) < experts),
+             f"{pin['path']}: {leaf} is not a routed leaf of the unit")
+        need(int(expert) in unit["expert_ids"], f"{pin['path']}: the unit does not have the expert of {leaf}")
+        name, cell = _marker_of(unit["layer"], int(expert), q), (int(expert), q)
+        need(markers.setdefault(name, cell) == cell, f"{pin['path']}: two rates have the marker {name}")
+        held[leaf, q] = ok
+    need(len(held) == len(cells), f"{pin['path']}: a cell that occurs twice")
+    need(all((f"{STACK(unit['layer'])}.{expert}.{role}", q) in held for expert, q in markers.values() for role in ROLES), f"{pin['path']}: a cell without its three projections")
+    need(isinstance(r["markers"], dict) and r["markers"].keys() == markers.keys(), f"{pin['path']}: the markers differ from the cells of the unit")
+    return held, markers
+
+
+def _seed_marker(pin, r, held, cell, name, guard=None):
+    """``(marker, file)`` of the marker ``name`` of the expert and rate ``cell``. The record pins the marker and its render file by digest, and the rows
+    of the marker are the cells of the record."""
+    (expert, q), file, files = cell, name.removesuffix(".json") + ".safetensors", r["files"]
+    need(is_digest(r["markers"][name]) and isinstance(files, dict) and file in files and isinstance(files[file], dict) and is_digest(files[file].get("tensors_sha256")),
+         f"{pin['path']}: no digest of {name} or of its file")
+    m = load_dsv41_json(Path(pin["path"]).parent / name, r["markers"][name])[0]
+    need(m["bind"] == r["bind"] and m["files"] == {file: files[file]} and (guard is None or m["guard"] == guard), f"{pin['path']}: {name} is of another unit or guard")
+    rows = m["rows"]
+    need(len(rows) == 3 and {row["leaf"] for row in rows} == {f"{STACK(r['unit']['layer'])}.{expert}.{role}" for role in ROLES}
+         and all(row["rate"] == q and row["format"] == rows[0]["format"] and type(row["admitted"]) is bool and row["admitted"] == held[row["leaf"], q] for row in rows),
+         f"{pin['path']}: the rows of {name} differ from the cells of the unit")
+    need(rows[0]["format"] in _formats_of_rate(q), f"{pin['path']}: {name} has no format of the rate {q}")
+    return m, file
+
+
+def _prior_seed_refused(seed, capture_sha256, plan, guard):
+    """``{(layer, expert, column)}`` of the routed cells that the guard refused in the prior seed and that ``_seeded`` cannot take from another unit.
+
+    Without a refused cell, this reads no marker. A format names its codec, so a refused 2.5 bpw URTQ1 render says nothing about 2.5 bpw MXL1."""
+    from .io_engine import ordered_thread_map
+    from .pqx_b2_receipts import check_verdict
+
+    columns = {routed_format(plan, r, allow_v11=plan_allows_v11(plan)): i for i, r in enumerate(plan["menus"]["routed"])}
+
+    def load(pin):
+        r = layout.seed_record(dict(seed=pin, source_tensors_sha256=plan["source_tensors_sha256"]), seed["code_sha256"], capture_sha256)
+        held, markers = _seed_cells(pin, r, plan["experts"])
+        need(r["unit"]["layer"] < plan["layers"], f"{pin['path']}: not a routed unit of this plan")
+        return pin, r, held, markers
+
+    records, refused = list(ordered_thread_map(load, seed["routed_units"], max_workers=16)), defaultdict(set)
+    for _, r, held, markers in records:
+        layer = r["unit"]["layer"]
+        refused[layer] |= {name for name, (expert, q) in markers.items() if not all(held[f"{STACK(layer)}.{expert}.{role}", q] for role in ROLES)}
+
+    def read(item):
+        (pin, r, held, markers), name = item
+        m, _ = _seed_marker(pin, r, held, markers[name], name, guard)
+        for row in m["rows"]:
+            check_verdict(row, guard, f"{pin['path']}: {name}")
+        return pin["sha256"], r["unit"]["layer"], markers[name][0], m["rows"]
+
+    # Each unit that has the marker of a refused cell, in list order: as in ``index_prior_seed``, the first admitted row wins.
+    holders = [(record, name) for record in records for name in sorted(record[3].keys() & refused[record[1]["unit"]["layer"]])]
+    first, lost = {}, set()
+    for sha, layer, expert, rows in ordered_thread_map(read, holders, max_workers=16):
+        for row in rows:
+            if row["admitted"]:
+                first.setdefault((row["leaf"], row["format"]), sha)
+            elif row["format"] in columns:
+                lost.add((layer, expert, row["format"]))
+    owners = lambda layer, expert, fmt: {first.get((f"{STACK(layer)}.{expert}.{role}", fmt)) for role in ROLES}
+    return {(layer, expert, columns[fmt]) for layer, expert, fmt in lost if len(owners(layer, expert, fmt)) != 1 or None in owners(layer, expert, fmt)}
 
 
 # ---- bytes ---------------------------------------------------------------------------------------------------------------
@@ -656,15 +750,13 @@ def index_prior_seed(ref, capture_sha256, source_sha256, winners):
 
     (doc, sha), wanted = read_prior_seed(ref, capture_sha256), defaultdict(set)
     for layer, expert, q in winners:
-        wanted[layer].add(layout.expert_file(f"{STACK(layer)}.{expert}.w1", rate(q)).removesuffix(".safetensors") + ".json")
+        wanted[layer].add(_marker_of(layer, expert, rate(q)))
 
     def rows(pin):
         r, out = layout.seed_record(dict(seed=pin, source_tensors_sha256=source_sha256), doc["code_sha256"], capture_sha256), []
-        need(r["unit"]["kind"] == "experts" and "expert_ids" in r["unit"], f"{pin['path']}: not a routed unit with one file for each expert and rate")
-        for marker in sorted(r["markers"].keys() & wanted.get(r["unit"]["layer"], set())):
-            m, _ = load_dsv41_json(Path(pin["path"]).parent / marker, r["markers"][marker])
-            file = marker.removesuffix(".json") + ".safetensors"
-            need(m["bind"] == r["bind"] and m["files"] == {file: r["files"][file]}, f"{pin['path']}: {marker} is of another unit")
+        held, markers = _seed_cells(pin, r)
+        for name in sorted(markers.keys() & wanted.get(r["unit"]["layer"], set())):
+            m, file = _seed_marker(pin, r, held, markers[name], name)
             out += [(row["leaf"], row["format"], file) for row in m["rows"] if row["admitted"]]
         return r["unit"]["id"], out
 
@@ -819,6 +911,7 @@ def probe_release_costs(plan, plan_sha256, root, prices_doc, evidence, targets, 
     selection, _ = load_dsv41_json(**prices_doc["selection"])
     need(selection["schema"] == SELECTION and prices_doc["target"] in selection["targets"], "the selection has no such target")
     spec, target = selection["inputs"], selection["targets"][prices_doc["target"]]
+    need(spec["policy"]["prior_seed"]["sha256"] == selection["prior_seed_sha256"], "the selection has another prior_seed than its policy")
     base, _ = load_dsv41_json(**spec["plan"])
     prices = price_from_probes(spec, base)
     policy, name = spec["policy"], prices_doc["target"]
@@ -900,6 +993,9 @@ def check_probe_solve(spec, output, plan, pool, run_stage, *, publish=False):
     inputs, prior = selection["inputs"], policy.get("prior_probes")
     need(inputs["policy"].get("prior_probes") == prior, "the selection has another prior_probes than the policy")
     check_prior_probes(prior, inputs["capture"]["sha256"], inputs["probes"], inputs["probe_code_sha256"])
+    sealed = load_dsv41_json(pool.root / "POOL_MANIFEST.json", pool.sha256)[0].get("prior_seed", {})
+    need(inputs["policy"].get("prior_seed") == policy["prior_seed"] and policy["prior_seed"]["sha256"] == selection["prior_seed_sha256"] == sealed.get("manifest_sha256"),
+         "the selection or the pool has another prior_seed than the policy")
     targets, measured = {}, list(read_receipts(spec["b2"])) if "b2" in spec else []
     for name, here, files in _release_solves(spec, output, plan, pool):
         need(all((here / f).read_bytes() == raw for f, raw in files.items()), f"{name}: another solve request")

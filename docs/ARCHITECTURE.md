@@ -15214,6 +15214,11 @@ It pins the winners of each byte cap. Only the winners that no prior seed holds 
   each replay of the release prices check it. `dsv41_encode[refine]` hashes each file again and links it. `POOL_MANIFEST.json` records
   the seed in `prior_seed`, and its binding adds `prior_seed_code_sha256`. Its `fleet` has the numerical family of each pinned host. The reader refuses a producer that
   is not there. Inside a family, each leaf has one price digest. All hosts must agree on the counts of samples and floored rows.
+  The selection and each replay of the release prices give an expert no price at a format that the guard refused in a routed record of the seed,
+  unless one unit of the seed supplies all three admitted projections by the precedence of its index.
+  The markers of a routed record are those of its cells. A marker that these readers open must have a digest pin for itself and for its render file, and rows
+  that agree with the cells and with a format of the rate. For a refusal, each verdict must follow from its measurements, as in the B2 reader. No record can
+  have a cell twice. The release prices and `dsv41_solve` require one seed digest in the policy, in the selection and, for `dsv41_solve`, in the sealed pool.
 * A change of a file that is only in `PROBE_SOLVE_FILES` repeats only `dsv41_solve`. A change of a file in `PROBE_FILES` repeats `dsv41_select` and the new units,
   but no probe. Only `pqx_dsv41_probe.py` and the files of the encoder are in `probe_code_sha256`, so a change of one of them also repeats the probes. To keep finished units, add their records to `routed_units` of the prior seed.
 * `selective_encode_manifest.v2` has the new units. A unit has one layer, one codec and the rates of each expert in `expert_rates`. The worker computes the

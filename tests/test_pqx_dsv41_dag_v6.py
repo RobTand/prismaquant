@@ -6,6 +6,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 from types import SimpleNamespace
 
@@ -564,6 +565,242 @@ def test_a_rate_without_an_admitted_score_has_no_price(v6):
     assert v6.wave1(menu=[1, 2.5]).columns == [0]
     with pytest.raises(ValueError, match="share no routed format"):
         v6.wave1(menu=[2.5, 3.5])
+
+
+# ---- the guard refusals of the prior seed
+
+
+MARKED = re.compile(r"e\d+-R\d+\.json")
+
+
+def seed_unit(v6, name, layer, expert, rates, refuse=(), family=FAMILY, also=()):
+    """An encoded unit of ``expert`` and of ``also`` for a prior seed. The guard refuses the ``(role, rate)`` cells of ``refuse``, of ``expert`` only."""
+    unit = dict(id=name, kind="experts", layer=layer, expert_ids=sorted([expert, *also]), rates=rates, source_tensors_sha256=v6.world.pins["source_tensors_sha256"])
+    plan = dict(schema="dsv41.dag.v6", allow_v11=True, menus=MENUS, groups=8, codec_family=family, numeric_contract=ROUTED_ENCODER)
+    v6.refused.update((leaf(layer, expert, role), rate) for role, rate in refuse)
+    lab.fake_encode(dict(unit=unit, plan_doc=plan, digests=v6.world.pins["source"], capture={k: v6.capture[k] for k in ("root", "sha256")}, code_sha256=WAVE_B), v6.root / name,
+                    dict(WSC_HOST="sparky", WSC_JOB=name))
+    v6.refused.clear()
+    return pin(v6.root / name / "unit.json")
+
+
+def seed_of(v6, *units):
+    doc = D.read(v6.policy["prior_seed"]["path"])
+    return put(v6.root / f"seed_{D.digest(list(units))[:8]}.json", doc | dict(routed_units=[*doc["routed_units"], *units]))
+
+
+def pricer(v6):
+    """The routed prices of the probes of one campaign, with the units ``extra`` after those of the prior seed."""
+    end = v6.run("dsv41_select")
+    assert end["reason"] == "VERIFIED", details(end)
+    inputs = v6.output(end, "dsv41_select", "selection")["inputs"]
+    plan = D.load_dsv41_json(**inputs["plan"])[0]
+    return lambda *units: S.price_from_probes(dict(inputs, policy=dict(inputs["policy"], prior_seed=seed_of(v6, *units))), plan).routed
+
+
+def masked(before, after):
+    """The cells that became infinite. Each other price keeps its bits."""
+    new = np.isfinite(before) & np.isinf(after)
+    assert after[~new].tobytes() == before[~new].tobytes()
+    return np.argwhere(new).tolist()
+
+
+def test_a_refused_projection_of_the_prior_seed_moves_the_expert_through_the_release(v6, monkeypatch):
+    """The unit also holds a winner of another expert. The campaign still takes that one from it, through the pool and the release solve."""
+    first = v6.run("dsv41_select")
+    assert first["reason"] == "VERIFIED", details(first)
+    old = v6.output(first, "dsv41_select", "selection")
+    l, e, q = next((int(l), e, q) for l, row in old["targets"]["one"]["routed"].items() for e, q in enumerate(row) if FAMILY[str(q)] == "URTQ1")
+    # Wave B comes first in the seed, and it has 3.5 bpw of experts 0 and 1 of layer 0.
+    other, kept = next((x, r) for x, r in enumerate(old["targets"]["one"]["routed"][str(l)]) if x != e and (l, r) != (0, 896))
+    held = seed_unit(v6, "refused", l, e, sorted({q / 256, kept / 256}), [("w2", q / 256)], also=[other])
+    end, spec, out, plan, _ = solved(v6, monkeypatch, prior_seed=seed_of(v6, held), out="again")
+    new = v6.output(end, "dsv41_select", "selection")
+    assert all(t["routed"][str(l)][e] != q for t in new["targets"].values())
+    assert new["wave1"]["refused_cells"] == old["wave1"]["refused_cells"] + 1
+    box, = (s for s in v6.output(end, "dsv41_select", "wave")["seeds"] if s["sha256"] == held["sha256"])
+    assert new["targets"]["one"]["routed"][str(l)][other] == kept and kept in box["expert_rates"][str(other)] and q not in box["expert_rates"].get(str(e), [])
+    assert any(u.get("seed") == dict(path=held["path"], sha256=held["sha256"]) for u in plan["units"])
+    assert D.accept_dsv41("dsv41_solve", spec, out, F.pact_campaign.main) == dict(solve=pin(out / "solve.json"))
+    # A request with another seed, and the summary that agrees with it.
+    other_seed = v6.policy["prior_seed"]
+    drift = dict(spec, policy=dict(spec["policy"], prior_seed=other_seed))
+    put(out / "solve.json", D.read(out / "solve.json") | dict(prior_seed=other_seed, policy_sha256=S.codec.sha256(drift["policy"])))
+    for check in (lambda: S.check_probe_solve(drift, out, *D.open_pool(drift), F.pact_campaign.main),
+                  lambda: D.accept_dsv41("dsv41_solve", drift, out, F.pact_campaign.main)):
+        with pytest.raises(ValueError, match="another prior_seed"):
+            check()
+
+
+def test_a_refused_format_masks_only_its_own_codec_and_reads_markers_only_then(v6, monkeypatch):
+    """2.5 bpw is column 3. It is MXL1 in this campaign."""
+    price, read, real = pricer(v6), [], S.load_dsv41_json
+    monkeypatch.setattr(S, "load_dsv41_json", lambda path, *a, **k: read.append(Path(path).name) or real(path, *a, **k))
+    before = price()
+    assert not any(map(MARKED.fullmatch, read))
+    urtq1 = seed_unit(v6, "urtq1", 0, 2, [2.5], [("w1", 2.5)], family=FAMILY | {"640": "URTQ1"})
+    assert masked(before, price(urtq1)) == [] and any(map(MARKED.fullmatch, read))
+    assert masked(before, price(urtq1, seed_unit(v6, "mxl1", 0, 2, [2.5], [("w1", 2.5)]))) == [[0, 2, 3]]
+
+
+def test_a_refusal_follows_the_precedence_of_the_seed_index(v6):
+    price, winner = pricer(v6), {(0, 2, 256)}
+    before = price()
+    good, bad = seed_unit(v6, "admitted", 0, 2, [1]), seed_unit(v6, "refused", 0, 2, [1], [("w2", 1)])
+    for units, lost in (((good, bad), []), ((bad, good), [[0, 2, 1]]), ((bad,), [[0, 2, 1]])):
+        assert masked(before, price(*units)) == lost, units
+        *_, index = S.index_prior_seed(seed_of(v6, *units), v6.capture["sha256"], v6.world.pins["source_tensors_sha256"], winner)
+        assert (S._seeded(index, probe_plan(), 0, 2, 256) is None) is bool(lost)
+
+
+def test_refusals_of_wave1_and_of_the_prior_seed_can_leave_no_rung(v6):
+    """Wave 1 refused 1 bpw of expert 1 of layer 1."""
+    price = pricer(v6)
+    rest = [0.5, 1.5, 2.5, 3.5]
+    most = seed_unit(v6, "most", 1, 1, rest[:3], [("w1", r) for r in rest[:3]])
+    assert np.isfinite(price(most)[1, 1]).tolist() == [False, False, False, False, True]
+    with pytest.raises(ValueError, match="an expert without a price"):
+        price(most, seed_unit(v6, "last", 1, 1, rest[3:], [("w3", 3.5)]))
+
+
+MARKER, RENDER = "e002-R256.json", "e002-R256.safetensors"
+
+
+def tampered(v6, name, unit_change=None, marker_change=None):
+    """The pin of a copy of the unit ``refused``, with changes to its marker of 1 bpw of expert 2 and then to its record."""
+    here = v6.root / name
+    shutil.copytree(v6.root / "refused", here)
+    record = D.read(here / "unit.json")
+    if marker_change:
+        marker = D.read(here / MARKER)
+        marker_change(marker)
+        record["markers"][MARKER] = put(here / MARKER, marker)["sha256"]
+    if unit_change:
+        unit_change(record)
+    return put(here / "unit.json", record)
+
+
+NO_RENDER = (lambda r: r["files"].pop(RENDER), lambda m: m.update(files={RENDER: None}))
+NO_MARKER_DIGEST = (lambda r: r["markers"].update({MARKER: None}), None)
+
+
+def test_a_refused_cell_needs_the_marker_that_its_unit_pins(v6):
+    price = pricer(v6)
+    good = seed_unit(v6, "refused", 0, 2, [1], [("w2", 1)])
+    assert np.isinf(price(good)[0, 2, 1])
+
+    def row(m, role):
+        return next(r for r in m["rows"] if r["leaf"] == leaf(0, 2, role))
+
+    def every_format(fmt):
+        return lambda m: [r.update(format=fmt) for r in m["rows"]]
+
+    def admitted_twice(r):
+        r["cells"].append([*next(c for c in r["cells"] if not c[2])[:2], True])
+
+    wrong = []
+    for i, (unit_change, marker_change, message) in enumerate((
+            (None, lambda m: row(m, "w2").update(admitted=True), "differ from the cells of the unit"),
+            (lambda r: r["cells"].pop(), None, "without its three projections"),
+            (lambda r: r["cells"].append(["layers.0.ffn.experts.2.w1", 1.001, True]), None, "two rates have the marker"),
+            (None, lambda m: row(m, "w1").update(format=urtq(0.5)), "differ from the cells of the unit"),
+            (None, lambda m: m["rows"].pop(), "differ from the cells of the unit"),
+            (None, lambda m: m["guard"].update(max_row_rel_frob=9.0), "another unit or guard"),
+            (None, lambda m: m["bind"].update(unit="other"), "another unit or guard"),
+            (lambda r: r["unit"].update(source_tensors_sha256="f" * 64), None, "does not name the source tensors"),
+            (lambda r: r.update(markers={}), None, "markers differ"),
+            (lambda r: r["cells"][0].__setitem__(2, 1), None, "without a guard verdict"),
+            (lambda r: r["cells"][0].append(True), None, "without a guard verdict"),
+            (admitted_twice, None, "occurs twice"),
+            (*NO_RENDER, "no digest"),
+            (*NO_MARKER_DIGEST, "no digest"),
+            (None, every_format("URTQ1_KA1_MAAAA"), "no format of the rate"),
+            (None, every_format("unknown"), "no format of the rate"),
+            (lambda r: r["unit"].update(expert_ids=[0]), None, "does not have the expert"),
+            (None, lambda m: row(m, "w2").update(rejected=[]), "contradictory guard verdict"))):
+        try:
+            price(tampered(v6, f"tampered{i}", unit_change, marker_change))
+        except ValueError as e:
+            if not re.search(message, str(e)):
+                wrong.append((i, message, str(e)))
+        else:
+            wrong.append((i, message, "accepted"))
+    assert not wrong
+
+
+@pytest.mark.parametrize("changes", (NO_RENDER, NO_MARKER_DIGEST), ids=("render", "marker"))
+def test_the_seed_index_needs_the_digests_of_a_marker_and_its_file(v6, changes):
+    seed_unit(v6, "refused", 0, 2, [1])
+    index = lambda unit: S.index_prior_seed(seed_of(v6, unit), v6.capture["sha256"], v6.world.pins["source_tensors_sha256"], {(0, 2, 256)})
+    with pytest.raises(ValueError, match="no digest"):
+        index(tampered(v6, "tampered", *changes))
+
+
+def index_of(v6, unit):
+    return S.index_prior_seed(seed_of(v6, unit), v6.capture["sha256"], v6.world.pins["source_tensors_sha256"], {(0, 2, 256)})
+
+
+def test_a_record_cannot_admit_a_cell_that_its_marker_refused(v6):
+    """Without a refused cell in the records, the prices read no marker. The seed index reads the marker of each winner."""
+    end = v6.run("dsv41_select")
+    assert end["reason"] == "VERIFIED", details(end)
+    inputs = v6.output(end, "dsv41_select", "selection")["inputs"]
+    seed_unit(v6, "refused", 0, 2, RATES, [("w2", r) for r in RATES])
+    here = v6.root / "refused"
+    record = D.read(here / "unit.json")
+    for cell in record["cells"]:
+        cell[2] = True
+    unit = put(here / "unit.json", record)
+    for read in (lambda: index_of(v6, unit), lambda: S.probe_select(dict(inputs, policy=dict(inputs["policy"], prior_seed=seed_of(v6, unit))))):
+        with pytest.raises(ValueError, match="differ from the cells of the unit"):
+            read()
+
+
+@pytest.mark.parametrize("change,message", (
+    (lambda r: r["markers"].pop(MARKER), "markers differ from the cells"), (lambda r: r["markers"].update({"e002-R512.json": "a" * 64}), "markers differ from the cells"),
+    (lambda r: r.update(cells=[]), "without a guard verdict")), ids=("missing", "extra", "empty"))
+def test_the_markers_of_a_seed_record_are_those_of_its_cells(v6, change, message):
+    """All cells are admitted, so the prices read no marker."""
+    price = pricer(v6)
+    seed_unit(v6, "refused", 0, 2, [1])
+    unit = tampered(v6, "tampered", change)
+    for read in (lambda: price(unit), lambda: index_of(v6, unit)):
+        with pytest.raises(ValueError, match=message):
+            read()
+
+
+def test_a_refusal_needs_measurements_that_reject_the_cell(v6):
+    price = pricer(v6)
+    seed_unit(v6, "refused", 0, 2, [1], [("w2", 1)])
+    stale = tampered(v6, "stale", None, lambda m: [r["guard"].update(max_row_rel_frob=1.0) for r in m["rows"] if not r["admitted"]])
+    with pytest.raises(ValueError, match="contradictory guard verdict"):
+        price(stale)
+
+
+def test_the_release_needs_one_seed_digest_in_the_policy_the_selection_and_the_pool(v6, monkeypatch):
+    """The other seed gives the same prices. So only the digests can refuse it."""
+    calls, real = [], S.probe_release_costs
+    monkeypatch.setattr(S, "probe_release_costs", lambda *a: calls.append(a) or real(*a))
+    _, spec, out, *_ = solved(v6, monkeypatch)
+    plan, sha, root, prices, *rest = calls[0]
+    good, _ = D.load_dsv41_json(**prices["selection"])
+    other = seed_of(v6, seed_unit(v6, "spare", 0, 2, [1]))
+    policy = dict(spec["policy"], prior_seed=other)
+    swapped = dict(good, inputs=dict(good["inputs"], policy=dict(good["inputs"]["policy"], prior_seed=other)))
+    assert good["prior_seed_sha256"] != other["sha256"]
+
+    def checks(selection):
+        drift = dict(spec, policy=policy, selection=put(v6.root / "swapped.json", selection))
+        return (lambda: S.check_probe_solve(drift, out, *D.open_pool(drift), F.pact_campaign.main),
+                lambda: D.accept_dsv41("dsv41_solve", drift, out, F.pact_campaign.main))
+
+    with pytest.raises(ValueError, match="another prior_seed"):
+        real(plan, sha, root, dict(prices, selection=put(v6.root / "swapped.json", swapped)), *rest)
+    # With the digest of the other seed in the selection too, only the sealed pool keeps the first one.
+    for selection in (swapped, dict(swapped, prior_seed_sha256=other["sha256"])):
+        for check in checks(selection):
+            with pytest.raises(ValueError, match="another prior_seed"):
+                check()
 
 
 # ---- the live pilots
