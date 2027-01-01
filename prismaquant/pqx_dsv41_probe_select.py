@@ -125,16 +125,27 @@ def check_target(target, plan):
 # ---- inputs --------------------------------------------------------------------------------------------------------------
 
 
-def read_probes(refs, plan, settings, capture_sha256, code_sha256):
+def check_prior_probes(ref, capture_sha256, refs, code_sha256):
+    """With a ``prior_probes`` pin, allow only its documents and its probe code identity. Each call reads the pinned file again."""
+    if ref is not None:
+        prior, _ = read_prior_probes(ref, capture_sha256)
+        need(refs == prior["probes"] and code_sha256 == prior["probe_code_sha256"], "the probes are not those of the pinned prior_probes")
+
+
+def read_probes(refs, plan, settings, capture_sha256, code_sha256, prior_probes=None):
     """``(samples [L, E], codec loss [L, 3, E, R], MXL1 planes {(layer, expert): [3]}, shapes)`` of the complete probe."""
     L, E, menu = plan["layers"], plan["experts"], plan["menus"]["routed"]
     need(refs.keys() == {f"L{l:02d}-{s}" for l in range(L) for s in SLICES}, "the selection needs each layer and codec of the probe")
+    check_prior_probes(prior_probes, capture_sha256, refs, code_sha256)
     samples, loss, planes, x2, shapes = np.full((L, E), -1), np.full((L, 3, E, len(menu)), np.nan), {}, {}, None
     for name, ref in sorted(refs.items()):
         layer, part = int(name[1:3]), name[4:]
         doc, rates = load_dsv41_json(**ref)[0], codec_rates(plan, part)
         validate_probe_doc(doc, layer=layer, codec=part, rates=rates, blocks=settings[part]["blocks"], experts=E,
                            capture_manifest_sha256=capture_sha256, code_sha256=code_sha256, shapes=shapes)
+        held, job = doc.get("capture"), doc.get("job")
+        need(isinstance(held, dict) and held.get("sha256") == capture_sha256, f"{name}: the probe record has another capture")
+        need(isinstance(job, dict) and type(job.get("exit")) is int and job["exit"] == 0, f"{name}: the probe job has no exit status 0")
         shapes, rows = doc["shapes"], [doc["experts"][str(e)] for e in range(E)]
         n = np.array([r["samples"] for r in rows])
         need((samples[layer] < 0).all() or (samples[layer] == n).all() and math.isclose(x2[layer], doc["x2"], rel_tol=1e-9), f"{name}: the codecs saw other inputs")
@@ -292,6 +303,8 @@ def expert_factor(ratio, n, *, max_prior_visits=FACTOR_PRIOR_VISITS):
     The routed prices have a digest, and the last bit of the NumPy ``log`` and ``exp`` depends on the CPU. Thus this uses ``decimal``.
     The weight is in [0, 1], so each factor is between ``min(1, ratios)`` and ``max(1, ratios)``: it is finite and positive."""
     r_arr, n_arr = np.asarray(ratio, dtype=np.float64), np.asarray(n, dtype=np.float64)
+    need(np.isfinite(n_arr).all() and (n_arr >= 0).all(), "visit counts must be finite and nonnegative")
+    need(math.isfinite(max_prior_visits) and max_prior_visits >= 0, "max_prior_visits must be finite and nonnegative")
     k = min(float(np.median(n_arr)), float(max_prior_visits)) if n_arr.size else 0.0
     out = np.ones(n_arr.shape, dtype=np.float64)
     with localcontext(Context(prec=28, rounding=ROUND_HALF_EVEN)):
@@ -299,7 +312,7 @@ def expert_factor(ratio, n, *, max_prior_visits=FACTOR_PRIOR_VISITS):
         for idx in np.ndindex(n_arr.shape):
             ni = float(n_arr[idx])
             vals = [float(x) for x in r_arr[idx] if math.isfinite(x) and x > 0.0]
-            if not (math.isfinite(ni) and ni > 0.0 and vals):
+            if not (ni > 0.0 and vals):
                 continue
             log_mean = sum((Decimal.from_float(v).ln() for v in vals), Decimal(0)) / len(vals)
             dn = Decimal.from_float(ni)
@@ -332,7 +345,7 @@ class Prices:
 def price_from_probes(spec, plan):
     """Every price of the campaign, from the pinned files that ``spec`` names."""
     policy, families = spec["policy"], plan["codec_family"]
-    samples, loss, planes, shapes = read_probes(spec["probes"], plan, policy["probe"], spec["capture"]["sha256"], spec["probe_code_sha256"])
+    samples, loss, planes, shapes = read_probes(spec["probes"], plan, policy["probe"], spec["capture"]["sha256"], spec["probe_code_sha256"], policy.get("prior_probes"))
     fisher, visits = read_fisher(spec["capture"], plan)
     seed, _ = read_prior_seed(policy["prior_seed"], spec["capture"]["sha256"])
     wave1 = read_wave1(policy["wave1_b2"], plan, seed["dense_head_pool"], spec["draw"])
@@ -711,7 +724,7 @@ def build_probe_wave1_manifest(winners, plan, packer, index):
 def probe_index(spec):
     """The complete probe as one document, for a campaign that stops there."""
     plan, _ = load_dsv41_json(**spec["plan"])
-    read_probes(spec["probes"], plan, spec["policy"]["probe"], spec["capture"]["sha256"], spec["probe_code_sha256"])
+    read_probes(spec["probes"], plan, spec["policy"]["probe"], spec["capture"]["sha256"], spec["probe_code_sha256"], spec["policy"].get("prior_probes"))
     return dict(probes=dict(schema=INDEX, plan_sha256=spec["plan"]["sha256"], code_sha256=spec["probe_code_sha256"], probes=spec["probes"]))
 
 
@@ -884,6 +897,9 @@ def check_probe_solve(spec, output, plan, pool, run_stage, *, publish=False):
     The ``verify-arm`` stage of the campaign CLI derives each arm again from its pins. Its assignment must have each byte of the published one. The worker
     uses ``publish`` to write that file first. The controller repeats the derivation in a temporary folder."""
     policy, (selection, _) = spec["policy"], load_dsv41_json(**spec["selection"])
+    inputs, prior = selection["inputs"], policy.get("prior_probes")
+    need(inputs["policy"].get("prior_probes") == prior, "the selection has another prior_probes than the policy")
+    check_prior_probes(prior, inputs["capture"]["sha256"], inputs["probes"], inputs["probe_code_sha256"])
     targets, measured = {}, list(read_receipts(spec["b2"])) if "b2" in spec else []
     for name, here, files in _release_solves(spec, output, plan, pool):
         need(all((here / f).read_bytes() == raw for f, raw in files.items()), f"{name}: another solve request")

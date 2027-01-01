@@ -352,6 +352,72 @@ def test_prior_probes_fail_closed(v6, capsys):
             S.read_probes(refs, plan, PROBE, v6.capture["sha256"], code)
 
 
+@pytest.mark.parametrize("change,message", [
+    (dict(capture=dict(sha256="a" * 64)), "another capture"), (dict(capture=None), "another capture"), (dict(capture="a" * 64), "another capture"),
+    (dict(job=dict(exit=1)), "no exit status 0"), (dict(job=dict(exit=False)), "no exit status 0"), (dict(job=dict(exit=0.0)), "no exit status 0"),
+    (dict(job=dict(exit="0")), "no exit status 0"), (dict(job={}), "no exit status 0"), (dict(job=None), "no exit status 0")])
+def test_a_reused_probe_needs_its_capture_and_a_successful_job(v6, change, message, capsys):
+    """``None`` removes the field. The pin of the manifest is correct, so only the record of the document is wrong."""
+    first = v6.run("dsv41_probe")
+    assert first["reason"] == "VERIFIED", details(first)
+    index, plan, name = v6.output(first, "dsv41_probe", "probes"), v6.output(first, "dsv41_capture", "plan"), "L00-urtq1"
+    doc = D.read(index["probes"][name]["path"]) | change
+    probes = index["probes"] | {name: put(v6.root / "bad_probe.json", {k: v for k, v in doc.items() if v is not None})}
+    with pytest.raises(ValueError, match=message):
+        S.read_probes(probes, plan, PROBE, v6.capture["sha256"], index["code_sha256"])
+    capsys.readouterr()
+    end = v6.run("dsv41_probe", prior_probes=prior_probes(v6, index, probes=probes), out="bad")
+    assert (end["reason"], end["first_unmet"]) == ("CONTRACT_FAILURE", "dsv41_probe"), details(end)
+    assert message in "".join([*capsys.readouterr(), *details(end)])
+
+
+def test_each_replay_has_the_probes_of_the_pinned_prior_probes(v6, monkeypatch):
+    """The direct pins of a selection can all be correct and still differ from ``prior_probes``. A changed manifest file also stops each replay."""
+    probed = v6.run("dsv41_probe")
+    assert probed["reason"] == "VERIFIED", details(probed)
+    ref = prior_probes(v6, v6.output(probed, "dsv41_probe", "probes"))
+    seen, real = [], S.probe_release_costs
+    monkeypatch.setattr(S, "probe_release_costs", lambda *a: seen.append(a) or real(*a))
+    _, spec, out, plan, pool = solved(v6, monkeypatch, prior_probes=ref, out="pinned")
+    base, sha, root, prices, *rest = seen[0]
+    record = D.load_dsv41_json(**prices["selection"])[0]
+    inputs, run = record["inputs"], F.pact_campaign.main
+    accept = lambda s=spec: D.accept_dsv41("dsv41_solve", s, out, run)
+    assert inputs["policy"]["prior_probes"] == ref and accept() == dict(solve=pin(out / "solve.json"))
+
+    def other(code):
+        docs = {k: D.read(v["path"]) | dict(code_sha256=code) for k, v in inputs["probes"].items()}
+        return {k: put(v6.root / "other" / code[:8] / k / "probe.json", doc) for k, doc in docs.items()}
+
+    for changes in (dict(probes=other(inputs["probe_code_sha256"])), dict(probe_code_sha256="d" * 64, probes=other("d" * 64)), dict(probe_code_sha256="d" * 64)):
+        drift = dict(inputs, **changes)
+        selection = put(v6.root / "replay.json", record | dict(inputs=drift))
+        for replay in (lambda: S.probe_index(drift), lambda: S.probe_select(drift), lambda: real(base, sha, root, dict(prices, selection=selection), *rest),
+                       lambda: S.check_probe_solve(spec | dict(selection=selection), out, plan, pool, run)):
+            with pytest.raises(ValueError, match="not those of the pinned prior_probes"):
+                replay()
+    unpinned = spec | dict(policy={k: v for k, v in spec["policy"].items() if k != "prior_probes"})
+    with pytest.raises(ValueError, match="another prior_probes than the policy"):
+        S.check_probe_solve(unpinned, out, plan, pool, run)
+
+    path = Path(ref["path"])
+    raw = path.read_bytes()
+    path.write_bytes(raw + b" ")
+    for replay in (lambda: S.probe_index(inputs), lambda: S.probe_select(inputs), lambda: real(*seen[0]), lambda: S.check_probe_solve(spec, out, plan, pool, run), accept):
+        with pytest.raises(ValueError, match=f"{path.name}: SHA-256"):
+            replay()
+    path.write_bytes(raw)
+    assert accept() == dict(solve=pin(out / "solve.json"))
+
+
+@pytest.mark.parametrize("n,prior,message", [
+    ([-1., -1., 1.], 300, "visit counts"), ([np.nan, 1.], 300, "visit counts"), ([0., np.inf, 1.], 300, "visit counts"), ([-np.inf, 1.], 300, "visit counts"),
+    ([1.], -1, "max_prior_visits"), ([1.], np.nan, "max_prior_visits"), ([1.], np.inf, "max_prior_visits")])
+def test_expert_factor_refuses_invalid_visits(n, prior, message):
+    with pytest.raises(ValueError, match=message):
+        S.expert_factor(np.full((len(n), 1), 2.), n, max_prior_visits=prior)
+
+
 def test_refused_winner_stops_before_the_release_solve(v6, capsys):
     """The pool keeps a cell that the guard refused. The solve lists it and publishes nothing."""
     changes = dict(packer=dict(PACKER, max_experts_per_unit=1))
