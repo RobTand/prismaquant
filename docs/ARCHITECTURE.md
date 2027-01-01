@@ -19639,12 +19639,11 @@ order `_stage1` calls them), and no test joins a Stage 1b shard;
 `heldout_recovery` has no production caller, because it needs the scale rows
 `V` of every window and Stage 1 keeps only `z`; `encode_pool` needs the real
 `pqx_ext` wheel and the legacy mul1/RTQ1 fold needs an EXL3 decoder, which the
-silicon end-to-end run exercises. The three PQX contract tests
-(`tests/test_pqx_vllm_pqx_contract.py`, `tests/test_pact_urtq_solve.py`,
-`tests/test_pqx_universal_mixed.py`) import `vllm_pqx` via the pinned
+silicon end-to-end run exercises. The PQX contract tests that
+`tools/bazel/test_inputs.bzl` lists import `vllm_pqx` via the pinned
 `@vllm_pqx_src//:vllm_pqx` Bazel `http_archive` target in `MODULE.bazel`
-(matching `prismaquant/pqx_runtime.py` `PIN["commit"]`) declared in
-`tools/bazel/test_inputs.bzl`.
+(matching `prismaquant/pqx_runtime.py` `PIN["commit"]`). With the `PIN_MXL1` source on
+`PYTHONPATH`, `tests/test_pqx_mxl1.py` prices, exports and counts against that reader instead of its CPU stand-in.
 
 **Fused exact-A16 prefill tiles and per-leaf activation formats of URTQ1 leaves.**
 On `pqx_ext._urtq`, exact mode-H16 A16 prefill uses fused trellis-decoding tiles
