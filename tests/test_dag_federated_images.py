@@ -79,6 +79,32 @@ def test_nonroot_offline_worker_images(path):
         assert token in text
 
 
+def test_github_release_requires_enabled_registry_publish():
+    jobs = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())["jobs"]
+    condition = " ".join(jobs["github-release"]["if"].split())
+    enabled = " ".join(jobs["registry-publish"]["if"].split())
+    assert f"!({enabled})" in condition
+
+    def evaluate(node):
+        if isinstance(node, ast.BoolOp):
+            return {ast.And: all, ast.Or: any}[type(node.op)](map(evaluate, node.values))
+        return ast.literal_eval(node)
+
+    def releases(public, registry, publish="success", cancelled=False):
+        expr = condition.replace(f"!({enabled})", str(not public)).replace("!cancelled()", str(not cancelled))
+        expr = expr.replace("needs.publish.result == 'success'", str(publish == "success"))
+        for result in ("success", "skipped"):
+            expr = expr.replace(f"needs.registry-publish.result == '{result}'", str(registry == result))
+        return evaluate(ast.parse(expr.replace("&&", "and").replace("||", "or"), mode="eval").body)
+
+    assert not releases(True, "skipped")
+    assert releases(True, "success")
+    assert releases(False, "skipped")
+    assert not releases(False, "failure")
+    assert not releases(True, "success", publish="failure")
+    assert not releases(True, "success", cancelled=True)
+
+
 def test_release_job_and_keyless_handoff():
     jobs = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())["jobs"]
     assert {"build", "wheel", "verify", "dist", "publish", "github-release"} <= jobs.keys()
