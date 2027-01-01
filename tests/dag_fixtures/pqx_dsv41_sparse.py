@@ -31,6 +31,9 @@ def plan_for(*, limit=16, fill=True, second=True, native=True, source=A, mode=se
 
 
 def work_spec(root, plan, unit):
+    if dag.is_probe_plan(plan):
+        return dict(plan_doc=dag._plan_doc(plan), unit=unit, allow_v11=True, mxl1=True, source_tensors_sha256=plan["source_tensors_sha256"],
+                    selective_manifest=put(root / "wave.json", plan["probe_wave"]))
     wave = next(w for w in plan["waves"] if any(u["unit_id"] == unit["id"] for u in w["units"]))
     return dict(plan_doc={k: plan[k] for k in ("schema", "menus", "groups")}, unit=unit,
                 source_tensors_sha256=plan["source_tensors_sha256"], selective_manifest=put(root / "wave.json", wave))

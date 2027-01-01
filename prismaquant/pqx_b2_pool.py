@@ -19,6 +19,7 @@ from .pqx_b2_receipts import (
     pool_file_header, pool_leaves, read_pool, read_unit,
 )
 from .pqx_dsv41_contract import DECISION_SCHEMA_V2, check_decision_v2_agreement, check_method, measured
+from .pqx_dsv41_sparse import SEED_CODE
 from .pqx_release_compiler import STREAM_BLOCK_BYTES, _OPEN, _disk_gate_for, _hash_pipeline
 from .pqx_spec import TORCH_TO_WIRE_DTYPE
 from .urtq_spec import COLLAPSE_REL_FROB, COLLAPSE_ROW_MIN_REL_FROB, COLLAPSE_ROW_REL_FROB
@@ -32,7 +33,7 @@ _METHOD = {"contract", "writer_sha256", "draw_sha256", "mask_sha256", "draw_role
 
 def _validate_evidence(evidence):
     check.require(isinstance(evidence, dict) and evidence.keys() == {*_DIGESTS, "bound", "guard", "b2"}
-                  and isinstance(evidence["bound"], dict) and evidence["bound"].keys() == _BOUND
+                  and isinstance(evidence["bound"], dict) and evidence["bound"].keys() - {SEED_CODE} == _BOUND
                   and isinstance(evidence["b2"], dict) and evidence["b2"].keys() == _METHOD,
                   "decision evidence fields")
     method, guard = evidence["b2"], evidence["guard"]
@@ -171,11 +172,16 @@ def pool_tensor_digests(path, tensors_sha256, names, stage8=None, *, observed_ce
 
 
 def pool_prices(base, spec, plan, plan_sha256, workers=None):
-    """The cost document of the ``b2_pool`` field of a solve spec: the pinned decision, draw, capture manifest and receipts, and the pool."""
-    check.require(spec.keys() == {"root", "decision", "draw", "capture_manifest", "source_tensors", "source_sha256", "receipts"} and spec["receipts"],
+    """The cost document of the ``b2_pool`` field of a solve spec: the pinned decision, draw and capture manifest, the pool, and its receipts.
+    ``probe`` takes the place of the receipts. It pins the selection of a probe campaign, whose prices do not come from these renders (#6661)."""
+    fields = {"root", "decision", "draw", "capture_manifest", "source_tensors", "source_sha256"}
+    check.require(spec.keys() in (fields | {"receipts"}, fields | {"probe"}) and (spec.get("receipts") or spec.get("probe")),
                   "b2_pool needs a decision, a draw, a capture manifest, the two source records and receipts")
     evidence = read_decision(base, spec["decision"], plan, plan_sha256)
     check_capture(base, spec["capture_manifest"], evidence)
     check_sources(base, spec["source_sha256"], spec["source_tensors"], evidence)
-    return pool_cost_document(plan, plan_sha256, base / spec["root"], [read_pin(base, ref) for ref in spec["receipts"]], evidence,
-                              draw_targets(base, spec["draw"], evidence), workers)
+    targets = draw_targets(base, spec["draw"], evidence)
+    if "probe" in spec:
+        from .pqx_dsv41_probe_select import probe_release_costs
+        return probe_release_costs(plan, plan_sha256, base / spec["root"], read_pin(base, spec["probe"]), evidence, targets, workers)
+    return pool_cost_document(plan, plan_sha256, base / spec["root"], [read_pin(base, ref) for ref in spec["receipts"]], evidence, targets, workers)

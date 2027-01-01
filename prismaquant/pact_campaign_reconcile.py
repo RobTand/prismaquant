@@ -1947,7 +1947,7 @@ def run_worker(run_stage, stage, request_path, digest, attempt):
         with telemetry.hardware() if os.environ.get("CUDA_VISIBLE_DEVICES", "-1") not in ("", "-1") else nullcontext():
             if operation in pqx_dsv41_dag.STAGES:  # These workers time their own reads, encoding and writes.
                 from .pqx_dsv41_workers import execute_dsv41
-                evidence["memory"] = execute_dsv41(pqx_dsv41_dag.attempt_spec(request), output, telemetry)
+                evidence["memory"] = execute_dsv41(pqx_dsv41_dag.attempt_spec(request), output, telemetry, run_stage)
             elif operation in g3_dag.STAGES:
                 run_stage(stage, request["spec"], output, telemetry)
             else:

@@ -4,7 +4,7 @@ import math
 from typing import Callable, Mapping, Sequence
 
 from .contract_checks import Contract
-from .digests import DIRECT_ASCII_STRICT as codec
+from .digests import DIRECT_ASCII_STRICT as codec, is_sha256hex
 
 MANIFEST_SCHEMA = "prismaquant.selective_encode_manifest.v1"
 NATIVE_MXFP4 = "MXFP4_NATIVE"
@@ -18,6 +18,14 @@ WAVE1_NON_FILL_KINDS = frozenset({"winner", "boundary", "guard_fallback"})
 
 MAX_UNIT_SECONDS_CEILING = 555.0
 MAX_EXPERTS_PER_UNIT_CEILING = 16
+
+#: The winners of a probe (#6661). A unit names the rates of each expert, so the encoder factors the Grams of an expert one time.
+WINNER_SCHEMA = "prismaquant.selective_encode_manifest.v2"
+WINNER_CODECS = ("URTQ1", "MXL1")
+WINNER_PACKER = frozenset({"max_unit_seconds", "setup_seconds", "seconds_per_expert", "seconds_per_expert_rung", "max_experts_per_unit"})
+_WINNER_KEYS = frozenset({"schema", "projections_per_expert", "tier_rungs", "codec_family", "packer", "units", "seeds"})
+_WINNER_UNIT_KEYS = frozenset({"unit_id", "layer", "codec", "expert_rates", "expert_rungs", "predicted_seconds"})
+_SEED_KEYS = frozenset({"unit_id", "layer", "expert_rates", "path", "sha256"})
 
 check = Contract(ValueError, "sparse PACT: ")
 
@@ -360,7 +368,62 @@ def validate_selective_encode_manifest(manifest: Mapping) -> None:
     )
 
 
+def winner_unit_id(layer, family, batch):
+    return f"L{layer:02d}-p1-{family.lower()}-b{batch:03d}"
+
+
+def winner_seconds(packer, family, experts, rungs):
+    """Setup, one pair of FP64 Grams and factors for each expert, and one encode for each of its rates."""
+    return packer["setup_seconds"] + experts * packer["seconds_per_expert"] + rungs * packer["seconds_per_expert_rung"][family]
+
+
+def check_winner_packer(packer):
+    check.require(isinstance(packer, Mapping) and packer.keys() == WINNER_PACKER
+                  and isinstance(packer["seconds_per_expert_rung"], Mapping) and packer["seconds_per_expert_rung"].keys() == set(WINNER_CODECS),
+                  "invalid winner packer")
+    for value in (packer["setup_seconds"], packer["seconds_per_expert"], *packer["seconds_per_expert_rung"].values()):
+        _check_finite_number(value, "winner packer seconds", strictly_positive=True)
+    _check_pos_int(packer["max_experts_per_unit"], "packer.max_experts_per_unit")
+    check.require(_check_finite_number(packer["max_unit_seconds"], "packer.max_unit_seconds") <= MAX_UNIT_SECONDS_CEILING,
+                  f"packer.max_unit_seconds exceeds {MAX_UNIT_SECONDS_CEILING}")
+
+
+def validate_winner_manifest(manifest: Mapping) -> None:
+    """Fail-closed validation of a ``selective_encode_manifest.v2``. Each cell is in one new unit of one codec, or comes from one prior seed."""
+    check.require(isinstance(manifest, Mapping) and manifest.keys() == _WINNER_KEYS and manifest["schema"] == WINNER_SCHEMA
+                  and manifest["projections_per_expert"] == 3, "invalid winner manifest")
+    rungs, families, packer = manifest["tier_rungs"], manifest["codec_family"], manifest["packer"]
+    _check_positive_strictly_increasing_ints(rungs, "winner tier_rungs")
+    check.require(isinstance(families, Mapping) and families.keys() == set(map(str, rungs)) and set(families.values()) <= set(WINNER_CODECS),
+                  "winner codec_family must identify each rung")
+    check_winner_packer(packer)
+    check.require(isinstance(manifest["units"], list) and isinstance(manifest["seeds"], list), "winner units and seeds must be lists")
+    names, cells, batches = set(), set(), defaultdict(int)
+    for box, seed in [*((u, False) for u in manifest["units"]), *((u, True) for u in manifest["seeds"])]:
+        check.require(isinstance(box, Mapping) and box.keys() == (_SEED_KEYS if seed else _WINNER_UNIT_KEYS), "invalid winner unit keys")
+        uid, layer, rates = box["unit_id"], _check_nonneg_int(box["layer"], "winner layer"), box["expert_rates"]
+        check.require(type(uid) is str and uid and uid not in names, f"invalid or duplicate unit_id {uid!r}")
+        names.add(uid)
+        check.require(isinstance(rates, Mapping) and rates and all(type(e) is str and e.isdecimal() and str(int(e)) == e for e in rates), f"{uid}: invalid expert_rates")
+        for e, qs in rates.items():
+            check.require(set(_check_positive_strictly_increasing_ints(qs, f"{uid}: rates of expert {e}")) <= set(rungs), f"{uid}: a rate outside the menu")
+            own = {(layer, int(e), q) for q in qs}
+            check.require(cells.isdisjoint(own), f"{uid}: duplicate winner of expert {e}")
+            cells |= own
+        if seed:
+            check.require(type(box["path"]) is str and box["path"].startswith("/") and is_sha256hex(box["sha256"]), f"{uid}: a seed needs a pinned unit record")
+            continue
+        family, count = box["codec"], sum(map(len, rates.values()))
+        check.require(family in WINNER_CODECS and {families[str(q)] for qs in rates.values() for q in qs} == {family}, f"{uid}: a unit has one codec")
+        check.require(uid == winner_unit_id(layer, family, batches[layer, family]), f"{uid}: invalid packed unit ID")
+        batches[layer, family] += 1
+        check.require(box["expert_rungs"] == count and len(rates) <= packer["max_experts_per_unit"]
+                      and box["predicted_seconds"] == winner_seconds(packer, family, len(rates), count) <= packer["max_unit_seconds"],
+                      f"{uid}: wrong cost, or a unit above its limits")
+
+
 def manifest_sha256(manifest: Mapping) -> str:
-    """Canonical SHA-256 digest of a validated ``selective_encode_manifest.v1``."""
-    validate_selective_encode_manifest(manifest)
+    """Canonical SHA-256 digest of a validated selective encode manifest."""
+    winners = isinstance(manifest, Mapping) and manifest.get("schema") == WINNER_SCHEMA
+    (validate_winner_manifest if winners else validate_selective_encode_manifest)(manifest)
     return codec.sha256(manifest)

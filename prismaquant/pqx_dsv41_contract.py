@@ -46,7 +46,8 @@ def valid_routed_price(row, *, numeric_contract):
 
 
 class RoutedInputs:
-    """All projections of an expert share one visit count. Each leaf shares its prices across rates."""
+    """All projections of an expert share one visit count. Each leaf shares its prices across the rates of one host: the last bits of an FP32 price
+    differ between a Spark and celestia, so its digest cannot compare two hosts."""
 
     def __init__(self):
         self.samples, self.prices = {}, {}
@@ -55,7 +56,7 @@ class RoutedInputs:
         leaf, n = row["leaf"], row["samples"]
         price = row.get("price_sha256"), row["floored_rows"]
         return (self.samples.setdefault(leaf.rsplit(".", 1)[0], n) == n
-                and self.prices.setdefault(leaf, price) == price)
+                and self.prices.setdefault((leaf, row.get("host")), price) == price)
 
 
 PLANES = ("ext.trellis", "urtq1", "su", "sv")

@@ -15,7 +15,7 @@ from .pact_routed_tiered_dp import ROUTING_EVIDENCE_KIND, ROUTING_EVIDENCE_SCHEM
 from .pqx_dsv41_contract import (
     PLANES, ROUTED_ENCODER, RoutedInputs, cell_layout, cell_planes, check_method, measured, rejections, valid_routed_price,
 )
-from .pqx_dsv41_pool import cells as plan_cells, routed_format
+from .pqx_dsv41_pool import cells as plan_cells, is_probe_plan, routed_format
 from .pqx_spec import resolve_moe_expert_role
 from .safetensors_header import read_descriptor_header, safetensors_header_spans
 from .urtq_names import MXL1_TOKEN, allows_v11, is_mxl1_format_name, parse_mxl1_format_name
@@ -88,15 +88,16 @@ def _check_b2_row(row, header, guard, where, *, allow_v11=False, numeric_contrac
     return names
 
 
-def read_unit(root, evidence, part, digest, *, federated=False, allow_v11=False, base_pool=None, sparse=False, numeric_contract=None):
-    """``[(marker row, file, tensor digest)]`` of one work unit. ``file`` is relative to the pool."""
+def read_unit(root, evidence, part, digest, *, federated=False, allow_v11=False, base_pool=None, sparse=False, seeded=(), numeric_contract=None):
+    """``[(marker row, file, tensor digest)]`` of one work unit. ``file`` is relative to the pool. ``seeded`` = ``{unit: [encoder identities]}``."""
     here, cells, seen = Path(root) / part, [], []
     held = sorted(here.rglob("*"))
     check.require(not any(p.is_symlink() for p in (here, *held)), f"{part}: a symbolic link in the pool")
     record = read_pin(here, dict(path=RECORD, sha256=digest))
     check.require(federated or "verified" not in record, f"{part}: volunteer candidate in a release unit")
     if sparse:
-        check.require(record.get("code_sha256") == evidence["bound"]["manifest_sha256"], f"{part}: sparse encoder identity mismatch")
+        codes = seeded[part] if part in seeded else (evidence["bound"]["manifest_sha256"],)
+        check.require(record.get("code_sha256") in codes, f"{part}: sparse encoder identity mismatch")
     if base_pool is not None:
         expected_code = base_pool["delta_code_sha256"] if part.endswith("-v11") else base_pool["code_sha256"]
         check.require(record.get("code_sha256") == expected_code, f"{part}: merged pool unit code_sha256 mismatch")
@@ -124,7 +125,7 @@ def read_unit(root, evidence, part, digest, *, federated=False, allow_v11=False,
                 unit_prices.add(row["leaf"])
             cell = {k: row[k] for k in ("leaf", "format", "shape", "scale_dtype", "admitted", "guard", "rejected")}
             if "numeric_contract" in row:
-                cell.update(samples=row["samples"], price_sha256=row.get("price_sha256"), floored_rows=row["floored_rows"])
+                cell.update(samples=row["samples"], price_sha256=row.get("price_sha256"), floored_rows=row["floored_rows"], host=record.get("host"))
             if "mxl1" in row:
                 plane = lattice[f"{row['leaf']}|{row['format']}.mxl1_plane"]
                 check.require("verified" not in record and list(plane.shape) == row["shape"] and plane.info == row["mxl1"],
@@ -158,12 +159,12 @@ def read_pool(root, plan, evidence, workers=None):
 def _read_pool(root, plan, evidence, workers):
     root, units, leaves, cells = Path(root), plan["units"], pool_leaves(plan), {}
     manifest = read_pin(root, dict(path=MANIFEST, sha256=evidence["pool_manifest_sha256"]))
-    sparse, native = None, {}
+    sparse, native, seeded = None, {}, {}
     if manifest["schema"] == layout.MANIFEST:
         encoded = manifest["plan"]
         layout.check_sparse_manifest(manifest, encoded)
         check.require(encoded["source_tensors_sha256"] == evidence["source_tensors_sha256"]
-                      and encoded["waves"][0]["b2_probes"] == evidence["b2"]["probes"]
+                      and (is_probe_plan(encoded) or encoded["waves"][0]["b2_probes"] == evidence["b2"]["probes"])
                       and manifest.get("numeric_contract") == encoded.get("numeric_contract"),
                       "sparse source, probes or numeric contract changed")
         # The frozen encoder can support more rates than this serving menu needs.
@@ -171,6 +172,7 @@ def _read_pool(root, plan, evidence, workers):
             for rate in rates:
                 routed_format(encoded if key == "routed" else {}, rate, allow_v11=allows_v11(plan))
         parts = {u["id"]: u for u in encoded["units"]}
+        seeded = {n: layout.unit_codes(manifest, u) for n, u in parts.items() if "seed" in u}
         if layout.has_native(encoded):
             native = layout.native_shapes(encoded, manifest["native_source"], evidence["index_sha256"])
         sparse = manifest
@@ -197,7 +199,7 @@ def _read_pool(root, plan, evidence, workers):
                   "unsupported pool encoder contract")
     inputs = RoutedInputs()
     reader = partial(_read_item, str(root), evidence, federated=federated, allow_v11=allows_v11(plan),
-                   base_pool=base_pool, numeric_contract=contract, sparse=sparse is not None)
+                   base_pool=base_pool, numeric_contract=contract, sparse=sparse is not None, seeded=seeded)
     records = ordered_process_map(reader, items, max_workers=workers)
     for (name, _), part in zip(items, records, strict=True):
         if sparse:

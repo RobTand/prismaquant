@@ -10,7 +10,7 @@ import numpy as np
 from . import pact_sparse_select as select, pact_routed_tiered_dp as dp, pqx_dsv41_sparse as layout
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
 from .pact_campaign_io import campaign_label
-from .pqx_dsv41_pool import check, encode_dsv41_json, load_dsv41_json, menu_of, need, plan_allows_v11, routed_format
+from .pqx_dsv41_pool import check, encode_dsv41_json, load_dsv41_json, need, routed_format
 from .pqx_sparse_costs import URTQ, _sparse_rate_menu, fit_sparse_pool
 
 POLICY = "prismaquant.dsv41_sparse_policy.v1"
@@ -52,21 +52,8 @@ def _degree(topology):
 
 def check_release(release, plan, evidence):
     """Bind each logical unit to the source, slice and full menu of the physical pool."""
-    from .pqx_topology import pool_roster_sha256
-
     _degree(release["release_topology"])
-    sources, experts = release["source_keys"].keys(), release["expert_units"].keys()
-    need(sources.isdisjoint(experts) and sources | experts == release["units"].keys(), "inconsistent release roster")
-    menus = {}
-    for name in release["units"]:
-        block, routed, _ = name.partition(".experts.")
-        block = block + ".experts" if routed else name
-        if block not in menus:
-            rates = menu_of("head" if name == "lm_head" else name, plan["menus"])
-            menus[block] = [routed_format(plan if routed else {}, r, allow_v11=plan_allows_v11(plan)) for r in sorted(rates)]
-    roster = pool_roster_sha256(
-        *(release[k] for k in ("config_sha256", "index_sha256", "units", "source_keys", "source_rows", "expert_units")), menus)
-    need(roster == release["roster_sha256"] == evidence["roster_sha256"]
+    need(layout.release_roster(release, plan) == release["roster_sha256"] == evidence["roster_sha256"]
          and all(release[k] == evidence[k] for k in ("config_sha256", "index_sha256")),
          "wave solve plan differs from the checkpoint or roster")
 

@@ -32,7 +32,7 @@ from types import SimpleNamespace
 import zipfile
 
 CHECKOUT_MODULES = ("dag_graph", "dag_identity", "dag_protocol", "dag_telemetry", "dag_worker_telemetry", "io_engine", "pqx_dsv41_contract", "pqx_dsv41_dag", "pqx_dsv41_workers",
-                    "pqx_dsv41_pool", "pqx_dsv41_sparse", "pact_selective_manifest")
+                    "pqx_dsv41_pool", "pqx_dsv41_probe", "pqx_dsv41_sparse", "pact_selective_manifest")
 V11_B2_MODULES = ("pqx_rates", "pqx_spec", "urtq_names", "urtq_spec")
 V11_CODEC_MODULES = (*V11_B2_MODULES, "urtq_encode_fast")
 
@@ -94,12 +94,25 @@ def gpu_memory(spec, common, reserved=0, sampled_rss=0):
     return dict(D.check_memory(sample, budget), budget=budget)
 
 
-def execute_dsv41(spec, output, telemetry):
-    """Run a CPU stage here or start the admitted GPU container."""
+def process_guard(common, budget):
+    """``check(label)`` keeps the process limits and returns the largest GPU reservation across CUDA peak resets. The final sample also checks the cgroup."""
+    peak = 0
+
+    def check(label):
+        nonlocal peak
+        _, reserved, _, rss = common.C.live_memory()
+        peak = max(peak, reserved)
+        need(rss <= budget["host_limit_bytes"] and peak <= budget["vram_limit_bytes"], f"memory budget exceeded ({label}): RSS {rss}, GPU {peak}")
+        return peak
+    return check
+
+
+def execute_dsv41(spec, output, telemetry, run_stage=None):
+    """Run a CPU stage here or start the admitted GPU container. ``run_stage`` is the campaign CLI, for the release solve."""
     if spec["op"] in D.CPU:
         output.mkdir(parents=True)
         with telemetry.span("compute"):
-            D.CPU[spec["op"]](spec, output)
+            D.CPU[spec["op"]](spec, output, *([run_stage] if spec["op"] == "probe_solve" else []))
         budget = spec["budget"]
         sample = memory_sample(budget, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024, 0)
         telemetry.event("hardware", **sample, peak_rss_bytes=sample["rss_bytes"])
@@ -233,7 +246,7 @@ def launch_dsv41(spec, output, telemetry, run=subprocess.run, start=subprocess.P
     if spec["op"] == "b2":
         D.check_b2_inputs(spec)
     host, scratch = spec["host"], Path(os.environ["TMPDIR"])
-    if spec["op"] == "encode":
+    if spec["op"] in ("encode", "probe"):
         D.admits(spec["policy"], host["name"], "encode", spec["unit"]["kind"], D.admission_span(spec["unit"]))
     if host.get("lab") and (why := lab_work(spec["budget"]["booked_gib"], run)):
         raise HostYield(f"{host['name']} has other work: {why}")
@@ -294,7 +307,7 @@ def launch_dsv41(spec, output, telemetry, run=subprocess.run, start=subprocess.P
         sample = memory_sample(spec["budget"], memory["rss_bytes"], memory["gpu_envelope_bytes"])
         telemetry.work(**sample, tokens=71874 if spec["qm"]["scope"] == "fc70" else 208815)
         return D.check_memory(sample, spec["budget"])
-    path = output / dict(encode="unit.json", parity="parity.json", b2="part.json")[spec["op"]]
+    path = output / dict(probe="probe.json", encode="unit.json", parity="parity.json", b2="part.json")[spec["op"]]
     doc, budget = D.read(path), spec["budget"]
     D.check_memory(doc, budget)
     sample = memory_sample(budget, doc["rss_bytes"], doc["gpu_envelope_bytes"])
@@ -604,6 +617,8 @@ class StreamBank(ExpertBank):
 
 class Inputs:
     """Weights, Grams, sample counts and output Fishers of one layer, from the approved capture only."""
+    #: Release the pages of each file after its read. An encode host reads the same layer again in its next job, and a probe host does not.
+    read_once = False
 
     def __init__(self, spec, plan, common, sweep, t, reader, digests, production, device, telemetry):
         self.spec, self.common, self.sweep, self.t, self.reader, self.dev, self.telemetry, self.checked = spec, common, sweep, t, reader, device, telemetry, []
@@ -648,7 +663,10 @@ class Inputs:
         """The tensors of one capture file. The bytes in memory have the digest of the marker and of the committed part."""
         want = self.committed(root, name, marker, done)
         with self.telemetry.span("io_read", tier="shared_fs", bytes=done["files"][name]["bytes"], file=f"{root.name}/{name}"):
-            return self.common.read_tensors(root / name, want)
+            tensors = self.common.read_tensors(root / name, want)
+        if self.read_once:
+            _drop_page_cache(root / name)
+        return tensors
 
     def committed(self, root, name, marker, done):
         want = done["files"][name]["tensors_sha256"]
@@ -791,8 +809,42 @@ def _steps(common, unit, t, batch):
             for i in range(0, len(ids), batch)]
 
 
+def probe(spec, output, telemetry, device="cuda:0"):
+    """Price each rate of one codec on a few blocks of each projection of one layer (#6661). ``probe.json`` is the only output."""
+    from itertools import groupby
+    import torch
+    from . import pqx_dsv41_probe as P
+
+    start, plan, unit, settings, budget = time.perf_counter(), spec["plan_doc"], spec["unit"], spec["settings"], spec["budget"]
+    common, sweep = _attach(spec)
+    D.admits(spec["policy"], os.environ["WSC_HOST"], "encode", unit["kind"], D.admission_span(unit))
+    memory, lattice = process_guard(common, budget), lambda rate: D.routed_format(plan, rate, allow_v11=True).startswith("MXL1_")
+    # Two threads allocate, so the cache of the allocator varies. With this limit, it gives its free blocks back first.
+    torch.cuda.set_per_process_memory_fraction(budget["vram_limit_bytes"] / torch.cuda.mem_get_info(device)[1], device)
+    with common.C.strict_ieee_fp32_matmul():
+        t, reader, digests, production = _open_source(spec, common, unit["layer"])
+        inputs = Inputs(spec, plan, common, sweep, t, reader, digests, production, device, telemetry)
+        inputs.read_once, reader.raw = True, reader.direct  # The job reads 18 GB. Its memory limit counts each cached page.
+        inputs.experts = inputs.bank(spec["host"])
+        ctx = common.Q.DeviceEncoderContext(device, max_tiles=spec["host"]["max_tiles"], allow_v11=True)
+        setup_s = time.perf_counter() - start
+        with telemetry.span("compute"):
+            x2, shapes, rows, waited = P.probe_layer(inputs, ctx, unit["layer"], unit["expert_ids"], [(k, list(rates), settings["blocks"]) for k, rates in groupby(unit["rates"], lattice)],
+                                             batch=settings["batch"][spec["host"]["kind"]], group=settings.get("group", 1), check_memory=memory)
+        compute_s = time.perf_counter() - start - setup_s
+    sample = gpu_memory(spec, common, memory("the end"))
+    output.mkdir(parents=True, exist_ok=True)
+    doc = dict(schema=P.SCHEMA, layer=unit["layer"], codec=spec["codec"], rates=unit["rates"], blocks_per_proj=settings["blocks"], capture_manifest_sha256=spec["capture"]["sha256"],
+               code_sha256=D.probe_code_sha256(spec["numerics_sha256"], spec["harness"], plan), x2=x2, shapes=shapes, experts=rows, inputs=inputs.checked, capture=spec["capture"],
+               host=os.environ["WSC_HOST"], job=dict(exit=0, job=os.environ["WSC_JOB"]), env=_dsv41_environment(), peak_bytes=sample["rss_bytes"] + (sample["gpu_envelope_bytes"] if budget["unified"] else 0),
+               wall_s=time.perf_counter() - start, timings=dict(setup_s=setup_s, compute_s=compute_s - waited, io_wait_s=waited, io_read_s=reader_seconds(telemetry), cells=3 * len(rows) * len(unit["rates"]), units=1,
+                                                                peak_vram_bytes=sample["gpu_envelope_bytes"]), **sample)
+    D.check_probe(doc, spec)
+    D.write_dsv41_json(output / "probe.json", doc)
+
+
 def encode(spec, output, telemetry, device="cuda:0"):
-    """Encode each leaf of one unit at each rate of its menu. One factor serves all rates, and ``w1`` and ``w3`` of an expert share it.
+    """Encode each leaf of one unit at each of its rates. One factor serves all rates, and ``w1`` and ``w3`` of an expert share it.
 
     A cell is admitted only with a finite, nonnegative priced loss and a clean row-collapse guard of the stored bytes. One thread reads the
     next step and builds its Grams while the GPU encodes."""
@@ -808,14 +860,8 @@ def encode(spec, output, telemetry, device="cuda:0"):
     allow_v11 = D.spec_allows_v11(spec)
     need([guard["base"][k] for k in ("rel_frob", "row_rel_frob", "row_min_rel_frob")] == [Q.COLLAPSE_REL_FROB, Q.COLLAPSE_ROW_REL_FROB, Q.COLLAPSE_ROW_MIN_REL_FROB], "the encoder has another base guard")
     D.admits(spec["policy"], os.environ["WSC_HOST"], "encode", unit["kind"], D.admission_span(unit))
-    budget, peak = spec["budget"], 0
-
-    def memory(label):
-        """Keep the process limits across CUDA peak resets. The final sample also checks the cgroup."""
-        nonlocal peak
-        _, reserved, _, rss = C.live_memory()
-        peak = max(peak, reserved)
-        need(rss <= budget["host_limit_bytes"] and peak <= budget["vram_limit_bytes"], f"memory budget exceeded ({label}): RSS {rss}, GPU {peak}")
+    budget = spec["budget"]
+    memory = process_guard(common, budget)
 
     with C.strict_ieee_fp32_matmul():  # The read-ahead thread builds Grams, so the precision is fixed for the whole process.
         t, reader, digests, production = _open_source(spec, common, unit["layer"])
@@ -851,24 +897,26 @@ def encode(spec, output, telemetry, device="cuda:0"):
                 for group in shapes(step):
                     memory("before a batch")  # The next line clears the CUDA peak, which includes the load of the bank.
                     torch.cuda.reset_peak_memory_stats()
-                    names, shape, tensors = list(group), list(group.values())[0][2], {}
+                    names, shape, tensors, rates = list(group), list(group.values())[0][2], {}, {}
+                    for leaf in names:
+                        for rate in D.unit_rates(leaf, unit, plan["menus"]):
+                            rates.setdefault(rate, []).append(leaf)
                     with ph("factor"):
                         factor = {o: inputs.factor(o, b["gram"][o]) for o in {s[3]: 0 for s in group.values()}}
                     v11_kw = dict(allow_v11=True) if allow_v11 else {}
-                    rates = D.unit_rates(names[0], unit, plan["menus"])
-                    for rate in rates:
+                    for rate, leaves in rates.items():
                         name = D.routed_format(plan, rate, **v11_kw) if unit["kind"] == "experts" else format_urtq_name(rate, **v11_kw)
                         lattice = name.startswith("MXL1_")
                         with ph("encode"):
                             if lattice:
                                 from .mxl1 import layout_for
                                 enc = [Q.encode_mxl1_linear(ctx, b["mxl1"][k], b["w"][k], factor[group[k][3]], rate,
-                                                            p_out=b["price"][k][0]) for k in names]
+                                                            p_out=b["price"][k][0]) for k in leaves]
                             else:
-                                enc = Q.encode_urtq_batch(ctx, [b["w"][k] for k in names], [factor[group[k][3]] for k in names], rate, p_outs=[b["price"][k][0] for k in names],
+                                enc = Q.encode_urtq_batch(ctx, [b["w"][k] for k in leaves], [factor[group[k][3]] for k in leaves], rate, p_outs=[b["price"][k][0] for k in leaves],
                                                       col_chunk=col_chunk, out_device="cpu" if unit["kind"] == "head" else None, **v11_kw)
                         cells += len(enc)
-                        for leaf, r in zip(names, enc, strict=True):
+                        for leaf, r in zip(leaves, enc, strict=True):
                             (_, n, prior), g = b["gram"][group[leaf][3]], r.guard.record()
                             info = b["mxl1"][leaf].info if lattice else None
                             layout = layout_for(shape[1], shape[0], rate, info) if lattice else urtq_linear_bytes(shape[1], shape[0], rate, **v11_kw)
@@ -909,7 +957,7 @@ def encode(spec, output, telemetry, device="cuda:0"):
     rows = [r for group in groups.values() for r in group]
     key = lambda r: (r["leaf"], r["rate"])
     need(sorted(rows, key=key) == json.loads(json.dumps(sorted(records, key=key))), "the markers on disk are not the records of this job")
-    sample = gpu_memory(spec, common, peak)
+    sample = gpu_memory(spec, common, memory("the end"))
     process = sample["rss_bytes"] + (sample["gpu_envelope_bytes"] if budget["unified"] else 0)
     stats = store.stats()
     timings = dict(setup_s=setup_s, io_read_s=reader_seconds(telemetry), io_wait_s=waited, compute_s=loop - waited, write_s=tail_s + stats["wait_s"], cells=cells, units=1,
@@ -1965,7 +2013,7 @@ def main(argv):
     telemetry.host = os.environ["WSC_HOST"]
     telemetry.event("container_ready")
     try:
-        dict(encode=encode, parity=parity, b2=b2)[spec["op"]](spec, output, telemetry)
+        dict(probe=probe, encode=encode, parity=parity, b2=b2)[spec["op"]](spec, output, telemetry)
     except BaseException:  # A failure ends the process at once: background readers and writers must not hold the GPU.
         import traceback
         traceback.print_exc()

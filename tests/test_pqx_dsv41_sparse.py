@@ -297,6 +297,44 @@ def test_one_expert_has_identical_bytes_with_and_without_a_nonadjacent_peer(tmp_
     assert not dense
 
 
+@pytest.mark.parametrize("encode", ["real"], indirect=True)
+def test_expert_major_unit_has_the_bytes_of_one_job_for_each_rate(tmp_path, encode, monkeypatch):
+    """One factor serves all rates of an expert, and the batch of a rate has only the experts that need it (#6661)."""
+    from prismaquant.pqx_dsv41_contract import ROUTED_ENCODER, factor_dsv41_gram
+    from prismaquant.pqx_dsv41_probe_select import build_probe_wave1_manifest, new_units
+
+    factored = []
+
+    def batch(group):
+        return dict(w={x: real_input(x)[0] for x in group}, price=dict.fromkeys(group, (None, "unit (routed policy)")),
+                    gram={x: (torch.zeros_like(real_input(x)[1][0]), 0, real_input(x)[1][0]) for x in group},
+                    provenance={x: dict(numeric_contract=ROUTED_ENCODER) for x in group})
+
+    def factor(owner, gram):
+        factored.append(owner)
+        return factor_dsv41_gram(fast, *gram, owner.rsplit(".", 1)[1])
+    monkeypatch.setattr(worker, "Inputs", lambda *_: SimpleNamespace(checked=[], bank=lambda _: None, batch=batch, contract=ROUTED_ENCODER, factor=factor))
+    context = fast.DeviceEncoderContext
+    monkeypatch.setattr(fast, "DeviceEncoderContext", lambda *a, allow_v11, **kw: context(*a, **kw))  # The CPU backend has no quarter-rate search.
+    section = dict(experts=6, o_groups=1, depth_layers=[0], allow_v11=True, codec_family={"256": "URTQ1", "384": "URTQ1", "512": "URTQ1", "832": "MXL1"},
+                   menus=dict(attn=[3], shared=[3], head=[5], routed=[1, 1.5, 2, 3.25]))
+    plan = sparse.make_probe_plan(dict(layers=1), section, {n: dict(path=f"/seed/{n}", sha256=A) for n in ("head", "L00-dense")}, source_tensors_sha256=A)
+    packer = dict(max_unit_seconds=420, setup_seconds=30, seconds_per_expert=1.2, seconds_per_expert_rung=dict(URTQ1=3.5, MXL1=3.0), max_experts_per_unit=4)
+
+    def render(tag, winners):
+        grown = sparse.rebuild_probe_plan(plan, build_probe_wave1_manifest(winners, plan, packer, {}))
+        unit, = new_units(grown)
+        factored.clear()
+        record = encode(tmp_path / tag, grown, unit)
+        assert sorted(factored) == sorted(dag.leaves_of(unit, grown)) and record["unit"] == unit and {(x, r) for x, r, _ in record["cells"]} == dag.cells(unit, grown)
+        return {f: (tmp_path / tag / f).read_bytes() for f in record["files"]}
+    winners = [(0, 0, 256), (0, 0, 512), (0, 3, 384), (0, 3, 512), (0, 5, 256)]
+    together, apart = render("together", winners), {}
+    for i, cell in enumerate(winners):
+        apart |= render(f"alone{i}", [cell])
+    assert together == apart and together.keys() == {f"e{e:03d}-R{q}.safetensors" for _, e, q in winners}
+
+
 STACK = "layers.0.ffn.experts"
 
 
@@ -1429,7 +1467,7 @@ def test_native_controller_preflight_recovery_and_follow_up_plan(lane, tmp_path,
     preview = lambda: controller.run_campaign(lane.recipe, lane.out, dry_run=True)
     pending = preview()
     assert pending["target"] == "dsv41_solve" and pending["expansion_pending"] == "dsv41_select"
-    assert pending["targets"] == ["dsv41_capture", "dsv41_depth_gate", "dsv41_encode", "dsv41_b2_pilot",
+    assert pending["targets"] == ["dsv41_capture", "dsv41_probe", "dsv41_depth_gate", "dsv41_encode", "dsv41_b2_pilot",
                                   "dsv41_b2", "dsv41_select", "dsv41_solve"]
     assert "dsv41_solve" in pending["missing"] and pending["deferred"]["dsv41_solve"] == ["dsv41_select"]
     with monkeypatch.context() as patch:

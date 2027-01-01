@@ -93,6 +93,19 @@ def _publish_case(name, doc, *, root, inputs):
     return name, {"status": doc["status"], "frontier": frontier, "points": points}
 
 
+def publish_verified_arm(spec, base, output):
+    """Derive one solved arm again from its pins, as the exporter does. Then publish its choice as a ``pact_v2_assignment.v1``."""
+    from .layer_config import PACT_V2_ASSIGNMENT_SCHEMA
+    from .pact_campaign_io import read_pin
+    from .pact_v2_cli import _point_stamp, proposal_bytes
+    from .pqx_tiered_solve import verify_arm
+
+    summary, root = read_pin(base, spec["solved"]), (base / spec["solved"]["path"]).parent
+    arm, assignment = verify_arm(summary, root, read_pin(root, summary["prices"])["inputs"], spec["arm"])
+    document = read_pin(root, arm["frontier"])
+    write(output, "assignment.json", proposal_bytes(assignment, schema=PACT_V2_ASSIGNMENT_SCHEMA, **_point_stamp(document, document["points"][0])))
+
+
 def solve_campaign(spec, base, output, *, schedule_base=None):
     """Solve every case against one pinned PQX schedule."""
     require(spec.get("lane", "pqx") == "pqx" and not {"scope", "receipt"} & spec.keys(),
@@ -339,7 +352,7 @@ def main(argv=None, *, stage1=None):
                                           "capture-mtp-hessians", "placements", "jobs",
                                           "join-stage1", "join-stage2", "stage1", "stage2", "stage4", "plan",
                                           "export-plan", "export-arm", "export-arms", "body-source", "body-view", "arm-view", "price", "report",
-                                          "solve", "rco", "join-solve", "select", "replay", "compare-variants", "package"))
+                                          "solve", "verify-arm", "rco", "join-solve", "select", "replay", "compare-variants", "package"))
     parser.add_argument("spec", type=Path)
     parser.add_argument("output", type=Path)
     if next((arg for arg in argv if arg != "--"), None) == "rco":
@@ -413,6 +426,8 @@ def main(argv=None, *, stage1=None):
                 replay_campaign(spec, base, staged)
             elif args.stage == "solve":
                 solve_campaign(spec, base, staged)
+            elif args.stage == "verify-arm":
+                publish_verified_arm(spec, base, staged)
             elif args.stage == "rco":
                 run_rco_campaign(spec, base, staged, **rco_cli_inputs(args))
             elif args.stage == "join-solve":
