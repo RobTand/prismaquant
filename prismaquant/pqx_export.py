@@ -49,7 +49,7 @@ from .pqx_topology import TOPOLOGIES
 from .safetensors_header import _read_shard_header, _strict_json_object, read_descriptor_header, validate_header_spans
 from .source_read_plan import weight_block_size
 from .urtq_names import MXL1_TOKEN, allows_v11, is_mxl1_format_name, parse_mxl1_format_name
-from .urtq_spec import check_urtq_tensors, leaf_descriptor, moe_plan_table_bytes, parse_urtq_format_name
+from .urtq_spec import check_urtq_tensors, leaf_descriptor, parse_urtq_format_name
 
 SCHEMA = "prismaquant.pqx_export.v2"
 BATCH_SCHEMA = "prismaquant.pqx_export_batch.v1"
@@ -257,28 +257,28 @@ def _file_bytes(release, lattice=None):
     return spans
 
 
-def release_bytes(release, plan, memory_split, runtime=None):
+def release_bytes(release, plan, memory_split):
     """``(stored payload bytes, resident bytes of each rank)`` of a written release for the topology of its plan.
 
     Every number comes from the tensor records of the files. The plan gives only the placement. ``memory_split`` ends the names of the
-    fixed tensors that split over the tensor ranks. The pinned runtime holds each plane of a routed expert in a slab slot. A table is on its
+    fixed tensors that split over the tensor ranks. The pinned runtime holds each plane of a routed expert in a slab slot, and prices the
+    tables of its plans from the URTQ1 and MXL1 experts of each layer and rank. A table is on its
     owner ranks when its tier is ``resident``, and on no rank in any other tier."""
     ranks, degree = TOPOLOGIES[plan["release_topology"]]
     lattice = {}
     tokens = plan.get("must_understand", ())
+    rc = runtime_reader(tokens)
     spans = _file_bytes(release, lattice) if MXL1_TOKEN in tokens else _file_bytes(release)
-    resident, experts = [0] * ranks, defaultdict(Counter)
+    resident, experts = [0] * ranks, Counter()  # {(stack, rank, is MXL1): local experts}
     require(not any(k.endswith(".mxl1_plane") and k.rpartition(".")[0] not in lattice for k in spans),
             "MXL1 tensor without plan token")
-    slot, table = (lambda n: n), moe_plan_table_bytes
-    if runtime:
-        rc = runtime_reader(tokens)
-        slot, table = rc.aligned_slab_slot, rc.urtq1_moe_table_bytes
     stored, stacks = sum(spans.values()), defaultdict(set)
     for name, unit in plan["units"].items():
         axis, role = unit.get("tp_axis", "replicated"), resolve_moe_expert_role(name) if unit["structure"] == "routed_moe" else None
+        owners = pqx_owner_ranks(unit, ranks, name) or range(ranks)
         if role:
             stacks[role[0]].add(role[1])
+            experts.update((role[0], r, name in lattice) for r in owners if role[2] == "down")
         if name in lattice:
             from .pqx_topology import mxl1_rank_bytes
             checked = lattice.pop(name)
@@ -287,9 +287,8 @@ def release_bytes(release, plan, memory_split, runtime=None):
                     f"{name}: stored MXL1 plane differs from solve")
             trellis = spans.pop(f"{name}.mxl1_trellis")
             rate = Fraction(8 * trellis, n * k)
-            owners = pqx_owner_ranks(unit, ranks, name) or range(ranks)
             wire, held = mxl1_rank_bytes(unit | dict(mxl1=checked.info), int(rate) if rate.denominator == 1 else float(rate),
-                                         owners, runtime=rc if runtime else None)
+                                         owners, runtime=rc)
             require(wire == trellis + spans.pop(f"{name}.mxl1_plane"), f"{name}: MXL1 length")
             for r, size in zip(owners, held, strict=True):
                 resident[r] += size
@@ -297,19 +296,15 @@ def release_bytes(release, plan, memory_split, runtime=None):
         trellis, su, sv = (spans.pop(f"{name}.{p}") for p in ("ext.trellis", "su", "sv"))
         del spans[f"{name}.urtq1"]
         parts = [trellis // (1 if axis == "replicated" else degree), su // (degree if axis == "row" else 1), sv // (degree if axis == "column" else 1)]
-        held = sum(map(slot, parts)) if role else sum(parts)
-        for r in pqx_owner_ranks(unit, ranks, name) or range(ranks):
+        held = sum(map(rc.aligned_slab_slot, parts)) if role else sum(parts)
+        for r in owners:
             resident[r] += held
-            if role:
-                experts[role[0]][r] += role[2] == "down"
     require(not lattice, "unplanned MXL1 plane")
-    for stack, counts in experts.items():
-        for r, n in counts.items():
-            total = len(stacks[stack])
-            if runtime and MXL1_TOKEN in tokens:
-                resident[r] += rc.dsv41_moe_table_bytes(n, 0, total, mxl1=total - n)
-            else:
-                resident[r] += table(n, 3 if plan.get("gated", True) else 2, total)
+    for stack, ids in stacks.items():
+        for r in range(ranks):
+            urtq = experts[stack, r, False]
+            resident[r] += (rc.dsv41_moe_table_bytes(urtq, 0, len(ids), mxl1=experts[stack, r, True]) if MXL1_TOKEN in tokens
+                            else rc.urtq1_moe_table_bytes(urtq, 3 if plan.get("gated", True) else 2, len(ids)))
     tables = {k: t for t in plan["tables"] for k in (t["tensor"], t["tensor"].removesuffix("weight") + "scale")}
     stages = plan.get("partition", {}).get("stages")
     for name, size in spans.items():
@@ -572,7 +567,7 @@ def _build_arm_sections(prepared, atoms):
 
 def _finalize_arm_export(prepared, result, output):
     """Verify 0 B stored/resident byte delta on disk and write ``output/export.json``."""
-    stored, resident = release_bytes(output / "release", prepared.plan, tuple(prepared.release.fixed_split), PQX_RUNTIME)
+    stored, resident = release_bytes(output / "release", prepared.plan, tuple(prepared.release.fixed_split))
     delta = [stored - prepared.arm["wire_bytes"], *(a - b for a, b in zip(resident, prepared.arm["resident_by_rank"], strict=True))]
     require(not any(delta), f"the release differs from the solved arm by {delta} stored and resident bytes")
     start = prepared.summary["deployment"]

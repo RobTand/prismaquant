@@ -25,6 +25,9 @@ MEMORY = ("MemAvailable", "MemFree", "Cached", "AnonPages", "Mapped", "SwapFree"
 HEADER = ["time", *(f"{key}_kB" for key in MEMORY)]
 PHASES = ("startup", "nccl_init", "weight_load", "kv_init", "warmup", "graph_capture", "prefill", "decode")
 PYNCCL = ("tp_pynccl_start", "tp_pynccl_warmup", "ep_pynccl_start", "ep_pynccl_warmup")
+REPLAY_COUNTERS = ("allocation.all.allocated", "segment.all.allocated")
+# URTQ1 changes from FP32 to H16 above 3 slots for each global expert (pqx-ext, urtq_moe_h16): at 193 rows of 6 slots for 384 experts.
+H16_ROWS, H16_REL_L2 = 193, 0.005
 _MAPPING = re.compile(r"^([\da-f]+)-[\da-f]+ (\S+) (\S+) (\S+) (\d+)\s*(.*)$")
 
 
@@ -98,6 +101,40 @@ def engram_wkv_bytes(model, resident_tensors):
     """Report storage already charged to the model. Include both planes of a native WKV."""
     return {name[name.rindex("layers."):]: unique_bytes(resident_tensors(module, device="cuda"))
             for name, module in model.named_modules() if name.endswith(".engram.wkv")}
+
+
+def routed_parity(model):
+    """Compare batches of each kind of routed layer with the same rows in calls of one row.
+
+    The experts of a layer are URTQ1, MXL1 or both. vLLM calls ``apply`` of the method: it runs every codec of the layer and adds
+    all slots. A plan of the layer runs only its own codec. The routes take each expert in turn, so each codec gets slots."""
+    import torch
+    from vllm_pqx import ops
+    from vllm_pqx.moe import PqxMoEMethod
+
+    kinds, cases = {}, []
+    for name, layer in model.named_modules():
+        if isinstance(getattr(layer, "quant_method", None), PqxMoEMethod):
+            kinds.setdefault(tuple(sorted(ops.urtq1_route_census(layer))), (name, layer))
+    for codecs, (name, layer) in kinds.items():
+        method, generator = layer.quant_method, torch.Generator().manual_seed(410193)
+        slots = H16_ROWS, method.topk
+        batch = [t.to(next(layer.parameters()).device) for t in (
+            torch.randn((H16_ROWS, method.hidden_size), generator=generator).mul(0.5).bfloat16(),
+            torch.rand(slots, generator=generator).softmax(1),
+            torch.arange(H16_ROWS * method.topk).view(slots) % method.global_num_experts)]
+
+        def run(*calls):
+            return torch.cat([method.apply(layer, *(t[rows] for t in batch)) for rows in calls]).double()
+
+        with torch.inference_mode():
+            single = run(*(slice(i, i + 1) for i in range(H16_ROWS)))
+            small, full = run(slice(H16_ROWS - 1)), run(slice(H16_ROWS))
+            error, scale = (full - single).norm(dim=1), single.norm(dim=1)
+            cases.append(dict(layer=name, codecs=codecs, total=H16_ROWS, matched=int((error / scale <= H16_REL_L2).sum()),
+                              fp32_small_m_bit_equal_pct=100 * (small == single[:-1]).double().mean().item(),
+                              h16_rel_l2_error=(error.norm() / scale.norm()).item()))
+    return cases
 
 
 def cuda_memory(model, caches):

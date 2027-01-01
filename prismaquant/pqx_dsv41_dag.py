@@ -64,7 +64,7 @@ L2_LEAVES = {"model.layers.2.ffn.shared_experts.w1": "layers.2.ffn.shared_expert
              "model.layers.2.self_attn.wq_b": "layers.2.attn.wq_b"}
 L2_GROUPS = ((20, 28), (28, 36))
 FAMILIES = ("spark", "celestia")
-PILOT_SCOPE = "standalone_unpadded_trellis_plus_plane_v1"
+PILOT_SCOPE = "standalone_moe_plan_unpadded_trellis_plane_table_v2"
 MIXED_BOUNDARIES = ("complete_bf16", "partial_fp32")
 NUMERICS = ("dsv41_common.py", "dsv41_engram.py", "dsv41_sweep.py")
 CONTRACT = "fp32_render_and_delta"

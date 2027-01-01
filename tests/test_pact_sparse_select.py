@@ -40,7 +40,7 @@ from prismaquant.pact_sparse_select import (
     select_wave0_panel,
     validate_selective_encode_manifest,
 )
-from prismaquant.urtq_names import format_urtq_name
+from prismaquant.urtq_names import MXL1_TOKEN, format_urtq_name
 from tools.pact_sparse_replay import (
     ORACLE_REFERENCE_BASIS,
     REPORT_SCHEMA,
@@ -1122,6 +1122,31 @@ def test_exact_solver_pp2_rank_partitioned_and_production_parity():
     exact_bf_loss = float(best_per_rank[0] + best_per_rank[1])
     assert math.isclose(sol.predicted_loss, exact_bf_loss, rel_tol=1e-12, abs_tol=1e-15)
     assert sol.resident_by_rank[0] <= pp2.caps[0] and sol.resident_by_rank[1] <= pp2.caps[1]
+
+
+@pytest.mark.parametrize("family", [dict(codec_family={"256": "URTQ1", "512": "URTQ1"}), {}])
+def test_replay_refuses_a_schedule_that_can_hold_two_codecs(family):
+    """Its options pay the 148-byte table entry of each expert, and a layer can keep two maps. The replay has no such account.
+    The schedule reader accepts the MXL1 token without a codec_family, and then the replay charged both maps of a URTQ1 layer."""
+    from prismaquant.pqx_schedule import PQX_BYTE_SCOPE, pqx_schedule_info, urtq1_moe_plan_tables
+
+    fixed = dict(fixed_wire=0, fixed_resident=[0])
+    names = [[f"layers.0.ffn.experts.{e}.w{p}" for p in (1, 2, 3)] for e in range(2)]
+    units = {n: dict(structure="routed_moe", in_features=128, out_features=128) for expert in names for n in expert}
+
+    def schedule(entry, tokens, **extra):
+        blocks = [[dict(assignment=dict.fromkeys(expert, format_urtq_name(k)), loss=str(3 - k), wire_bytes=3*(2048*k + 516),
+                        resident_bytes=[3*(2048*k + 512) + entry]) for k in (1, 2)] for expert in names]
+        return dict(lane="pqx", byte_scope=PQX_BYTE_SCOPE, compat_profile="extended", must_understand=["per_expert_mixed_k", *tokens],
+                    units=units, blocks=blocks, fixed=fixed, **fixed, **extra)
+
+    plain, lattice = schedule(0, []), schedule(148, [MXL1_TOKEN], **family)
+    assert load_replay_target("urtq1", plain, [1]).fixed_resident == (2*148 + 8*2,)
+    info = pqx_schedule_info(lattice, verify_options=True)  # A valid schedule. Each of its two maps of the layer takes 8 B for each expert.
+    tables = urtq1_moe_plan_tables(info.units, info.roles, True, 1, must_understand=info.must_understand)["layers.0.ffn.experts"]
+    assert list(tables.values()) == [(0, (8*2,))] * 2
+    with pytest.raises(ValueError, match="mixed: mixed native/trellis MoE and MXL1 not supported"):
+        load_replay_target("mixed", lattice, [1])
 
 
 def test_masked_replay_cli_geometry_escape_and_summary_digest_pin(tmp_path):

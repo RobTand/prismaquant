@@ -54,8 +54,8 @@ class RoutedCurve:
 
     def __init__(self, experts, menus, formats, table_bytes):
         self.layers = [e[0] for e in experts]
-        self.urtq = {q for fmt, q in formats.items() if fmt.startswith("URTQ1_")}
-        self.table = table_bytes
+        self.codec = {q: fmt.partition("_")[0] for fmt, q in formats.items()}
+        self.table = table_bytes  # {(layer, codec): bytes of the global expert map of its plan}
         blocks = [menus[e][0][1] for e in experts]
         ticks, self.scale = exact_column(o["loss"] for menu in blocks for o in menu)
         prices = iter(ticks)
@@ -72,17 +72,17 @@ class RoutedCurve:
         self.points = tuple(_skyline(points))
 
     def _totals(self, picks):
-        counts = Counter(layer for layer, q in zip(self.layers, picks) if q in self.urtq)
-        maps = sum(self.table[layer] for layer in counts)
+        counts = Counter((layer, self.codec[q]) for layer, q in zip(self.layers, picks))
+        maps = sum(self.table[plan] for plan in counts)
         options = [row[q] for row, q in zip(self.rows, picks)]
         return counts, sum(loss for loss, _ in options), [maps + sum(res[r] for _, res in options) for r in self.ranks]
 
     def _change(self, e, old, new, counts):
-        layer = self.layers[e]
-        diff = (new in self.urtq) - (old in self.urtq)
-        fee = self.table[layer] * ((counts[layer] + diff > 0) - (counts[layer] > 0))
-        a, b = self.rows[e][old][1], self.rows[e][new][1]
-        return diff, [b[r] - a[r] + fee for r in self.ranks]
+        """``(experts that each plan gains, byte change of each rank)``. The first expert of a plan adds its map, and the last one frees it."""
+        a, b = ((self.layers[e], self.codec[q]) for q in (old, new))
+        fee = 0 if a == b else self.table[b] * (not counts[b]) - self.table[a] * (counts[a] == 1)
+        x, y = self.rows[e][old][1], self.rows[e][new][1]
+        return ({} if a == b else {a: -1, b: 1}), [y[r] - x[r] + fee for r in self.ranks]
 
     def _sweep(self, project, points):
         initial, moves = [], []
@@ -103,7 +103,7 @@ class RoutedCurve:
                 break
             _, _, e, old, new = moves[i]
             diff, change = self._change(e, old, new, counts)
-            counts[self.layers[e]] += diff
+            counts.update(diff)
             loss += self.rows[e][new][0] - self.rows[e][old][0]
             for r in self.ranks:
                 used[r] += change[r]
@@ -133,7 +133,7 @@ class RoutedCurve:
         multiplier = -Fraction(*moves[steps][:2]) if steps < len(moves) else Fraction(0)
         a, b = multiplier.numerator, multiplier.denominator
         # At this slope every selected vertex minimizes b * loss + a * bytes for its own expert.
-        maps = sum(self.table[layer] for layer in counts)
+        maps = sum(self.table[plan] for plan in counts)
         excess = project([used[r] - maps - budget[r] for r in self.ranks])
         bound = Fraction(b*loss + a*excess, b*self.scale)
         candidate = Fraction(0)
@@ -161,7 +161,7 @@ class RoutedCurve:
                 continue
             diff, change = self._change(e, old, q, counts)
             if all(change[r] <= slack[r] for r in self.ranks):
-                counts[self.layers[e]] += diff
+                counts.update(diff)
                 picks[e] = q
                 loss -= gain
                 for r in self.ranks:

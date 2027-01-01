@@ -1266,39 +1266,20 @@ def _verify_mxl1_b2(picks, source, dev):
     return completed
 
 
-def _live_mxl1(ext, picks, names, dev):
-    """Observe the actual private device copy that pqx-ext #44 keeps for each plan."""
+def _live_mxl1(ext, picks, trellises, g2l, h, i, topk, limit, round_expert):
+    """Bind the MXL1 experts of the pilot in one plan, as ``ops.Mxl1Handle`` of vllm-pqx does. Return the plan and its resident delta.
+
+    The plan keeps the trellises, the only device copy of each plane, its table and its own map of the global expert IDs."""
     import torch
-    from . import mxl1, urtq_spec
+    from . import mxl1
 
-    class PlaneCopy(torch.utils._python_dispatch.TorchDispatchMode):
-        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
-            result = func(*args, **(kwargs or {}))
-            if func == torch.ops.aten._to_copy.default:
-                copies.append(result)
-            return result
-
-    plans, resident, render, expected = {}, [], {}, 0
-    for name in names:
-        rate, tensors, _ = picks[name]
-        tr = tensors["mxl1_trellis"].to(dev).contiguous()
-        cpu = tensors["mxl1_plane"]
-        copies = []
-        with torch.inference_mode(False), PlaneCopy():
-            plans[name] = ext.Mxfp4LatticePlan(tr, cpu)
-        need(len(copies) == 1 and copies[0].device == tr.device and copies[0].dtype == torch.int16
-             and copies[0].shape == cpu.shape, f"{name}: MXL1 resident plane")
-        resident.extend([tr, copies[0]])
-        render[name] = urtq_spec.render_mxl1(tr, cpu, rate)
+    planes, expected = [picks[name][1]["mxl1_plane"] for name in trellises], mxl1.mxl1_moe_table_bytes(len(trellises) // 3, len(g2l))
+    with torch.inference_mode(False):
+        plan = ext.Mxfp4MoePlan(list(trellises.values()), planes, g2l, h, i, topk, limit=limit, round_expert_bf16=round_expert)
+    for name, cpu in zip(trellises, planes):
         plane = mxl1.inspect_plane(cpu.numpy().tobytes())
-        expected += mxl1.layout_for(*reversed(plane.shape), rate, plane.info).resident_bytes
-
-    def mm(name, x):
-        out = x.new_empty((len(x), render[name].shape[0]), dtype=torch.float32)
-        plans[name].run_into(x.contiguous(), out)
-        return out
-
-    return mm, render, _unique_bytes(resident) - expected
+        expected += mxl1.layout_for(*reversed(plane.shape), picks[name][0], plane.info).resident_bytes
+    return plan, _unique_bytes(plan.resident_tensors()) - expected
 
 
 def _pilot_routes(rates, m, topk, dev):
@@ -1313,33 +1294,27 @@ def _pilot_routes(rates, m, topk, dev):
         yield torch.tensor([order[(start+i) % len(order)] for i in range(slots)], device=dev).view(m, topk)
 
 
-def _mixed_terms(x, ids, weights, names, mx, mm, plan, workspace, limit, round_expert):
-    """Match vllm-pqx _mx_moe_pass. The pilot roster is in ascending global expert ID order."""
-    from torch.nn import functional as F
+def _mixed_terms(x, ids, weights, plan, lattice, packed, workspace):
+    """Match ``ops._mx_moe_pass`` of vllm-pqx. The pilot roster is in ascending global expert ID order.
+
+    The URTQ1 plan writes every slot, and zero for its peers. The MXL1 plan then writes the slots of the ``packed`` experts.
+    No slot keeps the NaN of the check, so each routed expert ran."""
     import torch
 
     ids, order = ids.sort(dim=1)
     weights = weights.gather(1, order)
     rows, topk = ids.shape
-    terms = x.new_zeros((ids.numel(), x.shape[1]), dtype=torch.float32)
+    terms = x.new_full((ids.numel(), x.shape[1]), math.nan, dtype=torch.float32)
     if plan is not None:
         plan.run_into(x.repeat_interleave(topk, 0), ids.int().reshape(-1, 1), weights.reshape(-1, 1),
                       terms, workspace(plan.workspace_bytes(ids.numel())))
-    completed = []
-    for e in ids.unique().tolist():
-        gate, up, down = names[3*e:3*e+3]
-        if gate in mx:
-            tok, slot = (ids == e).nonzero(as_tuple=True)
-            g, u = (mm(n, x[tok]).bfloat16().float() for n in (gate, up))
-            mid = (F.silu(g.clamp_max(limit)) * u.clamp(-limit, limit) * weights[tok, slot, None]).bfloat16()
-            term = mm(down, mid)
-            terms[tok*topk + slot] = term.bfloat16().float() if round_expert else term
-        completed.extend((gate, up, down))
-    terms = terms.view(rows, topk, -1)
-    total, *rest = terms.unbind(1)
+        terms[packed[ids].reshape(-1)] = math.nan
+    lattice.run_into(x, ids, weights, terms, workspace(lattice.workspace_bytes(rows)))
+    need(bool(terms.isfinite().all()), "a routed slot has no finite term")
+    total, *rest = terms.view(rows, topk, -1).unbind(1)
     for term in rest:
         total = total + term
-    return total.contiguous(), terms, completed
+    return total.contiguous()
 
 
 def _moe_errors(sweep, names, w, x, ids, wr, y, limit):
@@ -1402,17 +1377,20 @@ def live(sweep, picks, source, dev, limit, topk, ext=None, *, allow_v11=False):
             need(len(mx) + len(standard) == len(names) and all(len({n in mx for n in names[j:j+3]}) == 1
                  for j in range(0, len(names), 3)), "mixed family within one expert")
             E, local = len(experts), len(standard) // 3
-            mm, w, delta = _live_mxl1(ext, picks, mx, dev) if mx else (None, {}, 0)
-            w.update({n: render(n) for n in standard})
+            trellises = {n: picks[n][1]["mxl1_trellis"].to(dev).contiguous() for n in mx}
+            w = {n: render(n) for n in standard} | {n: U.render_mxl1(t, picks[n][1]["mxl1_plane"], picks[n][0]) for n, t in trellises.items()}
             I, H = w[names[0]].shape
+            # Each plan maps the global expert IDs to its own local experts.
+            g2l, g2l_mx = (torch.tensor([held.index(n) // 3 if n in held else -1 for n in names[::3]], device=dev) for held in (standard, mx))
             if standard:
                 planes = [[picks[n][1][k].to(dev).contiguous() for n in standard] for k in ("ext.trellis", "su", "sv")]
-                slots = {n: j for j, n in enumerate(standard[::3])}
-                g2l = torch.tensor([slots.get(n, -1) for n in names[::3]], device=dev)
-            moe = out["moe"] = dict(experts=E, limit=limit, resident_delta=delta)
+            moe = out["moe"] = dict(experts=E, limit=limit, resident_delta=0)
             completed = set()
             for boundary in D.MIXED_BOUNDARIES if mx else (None,):
-                plan = None
+                plan = lattice = None
+                if mx:
+                    lattice, diff = _live_mxl1(ext, picks, trellises, g2l_mx, H, I, topk, limit, boundary == "complete_bf16")
+                    moe["resident_delta"] = moe["resident_delta"] or diff
                 if standard:
                     args = (*planes, [1] * len(standard))
                     tail = ([0] * len(standard), g2l, H, I, 1 if mx else topk, "silu", limit)
@@ -1423,8 +1401,7 @@ def live(sweep, picks, source, dev, limit, topk, ext=None, *, allow_v11=False):
                         plan = ext.Urtq1MoePlan(*args, [U.k2_of(picks[n][0]) for n in standard], *tail, **kw)
                     leaf_bytes = sum(U.urtq_linear_bytes(len(s), len(v), picks[n][0], **v11_kw).resident_bytes for n, s, v in zip(standard, *planes[1:]))
                     diff = _unique_bytes(plan.resident_tensors()) - leaf_bytes - U.moe_plan_table_bytes(local, 3, E)
-                    if diff or delta:
-                        moe["resident_delta"] = delta or diff
+                    moe["resident_delta"] = moe["resident_delta"] or diff
                 for m in (6, 64):
                     routes = _pilot_routes([picks[n][0] for n in names[::3]], m, topk, dev) if mx else (None,)
                     for ids in routes:
@@ -1436,8 +1413,8 @@ def live(sweep, picks, source, dev, limit, topk, ext=None, *, allow_v11=False):
                             wr.add_(0.125)
                         wr = 1.5 * wr / wr.sum(1, keepdim=True)
                         if mx:
-                            y, _, ran = _mixed_terms(x, ids, wr, names, mx, mm, plan, workspace, limit, boundary == "complete_bf16")
-                            completed.update((m, boundary, picks[n][0], n.rsplit(".", 1)[1]) for n in ran)
+                            y = _mixed_terms(x, ids, wr, plan, lattice, g2l_mx >= 0, workspace)
+                            completed.update((m, boundary, picks[n][0], n.rsplit(".", 1)[1]) for e in ids.unique().tolist() for n in names[3*e:3*e+3])
                         else:
                             y = torch.zeros_like(x)
                             plan.run_into(x, ids.int().contiguous(), wr.contiguous(), y, workspace(plan.workspace_bytes(m)))

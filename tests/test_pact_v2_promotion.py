@@ -440,10 +440,12 @@ def _pqx_block_for(
     include_upper=True,
     fixed_payload_bytes=None,
     route_census=None,
+    runtime=None,
     **changes,
 ):
-    from prismaquant.pqx_runtime import ALLOCATOR_CENSUS_SCOPE, PIN as RUNTIME
+    from prismaquant.pqx_runtime import ALLOCATOR_CENSUS_SCOPE, APPROVED_WHEELS, PIN
 
+    RUNTIME = runtime or PIN
     live = list(receipt["live_resident_bytes"])
     shapes = {k: list(v) for k, v in (unit_shapes or PQX_UNIT_SHAPES).items()}
     menu = list(allowed_formats or PQX_ALLOWED_FORMATS)
@@ -456,7 +458,8 @@ def _pqx_block_for(
                        assignment=control_assignment, next_rung_format=next_rung_format,
                        next_rung_payload_bytes=next_rung_bytes, nll=2.01, ppl=7.6, kl=.032, kl_max=.17)
     block = dict(lane="pqx", byte_population=promotion.PQX_PAYLOAD_BPP_SCOPE,
-                 runtime=dict((k, RUNTIME[k]) for k in ("package", "commit", "contract_sha256")) | {"wheel_sha256": "6" * 64},
+                 runtime=dict((k, RUNTIME[k]) for k in ("package", "commit", "contract_sha256")) | {
+                     "wheel_sha256": APPROVED_WHEELS[RUNTIME["commit"]]["cuda-aarch64"]},
                  fit_draw_sha256="7" * 64, eval_draw_sha256="8" * 64, draws_disjoint=True,
                  gate_scope="bind_time_static_route_census",
                  route_census=route_census or {"urtq1": dict(native=3, fallback=0, plain=1)},
@@ -501,6 +504,7 @@ def _build_pqx_schedule(
     from prismaquant.pqx_schedule import (
         PQX_BYTE_SCOPE,
         PQX_COMPAT_STRICT,
+        pqx_cohorts,
         pqx_schedule_info,
         validate_pqx_assignment,
     )
@@ -516,21 +520,24 @@ def _build_pqx_schedule(
         )
         if dims[2] and len(dims) == 4:
             unit["bias_dtype"] = dims[3]
+        if "dsv41_mxl1_v1" in must_understand:
+            unit.update(structure="routed_moe", mxl1=dict(span=1, exceptions=0, sha256="b" * 64))
         units[layer] = unit
     degree = len(fixed_resident)
     fixed = dict(fixed_wire=fixed_wire, fixed_resident=list(fixed_resident))
     blocks = []
-    for layer in unit_shapes:
+    groups, roles = pqx_cohorts(units, True, compat_profile=compat_profile, must_understand=must_understand)
+    for members in groups:
         menu = []
         for fmt in allowed_formats:
-            if fmt in (escapes or {}).get(layer, ()):
+            if any(fmt in (escapes or {}).get(layer, ()) for layer in members):
                 continue
             wire_b, res_b = validate_pqx_assignment(
-                {layer: fmt}, units, {}, True, degree,
+                dict.fromkeys(members, fmt), units, roles, True, degree,
                 compat_profile=compat_profile, must_understand=list(must_understand), runtime=runtime,
             )
             menu.append(dict(
-                assignment={layer: fmt}, loss=1.0, wire_bytes=wire_b, resident_bytes=list(res_b),
+                assignment=dict.fromkeys(members, fmt), loss=1.0, wire_bytes=wire_b, resident_bytes=list(res_b),
                 scratch_peak=[0] * degree, activation_peak=[0] * degree, phase_ms={"capacity": 0}, operators=[],
             ))
         blocks.append(menu)
@@ -612,6 +619,97 @@ def test_pqx_standing_admits_a_non_regressing_point_and_binds_its_scope(tmp_path
     promotion.admit_served_pact_v2_proposal(**args)
     row = _frontier_row(args)
     assert row["bpp_scope"] == promotion.PQX_PAYLOAD_BPP_SCOPE and (row["ppl"], row["kl"]) == (7.5, .031)
+
+
+READERS = {"PIN": (), "PIN_V2": ("urtq1_quarter_rates_v1",), "PIN_MXL1": ("per_expert_mixed_k", "dsv41_mxl1_v1")}
+
+
+def _reader_case(tmp_path, needed, served, **changes):
+    """The schedule tokens need one pinned reader, and another one can have served the receipt."""
+    from prismaquant import pqx_runtime
+
+    assignment, shapes, menu, block = PQX, PQX_UNIT_SHAPES, PQX_ALLOWED_FORMATS, {}
+    if needed == "PIN_MXL1":  # A URTQ1 expert and an MXL1 expert. A 64 x 64 matrix takes 1284 B at 2 bpw, and 1372 B at 2.5 bpw.
+        assignment = {f"layers.0.ffn.experts.{e}.w{p}": fmt for e, fmt in enumerate(("URTQ1_KA2_M0000", "MXL1_K4_10")) for p in (1, 3, 2)}
+        shapes, menu = {n: [64, 64, False] for n in assignment}, ["URTQ1_KA2_M0000", "MXL1_K4_10"]
+        block = dict(unit_shapes=shapes, allowed_formats=menu, selected_bytes=3 * (1284 + 1372), control_format=menu[0], control_bytes=6 * 1284,
+                     next_rung_format=menu[1], next_rung_bytes=6 * 1372,
+                     route_census={codec: dict(native=3, fallback=0, plain=0) for codec in ("urtq1", "mxl1")})
+    proposal, receipt, frontier, schedule, _, _ = _custom_pqx_fixture(tmp_path, assignment, shapes, allowed_formats=menu, must_understand=READERS[needed])
+    return _write_inputs(tmp_path, proposal, _pqx_block_for(receipt, runtime=getattr(pqx_runtime, served), **block, **changes), frontier, schedule)
+
+
+@pytest.mark.parametrize("served", READERS)
+@pytest.mark.parametrize("needed", READERS)
+def test_promotion_admits_only_the_reader_of_the_schedule_tokens(tmp_path, needed, served):
+    args = _reader_case(tmp_path, needed, served)
+    if served == needed:
+        promotion.admit_served_pact_v2_proposal(**args)
+        assert _frontier_row(args)["kl"] == .031
+    else:
+        with pytest.raises(ValueError, match="not the pinned reader of the schedule must_understand"):
+            promotion.admit_served_pact_v2_proposal(**args)
+        assert not args["output"].exists()
+
+
+# From the SHA256SUMS of the builds: cuda-aarch64, then cuda-x86_64 and rocm-x86_64 where that target has an approved wheel.
+WHEELS = {
+    "PIN": ("b6b7961eee6b83277290a3dc2da80ea03628b1654d781ea27d7f75f024f328b3",
+            "543ce867d550d5cc02cce26897837a8b9b09efc05c61fb54cb8b31201c240e17",
+            "fa2c6a6679513c0db3db8115c6725667fd154e851b958dda02ba70c508ec1087"),
+    "PIN_V2": ("2b001aeec9057aff8044c3f1ae5506f87d1777861f1fdd59e35a91dbc3612779",),
+    "PIN_MXL1": ("bccee4a5c50013b7014a2b8db00f8a23cf983ddcff0752c21a007487eb7b8c23",
+                 "c10a0cdc31734289103435e1d64d5bda93b8c1cd38e559135211f4c10d5ae636",
+                 "97d57ba7a4f209fe14192463cce5bb42e6d168c5943eafb9863d5116ea786cc9"),
+}
+
+
+@pytest.mark.parametrize("reader,wheel", [(reader, wheel) for reader, wheels in WHEELS.items() for wheel in wheels])
+def test_promotion_admits_only_an_approved_wheel_of_the_reader(tmp_path, reader, wheel):
+    from prismaquant import pqx_runtime
+
+    commits = {name: getattr(pqx_runtime, name)["commit"] for name in WHEELS}
+    assert {name: tuple(pqx_runtime.APPROVED_WHEELS[commit].values()) for name, commit in commits.items()} == WHEELS
+    promotion.admit_served_pact_v2_proposal(**_reader_case(tmp_path, reader, reader, **{"runtime.wheel_sha256": wheel}))
+    for i, bad in enumerate(["6" * 64, wheel.upper(), *(w for name, wheels in WHEELS.items() if name != reader for w in wheels)]):
+        (tmp_path / str(i)).mkdir()
+        args = _reader_case(tmp_path / str(i), reader, reader, **{"runtime.wheel_sha256": bad})
+        with pytest.raises(ValueError, match=f"no approved wheel digest for the reader {commits[reader]}: {bad}"):
+            promotion.admit_served_pact_v2_proposal(**args)
+        assert not args["output"].exists()
+
+
+@pytest.mark.parametrize("platform,targets", [
+    ("sm_121", [0]), ("sm_121a", [0]), ("sm_120", [0, 1]),
+    ("sm_86", [1]), ("sm_89", [1]), ("sm_90", [1]),
+    ("gfx1201", [2]), ("gfx1151", [2]), ("gfx942", []), ("sm_75", []),
+])
+def test_the_wheel_serves_the_platform_of_the_export_scope(tmp_path, pqx_served, platform, targets):
+    proposal, receipt, frontier, schedule = pqx_served
+    target = ServingTarget(**TARGET | dict(platform=platform))
+    scope = dict(target=target.as_dict(), by_unit={name: target.context("dense").as_dict() for name in PQX}, tp_degree=2)
+    receipt["export_metadata_sha256"] = _sha(_canonical({"serving_scope": scope}))
+    for i, wheel in enumerate(WHEELS["PIN"]):
+        (tmp_path / str(i)).mkdir()
+        args = _write_inputs(tmp_path / str(i), proposal, _pqx(receipt, **{"runtime.wheel_sha256": wheel}), frontier, schedule)
+        if i in targets:
+            assert promotion.admit_served_pact_v2_proposal(**args, serving_scope=scope).exists()
+        else:
+            with pytest.raises(ValueError, match="the wheel is for another serving_scope platform"):
+                promotion.admit_served_pact_v2_proposal(**args, serving_scope=scope)
+
+
+@pytest.mark.parametrize("change,error", [
+    ({"runtime.commit": "24cce3698ff4a2128d663bde0910fd152e5f9390"}, "differs from the pins"),
+    ({"runtime.contract_sha256": "7bae4c67a6b8c90acc6b129126f4dad70ac337b71c9913b058af6fbf3db639f5"}, "differs from the pins"),
+    ({"runtime.wheel_sha256": None}, "wheel digest"), ({"route_census.mxl1.native": 0}, "no native MXL1 route"),
+    ({"route_census.mxl1.fallback": 1}, "mxl1 has a fallback route"),
+])
+def test_an_mxl1_receipt_needs_its_whole_pin_and_native_routes(tmp_path, change, error):
+    args = _reader_case(tmp_path, "PIN_MXL1", "PIN_MXL1", **change)
+    with pytest.raises(ValueError, match=error):
+        promotion.admit_served_pact_v2_proposal(**args)
+    assert not args["output"].exists()
 
 
 def test_proposal_requires_a_pqx_receipt_and_schedule(tmp_path, pqx_served):

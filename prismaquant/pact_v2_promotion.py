@@ -13,7 +13,7 @@ from pathlib import Path
 from .contract_checks import Contract, strict_json_loads
 from .cost_stage_checkpoint import publish_new_bytes
 from .urtq_lane import pqx_format, trellis_lane
-from .digests import DIRECT_ASCII_STRICT, bytes_sha256hex, is_sha256hex
+from .digests import DIRECT_ASCII_STRICT, bytes_sha256hex
 from .layer_config import (
     EMBEDDING_LOOKUP_OWNERS as _LOOKUP_OWNERS,
     LAYER_CONFIG_META_KEY,
@@ -398,7 +398,7 @@ def _validate_pqx_against_schedule(
     receipt: PactV2ServedValidation, assignment: Mapping[str, str], schedule_raw: bytes,
 ) -> dict:
     """Authenticate receipt geometry, bias dtypes, fixed bytes, and format menu against the pinned schedule."""
-    from .pqx_schedule import PQX_RUNTIME, pqx_assignment_payload_bytes, pqx_schedule_info
+    from .pqx_schedule import PQX_RUNTIME, pqx_assignment_payload_bytes, pqx_schedule_info, schedule_pin
 
     schedule_doc = _check.mapping(_validation_json(schedule_raw), where="schedule")
     try:
@@ -410,6 +410,8 @@ def _validate_pqx_against_schedule(
     _check.require(len(receipt.solver_resident_by_rank) == info.degree,
                    "pinned schedule rank count differs from the receipt")
     pqx = receipt.pqx
+    _check.require(pqx["runtime"]["commit"] == schedule_pin(info.must_understand)["commit"],
+                   "pqx runtime is not the pinned reader of the schedule must_understand")
     _check.require(pqx["fixed_payload_bytes"] == info.fixed_wire,
                    f"pqx.fixed_payload_bytes ({pqx['fixed_payload_bytes']}) differs from the pinned schedule ({info.fixed_wire})")
     _check.require(pqx["unit_shapes"].keys() == info.units.keys() == assignment.keys(),
@@ -447,7 +449,8 @@ def _validate_pqx_against_schedule(
 
 def _validate_pqx_block(value, receipt) -> dict:
     """PQX standing: pinned runtime, exact residency, allocator reserved-delta census, native routes, disjoint draws and
-    a fitted matched-byte control.
+    a fitted matched-byte control. The runtime is one of the pinned readers here, with a wheel that is approved for it. The pinned
+    schedule then selects which reader.
 
     Both arms must be fitted and reloaded; payload bytes for the selected arm, uniform control, and immediate next
     eligible uniform rung are authenticated against the pinned PQX schedule (reusing ``pact_v2_binder`` runtime-aware
@@ -456,15 +459,15 @@ def _validate_pqx_block(value, receipt) -> dict:
     slack exceeds 0.1%; on the same disjoint evaluation draw the selected arm must not regress next-token NLL, PPL,
     teacher KL or the R9 ``kl_max`` over per-sequence window means against the lower uniform control. A control
     acknowledgment is not accepted."""
-    from .pqx_runtime import ALLOCATOR_CENSUS_SCOPE, GATE_SCOPE, PIN, require_reserved_delta
+    from .pqx_runtime import ALLOCATOR_CENSUS_SCOPE, GATE_SCOPE, PIN, PIN_MXL1, PIN_V2, require_reserved_delta, wheel_target
 
     raw_block = _check.mapping(value, where="pqx")
     block = dict(_check.exact_mapping(raw_block, keys=_PQX_BLOCK | (raw_block.keys() & _PQX_BLOCK_OPTIONAL), where="pqx"))
     _check.require(block["lane"] == "pqx" and block["byte_population"] == PQX_PAYLOAD_BPP_SCOPE, "pqx lane or population")
     runtime = _check.mapping(block["runtime"], where="pqx.runtime")
-    _check.require({k: runtime.get(k) for k in ("package", "commit", "contract_sha256")} == {
-        k: PIN[k] for k in ("package", "commit", "contract_sha256")} and is_sha256hex(runtime.get("wheel_sha256")),
-        "pqx runtime differs from the pin or names no wheel digest")
+    pin = next((p for p in (PIN, PIN_V2, PIN_MXL1) if all(runtime.get(k) == p[k] for k in ("package", "commit", "contract_sha256"))), None)
+    _check.require(pin is not None, "pqx runtime differs from the pins")
+    wheel_target(runtime)
     for key in ("fit_draw_sha256", "eval_draw_sha256"):
         _check.sha256(block[key], where=f"pqx.{key}")
     _check.require(block["draws_disjoint"] is True and block["fit_draw_sha256"] != block["eval_draw_sha256"],
@@ -523,7 +526,7 @@ def _validate_pqx_block(value, receipt) -> dict:
     _check.require(all(selected[k] == v for k, v in published.items())
                    and receipt.get("wire_bytes") in (None, selected["payload_bytes"]),
                    "the published metrics or payload bytes differ from the selected arm")
-    _check.require(receipt["runtime_contract_sha256"] == PIN["contract_sha256"],
+    _check.require(receipt["runtime_contract_sha256"] == pin["contract_sha256"],
                    "the published runtime digest differs from the pinned runtime contract")
     out = block | dict(selected=selected, control=control, unit_shapes=unit_shapes, allowed_formats=allowed_formats,
                        fixed_payload_bytes=fixed_payload_bytes)
@@ -598,6 +601,7 @@ def _validate_export_metadata(export: dict, receipt: PactV2ServedValidation, ass
     if "hessian" in export:
         _validate_hessian(export["hessian"], selected)
     if "serving_scope" in export:
+        from .pqx_runtime import WHEEL_PLATFORMS, wheel_target
         from .serving_scope import ServingTarget, serving_scope_world
 
         scope = _check.mapping(export["serving_scope"], where="serving_scope")
@@ -611,6 +615,9 @@ def _validate_export_metadata(export: dict, receipt: PactV2ServedValidation, ass
         except TypeError as exc:
             raise _check.exception("invalid serving_scope.target fields") from exc
         _check.require(target.residency == receipt.serve_mode, "serving_scope target differs from serve_mode")
+        if (pqx := getattr(receipt, "pqx", None)) is not None:
+            _check.require(target.platform in WHEEL_PLATFORMS[wheel_target(pqx["runtime"])],
+                           "the wheel is for another serving_scope platform")
         units = _check.mapping(scope["by_unit"], where="serving_scope.by_unit")
         _check.require(selected <= units.keys(), "serving_scope omits a selected unit")
         for name, context in units.items():
@@ -698,9 +705,10 @@ def _validated_config(
     _check.require(all(fmt in allowed_formats for fmt in assignment.values()),
                    "selected assignment uses a format outside pqx.allowed_formats")
     control_slack = _validate_pqx_against_schedule(receipt, assignment, schedule_raw)
-    if any(str(fmt).startswith("URTQ1_") for fmt in assignment.values()):
-        _check.require(receipt.pqx["route_census"].get("urtq1", {}).get("native", 0) >= 1,
-                       "an URTQ1 assignment has no native URTQ1 route")
+    for codec in ("URTQ1", "MXL1"):
+        _check.require(not any(str(fmt).startswith(codec + "_") for fmt in assignment.values())
+                       or receipt.pqx["route_census"].get(codec.lower(), {}).get("native", 0) >= 1,
+                       f"an {codec} assignment has no native {codec} route")
     inputs_block["schedule_json"] = schedule_raw.decode("utf-8")
     verified_receipt = replace(receipt, pqx=dict(receipt.pqx, control_slack=control_slack))
     for rank, (live, solver) in enumerate(zip(receipt.live_resident_bytes, receipt.solver_resident_by_rank)):

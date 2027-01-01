@@ -116,15 +116,34 @@ def test_floor_kills_only_child_group_before_next_write(tmp_path, monkeypatch):
     assert header.split(",") == profile.HEADER and only_good_sample.endswith(",4,4,4,4,4,4")
 
 
-@pytest.mark.parametrize("eager,sequences", [(True, 1), (False, 1), (False, 2)])
-def test_phase_hooks_follow_completed_chunks_and_detach(tmp_path, monkeypatch, eager, sequences):
-    order = []
+@pytest.mark.parametrize("eager,sequences,leak,unmeasured", [
+    (True, 1, None, None), (False, 1, None, None), (False, 2, "allocation.all.allocated", None),
+    (False, 1, "segment.all.allocated", None), (False, 1, None, "decode_zero"),
+    (False, 1, None, "decode_partial"), (False, 1, None, "earlier_zero"),
+])
+def test_phase_hooks_follow_completed_chunks_and_detach(tmp_path, monkeypatch, eager, sequences, leak, unmeasured):
+    order, reads, replay_calls = [], [], 0
+    stats = {"allocation.all.allocated": 900, "segment.all.allocated": 30, "requested_bytes.all.current": 7}
+
+    class Graph:
+        def replay(self):
+            if leak:
+                stats[leak] += 1
 
     class Capture:
-        num_graphs = 1
+        num_graphs = 2
 
         def replay(self):
-            pass
+            """Two CUDA graphs. The eager break between them allocates, as the sparse indexer does."""
+            nonlocal replay_calls
+            replay_calls += 1
+            if (unmeasured == "earlier_zero" and replay_calls == 3) or (unmeasured == "decode_zero" and replay_calls == 4):
+                return
+            Graph().replay()
+            stats.update({key: n + 5 for key, n in stats.items()})
+            if unmeasured == "decode_partial" and replay_calls == 4:
+                return
+            Graph().replay()
 
     def execute(out):
         order.append("executed")
@@ -159,7 +178,15 @@ def test_phase_hooks_follow_completed_chunks_and_detach(tmp_path, monkeypatch, e
         if phase == "prefill":
             assert evidence == dict(memory_prompt_tokens=7, requests=sequences)
         if phase == "decode" and not eager:
+            before_g, after_g = {
+                None: (4, 6), "decode_zero": (4, 4), "decode_partial": (4, 5), "earlier_zero": (2, 4),
+            }[unmeasured]
             assert (evidence["replays_before"], evidence["replays_after"]) == (2, 3)
+            assert (evidence["graphs_before"], evidence["graphs_after"], evidence["unmeasured_replays"]) == (
+                before_g, after_g, 0 if unmeasured is None else 1)
+            assert evidence["replay_allocations"] == {"allocation.all.allocated": 0, "segment.all.allocated": 0} | ({leak: 6} if leak else {})
+        if phase == "warmup":
+            assert evidence == (dict(h16="each kind of routed layer") if eager else {})
         if phase == "kv_init":
             assert evidence["live"]["num_blocks"] == 1061 and evidence["live"]["kv_cache_bytes"] == 124060608
         order.append(phase)
@@ -171,6 +198,8 @@ def test_phase_hooks_follow_completed_chunks_and_detach(tmp_path, monkeypatch, e
     monkeypatch.setitem(sys.modules, "vllm", NS(__version__="v1"))
     monkeypatch.setitem(sys.modules, "vllm.v1.worker.gpu_worker", NS(Worker=Worker))
     monkeypatch.setitem(sys.modules, "vllm.compilation.breakable_cudagraph", NS(BreakableCUDAGraphCapture=Capture))
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", Graph)
+    monkeypatch.setattr(torch.cuda, "memory_stats", lambda: reads.append(1) or dict(stats))
     monkeypatch.setitem(sys.modules, "vllm_pqx", NS(ops=NS(urtq1_route_census=lambda m: {}, urtq1_activation_census=lambda m: {}, resident_tensors=None)))
     spec = spec_from_file_location("prismaquant.spark_mem_worker", Path(profile.__file__).with_name("spark_mem_worker.py"))
     module = module_from_spec(spec)
@@ -178,6 +207,7 @@ def test_phase_hooks_follow_completed_chunks_and_detach(tmp_path, monkeypatch, e
     monkeypatch.setattr(module.pqx_runtime, "identity_v2", lambda: {})
     monkeypatch.setattr(module.pqx_runtime, "verify_extension_wheel", lambda path: "a" * 64)
     monkeypatch.setattr(module, "mark", record)
+    monkeypatch.setattr(module, "routed_parity", lambda model: "each kind of routed layer")
     worker = module.ProfileWorker()
     worker.parallel_config = NS(tensor_parallel_size=1)
     worker.init_device()
@@ -192,7 +222,10 @@ def test_phase_hooks_follow_completed_chunks_and_detach(tmp_path, monkeypatch, e
         keys = ["parity"] if output else requests
         cached = NS(req_ids=keys, num_output_tokens=[output]*len(keys), num_computed_tokens=[offset]*len(keys))
         runner.execute_model(NS(scheduled_new_reqs=fresh, num_scheduled_tokens=dict.fromkeys(keys, count), scheduled_cached_reqs=cached))
-    assert runner.execute_model is original
+    expected_reads = 0 if eager else {None: 12, "decode_zero": 8, "decode_partial": 10, "earlier_zero": 8}[unmeasured]
+    assert runner.execute_model is original and len(reads) == expected_reads
+    Capture().replay()
+    assert len(reads) == expected_reads  # The power windows pay nothing.
     assert order == ["startup", "nccl_init", "loaded", "weight_load", "allocated", "kv_init", "warmup",
                      *([] if eager else ["captured", "graph_capture"]), "executed", "executed", "prefill", "executed", "decode"]
 
@@ -274,13 +307,8 @@ def test_probe_uses_exported_cache_and_observed_work(monkeypatch):
         measure_probe(lambda *args: complete(*args[:-1], 1), 131071, "eager", sequences=2)
     with pytest.raises(ValueError, match="token usage drift"):
         measure_probe(lambda *args: complete(42, 128000, 1, 1), 131071, "eager")
-
-    mxl1_spec = spec | dict(must_understand=["urtq1", "dsv41_mxl1_v1"])
-    with pytest.raises(ValueError, match="routed MXL1 requires eager mode"):
-        probe_argv(mxl1_spec, 0, "graph", 23000)
-    eager_win = measure_probe(complete, 131071, "eager", iter(range(0, 1000, 20)).__next__,
-                              sequences=1, collect_windows=True)
-    assert eager_win["windows"]["prefill"]["tokens"] == 4096 and eager_win["windows"]["decode"]["tokens"] == 512
+    # Routed MXL1 uses the same graph flags.
+    assert probe_argv(spec | dict(must_understand=["urtq1", "dsv41_mxl1_v1"]), 1, "graph", 23000) == flags
 
 
 def test_profile_worker_selects_mxl1_runtime_identity_and_verifies_loaded_extension(tmp_path, monkeypatch):
@@ -327,7 +355,7 @@ def test_profile_worker_selects_mxl1_runtime_identity_and_verifies_loaded_extens
     spec = spec_from_file_location("prismaquant.spark_mem_worker_mxl1_test", Path(profile.__file__).with_name("spark_mem_worker.py"))
     module = module_from_spec(spec)
     spec.loader.exec_module(module)
-    expected = dict(commit="24cce3698ff4a2128d663bde0910fd152e5f9390", contract_sha256="c" * 64)
+    expected = dict(module.pqx_runtime.PIN_MXL1)
     monkeypatch.setattr(module.pqx_runtime, "identity_mxl1", lambda: expected)
     monkeypatch.setattr(module.pqx_runtime, "identity_v2", lambda: pytest.fail("unexpected identity_v2 call"))
     monkeypatch.setattr(module, "mark", lambda phase, model, caches, **evidence: seen.setdefault(phase, evidence))

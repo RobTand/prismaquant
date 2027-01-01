@@ -77,6 +77,10 @@ TEST_INPUTS = {
         deps = ["@vllm_pqx_src//:vllm_pqx"],
         reason = "The joint solver test reads compiled embeddings and checks the pinned runtime shard layout.",
     ),
+    "//tests:test_pqx_mxl1": struct(
+        deps = ["@vllm_pqx_src//:vllm_pqx"],
+        reason = "PQX contract lane test: MXL1 plans price and export with the pinned vllm-pqx runtime contract.",
+    ),
     "//tests:test_pqx_tiered_solve": struct(
         deps = ["@vllm_pqx_src//:vllm_pqx"],
         reason = "PQX contract lane test: a release arm is priced with the pinned vllm-pqx runtime contract.",

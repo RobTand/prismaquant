@@ -176,6 +176,11 @@ PYTHONPATH="$PQ" python3 -B -m prismaquant.spark_mem_profile netdata \
     --results "$RESULTS/$MODE" --rank "$rank"
 ```
 
+These commands serve a `PIN_V2` export. For a `PIN_MXL1` export, set `plugin` to the `src` directory of
+vllm-pqx commit `5aea786cc265ea9735048cdf7e884c33b7247593`. Set `wheel` and its `sha256sum` line to the wheel of
+`pqx_runtime.MXL1_WHEEL_SHA256`. Keep both nodes. Routed MXL1 runs in the eager node and in the graph node,
+and an MXL1 arm stays an `experiment`.
+
 The runner sets PCI bus order and confines the process to its assigned CPUs.
 The host reads Netdata on loopback in the same allocation after the container
 exits. The backend must remove its private scratch on exit and retain logs,
@@ -211,6 +216,27 @@ The verifier checks the worker events against the HTTP intervals, completion
 counts and token usage. On every graph worker the count of completed
 breakable graph replays must increase during an actual decode step in the
 parity workload. Warmup calls cannot satisfy this gate.
+
+From the end of warmup through that decode step, the worker reads the allocator counters
+`allocation.all.allocated` and `segment.all.allocated` before and after each `CUDAGraph.replay`. They only
+grow, so they show a temporary allocation that the live bytes after the step do not show. The sum of the
+differences must be 0. The verifier refuses a missing counter and a replay without a measured graph.
+This gate does not cover the eager breaks between the graphs of one replay, because these allocate by design.
+vLLM fc6955592 allocates the decode logits there (`model_executor/layers/sparse_attn_indexer.py:732–734`),
+and vllm-pqx the Engram rows (`row_tables.py:353`).
+
+After the warmup of the eager run, each worker probes H16 with `spark_mem_profile.routed_parity`. It takes
+the first routed layer of each codec set: URTQ1, MXL1 or both. `PqxMoEMethod.apply` of vllm-pqx runs the
+complete routed operation of that layer: all codecs, and the sum of all slots. The routes take the 384
+experts in turn. The probe compares calls of 192 and 193 rows with calls of one row. At 192 rows all values
+must be equal. At 193 rows URTQ1 changes to H16, because 193 rows of 6 slots are more than 3 slots for each
+expert (pqx-ext `urtq_moe_h16`). Then the relative L2 error must be above 0 and at most 0.005. MXL1 has no
+H16 mode, so an all-MXL1 layer must keep its values at 193 rows. The `warmup` row of each rank holds the
+record. An export with the MXL1 token needs a probed layer with MXL1.
+
+The kit hook writes only the storage inventory. `spark_mem_probe` sets `DSV41_SKIP_H16=1`, because the H16
+check of the hook calls one URTQ1 plan. An all-MXL1 layer has no such plan. The plan of a mixed layer takes
+one slot for each row and holds no MXL1 expert.
 
 The temporary hooks detach after the first decode. Profile runs incur this
 cost and a 50 ms memory sampler. The sampler checks the free floor first.

@@ -4202,6 +4202,7 @@ pq_py_library(
         ":prismaquant/dag_federated_protocol_v2",
         ":prismaquant/digests",
         ":prismaquant/io_engine",
+        ":prismaquant/pqx_dsv41_pool",
     ],
 )
 
@@ -7036,7 +7037,6 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/digests",
         ":prismaquant/spark_mem_profile",
-        ":prismaquant/urtq_names",
     ],
 )
 
@@ -8825,6 +8825,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/pqx_runtime",
         ":prismaquant/spark_mem_profile",
+        "@pq_pip//torch",
     ],
 )
 
@@ -13171,7 +13172,6 @@ pq_py_library(
         ":prismaquant/pqx_schedule",
         ":prismaquant/pqx_spec",
         ":prismaquant/urtq_lane",
-        ":prismaquant/urtq_spec",
     ],
 )
 

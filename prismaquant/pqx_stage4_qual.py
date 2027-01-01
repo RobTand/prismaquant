@@ -14,7 +14,7 @@ from .pqx_export import SCHEMA, serve_modes
 from .pqx_tiered_solve import deployment, engine_settings, rank_budget
 from .pqx_topology import native_wkv
 from .spark_mem_probe import GRAPH, PARITY_PROMPTS, WINDOWS
-from .spark_mem_profile import HEADER, PHASES, PYNCCL, profile_json
+from .spark_mem_profile import H16_REL_L2, H16_ROWS, HEADER, PHASES, PYNCCL, REPLAY_COUNTERS, profile_json
 from .urtq_names import MXL1_TOKEN
 from .urtq_spec import MOE_BOUNDARY_TOKENS, PQX_TOKENS, PQX_V11_TOKENS, URTQ1_QUARTER_RATES_TOKEN
 
@@ -22,9 +22,7 @@ check = Contract(prefix="PQX Stage 4: ")
 _positive = partial(check.integer, where="count", minimum=1)
 _V11_ALLOWED = PQX_V11_TOKENS - {"rtq1", "extended_half_rates", "period16_mask", "arbitrary_period16_mask"}
 PINS = dict(image_digest="sha256:a6b4a510100b2bfbfabce652cafa56e5c6eeeb0f1849510a253cd942db27e44d",
-            wheel_sha256="2b001aeec9057aff8044c3f1ae5506f87d1777861f1fdd59e35a91dbc3612779",
-            vllm_version="0.36.0rc1.dev564+gfc6955592")
-MXL1_WHEEL_SHA256 = "b3fc593fbe5facf2ef4833dfde8e376a3279a17ed8e83ed4e7ab02d425c847a3"
+            wheel_sha256=pqx_runtime.V2_WHEEL_SHA256, vllm_version="0.36.0rc1.dev564+gfc6955592")
 
 
 def _equal(got, expected, where):
@@ -66,7 +64,7 @@ def _contract(export):
         check.require(set(tokens) <= allowed, "unsupported PQX must_understand")
         if MXL1_TOKEN in tokens:
             _equal(spec["use"], "experiment", "routed MXL1 arm use")
-        pins = PINS | dict(wheel_sha256=MXL1_WHEEL_SHA256)
+        pins = PINS | dict(wheel_sha256=pqx_runtime.MXL1_WHEEL_SHA256)
     else:
         check.require(MXL1_TOKEN not in tokens, "MXL1 must_understand requires PIN_MXL1")
         check.require(URTQ1_QUARTER_RATES_TOKEN in tokens and set(tokens) <= _V11_ALLOWED, "unsupported PQX 1.1 must_understand")
@@ -179,6 +177,19 @@ def _inspect(doc, worker, expected, routes):
     _equal(doc["urtq1_routes"], routes["urtq1"], "URTQ1 census")
 
 
+def _h16(cases, tokens):
+    """Each kind of routed layer keeps its bits up to the H16 row count. There URTQ1 must change to H16, within the limit.
+    MXL1 has no H16 mode, so a layer without URTQ1 must keep its bits there too."""
+    kinds = [set(case["codecs"]) for case in cases]
+    check.require(cases and all(kind and kind <= {"urtq1", "mxl1"} for kind in kinds)
+                  and any("mxl1" in kind for kind in kinds) == (MXL1_TOKEN in tokens), "H16 probe does not cover the routed codecs")
+    for case, kind in zip(cases, kinds):
+        matched, error = _positive(case["matched"]), _number(case["h16_rel_l2_error"])
+        check.require(case["total"] == H16_ROWS and H16_ROWS - 1 <= matched <= H16_ROWS and _number(case["fp32_small_m_bit_equal_pct"]) == 100
+                      and (0 < error <= H16_REL_L2 if "urtq1" in kind else error == 0), f"H16 parity of {case['layer']}")
+    return cases
+
+
 def _pynccl_phases(groups, tp):
     if tp == 1:
         _equal(groups, None, "TP1 PyNCCL")
@@ -211,7 +222,7 @@ def _communicators(phases):
     return result
 
 
-def _qualify_rank(root, rank, eager, spec, digest, live, buffers, wkv, probe, proof, *, expect_windows=False):
+def _qualify_rank(root, rank, eager, spec, digest, live, buffers, wkv, probe, proof):
     def read(kind):
         return profile_json((root / f"{kind}_rank{rank}.json").read_bytes())
 
@@ -284,81 +295,66 @@ def _qualify_rank(root, rank, eager, spec, digest, live, buffers, wkv, probe, pr
                   "worker outside request interval")
     if rank == 0:
         _equal(proof, identity | dict(pid=worker[0], memory_prompt_tokens=prompt, requests=sequences, end=prefill["end"]), "proof identity")
-    h16 = None
     if eager:
         doc = read("inspect")
         _equal([doc["rank"], doc["host_id"]], [rank, host], "inspection identity")
         _inspect(doc, worker, expected, routes)
-        if rank == 0:
-            h16 = doc["h16"]
-            total, matched = _positive(h16["total"]), _positive(h16["matched"])
-            check.require(total >= 193 and matched <= total and matched * 193 >= 192 * total
-                          and _number(h16["fp32_small_m_bit_equal_pct"]) == 100 and 0 <= _number(h16["h16_rel_l2_error"]) <= 0.005, "H16 parity")
+        trace.update(h16=_h16(phases["warmup"].get("h16") or [], spec["must_understand"]))
     else:
         _equal(phases["graph_capture"]["graph"], GRAPH, "graph configuration")
         before = check.integer(decode["replays_before"], where="replays before", minimum=0)
         after = check.integer(decode["replays_after"], where="replays after", minimum=0)
         check.require(after > before, "no graph replay during real decode")
-        trace.update(replays_before=before, replays_after=after, replay_delta=after - before)
-    if expect_windows:
+        graphs_before = check.integer(decode.get("graphs_before"), where="measured graphs before", minimum=before)
+        graphs_after = check.integer(decode.get("graphs_after"), where="measured graphs after", minimum=graphs_before + (after - before))
+        _equal(decode.get("unmeasured_replays"), 0, "unmeasured graph replays")
+        allocated = decode.get("replay_allocations")
+        _equal(allocated, dict.fromkeys(REPLAY_COUNTERS, 0), "allocations in graph replays")
         check.require(b <= _number(probe["windows"]["prefill"]["t_start"]), "power window overlaps parity")
+        trace.update(replays_before=before, replays_after=after, replay_delta=after - before,
+                     graphs_before=graphs_before, graphs_after=graphs_after,
+                     graph_replay_delta=graphs_after - graphs_before, unmeasured_replays=0, replay_allocations=allocated)
     board = read("netdata")
     _equal([board["host_id"], board["job_id"], board["rank"]], [host, job, rank], "Netdata identity")
     for key in ("memory", "power"):
         _series(board[key], trace["start"], trace["end"], key == "power")
     summary = receipt | trace | dict(resident_bytes=expected, routes=routes, memory_prompt_tokens=prompt, requests=sequences,
                                      pynccl_groups=groups, pynccl=_communicators(phases), engram_wkv_bytes=load["engram_wkv_bytes"])
-    return summary, h16, board["power"]
-
-
-def _probe_tokens(probe):
-    tokens, logprobs = probe["tokens"], probe["logprobs"]
-    check.require(len(tokens) == 64 and all(type(t) is int and t >= 0 for t in tokens), "expected 4 x 16 tokens")
-    check.require(len(logprobs) == len(tokens) and all(_number(x) == _number(x) for x in logprobs), "incomplete logprobs")
-    return tokens, logprobs
+    return summary, board["power"]
 
 
 def _probe_parity(eager, graph):
-    tokens, a = _probe_tokens(eager)
-    graph_tokens, b = _probe_tokens(graph)
-    _equal(tokens, graph_tokens, "graph tokens")
-    error = max(abs(x - y) for x, y in zip(a, b, strict=True))
+    tokens = eager["tokens"]
+    _equal(tokens, graph["tokens"], "graph tokens")
+    check.require(len(tokens) == 64 and all(type(t) is int and t >= 0 for t in tokens), "expected 4 x 16 tokens")
+    a, b = eager["logprobs"], graph["logprobs"]
+    check.require(len(a) == len(b) == len(tokens), "incomplete logprobs")
+    error = max(abs(_number(x) - _number(y)) for x, y in zip(a, b))
     check.require(error <= 0.02, "graph logprob difference")
     return dict(tokens=len(tokens), max_logprob_abs_diff=error)
 
 
 def qualify(export, results):
     spec, digest, live, buffers, wkv = _contract(export)
-    mxl1_selected = MXL1_TOKEN in spec["must_understand"]
-    modes = ("eager",) if mxl1_selected else ("eager", "graph")
     runs = {}
-    for mode in modes:
+    for mode in ("eager", "graph"):
         root = results / mode
         probe = profile_json((root / "probe.json").read_bytes())
         proof = profile_json((root / "memory_proof.json").read_bytes())
-        expect_windows = mode == "graph" or mxl1_selected
-        ranks, h16, boards = zip(*(_qualify_rank(root, r, mode == "eager", spec, digest, live, buffers, wkv, probe, proof,
-                                                 expect_windows=expect_windows)
-                                   for r in range(live["tp"])))
+        ranks, boards = zip(*(_qualify_rank(root, r, mode == "eager", spec, digest, live, buffers, wkv, probe, proof)
+                              for r in range(live["tp"])))
         check.require(len({row["host_id"] for row in ranks}) == len(ranks) and len({row["job_id"] for row in ranks}) == 1, "rank hosts or jobs differ")
         _equal(ranks[-1]["pynccl_groups"], ranks[0]["pynccl_groups"], "rank PyNCCL owners")
         _equal([probe["job_id"], probe["mode"], probe["export_sha256"]], [ranks[0]["job_id"], mode, digest], "probe identity")
         runs[mode] = dict(ranks=list(ranks), memory=probe["memory"], parity_work=probe["parity"])
         if mode == "eager":
-            runs[mode]["h16"] = h16[0]
             eager_probe = probe
-            if mxl1_selected:
-                tokens, _ = _probe_tokens(probe)
-                runs[mode].update(parity=dict(tokens=len(tokens), graph_mode="unsupported_routed_mxl1"),
-                                  power=_power(list(zip(boards, ranks)), probe["windows"]))
         else:
             _equal([r["host_id"] for r in ranks], [r["host_id"] for r in runs["eager"]["ranks"]], "host placement")
             _equal(ranks[0]["pynccl_groups"], runs["eager"]["ranks"][0]["pynccl_groups"], "mode PyNCCL owners")
             runs[mode].update(parity=_probe_parity(eager_probe, probe), power=_power(list(zip(boards, ranks)), probe["windows"]))
-    return dict(schema="prismaquant.pqx_stage4_serve.v1", status="PASS", use=spec["use"],
-                qualification_mode="eager_only_mxl1_experimental" if mxl1_selected else "eager_and_graph",
-                export_sha256=digest, context_tokens=spec["conditions"]["context_tokens"],
-                runtime=spec["runtime"], serve=live, runs=runs)
+    return dict(schema="prismaquant.pqx_stage4_serve.v1", status="PASS", use=spec["use"], export_sha256=digest,
+                context_tokens=spec["conditions"]["context_tokens"], runtime=spec["runtime"], serve=live, runs=runs)
 
 
 def main():

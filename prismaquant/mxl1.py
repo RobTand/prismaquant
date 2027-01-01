@@ -142,6 +142,12 @@ def verified_plane(raw, k, n, *, exponents=None):
     return grid, table, info
 
 
+def mxl1_moe_table_bytes(local_experts, global_experts) -> int:
+    """``Mxfp4MoePlan`` device tables of one layer and rank: a 64-byte entry for each matrix of a local expert, and the I64 map of the global IDs."""
+    _mxl_ok(all(type(n) is int and n >= 0 for n in (local_experts, global_experts)) and local_experts <= global_experts, "MoE plan table")
+    return 192 * local_experts + 8 * global_experts if local_experts else 0
+
+
 def layout_for(k, n, rate, info):
     from .digests import is_sha256hex
 

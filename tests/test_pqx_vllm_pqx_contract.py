@@ -132,9 +132,11 @@ def test_another_source_with_the_pinned_contract_is_refused(tmp_path, monkeypatc
             check(*args)
 
 
-def test_the_architecture_document_names_the_pin():
+def test_the_architecture_document_names_the_pins():
     text = (Path(__file__).resolve().parents[1] / "docs/ARCHITECTURE.md").read_text(encoding="utf-8")
-    assert all(pqx_runtime.PIN[k] in text for k in ("commit", "contract_sha256", "source_sha256"))
+    pins = pqx_runtime.PIN, pqx_runtime.PIN_V2, pqx_runtime.PIN_MXL1
+    assert all(pin[k] in text for pin in pins for k in ("commit", "contract_sha256", "source_sha256"))
+    assert pqx_runtime.MXL1_WHEEL_SHA256 in text
 
 
 def test_the_deepseek_v41_release_declaration_matches_the_pinned_runtime():
@@ -608,7 +610,8 @@ def test_pqx_promotion_uses_exact_runtime_bias_dtype_bytes_on_64x32_k4_fp32_fixt
             resident_cap_bytes=[sel_res[0] + 64], native_dispatches=2, fallback_dispatches=0, verdict="pass",
             pqx=dict(
                 lane="pqx", byte_population=promotion.PQX_PAYLOAD_BPP_SCOPE,
-                runtime={k: pin[k] for k in ("package", "commit", "contract_sha256")} | {"wheel_sha256": "6" * 64},
+                runtime={k: pin[k] for k in ("package", "commit", "contract_sha256")} | {
+                    "wheel_sha256": pqx_runtime.APPROVED_WHEELS[pin["commit"]]["cuda-aarch64"]},
                 fit_draw_sha256="7" * 64, eval_draw_sha256="8" * 64, draws_disjoint=True,
                 gate_scope=pqx_runtime.GATE_SCOPE, route_census={"urtq1": dict(native=2, fallback=0, plain=0)},
                 allocator_census=dict(scope=pqx_runtime.ALLOCATOR_CENSUS_SCOPE, allocated_by_rank=list(sel_res),

@@ -9,7 +9,7 @@ from vllm.v1.worker.gpu_worker import Worker
 from vllm_pqx import ops
 
 from . import pqx_runtime
-from .spark_mem_profile import check, engram_wkv_bytes, mark
+from .spark_mem_profile import REPLAY_COUNTERS, check, engram_wkv_bytes, mark, routed_parity
 
 
 def _profile_collectives(init_device, communicator):
@@ -53,29 +53,56 @@ def _pynccl_owners():
 
 
 def _replay_counter():
-    """Count completed replay calls with captured CUDA graphs, from warmup exit through the first real decode."""
+    """Count completed replay calls with captured CUDA graphs, from warmup exit through the first real decode.
+
+    Also count the CUDA graphs measured inside each replay, flagging any replay that executes fewer measured graphs than
+    its ``num_graphs``, and sum what the allocator hands out while each graph replays. Its counters only grow, so they
+    show a temporary allocation that the live bytes after the step do not show. The eager breaks between the graphs of
+    one replay are not in the sum: vLLM allocates its indexer logits there, and vllm-pqx its Engram rows."""
+    import torch
     from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
 
     monitor = sys.monitoring
-    tool, code = monitor.PROFILER_ID, BreakableCUDAGraphCapture.replay.__code__
-    count = 0
+    tool, start, done = monitor.PROFILER_ID, monitor.events.PY_START, monitor.events.PY_RETURN
+    replay, graph = BreakableCUDAGraphCapture.replay.__code__, torch.cuda.CUDAGraph.replay.__code__
+    counts, before, replay_graphs = Counter(), {}, {}
+
+    def allocator():
+        stats = torch.cuda.memory_stats()
+        return {key: stats[key] for key in REPLAY_COUNTERS}
+
+    def started(code, offset):
+        if code is graph:
+            before.update(allocator())
+        else:
+            replay_graphs[id(sys._getframe(1))] = counts["graphs"]
 
     def replayed(code, offset, result):
-        nonlocal count
-        if sys._getframe(1).f_locals["self"].num_graphs:
-            count += 1
+        if code is graph:
+            counts.update({key: n - before[key] for key, n in allocator().items()}, graphs=1)
+        else:
+            frame = sys._getframe(1)
+            start_graphs = replay_graphs.pop(id(frame))
+            expected = frame.f_locals["self"].num_graphs
+            if expected:
+                counts["replays"] += 1
+                if counts["graphs"] - start_graphs < expected:
+                    counts["unmeasured_replays"] += 1
 
-    def snapshot(stop=False):
-        if stop:
+    def stop():
+        replay_graphs.clear()
+        for code in (replay, graph):
             monitor.set_local_events(tool, code, 0)
-            monitor.register_callback(tool, monitor.events.PY_RETURN, None)
-            monitor.free_tool_id(tool)
-        return count
+        for event in (start, done):
+            monitor.register_callback(tool, event, None)
+        monitor.free_tool_id(tool)
 
     monitor.use_tool_id(tool, "Spark real decode")
-    monitor.register_callback(tool, monitor.events.PY_RETURN, replayed)
-    monitor.set_local_events(tool, code, monitor.events.PY_RETURN)
-    return snapshot
+    monitor.register_callback(tool, start, started)
+    monitor.register_callback(tool, done, replayed)
+    monitor.set_local_events(tool, replay, start | done)
+    monitor.set_local_events(tool, graph, start | done)
+    return counts, stop
 
 
 class ProfileWorker(Worker):
@@ -148,11 +175,11 @@ class ProfileWorker(Worker):
         finally:
             runner.capture_model = capture
         if self.model_config.enforce_eager:
-            self._mark("warmup")
+            self._mark("warmup", h16=routed_parity(runner.get_model()))
 
         sequences = self.vllm_config.scheduler_config.max_num_seqs
         lengths, completed = {}, Counter()
-        snapshot = None if self.model_config.enforce_eager else _replay_counter()
+        counts, stop = (None, None) if self.model_config.enforce_eager else _replay_counter()
         proved = False
 
         def observe(scheduler_output, *args, **kwargs):
@@ -162,12 +189,15 @@ class ProfileWorker(Worker):
             decoding = proved and any(n > 0 and scheduled.get(key, 0) > 0 for key, n in zip(cached.req_ids, cached.num_output_tokens, strict=True))
             if decoding:
                 evidence = dict(t_start=time.time())
-                if snapshot:
-                    evidence["replays_before"] = snapshot()
+                if stop:
+                    evidence.update(replays_before=counts["replays"], graphs_before=counts["graphs"])
             output = execute(scheduler_output, *args, **kwargs)
             if decoding:
-                if snapshot:
-                    evidence["replays_after"] = snapshot(stop=True)
+                if stop:
+                    stop()
+                    evidence.update(replays_after=counts["replays"], graphs_after=counts["graphs"],
+                                    unmeasured_replays=counts["unmeasured_replays"],
+                                    replay_allocations={key: counts[key] for key in REPLAY_COUNTERS})
                 runner.execute_model = execute
                 self._mark("decode", t_end=time.time(), **evidence)
             elif scheduled and not proved:

@@ -1,11 +1,16 @@
 """One CPU, 1 GiB. Synthetic reports for two distinct worker lifetimes on each host."""
+from collections import Counter
 import json
+import shutil
+import sys
+from types import SimpleNamespace as NS
 
 import pytest
+import torch
 
 from prismaquant import pqx_runtime, pqx_stage4_qual as qual
 from prismaquant.digests import bytes_sha256hex, file_sha256hex
-from prismaquant.spark_mem_profile import HEADER, PHASES, PYNCCL
+from prismaquant.spark_mem_profile import HEADER, PHASES, PYNCCL, routed_parity
 
 
 def write(path, obj):
@@ -16,8 +21,14 @@ def edit(path, **change):
     write(path, json.loads(path.read_bytes()) | change)
 
 
+def h16_case(*codecs, **change):
+    """One probed layer. A layer without URTQ1 keeps its bits."""
+    return dict(layer="+".join(codecs), codecs=codecs, total=193, matched=192 if "urtq1" in codecs else 193, fp32_small_m_bit_equal_pct=100,
+                h16_rel_l2_error=.004 if "urtq1" in codecs else 0) | change
+
+
 def arm(root, tp=2, sequences=1, *, extra_routes=None, runtime=None, mxl1_token=False, wheel_sha256=None,
-        quarter_rates=True, use=None, modes=None):
+        quarter_rates=True, use=None, h16=None):
     (root / "release").mkdir(parents=True)
     sums = b"f" * 64 + b"  config.json\n"
     (root / "release/SHA256SUMS").write_bytes(sums)
@@ -59,8 +70,7 @@ def arm(root, tp=2, sequences=1, *, extra_routes=None, runtime=None, mxl1_token=
                        allocator="expandable_segments:True")
     routes = dict(urtq1=dict(native=1, plain=0, fallback=0)) | (extra_routes or {})
     resident = weights + 537716544
-    run_modes = (("eager",) if mxl1_token else ("eager", "graph")) if modes is None else modes
-    for mode in run_modes:
+    for mode in ("eager", "graph"):
         folder = root / mode
         folder.mkdir()
         eager = mode == "eager"
@@ -88,6 +98,8 @@ def arm(root, tp=2, sequences=1, *, extra_routes=None, runtime=None, mxl1_token=
                     row["engram_wkv_bytes"] = {f"layers.{k}.engram.wkv": 314572800 // tp for k in (1, 14)}
                 if phase == "kv_init":
                     row["live"] = live | dict(eager=eager)
+                if phase == "warmup" and eager:
+                    row["h16"] = h16 or [h16_case("urtq1"), *([h16_case("mxl1", "urtq1"), h16_case("mxl1")] if mxl1_token else [])]
                 if phase == "graph_capture":
                     row["graph"] = dict(cudagraph_mode="PIECEWISE", use_breakable_cudagraph=True, cudagraph_capture_sizes=[1, 2, 4, 8])
                 if phase == "prefill":
@@ -97,7 +109,9 @@ def arm(root, tp=2, sequences=1, *, extra_routes=None, runtime=None, mxl1_token=
                 if phase == "decode":
                     row.update(t_start=107.75, t_end=107.95)
                     if not eager:
-                        row.update(replays_before=19, replays_after=20)
+                        row.update(replays_before=19, replays_after=20, graphs_before=57, graphs_after=60,
+                                   unmeasured_replays=0,
+                                   replay_allocations={"allocation.all.allocated": 0, "segment.all.allocated": 0})
                 rows.append(json.dumps(row))
             profile, memory = folder / f"profile_rank{rank}.jsonl", folder / f"memory_rank{rank}.csv"
             profile.write_text("\n".join(rows) + "\n")
@@ -112,8 +126,7 @@ def arm(root, tp=2, sequences=1, *, extra_routes=None, runtime=None, mxl1_token=
                 tensor = dict(pid=pid, process_lifetime=lifetime, device="cuda:0", storage_ptr=4096, storage_bytes=resident)
                 write(folder / f"inspect_rank{rank}.json", dict(host_id=host, rank=rank, urtq1_routes=routes["urtq1"], routes_all=routes,
                       accounting_scope="vllm_resident_tensors_cuda_unique_v1", cross_process_pointer_join=False, unexplained_storage_bytes=0,
-                      resident_bytes=resident, resident_tensors=[tensor, tensor], engram_resident_bytes=0,
-                      h16=dict(total=193, matched=192, fp32_small_m_bit_equal_pct=100, h16_rel_l2_error=.004)))
+                      resident_bytes=resident, resident_tensors=[tensor, tensor], engram_resident_bytes=0))
         windows = dict(prefill=dict(t_start=110, t_end=160, requests=2, prompt_tokens=4096, completion_tokens=2, tokens=4096),
                        decode=dict(t_start=165, t_end=215, requests=4, prompt_tokens=256, completion_tokens=1024, tokens=1024))
         write(folder / "probe.json", dict(mode=mode, export_sha256=file_sha256hex(exp), job_id=identity["job_id"],
@@ -129,7 +142,10 @@ def test_qualify_requires_shared_backing_once_and_aggregates_board_energy(tmp_pa
     assert result["status"] == "PASS"
     assert result["runs"]["eager"]["ranks"][-1]["min_mem_available_bytes"] == 21504000000
     assert result["runs"]["graph"]["ranks"][0]["peak_uma_used_bytes"] == 106496122880
-    assert result["runs"]["graph"]["ranks"][-1]["replay_delta"] == 1
+    graph = result["runs"]["graph"]["ranks"][-1]
+    assert (graph["replay_delta"], graph["graphs_before"], graph["graphs_after"], graph["graph_replay_delta"]) == (1, 57, 60, 3)
+    assert graph["unmeasured_replays"] == 0
+    assert graph["replay_allocations"] == {"allocation.all.allocated": 0, "segment.all.allocated": 0}
     assert result["runs"]["graph"]["power"]["decode"]["tok_per_joule"] == 1024 / (5000 if tp == 1 else 11000)
     assert result["runs"]["graph"]["parity"] == dict(tokens=64, max_logprob_abs_diff=.01)
     if tp == 2:
@@ -217,7 +233,6 @@ def test_reject_live_drift_even_with_matching_trace_pin(tmp_path, key, value):
     ("graph/probe.json", dict(tokens=[8] * 64), "graph tokens"),
     ("export.json", dict(runtime=pqx_runtime.PIN_V2 | dict(commit="a"*40)), "runtime pin differs"),
     ("export.json", dict(must_understand=["urtq1", "moe_tp_fp32_partial", "urtq1_quarter_rates_v1", "dsv41_native_mx_v1"]), "unsupported PQX 1.1 must_understand"),
-    ("eager/inspect_rank0.json", dict(h16=dict(matched=1, total=1)), "H16"),
     ("graph/netdata_rank1.json", dict(host_id="sparky"), "Netdata identity"),
     ("eager/inspect_rank1.json", dict(resident_bytes=100537716543), "resident bytes"),
 ])
@@ -239,6 +254,18 @@ def reprofile(folder, rank, change):
 @pytest.mark.parametrize("phase,change,error", [
     ("decode", dict(replays_after=19), "no graph replay during real decode"),
     ("decode", dict(replays_before=21), "no graph replay during real decode"),
+    ("decode", dict(graphs_before=18), "measured graphs before must be an integer"),
+    ("decode", dict(graphs_before=None), "measured graphs before must be an integer"),
+    ("decode", dict(graphs_after=57), "measured graphs after must be an integer"),
+    ("decode", dict(replays_before=2, replays_after=3, graphs_before=4, graphs_after=4), "measured graphs after must be an integer"),
+    ("decode", dict(graphs_after=None), "measured graphs after must be an integer"),
+    ("decode", dict(unmeasured_replays=1), "unmeasured graph replays differs"),
+    ("decode", dict(unmeasured_replays=None), "unmeasured graph replays differs"),
+    ("decode", dict(replay_allocations={"allocation.all.allocated": 1, "segment.all.allocated": 0}), "allocations in graph replays differs"),
+    ("decode", dict(replay_allocations={"allocation.all.allocated": 0, "segment.all.allocated": 1}), "allocations in graph replays differs"),
+    ("decode", dict(replay_allocations={"allocation.all.allocated": 0}), "allocations in graph replays differs"),
+    ("decode", dict(replay_allocations={"segment.all.allocated": 0}), "allocations in graph replays differs"),
+    ("decode", dict(replay_allocations=None), "allocations in graph replays differs"),
     ("decode", dict(t_start=106.5), "worker outside request interval"),
     ("weight_load", dict(runtime={"commit": "different"}), "runtime identity differs"),
     ("weight_load", dict(routes={"urtq1": dict(native=99, fallback=1, plain=0)}), "non-native routes"),
@@ -252,6 +279,100 @@ def test_refuse_invalid_worker_even_after_repin(tmp_path, phase, change, error):
     root = arm(tmp_path)
     reprofile(root / "graph", 1, lambda rows: next(row for row in rows if row["phase"] == phase).update(change))
     with pytest.raises(ValueError, match=error):
+        qual.qualify(root, root)
+
+
+URTQ1, MIXED, MXL1 = ("urtq1",) * 384, ("urtq1", "mxl1") * 192, ("mxl1",) * 384
+
+
+class Routed:
+    """``PqxMoEMethod.apply`` on the CPU with the sizes of DSV4.1: one term for each slot, added in the order of the global IDs.
+    Above three slots for each expert, URTQ1 rounds its terms to FP16. MXL1 has one mode. Each row stands alone."""
+    global_num_experts, topk, hidden_size = 384, 6, 16
+
+    def __init__(self, codecs, mxl1_batch_fault):
+        self.codecs, self.fault, self.calls, self.experts = codecs, mxl1_batch_fault, [], Counter()
+        self.scale = torch.randn((384, 16), generator=torch.Generator().manual_seed(3))
+        self.urtq1 = torch.tensor([c == "urtq1" for c in codecs])
+
+    def apply(self, layer, x, topk_weights, topk_ids):
+        assert x.dtype == torch.bfloat16 and topk_ids.shape == topk_weights.shape == (len(x), 6) and layer.quant_method is self
+        self.calls.append(len(x))
+        self.experts.update(topk_ids.flatten().tolist())
+        ids, order = topk_ids.sort(dim=1)
+        h16, total = len(x) > 8 and ids.numel() > 3 * 384, 0
+        for e, w in zip(ids.T, topk_weights.gather(1, order).T):
+            y, urtq1 = x.float() * self.scale[e], self.urtq1[e, None]
+            y = torch.where(urtq1 & h16, y.half().float(), y)
+            total = total + w[:, None] * torch.where(~urtq1 & self.fault & (len(x) > 1), y * 1.001, y)
+        return total
+
+
+def routed_model(monkeypatch, kinds, fault=False):
+    """A plan of one codec is not the layer, so a probe that calls the URTQ1 operation fails."""
+    model = torch.nn.ModuleList()
+    for codecs in kinds:
+        model.append(torch.nn.Module())
+        model[-1].slab, model[-1].quant_method = torch.nn.Parameter(torch.empty(0)), Routed(codecs, fault)
+    ops = NS(urtq1_route_census=lambda layer: Counter(layer.quant_method.codecs),
+             pqx_urtq1_moe_fwd=lambda *args: pytest.fail("the probe called one plan of the layer"))
+    monkeypatch.setitem(sys.modules, "vllm_pqx", NS(ops=ops))
+    monkeypatch.setitem(sys.modules, "vllm_pqx.moe", NS(PqxMoEMethod=Routed))
+    return model
+
+
+def qualify_h16(root, cases, mxl1):
+    arm(root, tp=1, runtime=pqx_runtime.PIN_MXL1, mxl1_token=mxl1, wheel_sha256=pqx_runtime.MXL1_WHEEL_SHA256, h16=cases,
+        extra_routes=dict(mxl1=dict(native=12, plain=0, fallback=0)) if mxl1 else None)
+    return qual.qualify(root, root)["runs"]["eager"]["ranks"][0]["h16"]
+
+
+@pytest.mark.parametrize("kinds,probed", [
+    ([URTQ1], {"0": ("urtq1",)}), ([MIXED], {"0": ("mxl1", "urtq1")}), ([MXL1], {"0": ("mxl1",)}),
+    ([URTQ1, URTQ1, MXL1, MIXED, MXL1], {"0": ("urtq1",), "2": ("mxl1",), "3": ("mxl1", "urtq1")}),
+])
+def test_h16_probe_runs_the_whole_operation_of_each_kind_of_routed_layer(tmp_path, monkeypatch, kinds, probed):
+    model = routed_model(monkeypatch, kinds)
+    cases = routed_parity(model)
+    assert {case["layer"]: case["codecs"] for case in cases} == probed
+    for name, layer in model.named_children():
+        assert layer.quant_method.calls == ([1] * 193 + [192, 193] if name in probed else [])
+        assert len(layer.quant_method.experts) == (384 if name in probed else 0)
+    for case in cases:
+        assert (case["matched"], case["fp32_small_m_bit_equal_pct"]) == (193, 100)
+        assert 1e-5 < case["h16_rel_l2_error"] < 1e-3 if "urtq1" in case["codecs"] else case["h16_rel_l2_error"] == 0
+    assert qualify_h16(tmp_path, cases, any("mxl1" in kind for kind in kinds)) == json.loads(json.dumps(cases))
+
+
+@pytest.mark.parametrize("kind", [MIXED, MXL1])
+def test_h16_probe_sees_a_fault_outside_the_urtq1_plan(tmp_path, monkeypatch, kind):
+    case, = cases = routed_parity(routed_model(monkeypatch, [kind], fault=True))
+    assert case["fp32_small_m_bit_equal_pct"] < 1
+    with pytest.raises(ValueError, match="H16 parity of 0"):
+        qualify_h16(tmp_path, cases, True)
+
+
+@pytest.mark.parametrize("cases,mxl1,error", [
+    ([h16_case("urtq1")], True, "does not cover the routed codecs"), ([h16_case("mxl1")], False, "does not cover the routed codecs"),
+    ([h16_case("urtq1"), h16_case()], False, "does not cover the routed codecs"),
+    ([h16_case("urtq1", "mxfp4_e8m0")], False, "does not cover the routed codecs"),
+    ([h16_case("urtq1", h16_rel_l2_error=.00501)], False, "H16 parity of urtq1"),
+    ([h16_case("urtq1", h16_rel_l2_error=0)], False, "H16 parity of urtq1"),  # The batch stayed in FP32.
+    ([h16_case("urtq1", matched=191)], False, "H16 parity of urtq1"), ([h16_case("urtq1", matched=194)], False, "H16 parity of urtq1"),
+    ([h16_case("urtq1", total=192)], False, "H16 parity of urtq1"),
+    ([h16_case("urtq1"), h16_case("mxl1", "urtq1", fp32_small_m_bit_equal_pct=99.99)], True, r"H16 parity of mxl1\+urtq1"),
+    ([h16_case("mxl1", h16_rel_l2_error=1e-7)], True, "H16 parity of mxl1"),  # MXL1 has no H16 mode.
+])
+def test_h16_evidence_must_cover_and_match_each_routed_codec(tmp_path, cases, mxl1, error):
+    with pytest.raises(ValueError, match=error):
+        qualify_h16(tmp_path, cases, mxl1)
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_each_rank_needs_its_h16_probe(tmp_path, rank):
+    root = arm(tmp_path)
+    reprofile(root / "eager", rank, lambda rows: next(row for row in rows if row["phase"] == "warmup").pop("h16"))
+    with pytest.raises(ValueError, match="does not cover the routed codecs"):
         qual.qualify(root, root)
 
 
@@ -269,15 +390,16 @@ def test_refuse_invalid_budget_before_reading_live_receipts(tmp_path, change, er
         qual.qualify(root, root)
 
 
-@pytest.mark.parametrize("change,error", [
-    (dict(tokens=1025), "window tokens differs"), (dict(requests=5), "observed workload differs"),
-    (dict(completion_tokens=1025, tokens=1025), "observed workload differs"), (dict(t_end=221), "power window outside run"),
+@pytest.mark.parametrize("phase,change,error", [
+    ("decode", dict(tokens=1025), "window tokens differs"), ("decode", dict(requests=5), "observed workload differs"),
+    ("decode", dict(completion_tokens=1025, tokens=1025), "observed workload differs"), ("decode", dict(t_end=221), "power window outside run"),
+    ("prefill", dict(t_start=109.0), "power window overlaps parity"),
 ])
-def test_refuse_impossible_power_window(tmp_path, change, error):
+def test_refuse_impossible_power_window(tmp_path, phase, change, error):
     root = arm(tmp_path)
     path = root / "graph/probe.json"
     probe = json.loads(path.read_bytes())
-    probe["windows"]["decode"].update(change)
+    probe["windows"][phase].update(change)
     write(path, probe)
     with pytest.raises(ValueError, match=error):
         qual.qualify(root, root)
@@ -318,52 +440,44 @@ def test_observed_communicators_require_exact_warmup_pairs(tmp_path, shared):
             qual.qualify(root, root)
 
 
+@pytest.mark.parametrize("tp", [1, 2])
 @pytest.mark.parametrize("quarter_rates", [True, False])
-def test_pin_mxl1_routed_qualifies_eager_only_with_power_windows(tmp_path, quarter_rates):
-    root = arm(tmp_path, tp=1, runtime=pqx_runtime.PIN_MXL1, mxl1_token=True, quarter_rates=quarter_rates,
-               wheel_sha256=qual.MXL1_WHEEL_SHA256, extra_routes=dict(mxl1=dict(native=12, plain=0, fallback=0)))
-    assert not (root / "graph").exists()
+@pytest.mark.parametrize("mxl1", [True, False])
+def test_pin_mxl1_qualifies_eager_and_graph_runs(tmp_path, mxl1, quarter_rates, tp):
+    root = arm(tmp_path, tp=tp, runtime=pqx_runtime.PIN_MXL1, mxl1_token=mxl1, quarter_rates=quarter_rates,
+               wheel_sha256=pqx_runtime.MXL1_WHEEL_SHA256, extra_routes=dict(mxl1=dict(native=12, plain=0, fallback=0)) if mxl1 else None)
     report = qual.qualify(root, root)
-    assert report["status"] == "PASS"
-    assert report["use"] == "experiment"
-    assert report["qualification_mode"] == "eager_only_mxl1_experimental"
-    assert list(report["runs"]) == ["eager"]
-    assert report["runs"]["eager"]["parity"] == dict(tokens=64, graph_mode="unsupported_routed_mxl1")
-    assert report["runs"]["eager"]["power"]["decode"]["tok_per_joule"] == 1024 / 5000
-    assert report["runtime"] == pqx_runtime.PIN_MXL1
-    assert report["serve"]["wheel_sha256"] == qual.MXL1_WHEEL_SHA256
-
-
-@pytest.mark.parametrize("quarter_rates", [True, False])
-def test_pin_mxl1_zero_mxl1_leaves_preserves_eager_and_graph_qualification(tmp_path, quarter_rates):
-    root = arm(tmp_path, tp=1, runtime=pqx_runtime.PIN_MXL1, mxl1_token=False, quarter_rates=quarter_rates,
-               wheel_sha256=qual.MXL1_WHEEL_SHA256)
-    report = qual.qualify(root, root)
-    assert report["status"] == "PASS"
-    assert report["qualification_mode"] == "eager_and_graph"
+    assert (report["status"], report["use"]) == ("PASS", "experiment" if mxl1 else "release")
+    assert (report["runtime"], report["serve"]["wheel_sha256"]) == (pqx_runtime.PIN_MXL1, pqx_runtime.MXL1_WHEEL_SHA256)
     assert list(report["runs"]) == ["eager", "graph"]
-    assert report["runtime"] == pqx_runtime.PIN_MXL1
-    assert report["serve"]["wheel_sha256"] == qual.MXL1_WHEEL_SHA256
+    graph = report["runs"]["graph"]
+    assert all(r["replay_delta"] == 1 and ("mxl1" in r["routes"]) == mxl1 for r in graph["ranks"])
+    assert graph["parity"] == dict(tokens=64, max_logprob_abs_diff=.01)
+    assert graph["power"]["decode"]["tok_per_joule"] == 1024 / (5000 if tp == 1 else 11000)
+    assert not {"parity", "power"} & report["runs"]["eager"].keys()
+    shutil.rmtree(root / "graph")
+    with pytest.raises(FileNotFoundError):
+        qual.qualify(root, root)
 
 
-def test_mxl1_token_requires_pin_mxl1_experiment_use_bidirectional_routes_wheel_and_windows(tmp_path):
+def test_mxl1_token_requires_pin_mxl1_experiment_use_bidirectional_routes_and_wheel(tmp_path):
     bad_rt = arm(tmp_path / "bad_rt", tp=1, runtime=pqx_runtime.PIN_V2, mxl1_token=True,
                  extra_routes=dict(mxl1=dict(native=4, plain=0, fallback=0)))
     with pytest.raises(ValueError, match="MXL1 must_understand requires PIN_MXL1"):
         qual.qualify(bad_rt, bad_rt)
 
     bad_use = arm(tmp_path / "bad_use", tp=1, runtime=pqx_runtime.PIN_MXL1, mxl1_token=True, use="release",
-                  wheel_sha256=qual.MXL1_WHEEL_SHA256, extra_routes=dict(mxl1=dict(native=4, plain=0, fallback=0)))
+                  wheel_sha256=pqx_runtime.MXL1_WHEEL_SHA256, extra_routes=dict(mxl1=dict(native=4, plain=0, fallback=0)))
     with pytest.raises(ValueError, match="routed MXL1 arm use"):
         qual.qualify(bad_use, bad_use)
 
     no_routes = arm(tmp_path / "no_routes", tp=1, runtime=pqx_runtime.PIN_MXL1, mxl1_token=True,
-                    wheel_sha256=qual.MXL1_WHEEL_SHA256)
+                    wheel_sha256=pqx_runtime.MXL1_WHEEL_SHA256)
     with pytest.raises(ValueError, match="MXL1 route census differs"):
         qual.qualify(no_routes, no_routes)
 
     undeclared = arm(tmp_path / "undeclared", tp=1, runtime=pqx_runtime.PIN_MXL1, mxl1_token=False,
-                     wheel_sha256=qual.MXL1_WHEEL_SHA256, extra_routes=dict(mxl1=dict(native=4, plain=0, fallback=0)))
+                     wheel_sha256=pqx_runtime.MXL1_WHEEL_SHA256, extra_routes=dict(mxl1=dict(native=4, plain=0, fallback=0)))
     with pytest.raises(ValueError, match="MXL1 route census differs"):
         qual.qualify(undeclared, undeclared)
 
@@ -371,12 +485,3 @@ def test_mxl1_token_requires_pin_mxl1_experiment_use_bidirectional_routes_wheel_
                     wheel_sha256=qual.PINS["wheel_sha256"], extra_routes=dict(mxl1=dict(native=4, plain=0, fallback=0)))
     with pytest.raises(ValueError, match="live serve contract"):
         qual.qualify(old_wheel, old_wheel)
-
-    overlap = arm(tmp_path / "overlap", tp=1, runtime=pqx_runtime.PIN_MXL1, mxl1_token=True,
-                  wheel_sha256=qual.MXL1_WHEEL_SHA256, extra_routes=dict(mxl1=dict(native=4, plain=0, fallback=0)))
-    probe_path = overlap / "eager/probe.json"
-    probe = json.loads(probe_path.read_bytes())
-    probe["windows"]["prefill"]["t_start"] = 109.0
-    write(probe_path, probe)
-    with pytest.raises(ValueError, match="power window overlaps parity"):
-        qual.qualify(overlap, overlap)
