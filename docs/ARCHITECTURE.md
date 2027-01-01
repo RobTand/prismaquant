@@ -15172,42 +15172,50 @@ The second wave appends one manifest at the next index.
 
 **Probe-first campaigns (#6661).** The `probe` file pin selects a campaign without a Wave-0 panel, an anchor or a B2 of new renders.
 `dsv41_probe` prices each routed cell from a few output blocks and stores no render. `dsv41_select` is the same expansion barrier as above.
-It pins the winners of each byte cap. Only the winners that no prior seed holds get an encode job. Give `--until dsv41_solve`, because the
-default target of a recipe without `sparse_policy` stays `dsv41_b2`.
+It pins the winners of each byte cap. Only the winners that no prior seed holds get an encode job. The default target is `dsv41_solve`.
 
 * The `encode` section has `menus`, `experts`, `o_groups`, `allow_v11` and `codec_family`, and an optional `depth_layers`. It names no manifest and no
   `experts_per_unit`. The `execution` section needs the memory bounds `probe_urtq1` and `probe_mxl1`.
 * The policy has the schema `dsv41.probe_policy.v1` and these fields: `probe` (`urtq1` and `mxl1`, each with `blocks` and a `batch` for each kind of host; `mxl1`
   also has `group`), `wave1_b2`, `prior_seed`, `source_sha256`, `packer`, `targets` and `skip_refine_b2`. Each target has `cap_bytes`, `plan_inputs`,
-  `topology` and the memory fields of its release `solve`. The optional `price` changes `routing_prior_beta`, `fisher_prior_visits` or `alpha_mxl1`.
-  The optional `vllm_pqx_src` is the source of the pinned reader, for a solve with `runtime`.
+  `topology` and the memory fields of its release `solve`. That `solve` needs `runtime` `vllm-pqx`, because an estimate never exports. Before the first probe, the
+  controller runs the `check-solve` stage of `pact_campaign` on each target. It refuses a cap, a memory field or a reader that the release solve would refuse. The optional `price` changes `routing_prior_beta`, `fisher_prior_visits` or `alpha_mxl1`.
+  The optional `vllm_pqx_src` is the source of the pinned reader. A Python caller of `run_campaign` gives the CLI as `run_stage`.
 * `pqx_dsv41_probe.py` has the probe. A layer has one job for its URTQ1 rates and one for its MXL1 rates. celestia can run only the first one. The codes of an
   output block do not depend on the other blocks, so the probe encodes the blocks that `pick_blocks` takes by their predicted loss. The search factors are
-  those of production. The gain of each rate is a constant, and a URTQ1 column takes its best scale in closed form. MXL1 has no free scale.
+  those of production, with the same checks of the input signal. The gain of each rate is a constant, and a URTQ1 column takes its best scale in closed form. MXL1 has no free scale.
   The loss uses the Gram before its damping, in the unit of one routed token. It comes from the error of the render, because FP32 products cannot
-  resolve the difference of two energies that are equal in 24 bits. `probe.json` (`dsv41.probe.v1`) is the only output. It also has the plane
+  resolve the difference of two energies that are equal in 24 bits. A loss below zero becomes zero only within the rounding of its products,
+  `sqrt(K) * 2^-24 * (sum |e_i| sqrt(H_ii))^2` for each output. A lower one has no valid Gram and stops the probe. `probe.json` (`dsv41.probe.v1`) is the only output. It also has the plane
   inventory of each MXL1 projection, so the selection knows the bytes of each rank before an encode.
 * `pqx_dsv41_probe_select.py` has the selection. The price of an expert is the sum over w1, w3 and w2 of half its planned visits, times the Fisher energy of
   one visit for each output, times the codec loss of one visit. One factor for each expert comes from the pinned B2 of the prior pool, on the URTQ1
   formats that both menus have. A format name holds the codec, so a URTQ1 cell never prices or replaces an MXL1 cell of the same rate. A cell that the prior guard
-  refused has no price. The dense units and the head have their exact prior B2, because the pool takes their bytes from there.
+  refused has no price. The selection checks each prior receipt as the release reader does: the weight of its mask, its rows, counts and scores. Each receipt must have a
+  score for each admitted cell of the prior pool and the digests of its files. The dense units and the head have their exact prior B2, because the pool takes their bytes from there.
 * Each target is one exact problem over all experts, dense blocks and codec maps. An MXL1 expert has a table entry of 192 bytes, and a URTQ1 expert has one of
-  148 bytes. Each codec that a layer uses adds one map of 8 bytes for each expert. A Lagrange relaxation gives a bound. The PACT engine then solves the options of low
+  148 bytes. The bytes of each option are those of the release schedule on the pinned reader, with the 256-byte slots of the routed slab. The solve must hold exactly the
+  bytes that the selection charged. Each codec that a layer uses adds one map of 8 bytes for each expert. A Lagrange relaxation gives a bound. The PACT engine then solves the options of low
   reduced cost, until no other option can be in a better solution. The certificate has the bound. If the engine reaches its limits first, `optimal` is false
   and `relative_gap` is the largest possible excess of the loss. A gap above 0.01% stops the campaign.
 * The prior seed has the schema `dsv41.prior_seed.v1`: a sealed pool for the head and the dense units, the accepted `unit.json` records of other campaigns, and
-  the encoder identities that it allows. All are of the same capture. `dsv41_encode[refine]` hashes each file again and links it. `POOL_MANIFEST.json` records
-  the seed in `prior_seed`, and its binding adds `prior_seed_code_sha256`.
+  the encoder identities that it allows. All are of the same capture. Each routed record must name the `source_tensors_sha256` of the campaign. The index, the seal and
+  each replay of the release prices check it. `dsv41_encode[refine]` hashes each file again and links it. `POOL_MANIFEST.json` records
+  the seed in `prior_seed`, and its binding adds `prior_seed_code_sha256`. Its `fleet` has the numerical family of each pinned host. The reader refuses a producer that
+  is not there. Inside a family, each leaf has one price digest. All hosts must agree on the counts of samples and floored rows.
 * A change of a file that is only in `PROBE_SOLVE_FILES` repeats only `dsv41_solve`. A change of a file in `PROBE_FILES` repeats `dsv41_select` and the new units,
-  but no probe. To keep finished units, add their records to `routed_units` of the prior seed.
+  but no probe. Only `pqx_dsv41_probe.py` and the files of the encoder are in `probe_code_sha256`, so a change of one of them also repeats the probes. To keep finished units, add their records to `routed_units` of the prior seed.
 * `selective_encode_manifest.v2` has the new units. A unit has one layer, one codec and the rates of each expert in `expert_rates`. The worker computes the
   Grams and factors of an expert one time for all its rates. The bytes of a cell are those of a job for that cell alone.
 * A few new units that together have each new codec and rate run live before the others start. URTQ1 units need parity on a Spark and on celestia, and MXL1
-  units need it on a Spark. `dsv41_depth_gate[refine]` writes `dsv41.depth.v6`.
+  units need it on a Spark. An expert runs at one rate in a pass, so a small unit can have several passes (`-pass2`). Each request has its `rates`.
+  `dsv41_depth_gate[refine]` writes `dsv41.depth.v6`.
 * `dsv41_solve` stops if the guard refused a winner. It then runs two stages of `pact_campaign` for each target. `solve` prices the winners alone, at the prices of
   the selection, and writes `solved/tiered_frontier.json` for the exporter. `verify-arm` derives the arm again with `verify_arm`, as the exporter does, and writes
-  `verified/assignment.json` with the schema `prismaquant.pact_v2_assignment.v1`. The `probe` pin of `b2_pool` takes the place of `receipts`. Export still requires human `approved_solve_sha256`, and `experiment` for MXL1.
-* Set `skip_refine_b2` to false to score the sealed pool before the solve. The recipe then needs a `b2` section. `solve.json` adds the measured `b2_kl` of each
+  `verified/assignment.json` with the schema `prismaquant.pact_v2_assignment.v1`. The controller repeats `verify-arm` and compares each byte. Each replay also solves the
+  selection again and compares its winners and certificate. The `probe` pin of `b2_pool` takes the place of `receipts`. Export still requires human `approved_solve_sha256`, and `experiment` for MXL1.
+* Set `skip_refine_b2` to false to score the sealed pool before the solve. The recipe then needs a `b2` section. If the pool has an MXL1 cell, this B2 needs the MXL1 bit parity. Without a new
+  MXL1 unit, one pass on a seeded unit gives it. `solve.json` adds the measured `b2_kl` of each
   target to its `predicted_kl`. The scores do not change the choice.
 
 Each encode unit uses `cache_group=dsv41_source:L<layer>` with a two-digit layer number, or `dsv41_source:head`.
