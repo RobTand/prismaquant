@@ -349,8 +349,15 @@ class Problem:
         mine = self.lattice[routed]
         return size + self.fee * int(mine.any(1).sum() + (~mine).any(1).sum())
 
+    def _losses(self, routed, dense):
+        return [*np.take_along_axis(self.loss, routed[..., None], 2).ravel().tolist(), *self.dense_loss[np.arange(len(dense)), dense].tolist()]
+
     def total(self, routed, dense):
-        return math.fsum([*np.take_along_axis(self.loss, routed[..., None], 2).ravel().tolist(), *self.dense_loss[np.arange(len(dense)), dense].tolist()])
+        return math.fsum(self._losses(routed, dense))
+
+    def lagrangian(self, routed, dense, lam=()):
+        """The exact ``loss + lam * (used - room)``. Without ``lam``, it is the exact loss, and ``total`` is that number to the nearest FP64."""
+        return exact_sum(self._losses(routed, dense)) + sum(Fraction(x) * int(n) for x, n in zip(lam, self.used(routed, dense) - self.room))
 
 
 def routed_bytes(release, plan, planes):
@@ -412,63 +419,117 @@ def _dense_menu(name, plan):
 # ---- the allocation ------------------------------------------------------------------------------------------------------
 
 
-def _weigh(size, lam):
-    """``size [..., ranks]`` times ``lam``. A BLAS product can differ in its last bit between two CPUs, and the controller repeats this on its own host."""
-    return sum(size[..., r] * float(x) for r, x in enumerate(lam))
+def exact_sum(values):
+    """The sum of finite FP64 numbers as a fraction."""
+    rest, out = list(values), Fraction(0)
+    while part := math.fsum(rest):
+        rest.append(-part)
+        out += Fraction(part)
+    return out
+
+
+def round_down(x):
+    """The largest FP64 number that is not above the fraction ``x``. The FP64 sum of a loss of at least ``x`` is then not below it."""
+    near = float(x)
+    return near if near <= x else math.nextafter(near, -math.inf)
+
+
+TINY = 1e-290  # More than the sum of all products that underflow.
+
+
+def _slack(count):
+    """More than the relative error of the difference of two FP64 sums of ``count`` priced options. All their terms are positive."""
+    return (count + 16) * 2.0 ** -51
+
+
+def _least(cost, count, exact):
+    """``(index, cost)`` of the least cost of each row, and the first one of equal costs. If rounding can change the order, ``exact(*row, index)`` decides."""
+    at, low = cost.argmin(-1), cost.min(-1)
+    near = np.isfinite(cost) & (cost <= low[..., None] * (1 + _slack(count)) + TINY)
+    for row in map(tuple, np.argwhere(near.sum(-1) > 1).tolist()):
+        at[row] = min(np.flatnonzero(near[row]).tolist(), key=partial(exact, *row))
+    return at, low
 
 
 def _relax(q, lam, *, reduced=True):
-    """``(bound, routed choice, dense choice, reduced costs)`` of the Lagrange relaxation at the multipliers ``lam`` of the ranks.
+    """``(bound, routed choice, dense choice, reduced costs)`` of the Lagrange relaxation at the multipliers ``lam`` of the ranks, in FP64 or as fractions.
 
     A layer takes the best of URTQ1 alone, MXL1 alone and both, because each codec that it uses adds one map. The reduced cost of an option is the
-    least increase of the bound when the option is forced. So no solution below ``bound + x`` has an option with a larger reduced cost than ``x``."""
-    cost, dense, fee = q.loss + _weigh(q.size, lam), q.dense_loss + _weigh(q.dense_size, lam), q.fee * math.fsum(lam)
-    one = [np.where(a, cost, np.inf).min(2) for a in (~q.lattice, q.lattice)]
-    best = np.stack([*one, np.minimum(*one)])  # [codecs of the layer, L, E]
-    layer = best.sum(2) + fee * np.array([1, 1, 2])[:, None]
-    state, least = layer.argmin(0), layer.min(0)
-    allowed = np.stack([~q.lattice, q.lattice, np.ones_like(q.lattice)])[state]
-    routed, chosen = np.where(allowed[:, None], cost, np.inf).argmin(2), dense.argmin(1)
+    least increase of the bound when the option is forced. So no solution below ``bound + x`` has an option with a larger reduced cost than ``x``.
+
+    The choice is an exact optimum and the bound is exact. FP64 prices only the bytes above the smallest option of each item, because the bytes that all options
+    share can hide a small loss. Each near tie has an exact comparison. The reduced costs are rounded down."""
+    (L, E, _), lam = q.loss.shape, [Fraction(x) for x in lam]
+    most = q.size.max(2).sum((0, 1)) + q.dense_size.max(1).sum(0) + 2 * L * q.fee
+    need(all(x >= 0 for x in lam) and sum(x * int(n) for x, n in zip(lam, most)) <= sys.float_info.max, "the bytes of an allocation have no finite price")
+
+    def priced(loss, size):
+        more = size - np.where(np.isfinite(loss)[..., None], size, np.iinfo(np.int64).max).min(-2, keepdims=True)
+        return more, sum((more[..., r] * float(x) for r, x in enumerate(lam)), loss)
+
+    value = lambda loss, more: Fraction(float(loss)) + sum(x * int(n) for x, n in zip(lam, more))
+    (more, cost), (more_dense, cost_dense) = priced(q.loss, q.size), priced(q.dense_loss, q.dense_size)
+    codecs, experts = np.stack([~q.lattice, q.lattice, np.ones_like(q.lattice)]), np.arange(E)
+    option, best = _least(np.where(codecs[:, None, None], cost, np.inf), 0, lambda _, l, e, j: value(q.loss[l, e, j], more[l, e, j]))  # [codecs of the layer, L, E]
+
+    def path(l, s):
+        mine = experts, option[s, l]
+        return exact_sum(q.loss[l][mine].tolist()) + sum(x * n for x, n in zip(lam, (more[l][mine].sum(0) + q.fee * (s == 2)).tolist()))
+
+    layer = best.sum(2) + np.array([0, 0, q.fee * float(sum(lam))])[:, None]  # Without the first map, that each layer has.
+    (state, least), (chosen, low) = _least(layer.T, E, path), _least(cost_dense, 0, lambda d, j: value(q.dense_loss[d, j], more_dense[d, j]))
+    need(np.isfinite(least).all() and np.isfinite(low).all(), "an expert or a dense block without an admitted option")
+    routed = option[state, np.arange(L)]
     if not reduced:
         return routed, chosen
     with np.errstate(invalid="ignore"):
         rest = np.where(np.isfinite(layer)[..., None], layer[..., None] - best, np.inf)  # The layer without this expert.
     through = np.where(q.lattice, np.minimum(rest[1], rest[2])[..., None], np.minimum(rest[0], rest[2])[..., None])
-    low = dense.min(1)
-    bound = math.fsum([*low.tolist(), *least.tolist(), *(-float(x) * int(n) for x, n in zip(lam, q.room))])
-    return bound, routed, chosen, (through + cost - least[:, None, None], dense - low[:, None])
+    down = lambda x, least: (x - least) * (1 - _slack(E)) - _slack(E) * least - TINY
+    return q.lagrangian(routed, chosen, lam), routed, chosen, (down(through + cost, least[:, None, None]), down(cost_dense, low[:, None]))
 
 
-def _multipliers(q):
-    """The multipliers of the best bound: a bisection of their sum, inside a bisection of the share of rank 0."""
-    def excess(lam):
-        return [float(x) for x in q.used(*_relax(q, lam, reduced=False)) - q.room]
+def _multipliers(q, side=1):
+    """``(lam, best)``: the exact multipliers of the best bound, and the ``(loss, routed, dense)`` of least loss that fits, of those that the search met.
 
-    def scale(share, guess, tolerance):
-        over = lambda t: math.fsum(a * b for a, b in zip(share, excess([t * x for x in share]))) > 0
-        lo, hi = guess / 1.5, guess * 1.5
-        while not over(lo) and lo > 1e-40:
-            lo, hi = lo / 4, lo
-        while over(hi):
-            need(hi < 1e40, "the smallest formats exceed the byte cap of the target")
-            lo, hi = hi, 4 * hi
-        while hi - lo > tolerance * hi:
-            mid = 0.5 * (lo + hi)
-            lo, hi = (mid, hi) if over(mid) else (lo, mid)
-        return hi
+    It is the primal simplex on the mixes of allocations within ``room``, and ``_relax`` finds each new one. ``sum(lam)`` is the loss that one more byte on each
+    rank saves. At a kink more than one ``lam`` has the best bound. ``side=1`` gives the smallest sum, for the next byte. ``side=-1`` gives the largest one, for the
+    last byte. For this the rule for the leaving column adds ``side`` infinitesimal bytes to each rank, and then one more term for each rank, so no step is a cycle.
+    ``lam`` is ``None`` if no mix fits."""
+    ranks, best = len(q.room), None
+    loss = exact_sum(np.where(np.isfinite(x), x, 0).max(-1).sum() for x in (q.loss, q.dense_loss)) * 2
+    size = int((q.size.max(2).sum((0, 1)) + q.dense_size.max(1).sum(0)).max()) + 2 * len(q.loss) * q.fee
+    top = math.factorial(ranks) * loss * size ** (ranks - 1) + 1  # A byte above the room costs more than any vertex of the dual can (Cramer, with integer bytes).
+    rank = lambda r, x: [x * (i == r) for i in range(ranks)] + [0]
+    columns = [(0, rank(r, 1)) for r in range(ranks)] + [(top, rank(r, -1)) for r in range(ranks)]
 
-    ranks = len(q.room)
-    if max(excess([0.0] * ranks)) <= 0:
-        return [0.0] * ranks
-    a, b, size, share = 0.0, 1.0, 1e-12, [1.0]
-    if ranks == 2:
-        while b - a > 1e-9:
-            share = [0.5 * (a + b), 1 - 0.5 * (a + b)]
-            size = scale(share, size, 1e-9)
-            over = excess([size * x for x in share])
-            a, b = (share[0], b) if over[0] > over[1] else (a, share[0])
-    size = scale(share, size, 1e-14)
-    return [size * x for x in share]
+    def column(lam):
+        nonlocal best
+        choice = _relax(q, lam, reduced=False)
+        loss, over = q.lagrangian(*choice), (q.used(*choice) - q.room).tolist()
+        if max(over) <= 0 and (best is None or loss < best[0]):
+            best = loss, *choice
+        return loss, [*over, 1]
+
+    columns.append(column([0] * ranks))
+    over = columns[-1][1]
+    signs = [1 if (-over[r], side) > (0, 0) else -1 for r in range(ranks)]
+    inverse = [[Fraction(s * x) for x in [*rank(r, 1)[:-1], -over[r]]] for r, s in enumerate(signs)] + [[Fraction(x) for x in rank(ranks, 0)[:-1]] + [Fraction(1)]]
+    costs = [0 if s > 0 else top for s in signs] + [columns[-1][0]]
+    while True:
+        dual = [sum(c * row[i] for c, row in zip(costs, inverse)) for i in range(ranks + 1)]
+        rate = lambda c: c[0] - sum(x * y for x, y in zip(dual, c[1]))
+        enter = min(columns, key=rate)
+        if rate(enter) >= 0:
+            lam = [-x for x in dual[:-1]]
+            enter = column(lam)
+            if rate(enter) >= 0:
+                return (None if max(lam) >= top else lam), best
+            columns.append(enter)
+        move = [sum(x * y for x, y in zip(row, enter[1])) for row in inverse]
+        out = min((i for i, x in enumerate(move) if x > 0), key=lambda i: [x / move[i] for x in (inverse[i][-1], side * sum(inverse[i][:-1]), *inverse[i][:-1])])
+        costs[out], inverse[out] = enter[0], [x / move[out] for x in inverse[out]]
+        inverse = [row if i == out else [x - move[i] * y for x, y in zip(row, inverse[out])] for i, row in enumerate(inverse)]
 
 
 def _core(q, keep, keep_dense, limits):
@@ -502,7 +563,7 @@ def _core(q, keep, keep_dense, limits):
                 a[l, e] = int(got[f"{l}.{e}"])
             for d in free_dense:
                 b[d] = int(got[f"d{d}"])
-            found = min(filter(None, (found, (a, b))), key=lambda x: q.total(*x))
+            found = min(filter(None, (found, (a, b))), key=lambda x: q.lagrangian(*x))
     return found
 
 
@@ -511,32 +572,34 @@ def allocate_winners(q):
 
     An option with a larger reduced cost than ``loss - bound`` of some solution is in no better one. So the exact PACT engine solves the items that have
     options of low reduced cost, and the limit on that cost grows until it holds this gap. The result is then the optimum of the whole problem. An
-    engine search that exceeds its limits ends the proof, and the certificate has the gap to the bound."""
+    engine search that exceeds its limits ends the proof, and the certificate has the gap to the bound.
+
+    The losses, the bound and the gap are fractions, so rounding gives no proof. ``lagrange_bound`` is rounded down."""
     from .pact_exact_v2 import Limits
 
-    lam = _multipliers(q)
+    lam, best = _multipliers(q)
+    need(lam is not None, "the smallest formats exceed the byte cap of the target")
     bound, routed, dense, reduced = _relax(q, lam)
-    best = (routed, dense) if (q.used(routed, dense) <= q.room).all() else None
-    distance = lambda: math.inf if best is None else q.total(*best) - bound
+    distance = lambda: math.inf if best is None else best[0] - bound
     costs, chosen = np.sort(np.concatenate([x[np.isfinite(x)] for x in reduced])), routed.size + len(dense)
-    margin, items, refusal, more = 1e-13 * abs(bound), 0, None, 100  # The sums of 16,000 terms round, so the proof has a margin.
-    optimal = distance() <= 0
+    items, refusal, more, optimal = 0, None, 100, distance() <= 0
     while not optimal and refusal is None:
-        gap = distance() * (1 + 1e-9) + margin
-        limit = min(costs[min(chosen + more, len(costs)) - 1], gap)
+        gap = math.inf if best is None else -round_down(-distance())
+        limit = float(min(costs[min(chosen + more, len(costs)) - 1], gap))
         keep = [x <= limit for x in reduced]
         keep[0][np.arange(len(routed))[:, None], np.arange(routed.shape[1]), routed], keep[1][np.arange(len(dense)), dense] = True, True
         items = int(sum((x.sum(-1) > 1).sum() for x in keep))
         try:
-            best = min(filter(None, (best, _core(q, *keep, Limits()))), key=lambda x: q.total(*x), default=None)
-            optimal, more = limit in (gap, costs[-1]) or distance() * (1 + 1e-9) + margin <= limit, 2 * more
+            if (found := _core(q, *keep, Limits())) is not None and (loss := q.lagrangian(*found)) - bound < distance():
+                best = loss, *found
+            optimal, more = limit in (gap, costs[-1]) or distance() <= limit, 2 * more
         except ValueError as exc:
             refusal = str(exc)
     need(best is not None, f"no allocation within the byte cap of each rank: {refusal}")
-    used, loss = q.used(*best), q.total(*best)
-    need((used <= q.room).all(), "the allocation exceeds the byte cap of a rank")
-    return *best, dict(method="lagrange_core_v1", optimal=bool(optimal), multipliers=lam, lagrange_bound=bound, loss=loss, core_items=items,
-                       relative_gap=0.0 if optimal else distance() / loss, refusal=refusal)
+    exact, *best = best
+    need((q.used(*best) <= q.room).all(), "the allocation exceeds the byte cap of a rank")
+    return *best, dict(method="lagrange_core_v1", optimal=bool(optimal), multipliers=[float(x) for x in lam], lagrange_bound=round_down(bound), loss=q.total(*best), core_items=items,
+                       relative_gap=0.0 if optimal else float((exact - bound) / exact), refusal=refusal)
 
 
 def menu_rungs(plan):

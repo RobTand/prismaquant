@@ -1,5 +1,6 @@
 """The probe-first DSV4.1 campaign (#6661): prices, allocation, prior seed, expert-major work and the release solve. Three cores and 4 GiB."""
 from copy import deepcopy
+from fractions import Fraction
 import itertools
 import json
 import math
@@ -464,10 +465,13 @@ def problem(rng, ranks, layers=2, experts=3, rungs=4, blocks=2):
     return S.Problem(loss, size.astype(np.int64), np.array([False, False, True, True]), -np.sort(-rng.random((blocks, 2)), 1), dense.astype(np.int64), 40, room)
 
 
+@pytest.mark.parametrize("common", [0, 2 ** 30])
 @pytest.mark.parametrize("ranks", [1, 2])
 @pytest.mark.parametrize("seed", range(6))
-def test_allocation_equals_the_best_of_all_choices(seed, ranks):
+def test_allocation_equals_the_best_of_all_choices(seed, ranks, common):
+    """``common`` bytes are in each option, so they change no choice."""
     q = problem(np.random.default_rng(seed), ranks)
+    q = S.Problem(**vars(q) | dict(size=q.size + common, dense_size=q.dense_size + common, room=q.room + 8 * common))
     best = math.inf
     for choice in itertools.product(range(4), repeat=6):
         routed = np.array(choice).reshape(2, 3)
@@ -476,9 +480,107 @@ def test_allocation_equals_the_best_of_all_choices(seed, ranks):
                 best = min(best, q.total(routed, np.array(d)))
     routed, dense, certificate = S.allocate_winners(q)
     assert (q.used(routed, dense) <= q.room).all() and q.total(routed, dense) == certificate["loss"] == best and certificate["optimal"]
-    assert certificate["lagrange_bound"] <= best * (1 + 1e-12) and certificate["relative_gap"] == 0
+    assert certificate["lagrange_bound"] <= best and certificate["relative_gap"] == 0
     with pytest.raises(ValueError, match="exceed the byte cap"):
         S.allocate_winners(S.Problem(**vars(q) | dict(room=q.room * 0 + 100)))
+
+
+def menu(loss, size, room, lattice=None, layers=1):
+    """Layers of one expert with the same options, and a map of 8 B. ``size`` has the bytes of each option on each rank."""
+    size, same = np.array(size, dtype=np.int64), lambda x: np.repeat(x[None, None], layers, 0)
+    return S.Problem(same(np.array(loss, dtype=float)), same(size), np.array(lattice or [False] * len(loss)), np.zeros((1, 1)), np.zeros((1, 1, size.shape[1]), dtype=np.int64), 8,
+                     np.array([room] * size.shape[1]))
+
+
+@pytest.mark.parametrize("ranks", [1, 2])
+@pytest.mark.parametrize("x,eps", [(2 ** 30, 2. ** -25), (2 ** 23, 2. ** -32), (2 ** 40, 2. ** -50)])
+def test_a_small_loss_beside_many_bytes_is_not_lost(x, eps, ranks):
+    """In FP64, ``1 - eps + lam * x`` is ``1 + lam * x``. An allocation with the loss 1 had a proof, and one of the same size had less loss."""
+    q = menu([1., 1 - eps, 0.], [[x] * ranks, [x] * ranks, [x + 1] * ranks], x + 8, [False, True, False])
+    routed, _, proof = S.allocate_winners(q)
+    assert routed.tolist() == [[1]] and proof["optimal"] and proof["lagrange_bound"] == proof["loss"] == 1 - eps and math.fsum(proof["multipliers"]) == 1 - eps
+    skewed = menu([2., 1 - eps, 0.], [[x, x - 1], [x, x], [x, x + 1]] if ranks == 2 else [[x - 1], [x], [x + 1]], x + 8, [False, True, False])
+    assert S._relax(skewed, [1.] * ranks, reduced=False)[0].tolist() == [[1]]
+    proof = S.allocate_winners(skewed)[2]
+    assert proof["optimal"] and proof["lagrange_bound"] == proof["loss"] == 1 - eps
+
+
+def best_multipliers(q):
+    """``(bound, least sum, largest sum or None)`` of the dual, from each of its vertices in exact arithmetic."""
+    lines = []
+    for row in itertools.product(range(q.loss.shape[2]), repeat=q.loss.shape[1]):
+        for d in range(q.dense_loss.shape[1]):
+            choice = np.array([row]), np.array([d])
+            lines.append((Fraction(q.total(*choice)), [int(n) for n in q.used(*choice) - q.room]))
+    walls = [(a[0] - b[0], [x - y for x, y in zip(a[1], b[1])]) for a, b in itertools.combinations(lines, 2)] + [(Fraction(0), [1, 0]), (Fraction(0), [0, 1])]
+    at = set()
+    for (c, (x, y)), (d, (u, v)) in itertools.combinations(walls, 2):
+        if det := x * v - y * u:
+            at.add((Fraction(d * y - c * v) / det, Fraction(c * u - d * x) / det))
+    value = {lam: min(c + sum(x * y for x, y in zip(lam, g)) for c, g in lines) for lam in at if min(lam) >= 0}
+    bound = max(value.values())
+    sums = [sum(lam) for lam, v in value.items() if v == bound]
+    return bound, min(sums), max(sums)
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_multipliers_are_exact_for_two_ranks_of_different_size(seed):
+    rng = np.random.default_rng(seed)  # The losses are small binary fractions, so the sums of the oracle are exact.
+    loss, size = -np.sort(-rng.integers(0, 64, (1, 2, 3)), 2) / 64, np.sort(rng.integers(5, 30, (1, 2, 3, 1)), 2) + rng.integers(0, 12, (1, 2, 3, 2))
+    q = S.Problem(loss, size, np.array([False, True, False]), -np.sort(-rng.integers(0, 64, (1, 2)), 1) / 64, np.sort(rng.integers(5, 30, (1, 2, 1)), 1) + rng.integers(0, 12, (1, 2, 2)), 4,
+                  np.zeros(2, dtype=np.int64))
+    low, high = (getattr(size, k)((0, 1, 2)) for k in ("min", "max"))
+    solved = 0
+    for share in (.8, 1., 1.3):
+        q = S.Problem(**vars(q) | dict(room=(3 * share * (low + high) / 2).astype(np.int64)))
+        lam, _ = S._multipliers(q)
+        if lam is None:
+            continue
+        solved += 1
+        bound, least, most = best_multipliers(q)
+        assert S._relax(q, lam)[0] == bound and sum(lam) == least
+        last = S._multipliers(q, side=-1)[0]
+        assert last is None or S._relax(q, last)[0] == bound and sum(last) == most
+    assert solved
+
+
+@pytest.mark.parametrize("loss,size,room,multipliers,last", [
+    ([2., 0.], [[10, 9], [10, 11]], 18, [0., 1.], None), ([2., 0.], [[10, 9], [10, 11]], 19, [0., 0.], 1),
+    ([12., 2., 0.], [[9, 9], [10, 9], [10, 11]], 18, [0., 1.], 11), ([12., 2., 0.], [[9, 9], [10, 9], [10, 11]], 19, [0., 0.], 1),
+    ([2., 0.], [[10, 9], [10, 13]], 18, [0., .5], None), ([2., 0.], [[10, 9], [10, 13]], 19, [0., .5], Fraction(1, 2)),
+    ([2., 0.], [[9, 10], [13, 10]], 19, [.5, 0.], Fraction(1, 2)), ([12., 2., 0.], [[9], [10], [11]], 18, [2.], 10), ([4., 0.], [[10], [14]], 20, [1.], 1)])
+def test_multipliers_give_the_price_of_the_next_byte(loss, size, room, multipliers, last):
+    """With one tight rank, the other one has no price. At a kink, the last byte saved more than the next one saves. ``None``: no cap is smaller."""
+    q = menu(loss, size, room)
+    assert S.allocate_winners(q)[2]["multipliers"] == multipliers
+    got = S._multipliers(q, side=-1)[0]
+    assert got is last is None or sum(got) == last
+
+
+def test_relaxation_refuses_a_price_that_is_not_finite():
+    q = menu([math.inf, 1., 0.], [[5], [6], [7]], 20)
+    for lam in (1e308, math.inf, math.nan, -1.):
+        with pytest.raises((ValueError, OverflowError)):
+            S._relax(q, [lam])
+    assert S._relax(q, [1e300], reduced=False)[0].tolist() == [[1]]
+    with pytest.raises(ValueError, match="without an admitted option"):
+        S._relax(menu([math.inf] * 2, [[5], [6]], 20), [1.])
+
+
+def test_a_search_that_stops_has_no_proof():
+    """Ten open maps are too many for one exact search. Two upgrades fit, and the relaxation does not find them."""
+    proof = S.allocate_winners(menu([1., 0.], [[10], [20]], 110, [False, True], layers=5))[2]
+    assert not proof["optimal"] and "open codec maps" in proof["refusal"] and proof["relative_gap"] == .4 and proof["lagrange_bound"] <= 3 < proof["loss"]
+
+
+def test_sums_and_bounds_are_exact():
+    rng = np.random.default_rng(3)
+    values = (rng.normal(size=200) * 10. ** rng.integers(-200, 200, 200)).tolist()
+    exact = sum(map(Fraction, values))
+    assert S.exact_sum(values) == exact and S.exact_sum([]) == 0
+    for x in (exact, Fraction(1, 3), Fraction(-1, 3), Fraction(.1)):
+        low = S.round_down(x)
+        assert low <= x < math.nextafter(low, math.inf)
 
 
 def test_codec_map_is_charged_once_for_each_layer():
