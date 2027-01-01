@@ -28,6 +28,7 @@ ARG PQX_EXT_WHEEL_SHA256=
 RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
     --mount=type=bind,source=.,target=/src,readonly \
     set -eu; \
+    export PIP_CACHE_DIR=/root/.cache/pip; \
     [ -z "$PQX_EXT_WHEEL_URL" ] || [ -z "$PQX_EXT_WHEEL_FILE" ] || exit 1; \
     if [ -n "$PQX_EXT_WHEEL_URL$PQX_EXT_WHEEL_FILE" ]; then \
         : "${PQX_EXT_WHEEL_SHA256:?custom wheel requires SHA-256}"; \
@@ -57,8 +58,8 @@ RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
         torch==2.14.1+rocm7.14 triton-rocm==3.8.0 rocm-sdk-core==7.14.1 rocm-sdk-libraries==7.14.1 \
         rocm-sdk-device-gfx1100==7.14.1 rocm-sdk-device-gfx1151==7.14.1 \
         rocm-sdk-device-gfx1200==7.14.1 rocm-sdk-device-gfx1201==7.14.1; \
-    pip install --only-binary=:all: filelock 'typing-extensions>=4.10.0' 'setuptools>=77.0.3' \
-        'sympy>=1.13.3' 'networkx>=2.5.1' jinja2 'fsspec>=0.8.5' \
+    pip install --only-binary=:all: filelock==4.7.0 typing-extensions==4.16.0 setuptools==84.2.1 \
+        sympy==1.14.0 networkx==3.7 jinja2==3.1.6 fsspec==2026.9.0 \
         numpy==2.3.5 urllib3==2.6.3 packaging==25.0 cryptography==46.0.5; \
     printf 'rocm==7.14.1 --hash=sha256:ffea97f6a9da9987a9260f9e635995b27a44dd6985d1b2b1663431356aaf669b\n' | \
         pip install --only-binary=:all: --no-binary=rocm --no-deps --no-build-isolation --require-hashes \
