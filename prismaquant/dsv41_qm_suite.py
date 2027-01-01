@@ -51,8 +51,6 @@ EXLR8 = {
 }
 SEED = 6653
 HEAD_TILE = 16  # SM121 has 101376 bytes of shared memory per CTA.
-V2_WHEEL_SHA256 = "2b001aeec9057aff8044c3f1ae5506f87d1777861f1fdd59e35a91dbc3612779"
-MXL1_WHEEL_SHA256 = "b3fc593fbe5facf2ef4833dfde8e376a3279a17ed8e83ed4e7ab02d425c847a3"
 
 
 def quantmark():
@@ -834,7 +832,7 @@ class Native:
         pin = runtime.identity_mxl1() if use_mxl1 else runtime.identity_v2()
         need(export["runtime"] == pin, "PQX export runtime")
         wheel_sha = runtime.verify_extension_wheel(args.wheel)
-        need(wheel_sha == (MXL1_WHEEL_SHA256 if use_mxl1 else V2_WHEEL_SHA256), "PQX extension wheel")
+        need(wheel_sha == (runtime.MXL1_WHEEL_SHA256 if use_mxl1 else runtime.V2_WHEEL_SHA256), "PQX extension wheel")
         if args.arm in ("C", "D"):
             need(torch.cuda.get_device_capability()[0] == 10,
                  f"{args.arm} needs an SM10x MXFP4 indexer. On GB10 report B to E as a combined change.")

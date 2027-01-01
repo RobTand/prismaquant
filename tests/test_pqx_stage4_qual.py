@@ -321,7 +321,7 @@ def test_observed_communicators_require_exact_warmup_pairs(tmp_path, shared):
 @pytest.mark.parametrize("quarter_rates", [True, False])
 def test_pin_mxl1_routed_qualifies_eager_only_with_power_windows(tmp_path, quarter_rates):
     root = arm(tmp_path, tp=1, runtime=pqx_runtime.PIN_MXL1, mxl1_token=True, quarter_rates=quarter_rates,
-               wheel_sha256=qual.MXL1_WHEEL_SHA256, extra_routes=dict(mxl1=dict(native=12, plain=0, fallback=0)))
+               wheel_sha256=pqx_runtime.MXL1_WHEEL_SHA256, extra_routes=dict(mxl1=dict(native=12, plain=0, fallback=0)))
     assert not (root / "graph").exists()
     report = qual.qualify(root, root)
     assert report["status"] == "PASS"
@@ -331,19 +331,19 @@ def test_pin_mxl1_routed_qualifies_eager_only_with_power_windows(tmp_path, quart
     assert report["runs"]["eager"]["parity"] == dict(tokens=64, graph_mode="unsupported_routed_mxl1")
     assert report["runs"]["eager"]["power"]["decode"]["tok_per_joule"] == 1024 / 5000
     assert report["runtime"] == pqx_runtime.PIN_MXL1
-    assert report["serve"]["wheel_sha256"] == qual.MXL1_WHEEL_SHA256
+    assert report["serve"]["wheel_sha256"] == pqx_runtime.MXL1_WHEEL_SHA256
 
 
 @pytest.mark.parametrize("quarter_rates", [True, False])
 def test_pin_mxl1_zero_mxl1_leaves_preserves_eager_and_graph_qualification(tmp_path, quarter_rates):
     root = arm(tmp_path, tp=1, runtime=pqx_runtime.PIN_MXL1, mxl1_token=False, quarter_rates=quarter_rates,
-               wheel_sha256=qual.MXL1_WHEEL_SHA256)
+               wheel_sha256=pqx_runtime.MXL1_WHEEL_SHA256)
     report = qual.qualify(root, root)
     assert report["status"] == "PASS"
     assert report["qualification_mode"] == "eager_and_graph"
     assert list(report["runs"]) == ["eager", "graph"]
     assert report["runtime"] == pqx_runtime.PIN_MXL1
-    assert report["serve"]["wheel_sha256"] == qual.MXL1_WHEEL_SHA256
+    assert report["serve"]["wheel_sha256"] == pqx_runtime.MXL1_WHEEL_SHA256
 
 
 def test_mxl1_token_requires_pin_mxl1_experiment_use_bidirectional_routes_wheel_and_windows(tmp_path):
@@ -353,17 +353,17 @@ def test_mxl1_token_requires_pin_mxl1_experiment_use_bidirectional_routes_wheel_
         qual.qualify(bad_rt, bad_rt)
 
     bad_use = arm(tmp_path / "bad_use", tp=1, runtime=pqx_runtime.PIN_MXL1, mxl1_token=True, use="release",
-                  wheel_sha256=qual.MXL1_WHEEL_SHA256, extra_routes=dict(mxl1=dict(native=4, plain=0, fallback=0)))
+                  wheel_sha256=pqx_runtime.MXL1_WHEEL_SHA256, extra_routes=dict(mxl1=dict(native=4, plain=0, fallback=0)))
     with pytest.raises(ValueError, match="routed MXL1 arm use"):
         qual.qualify(bad_use, bad_use)
 
     no_routes = arm(tmp_path / "no_routes", tp=1, runtime=pqx_runtime.PIN_MXL1, mxl1_token=True,
-                    wheel_sha256=qual.MXL1_WHEEL_SHA256)
+                    wheel_sha256=pqx_runtime.MXL1_WHEEL_SHA256)
     with pytest.raises(ValueError, match="MXL1 route census differs"):
         qual.qualify(no_routes, no_routes)
 
     undeclared = arm(tmp_path / "undeclared", tp=1, runtime=pqx_runtime.PIN_MXL1, mxl1_token=False,
-                     wheel_sha256=qual.MXL1_WHEEL_SHA256, extra_routes=dict(mxl1=dict(native=4, plain=0, fallback=0)))
+                     wheel_sha256=pqx_runtime.MXL1_WHEEL_SHA256, extra_routes=dict(mxl1=dict(native=4, plain=0, fallback=0)))
     with pytest.raises(ValueError, match="MXL1 route census differs"):
         qual.qualify(undeclared, undeclared)
 
@@ -373,7 +373,7 @@ def test_mxl1_token_requires_pin_mxl1_experiment_use_bidirectional_routes_wheel_
         qual.qualify(old_wheel, old_wheel)
 
     overlap = arm(tmp_path / "overlap", tp=1, runtime=pqx_runtime.PIN_MXL1, mxl1_token=True,
-                  wheel_sha256=qual.MXL1_WHEEL_SHA256, extra_routes=dict(mxl1=dict(native=4, plain=0, fallback=0)))
+                  wheel_sha256=pqx_runtime.MXL1_WHEEL_SHA256, extra_routes=dict(mxl1=dict(native=4, plain=0, fallback=0)))
     probe_path = overlap / "eager/probe.json"
     probe = json.loads(probe_path.read_bytes())
     probe["windows"]["prefill"]["t_start"] = 109.0

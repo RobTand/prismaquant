@@ -29,6 +29,9 @@ PIN_V2 = dict(package="vllm_pqx", commit="39edcd79de9c6373bccb65e5df397e74da799c
 PIN_MXL1 = dict(package="vllm_pqx", commit="24cce3698ff4a2128d663bde0910fd152e5f9390", schema="vllm_pqx.mxl1.v1",
                 contract_sha256="7bc917e4891d2c1f2533702fd8be7fd59904956ad0e90a7df045762cf0edc776",
                 source_sha256="15853ff20792c0757f74c2f92e6758c8627463eda36c1f91be4a66096e5956c3")
+# The SM121 pqx-ext wheel that serves each opt-in reader.
+V2_WHEEL_SHA256 = "2b001aeec9057aff8044c3f1ae5506f87d1777861f1fdd59e35a91dbc3612779"
+MXL1_WHEEL_SHA256 = "b3fc593fbe5facf2ef4833dfde8e376a3279a17ed8e83ed4e7ab02d425c847a3"
 GATE_SCOPE, ROUTE_CENSUS_API = "bind_time_static_route_census", "vllm_pqx.ops.urtq1_route_census"
 ACTIVATION_CONTRACT = "per_leaf_prefill_activation_v2"
 ACTIVATION_CAPABILITY_TOKEN = "per_leaf_activation_precision_v2"

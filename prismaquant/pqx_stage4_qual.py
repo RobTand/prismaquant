@@ -22,9 +22,7 @@ check = Contract(prefix="PQX Stage 4: ")
 _positive = partial(check.integer, where="count", minimum=1)
 _V11_ALLOWED = PQX_V11_TOKENS - {"rtq1", "extended_half_rates", "period16_mask", "arbitrary_period16_mask"}
 PINS = dict(image_digest="sha256:a6b4a510100b2bfbfabce652cafa56e5c6eeeb0f1849510a253cd942db27e44d",
-            wheel_sha256="2b001aeec9057aff8044c3f1ae5506f87d1777861f1fdd59e35a91dbc3612779",
-            vllm_version="0.36.0rc1.dev564+gfc6955592")
-MXL1_WHEEL_SHA256 = "b3fc593fbe5facf2ef4833dfde8e376a3279a17ed8e83ed4e7ab02d425c847a3"
+            wheel_sha256=pqx_runtime.V2_WHEEL_SHA256, vllm_version="0.36.0rc1.dev564+gfc6955592")
 
 
 def _equal(got, expected, where):
@@ -66,7 +64,7 @@ def _contract(export):
         check.require(set(tokens) <= allowed, "unsupported PQX must_understand")
         if MXL1_TOKEN in tokens:
             _equal(spec["use"], "experiment", "routed MXL1 arm use")
-        pins = PINS | dict(wheel_sha256=MXL1_WHEEL_SHA256)
+        pins = PINS | dict(wheel_sha256=pqx_runtime.MXL1_WHEEL_SHA256)
     else:
         check.require(MXL1_TOKEN not in tokens, "MXL1 must_understand requires PIN_MXL1")
         check.require(URTQ1_QUARTER_RATES_TOKEN in tokens and set(tokens) <= _V11_ALLOWED, "unsupported PQX 1.1 must_understand")
