@@ -705,3 +705,42 @@ def test_probe_acceptance_allows_only_its_document(tmp_path):
     (tmp_path / "e000-R640.safetensors").rename(tmp_path / "notes.txt")
     with pytest.raises(ValueError, match="one document"):
         D.accept_dsv41("dsv41_probe", spec, tmp_path)
+
+
+def test_wave1_requires_exact_admitted_render_set_and_dense_contributions(v6):
+    # A unit with a refused cell elsewhere must still bind every file that holds admitted cells.
+    name = "L01-dense"
+    unit_dir = v6.root / "pool" / name
+    unit = D.read(unit_dir / "COMPLETE.json")
+    assert unit["rejected"] >= 1
+    admitted_mark = next(m for m in unit["markers"] if all(r["admitted"] for r in D.read(unit_dir / m)["rows"]))
+    admitted_file = f"{name}/{Path(admitted_mark).with_suffix('.safetensors').name}"
+    manifest_path = v6.root / "prior/B2_MANIFEST.json"
+    orig_manifest = D.read(manifest_path)
+    orig_receipts = {n: (manifest_path.parent / "receipts" / f"{n}.json").read_bytes() for n in orig_manifest["receipts"]}
+    try:
+        m = deepcopy(orig_manifest)
+        for n in m["receipts"]:
+            q = manifest_path.parent / "receipts" / f"{n}.json"
+            doc = D.read(q)
+            assert doc["renders"].pop(admitted_file) == unit["files"][Path(admitted_file).name]["tensors_sha256"]
+            m["receipts"][n] = put(q, doc)["sha256"]
+        with pytest.raises(ValueError, match="scored other bytes"):
+            v6.wave1(put(manifest_path, m))
+
+        for n, raw in orig_receipts.items():
+            (manifest_path.parent / "receipts" / f"{n}.json").write_bytes(raw)
+        m = deepcopy(orig_manifest)
+        dense_leaf = "layers.1.ffn.shared_experts.w1"
+        for n in m["receipts"]:
+            q = manifest_path.parent / "receipts" / f"{n}.json"
+            doc = D.read(q)
+            doc["contributing"][dense_leaf] = 0
+            doc["b2"][dense_leaf] = dict.fromkeys(doc["b2"][dense_leaf], 0.0)
+            m["receipts"][n] = put(q, doc)["sha256"]
+        with pytest.raises(ValueError, match="dense unit without a contribution"):
+            v6.wave1(put(manifest_path, m))
+    finally:
+        for n, raw in orig_receipts.items():
+            (manifest_path.parent / "receipts" / f"{n}.json").write_bytes(raw)
+        put(manifest_path, orig_manifest)

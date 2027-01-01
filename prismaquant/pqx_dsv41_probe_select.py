@@ -208,17 +208,31 @@ def read_receipts(ref):
 
 
 def read_scored_pool(ref):
-    """``({file: tensor digest}, {leaf: {format: the guard admitted it}}, the units with a refused cell, binding)`` of a pinned pool, from its unit records."""
+    """``({admitted file: tensor digest}, {leaf: {format: the guard admitted it}}, binding)`` of a pinned pool, from its unit records."""
     from .io_engine import ordered_thread_map
 
-    (pool, _), files, cells, refused = load_dsv41_json(**ref), {}, defaultdict(dict), set()
-    read = lambda item: load_dsv41_json(Path(ref["path"]).parent / item[0] / "COMPLETE.json", item[1])[0]
-    for name, r in zip(pool["units"], ordered_thread_map(read, pool["units"].items(), max_workers=8), strict=True):
-        files |= {f"{name}/{f}": v["tensors_sha256"] for f, v in r["files"].items()}
-        refused |= {name} if r["rejected"] else set()
-        for x, q, ok in r["cells"]:
+    (pool, _), root, files, cells = load_dsv41_json(**ref), Path(ref["path"]).parent, {}, defaultdict(dict)
+
+    def read(item):
+        name, sha = item
+        r = load_dsv41_json(root / name / "COMPLETE.json", sha)[0]
+        if not r["rejected"]:
+            unit_files = {f"{name}/{f}": v["tensors_sha256"] for f, v in r["files"].items()}
+        else:
+            unit_files = {}
+            for m, msha in r["markers"].items():
+                f = str(Path(m).with_suffix(".safetensors"))
+                need(f in r["files"], f"{name}/{m}: marker has no render file")
+                marker = load_dsv41_json(root / name / m, msha)[0]
+                if any(row["admitted"] for row in marker["rows"]):
+                    unit_files[f"{name}/{f}"] = r["files"][f]["tensors_sha256"]
+        return unit_files, r["cells"]
+
+    for unit_files, unit_cells in ordered_thread_map(read, pool["units"].items(), max_workers=8):
+        files |= unit_files
+        for x, q, ok in unit_cells:
             cells[x][routed_format(pool.get("plan", {}) if ".experts." in x else {}, q, allow_v11=True)] = ok
-    return files, cells, refused, pool["bound"]
+    return files, cells, pool["bound"]
 
 
 def read_wave1(ref, plan, pool_ref, draw):
@@ -228,7 +242,7 @@ def read_wave1(ref, plan, pool_ref, draw):
     L, E, v11 = plan["layers"], plan["experts"], plan_allows_v11(plan)
     menu = [routed_format(plan, r, allow_v11=v11) for r in plan["menus"]["routed"]]
     leaves = [f"{STACK(l)}.{e}.{role}" for l in range(L) for e in range(E) for role in ROLES]
-    files, scored, refused, bound = read_scored_pool(pool_ref)
+    files, scored, bound = read_scored_pool(pool_ref)
     need(len({frozenset(scored.get(x, ())) for x in leaves}) == 1, "the experts of Wave 1 have different menus")
     # Only the formats of Wave 1 that the menu also has. A name holds the codec, so 2.5 bpw URTQ1 is not 2.5 bpw MXL1.
     columns = [i for i, f in enumerate(menu) if f in scored.get(leaves[0], ())]
@@ -245,8 +259,7 @@ def read_wave1(ref, plan, pool_ref, draw):
         b2, count, renders = doc["b2"], doc["contributing"], doc["renders"]
         lost = sorted(x for x, formats in admitted.items() if x not in b2 or b2[x].keys() != formats)
         need(not lost, f"{name}: the receipt does not score each admitted cell of {lost[:4]}, or it scores another one")
-        # A file without an admitted cell has no score. Only a unit with a refused cell can have one.
-        need(renders.items() <= files.items() and {f.partition("/")[0] for f in files.keys() - renders.keys()} <= refused, f"{name}: scored other bytes than those of the pool")
+        need(renders == files, f"{name}: scored other bytes than those of the pool")
         routed.append([[b2[leaf].get(menu[i], math.nan) for i in columns] for leaf in leaves])
         for leaf in b2.keys() - set(leaves):
             for fmt, value in b2[leaf].items():
@@ -255,6 +268,7 @@ def read_wave1(ref, plan, pool_ref, draw):
         reached += np.array([count[x] for x in leaves]).reshape(-1, 3).sum(1) > 0
     total = sum(weights)
     need(covers(rows, targets), "the receipts do not cover each row of the draw once")
+    need(all(counts[x] > 0 for x in scored.keys() - set(leaves)), "a dense unit without a contribution")
     exact = {leaf: {f: float(sum(Fraction(x) * w for x, w in zip(v, weights)) / total) for f, v in menus.items()} for leaf, menus in dense.items()}
     mean = np.average(np.array(routed), axis=0, weights=weights).reshape(L, E, 3, -1)
     visits = np.array([counts[x] for x in leaves], dtype=float).reshape(L, E, 3).sum(2)
