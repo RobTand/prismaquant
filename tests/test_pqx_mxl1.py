@@ -398,9 +398,9 @@ def campaign_env(monkeypatch):
             plane = 16 + 4*span + 72*((k*n+16383)//16384) + 16*exceptions
             return plane + (trellis if wire else ((trellis+255)//256)*256)
 
-        def table(urtq, mx, total, *, mxl1):
+        def table(urtq, mx, total, *, mxl1=0):
             assert mx == 0 and urtq + mxl1 == total and total in (4, 20, 384)
-            return 148*urtq + 8*total if urtq else 0
+            return (148*urtq + 8*total if urtq else 0) + (192*mxl1 + 8*total if mxl1 else 0)
 
         runtime = SimpleNamespace(**(vars(pqx_runtime.contract()) | dict(mxl1_leaf_bytes=price, dsv41_moe_table_bytes=table)))
         monkeypatch.setattr(pqx_runtime, "contract_mxl1", lambda: runtime)
@@ -433,17 +433,8 @@ def test_planner_rejects_missing_capability_ambiguous_rung_and_wrong_role(tmp_pa
             fx.make_plan(tmp_path, topology, text, candidate_formats=offered, must_understand=required)
 
 
-@pytest.mark.parametrize("topology", ["tp1", "tp2"])
-def test_pool_to_solved_release(tmp_path, topology, campaign_env, encoder):
-    fmt = "MXL1_K4_13"
-    menu = dict(routed_moe=[fx.MENU[0], fmt], dense=[fx.FOUR], lm_head=[fx.HEAD])
-    plan, docs = fx.campaign(tmp_path, topology, candidate_formats=menu, must_understand=["per_expert_mixed_k", MXL1_TOKEN], encoder=encoder)
-    # One low-sensitivity expert. Its layer needs a map. The all-MXL1 layer needs none.
-    for doc in docs:
-        for leaf, values in doc["b2"].items():
-            if ".experts." in leaf:
-                weight = 1 if leaf.startswith("layers.0.ffn.experts.0.") else 10
-                values[fx.MENU[0]], values[fmt] = 4*weight, weight
+def _dense_ranks(plan):
+    """The fixed and dense bytes of each rank, without the routed experts."""
     degree = plan["tensor_parallel"]
     ranks = list(plan["fixed_resident"])
     for leaf, u in plan["units"].items():
@@ -457,8 +448,23 @@ def test_pool_to_solved_release(tmp_path, topology, campaign_env, encoder):
         for r in range(degree):
             if u.get("rank", r) == r:
                 ranks[r] += k*n*(6 if leaf == "lm_head" else 4)//8 + 2*(n+k)
+    return ranks
+
+
+@pytest.mark.parametrize("topology", ["tp1", "tp2"])
+def test_pool_to_solved_release(tmp_path, topology, campaign_env, encoder):
+    fmt = "MXL1_K4_13"
+    menu = dict(routed_moe=[fx.MENU[0], fmt], dense=[fx.FOUR], lm_head=[fx.HEAD])
+    plan, docs = fx.campaign(tmp_path, topology, candidate_formats=menu, must_understand=["per_expert_mixed_k", MXL1_TOKEN], encoder=encoder)
+    # One low-sensitivity expert. Its layer holds the tables of both plans. The other layer holds only those of the MXL1 plan.
+    for doc in docs:
+        for leaf, values in doc["b2"].items():
+            if ".experts." in leaf:
+                weight = 1 if leaf.startswith("layers.0.ffn.experts.0.") else 10
+                values[fx.MENU[0]], values[fmt] = 4*weight, weight
+    degree, ranks = plan["tensor_parallel"], _dense_ranks(plan)
     # Each full 128 x 64 trellis uses 3328 B. A TP2 half uses a 1792 B slot.
-    routed = 21*((3328 if degree == 1 else 1792) + 92) + 3*(1024//degree + 512) + 148 + 32
+    routed = 21*((3328 if degree == 1 else 1792) + 92) + 3*(1024//degree + 512) + (148 + 32 + 3*192 + 32) + (4*192 + 32)
     cap = max(ranks) + routed
     solved = fx.solve(tmp_path, docs, tier_rungs=[256, 832], target_rungs=[], uniform_rungs=[], target_resident_bytes=[cap])
     arm = solved["arms"][f"pact-{cap}"]
@@ -854,13 +860,16 @@ def _inventory(plan, costs, assignment):
         k, n = u["in_features"], u["out_features"]
         routed = ".experts." in name
         mx = fmt.startswith("MXL1_")
+        down = routed and name.endswith(".w2")
+        if down:
+            mapped.add((name.split(".")[1], mx))
         if mx:
             info = costs["per_unit"][name][fmt]["mxl1"]
             tr = 4096*2048*int(fmt.split("_")[-1])//32
             wire += tr + 16 + 4*info["span"] + 72*512 + 16*info["exceptions"]
             for r in range(degree):
                 shard = info if degree == 1 else info[u["tp_axis"]][r]
-                ranks[r] += tr//degree + 16 + 4*shard["span"] + 72*512//degree + 16*shard["exceptions"]
+                ranks[r] += tr//degree + 16 + 4*shard["span"] + 72*512//degree + 16*shard["exceptions"] + 192*down
         else:
             rate = {fx.MENU[0]: 1, fx.MENU[-2]: 3, fx.FOUR: 4, fx.HEAD: 6}[fmt]
             wire += k*n*rate//8 + 2*(k+n) + 4
@@ -868,9 +877,6 @@ def _inventory(plan, costs, assignment):
                 n //= degree
             if u.get("tp_axis") == "row":
                 k //= degree
-            down = routed and name.endswith(".w2")
-            if down:
-                mapped.add(name.split(".")[1])
             for r in range(degree):
                 if u.get("rank", r) == r:
                     ranks[r] += k*n*rate//8 + 2*(k+n) + 148*down
@@ -926,19 +932,140 @@ def test_affine_planes_use_exact_tier_dp_with_variable_intercepts():
     assert _owner_rung_bytes(*inputs) is None
 
 
+@pytest.mark.parametrize("lattice", [0, 1, 3, 4])
+@pytest.mark.parametrize("degree", [1, 2])
+def test_layer_tables_reconcile_in_price_binder_curve_release_and_runtime(degree, lattice, campaign_env, monkeypatch):
+    """A layer of four experts with URTQ1 only, both codecs or MXL1 only. All five accounts have the bytes of this inventory."""
+    from prismaquant import pqx_export
+    from prismaquant.pact_exact_v2 import price_assignment
+    from prismaquant.pact_v2_binder import PQX_BYTE_SCOPE, WorkloadCaps, bind_pqx_problem, pqx_cohorts, validate_pqx_assignment
+    from prismaquant.pqx_routed_curve import RoutedCurve
+
+    stack, urtq = "layers.0.ffn.experts", 4 - lattice
+    tables = (148*urtq + 32 if urtq else 0) + (192*lattice + 32 if lattice else 0)
+    expected = 3*lattice*((3328 if degree == 1 else 1792) + 92) + 3*urtq*(1024//degree + 512) + tables
+    assert pqx_runtime.contract_mxl1().dsv41_moe_table_bytes(urtq, 0, 4, mxl1=lattice) == tables
+
+    policy = dict(compat_profile="extended", must_understand=["per_expert_mixed_k", MXL1_TOKEN])
+    units, experts, spans, planes = {}, [{} for _ in range(4)], {}, {}
+    for e, part in enumerate(experts):
+        for p, k, n in ((1, 128, 64), (3, 128, 64), (2, 64, 128)):
+            name, checked = f"{stack}.{e}.w{p}", mxl1.inspect_plane(single(n, k))
+            units[name] = dict(structure="routed_moe", in_features=k, out_features=n, allow_half_bits=True, mxl1=checked.info,
+                               **(dict(tp_axis="row" if p == 2 else "column") if degree == 2 else {}))
+            if e < lattice:
+                part[name], planes[name] = "MXL1_K4_13", checked
+                spans |= {f"{name}.mxl1_trellis": 3328, f"{name}.mxl1_plane": 92}
+            else:
+                part[name] = fx.MENU[0]
+                spans |= {f"{name}.ext.trellis": 1024, f"{name}.su": 2*k, f"{name}.sv": 2*n, f"{name}.urtq1": 4}
+    roles, assignment = pqx_cohorts(units, True, **policy)[1], {n: f for part in experts for n, f in part.items()}
+
+    def price(part, **extra):
+        return validate_pqx_assignment(part, units, roles, True, degree, runtime="vllm-pqx", **policy, **extra)
+
+    assert price(assignment, include_moe_tables=True) == (sum(spans.values()), (expected,)*degree)
+    zero = [0]*degree
+    options = [dict(assignment=part, loss="1", wire_bytes=wire, resident_bytes=list(held), scratch_peak=zero, activation_peak=zero,
+                    phase_ms=dict(capacity=0), operators=[]) for part in experts for wire, held in [price(part)]]
+    problem = bind_pqx_problem(dict(lane="pqx", byte_scope=PQX_BYTE_SCOPE, units=units, blocks=[[o] for o in options], runtime="vllm-pqx",
+                                    fixed=dict(fixed_wire=0, fixed_resident=zero), fixed_wire=0, fixed_resident=zero, **policy),
+                               WorkloadCaps(None, None, None, None))
+    assert price_assignment(problem.plan, tuple(sorted(assignment.items()))).resident_by_rank == (expected,)*degree
+    menus = {(stack, e): [(list(o["assignment"]), [o])] for e, o in enumerate(options)}
+    curve = RoutedCurve(list(menus), menus, {fx.MENU[0]: 256, "MXL1_K4_13": 832}, {(stack, codec): 32 for codec in ("URTQ1", "MXL1")})
+    assert [res for *_, res in curve.points] == [(expected,)*degree]
+    monkeypatch.setattr(pqx_export, "_file_bytes", lambda release, lattice: lattice.update(planes) or dict(spans))
+    plan = dict(release_topology=f"tp{degree}", units=units, tables=[], must_understand=policy["must_understand"])
+    assert pqx_export.release_bytes(None, plan, ()) == (sum(spans.values()), [expected]*degree)
+    if hasattr(campaign_env, "MXL1_RUNTIME_CONTRACT"):
+        assert pqx_runtime.identity_mxl1() == pqx_runtime.PIN_MXL1
+        assert _live_layer_bytes(campaign_env, monkeypatch, units, assignment, degree, lattice) == expected
+
+
+def _live_layer_bytes(reader, monkeypatch, units, assignment, degree, lattice):
+    """Bind one rank with ``Mxl1Handle`` of the installed reader and count it with its census. Only the native plans are stand-ins:
+    each one keeps its tables and its own map. The handle refuses a plan with other bytes."""
+    from vllm_pqx import ops
+
+    def plan(trellises, planes, g2l, *shape, limit, round_expert_bf16):
+        held = [*trellises, *(p.clone() for p in planes), g2l.clone(), torch.zeros(64*len(planes), dtype=torch.uint8)]
+        return SimpleNamespace(resident_tensors=lambda: held, workspace_bytes=lambda rows: 0)
+
+    monkeypatch.setattr(ops, "require_mxl1_moe", lambda device: plan)
+    sizes, pairs, layer = [], [], torch.nn.Module()
+    shapes = {n: (u["in_features"] // (degree if n.endswith("2") else 1), u["out_features"] // (1 if n.endswith("2") else degree)) for n, u in units.items()}
+    for name, (k, n) in shapes.items():
+        sizes += [k*n*13//32] if assignment[name].startswith("MXL1_") else [k*n//8, 2*k, 2*n]
+    layer.register_buffer("slab", torch.zeros(reader.urtq1_moe_slab_bytes(sizes), dtype=torch.uint8))
+    start = 0
+    for name, (k, n) in list(shapes.items())[:3*lattice]:
+        size = k*n*13//32
+        pairs.append((layer.slab[start:start + size].view(torch.int16).view(k//16, n//16, 52), torch.frombuffer(bytearray(single(n, k)), dtype=torch.int16)))
+        start += reader.aligned_slab_slot(size)
+    if pairs:
+        ops.Mxl1Handle(layer, "experts", pairs, tuple(range(lattice)), global_num_experts=4, topk=2, act_limit=10., pool=ops.Urtq1WorkspacePool(), rows=8)
+    if lattice < 4:
+        held = [layer.slab, torch.zeros(148*(4 - lattice), dtype=torch.uint8), torch.zeros(4, dtype=torch.int64)]
+        layer._pqx_urtq1_plans = (SimpleNamespace(plan=SimpleNamespace(resident_tensors=lambda: held)),)
+    return pqx_runtime.census(layer, device="cpu", rc=reader)[0]
+
+
+def test_another_table_contract_of_the_runtime_is_refused(campaign_env, monkeypatch):
+    from prismaquant.pqx_schedule import urtq1_moe_plan_tables
+
+    reader = vars(pqx_runtime.contract_mxl1())
+    units = {f"{LEAF[:-4]}{e}.w{p}": {} for e in range(4) for p in (1, 2, 3)}
+    roles = {n: ("layers.0.ffn.experts", int(n[-4]), n[-2:]) for n in units}
+    names = lambda: urtq1_moe_plan_tables(units, roles, True, 1, "vllm-pqx", must_understand=[MXL1_TOKEN])["layers.0.ffn.experts"]
+    assert names() == {("table", 0, f"{codec}_moe_plan:layers.0.ffn.experts"): (0, (32,)) for codec in ("urtq1", "mxl1")}
+    # The reader before vllm-pqx#36 kept no MXL1 table.
+    old = lambda urtq, mx, total, *, mxl1=0: 148*urtq + 8*total if urtq else 0
+    monkeypatch.setattr(pqx_runtime, "contract_mxl1", lambda: SimpleNamespace(**(reader | dict(dsv41_moe_table_bytes=old))))
+    with pytest.raises(ValueError, match="differ from the runtime"):
+        names()
+
+
+def test_curve_points_have_the_loss_and_bytes_of_real_assignments():
+    """Two layers of three experts. Each map has its own power of two, so a lost, repeated or kept map changes the bytes."""
+    from fractions import Fraction
+    from itertools import product
+    from random import Random
+    from prismaquant.pqx_routed_curve import RoutedCurve
+
+    rng, formats = Random(6661), {fx.MENU[0]: 256, "MXL1_K4_10": 640, "MXL1_K4_13": 832}
+    maps = {("a", "URTQ1"): 8, ("a", "MXL1"): 16, ("b", "URTQ1"): 32, ("b", "MXL1"): 64}
+    experts = [(layer, e) for layer in "ab" for e in range(3)]
+    rows = {e: [dict(assignment={str(e): fmt}, loss=rng.randint(40, 60) - 15*i, resident_bytes=[1000*(rng.randint(2, 9) + 6*i) for _ in range(2)])
+                for i, fmt in enumerate(formats)] for e in experts}
+    every = {}
+    for choice in product(range(3), repeat=6):
+        picked = [rows[e][i] for e, i in zip(experts, choice)]
+        held = sum(maps[plan] for plan in {(layer, "MXL1" if i else "URTQ1") for (layer, _), i in zip(experts, choice)})
+        every[choice] = sum(o["loss"] for o in picked), tuple(held + sum(o["resident_bytes"][r] for o in picked) for r in range(2))
+    curve = RoutedCurve(experts, {e: [([str(e)], rows[e])] for e in experts}, formats, maps)
+    points = [(tag, Fraction(loss, curve.scale), res) for tag, loss, res in curve.points]
+    assert len(points) > 6 and {p[1:] for p in points} <= set(every.values())
+    for tag, loss, budget in points:
+        picks, cert = curve.pack(tag, budget, [], {})
+        found, held = every[tuple(map(list(formats.values()).index, picks))]
+        best = min(cost for cost, res in every.values() if all(a <= b for a, b in zip(res, budget)))
+        assert all(a <= b for a, b in zip(held, budget)) and Fraction(cert["loss_lower_bound"]) <= best <= found <= loss
+
+
 def test_marginal_packing_charges_first_map_and_recovers_last_map():
     from prismaquant.pqx_routed_curve import RoutedCurve
 
     formats = {fx.MENU[0]: 256, "MXL1_K4_10": 640, "MXL1_K4_13": 832}
-    # A non-hull 640 choice is the best feasible residual upgrade. Leaving URTQ1 frees its last map.
+    # A non-hull 640 choice is the best feasible residual upgrade. The only expert leaves URTQ1, so the MXL1 map replaces the last URTQ1 map.
     menus = {("stack", 0): [(["leaf"], [dict(assignment={"leaf": fmt}, loss=loss, resident_bytes=held)
                 for fmt, loss, held in zip(formats, [10, 8, 0], [[10, 10], [20, 22], [28, 29]])])]}
-    curve = RoutedCurve(list(menus), menus, formats, {"stack": 8})
-    tag, loss, res = curve.window([20, 22], [0, 0], [0, 0])[0]
+    curve = RoutedCurve(list(menus), menus, formats, {("stack", "URTQ1"): 8, ("stack", "MXL1"): 8})
+    tag, loss, res = curve.window([28, 30], [0, 0], [0, 0])[0]
     assert (loss, res) == (10, (18, 18))
-    picks, cert = curve.pack(tag, [20, 22], [], {})
+    picks, cert = curve.pack(tag, [28, 30], [], {})
     assert picks == (640,) and cert["method"] == "marginal_sweep_v1"
-    assert curve.pack(tag, [20, 21], [], {})[0] == (256,)
+    assert curve.pack(tag, [28, 29], [], {})[0] == (256,)
     assert not curve.window([18, 17], [0, 0], [0, 0])
 
 
@@ -991,6 +1118,15 @@ def test_exact_all_lattice_budget_includes_every_plane(tmp_path, topology, campa
             k, out = unit["in_features"], unit["out_features"]
             dense += k*out*(6 if n == "lm_head" else 4)//8 + 2*(k+out) + 4
     assert arm["wire_bytes"] == dense + 24*(3840+92)
+    # Each of the two layers keeps the tables of its MXL1 plan. One byte less has to lower the rate of one expert.
+    ranks = [r + 24*((3840 if topology == "tp1" else 2048) + 92) + 2*(4*192 + 32) for r in _dense_ranks(plan)]
+    assert arm["resident_by_rank"] == ranks
+    (tmp_path / "solved").rename(tmp_path / "base")
+    cap = max(ranks)
+    summary = fx.solve(tmp_path, docs, tier_rungs=[640, 768, 832, 896, 960], uniform_rungs=[], target_rungs=[], target_resident_bytes=[cap, cap - 1])
+    assert summary["arms"][f"pact-{cap}"]["tier_counts"] == {"960": 8}
+    arm, _ = solve.verify_arm(summary, tmp_path / "solved", plan, f"pact-{cap - 1}")
+    assert arm["status"] == "complete" and arm["tier_counts"] == {"896": 1, "960": 7} and max(arm["resident_by_rank"]) < cap
 
 
 

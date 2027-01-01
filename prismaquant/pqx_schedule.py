@@ -6,12 +6,12 @@ stays decoupled from solver and encoder internals.
 """
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from functools import partial
 
-from . import exl3_lane, pqx_runtime, pqx_spec, urtq_spec
+from . import exl3_lane, mxl1, pqx_runtime, pqx_spec, urtq_spec
 from .contract_checks import Contract
 from .digests import DIRECT_ASCII_STRICT
 from .pqx_topology import check_expert_owners, mxl1_rank_bytes
@@ -24,12 +24,20 @@ PQX_COMPAT_STRICT = pqx_spec.COMPAT_STRICT
 PQX_RUNTIME = "vllm-pqx"
 
 _default_check = Contract(ValueError, "coverage_error: ")
+#: ``{roles of an expert: {bucket: (table bytes of a local expert, map bytes of a global expert ID)}}`` of the plan of each bucket.
+_PLAN_TABLES = {roles: {"A": (urtq_spec.moe_plan_table_bytes(1, roles, 1) - 8, 8), "B": (128, 4), "C": (0, 0),
+                        "M": (mxl1.mxl1_moe_table_bytes(1, 1) - 8, 8)} for roles in (2, 3)}
 
 
 def runtime_reader(tokens):
     if MXL1_TOKEN in tokens:
         return pqx_runtime.contract_mxl1()
     return pqx_runtime.contract_v2() if URTQ1_QUARTER_RATES_TOKEN in tokens else pqx_runtime.contract()
+
+
+def moe_plan_table(codec, layer):
+    """The ``first_use`` name of the plan tables of a codec in a layer. ``codec`` is a trellis format name or its family."""
+    return f"{codec.partition('_')[0].lower()}_moe_plan:{layer}"
 
 
 def schedule_identity(plan):
@@ -232,7 +240,7 @@ def _check_native_tp_alignment(fmt, axis, i_l, o_l, name, *, check: Contract = _
 
 
 def _classify_moe_expert_bucket(role_formats, role_shapes, gated):
-    """Classify one complete routed expert into Bucket A (trellis), Bucket B (NativeFpMoePlan), or Bucket C (general)."""
+    """Classify one complete routed expert into Bucket A (trellis), B (NativeFpMoePlan), C (general), or M (Mxfp4MoePlan)."""
     expected_roles = ("gate", "up", "down") if gated else ("up", "down")
     if set(role_formats) != set(expected_roles):
         # Ungated checkpoints may label the single up/gate role as "gate" or "up".
@@ -242,7 +250,7 @@ def _classify_moe_expert_bucket(role_formats, role_shapes, gated):
             return None
     fmts = tuple(role_formats.values())
     if all(is_mxl1_format_name(f) for f in fmts):
-        return "C"
+        return "M"
     if all(trellis_lane(f) is not None for f in fmts):
         return "A"
     if len(set(fmts)) == 1 and fmts[0] in pqx_spec.NATIVE_LEAF_FORMATS:
@@ -258,28 +266,28 @@ def _classify_moe_expert_bucket(role_formats, role_shapes, gated):
 
 def pqx_moe_cohort_overhead(assignment, units, roles, gated, degree, *, include_layer_fixed=True,
                             check: Contract = _default_check):
-    """Exact per-rank MoE execution-plan resident overhead for Bucket A (URTQ1) + Bucket B (NativeFpMoePlan) + Bucket C (0 B).
+    """Exact per-rank MoE execution-plan resident overhead for Bucket A (URTQ1), B (NativeFpMoePlan), M (Mxfp4MoePlan) and C (0 B).
 
     Returns ``(marginal_by_rank, fixed_by_rank, layer_buckets)`` where:
     - ``marginal_by_rank[r]`` sums exact per-expert entries:
-        Bucket A: ``48 * roles_n + 4`` per local URTQ1 expert;
+        Bucket A: ``48 * roles + 4`` per local URTQ1 expert;
         Bucket B: ``128`` per local native/BF16 expert;
+        Bucket M: ``192`` per local MXL1 expert;
         Bucket C: ``0`` bytes.
     - ``fixed_by_rank[r]`` sums per-layer fixed metadata (when ``include_layer_fixed=True``):
-        Bucket A (when E_A > 0): ``8 * E_global``;
+        Buckets A and M (each when it has a local expert): ``8 * E_global``;
         Bucket B (when E_B > 0): ``4 * E_global``.
-    - ``layer_buckets`` maps ``(layer, rank)`` -> ``{"A": count, "B": count, "C": count}``.
+    - ``layer_buckets`` maps ``(layer, rank)`` -> ``{"A": count, "B": count, "C": count, "M": count}``.
     """
     req = _make_pqx_require(check)
-    roles_n = 3 if gated else 2
+    tables = _PLAN_TABLES[3 if gated else 2]
     by_expert = defaultdict(dict)
     shapes_by_expert = defaultdict(dict)
     owners_by_expert = {}
-    all_experts_by_layer = defaultdict(set)
-    for name, (layer, expert, proj) in roles.items():
-        all_experts_by_layer[layer].add(expert)
-        if name not in assignment:
+    for name in assignment:
+        if name not in roles:
             continue
+        layer, expert, proj = roles[name]
         unit = units[name]
         owners = pqx_spec.pqx_owner_ranks(unit, degree, name, require=req) or tuple(range(degree))
         n_ranks = len(owners)
@@ -292,7 +300,7 @@ def pqx_moe_cohort_overhead(assignment, units, roles, gated, degree, *, include_
 
     marginal = [0] * degree
     fixed = [0] * degree
-    layer_buckets = defaultdict(lambda: {"A": 0, "B": 0, "C": 0})
+    layer_buckets = defaultdict(lambda: dict.fromkeys(tables, 0))
     for (layer, expert), r_fmts in by_expert.items():
         bucket = _classify_moe_expert_bucket(r_fmts, shapes_by_expert[layer, expert], gated)
         if bucket is None:
@@ -300,18 +308,12 @@ def pqx_moe_cohort_overhead(assignment, units, roles, gated, degree, *, include_
         owners = owners_by_expert[layer, expert]
         for r in owners:
             layer_buckets[layer, r][bucket] += 1
-            if bucket == "A":
-                marginal[r] += 48 * roles_n + 4
-            elif bucket == "B":
-                marginal[r] += 128
+            marginal[r] += tables[bucket][0]
 
     if include_layer_fixed:
+        global_e = Counter(layer for layer, _ in {role[:2] for role in roles.values()})
         for (layer, r), counts in layer_buckets.items():
-            global_e = len(all_experts_by_layer[layer])
-            if counts["A"] > 0:
-                fixed[r] += 8 * global_e
-            if counts["B"] > 0:
-                fixed[r] += 4 * global_e
+            fixed[r] += global_e[layer] * sum(tables[bucket][1] for bucket, n in counts.items() if n)
     return tuple(marginal), tuple(fixed), dict(layer_buckets)
 
 
@@ -321,8 +323,9 @@ def validate_pqx_assignment(assignment, units, roles, gated, degree, *, compat_p
     """Wire and per-rank resident bytes of one assignment. ``runtime="vllm-pqx"`` prices residency from the pinned
     clean-room vllm-pqx contract (URTQ1, native FP8 E4M3, and BF16 leaves only; legacy EXL3 formats fail closed).
 
-    When ``include_moe_tables=True``, adds exact per-rank Bucket A (URTQ1) and Bucket B (NativeFpMoePlan) resident
-    table/map overhead (reconciling to 0 B against ``vllm_pqx.ops.resident_tensors``)."""
+    When ``include_moe_tables=True``, adds the exact per-rank tables and maps of the routed plans
+    (reconciling to 0 B against ``vllm_pqx.ops.resident_tensors``). Otherwise an MXL1 plan adds only the table entry of each
+    expert, because a layer can hold two plans and the binder charges the map of each one once."""
     req = _make_pqx_require(check)
     check.require(runtime in (None, PQX_RUNTIME), f"unknown PQX runtime {runtime!r}")
     pqx_spec.resolve_cohort_capabilities(compat_profile, must_understand)
@@ -335,10 +338,14 @@ def validate_pqx_assignment(assignment, units, roles, gated, degree, *, compat_p
     projections, stacks, urtq, routed_native = {}, {}, {}, {}
     lattice = MXL1_TOKEN in tokens
     if lattice:
-        from .mxl1 import check_experts
-        check_experts({n: "mxl1" if is_mxl1_format_name(f) else "urtq1" if urtq_spec.is_urtq_format_name(f) else f
-                       for n, f in assignment.items()})
+        mxl1.check_experts({n: "mxl1" if is_mxl1_format_name(f) else "urtq1" if urtq_spec.is_urtq_format_name(f) else f
+                            for n, f in assignment.items()})
         check.require(compat_profile == pqx_spec.COMPAT_EXTENDED and degree in (1, 2), "MXL1 profile or degree")
+
+    def entry(name, bucket):
+        """Without ``include_moe_tables`` the down projection of an MXL1 plan pays the table entry of its expert."""
+        return _PLAN_TABLES[3][bucket][0] if lattice and not include_moe_tables and name in roles and roles[name][2] == "down" else 0
+
     for name, fmt in assignment.items():
         unit = units[name]
         owners = pqx_spec.pqx_owner_ranks(unit, degree, name, require=req)
@@ -357,8 +364,7 @@ def validate_pqx_assignment(assignment, units, roles, gated, degree, *, compat_p
                 resident[r] += layout.resident_bytes
             continue
         if is_mxl1_format_name(fmt):
-            from .mxl1 import check_role
-            check_role(name)
+            mxl1.check_role(name)
             rate = parse_mxl1_format_name(fmt)
             check.require(lattice and not unit.get("has_bias") and not unit.get("bias_bytes")
                           and (type(rate) is int or _unit_allows_half_bits(unit, name, native=True, check=check)),
@@ -369,7 +375,7 @@ def validate_pqx_assignment(assignment, units, roles, gated, degree, *, compat_p
             size, held = mxl1_rank_bytes(unit, rate, ranks, runtime=rc if runtime else None)
             wire += size
             for r, amount in zip(ranks, held, strict=True):
-                resident[r] += amount
+                resident[r] += amount + entry(name, "M")
             continue
         check.require(trellis_lane(fmt) is not None or fmt in pqx_spec.NATIVE_LEAF_FORMATS,
                       f"{name}: expected an EXL3, URTQ1, native or BF16 format")
@@ -383,6 +389,7 @@ def validate_pqx_assignment(assignment, units, roles, gated, degree, *, compat_p
                 check.require("native_fp8_fp4" in tokens,
                               f"{name}: routed native expert {fmt} requires must_understand token 'native_fp8_fp4'")
         if name in roles:
+            check.require(not lattice or urtq_spec.is_urtq_format_name(fmt), "only URTQ1 and MXL1 can share routed layers")
             if rate is None:
                 routed_native[roles[name]] = fmt
             elif urtq_spec.is_urtq_format_name(fmt):
@@ -411,10 +418,7 @@ def validate_pqx_assignment(assignment, units, roles, gated, degree, *, compat_p
             if runtime == PQX_RUNTIME:
                 layout = _vllm_pqx_layout(layout, fmt, unit, name, name in roles, i_l, o_l, rc=rc, rate=rate, v11=v11, check=check)
         for r in ranks:
-            resident[r] += layout.resident_bytes
-            if lattice and not include_moe_tables and name in roles and roles[name][2] == "down":
-                check.require(urtq_spec.is_urtq_format_name(fmt), "only URTQ1 and MXL1 can share routed layers")
-                resident[r] += urtq_spec.moe_plan_table_bytes(1, 3, 1) - 8
+            resident[r] += layout.resident_bytes + entry(name, "A")
     pqx_spec.validate_moe_projection_cohorts(projections, gated=gated, compat_profile=compat_profile,
                                              must_understand=must_understand, max_buckets_per_layer=max_buckets_per_layer)
     # P1-16: per_expert_mixed_k and split_gate_up_k apply strictly to trellis rates (matching urtq_spec & vllm_pqx/spec.py).
@@ -441,7 +445,9 @@ def validate_pqx_assignment(assignment, units, roles, gated, degree, *, compat_p
 def urtq1_moe_plan_tables(units, roles, gated, degree, runtime=None, *, must_understand=(), check: Contract = _default_check):
     """``first_use`` identities of each routed layer: the ``Urtq1MoePlan`` device tables on each owning rank.
 
-    They are charged once, and only when an option of that layer selects an URTQ1 expert. Their kind is not
+    With the MXL1 token each expert pays its own table entry, and a layer has two identities on each rank: the global expert
+    map of ``Urtq1MoePlan`` and that of ``Mxfp4MoePlan``. Each one is charged
+    once, and only when an option of that layer selects an expert of its plan (``moe_plan_table``). Their kind is not
     ``family``, so no checkpoint price depends on them. On the pinned vllm-pqx runtime each MoE layer owns one exact
     contiguous slab sized to the sum of 256 B aligned plane slots (0 B base slack, no shared-slab cap), so layers of
     any size price cleanly with no multi-slab refusal."""
@@ -455,13 +461,17 @@ def urtq1_moe_plan_tables(units, roles, gated, degree, runtime=None, *, must_und
     if experts and runtime == PQX_RUNTIME:
         rc = runtime_reader(must_understand)
         price = rc.urtq1_moe_table_bytes
-    if MXL1_TOKEN in must_understand:
-        # The down projection pays the local entry. Only the global map is a first-use cost.
+    lattice = MXL1_TOKEN in must_understand
+    if lattice:
         price = lambda n, roles, total: 8 * total if n else 0
     for layer, owners in experts.items():
-        local = [sum(r in ranks for ranks in owners.values()) for r in range(degree)]
-        tables[layer] = {("table", r, f"urtq1_moe_plan:{layer}"): (0, tuple(price(n, roles_n, len(owners)) if q == r else 0 for q in range(degree)))
-                         for r, n in enumerate(local) if n}
+        total, local = len(owners), [sum(r in ranks for ranks in owners.values()) for r in range(degree)]
+        check.require(not lattice or runtime != PQX_RUNTIME or all(
+            rc.dsv41_moe_table_bytes(n, 0, total, mxl1=total - n)
+            == urtq_spec.moe_plan_table_bytes(n, 3, total) + mxl1.mxl1_moe_table_bytes(total - n, total) for n in (0, 1, total)),
+            f"{layer}: MoE plan tables differ from the runtime")
+        tables[layer] = {("table", r, moe_plan_table(codec, layer)): (0, tuple(price(n, roles_n, total) if q == r else 0 for q in range(degree)))
+                         for codec in (("URTQ1", "MXL1") if lattice else ("URTQ1",)) for r, n in enumerate(local) if n}
     return tables
 
 

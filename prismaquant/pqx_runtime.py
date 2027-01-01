@@ -26,12 +26,12 @@ PIN_V2 = dict(package="vllm_pqx", commit="39edcd79de9c6373bccb65e5df397e74da799c
               schema="vllm_pqx.urtq1_runtime_contract.v2",
               contract_sha256="0bf23998b4fc32adcb8609b4a31d81b01c2eba523241a9371b4a5d8b0aa9ae55",
               source_sha256="1b64214ba74be81b398e50a9db10bbd1850dbfb39bfce8ac9f52f585c601bd3c")
-PIN_MXL1 = dict(package="vllm_pqx", commit="24cce3698ff4a2128d663bde0910fd152e5f9390", schema="vllm_pqx.mxl1.v1",
-                contract_sha256="7bc917e4891d2c1f2533702fd8be7fd59904956ad0e90a7df045762cf0edc776",
-                source_sha256="15853ff20792c0757f74c2f92e6758c8627463eda36c1f91be4a66096e5956c3")
-# The SM121 pqx-ext wheel that serves each opt-in reader.
+PIN_MXL1 = dict(package="vllm_pqx", commit="5aea786cc265ea9735048cdf7e884c33b7247593", schema="vllm_pqx.mxl1.v1",
+                contract_sha256="96bcc12a6a0f3bff242d65bb9e3d5846f1fd7476673cd10f9d4b07923e2c2e35",
+                source_sha256="a54cea4951d558ca3b329add2d056718b4d602c0ac229c76f23f8d2997fdb0fe")
+# The SM121 pqx-ext wheel that serves each opt-in reader: 1e1fcfb for PIN_V2, and 15a83cb (pqx-ext#51) for PIN_MXL1.
 V2_WHEEL_SHA256 = "2b001aeec9057aff8044c3f1ae5506f87d1777861f1fdd59e35a91dbc3612779"
-MXL1_WHEEL_SHA256 = "b3fc593fbe5facf2ef4833dfde8e376a3279a17ed8e83ed4e7ab02d425c847a3"
+MXL1_WHEEL_SHA256 = "bccee4a5c50013b7014a2b8db00f8a23cf983ddcff0752c21a007487eb7b8c23"
 GATE_SCOPE, ROUTE_CENSUS_API = "bind_time_static_route_census", "vllm_pqx.ops.urtq1_route_census"
 ACTIVATION_CONTRACT = "per_leaf_prefill_activation_v2"
 ACTIVATION_CAPABILITY_TOKEN = "per_leaf_activation_precision_v2"

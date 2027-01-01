@@ -299,9 +299,9 @@ def test_accounting_sees_a_missing_byte(solved):
     release, record = export(root, name="count")
     plan = json.loads((root / "plan/plan_inputs.json").read_bytes())
     split = ("embed.weight", ".attn.attn_sink", ".engram.wkv.weight")
-    assert pqx_export.release_bytes(release, plan, split, "vllm-pqx") == (record["stored_bytes"], record["resident_by_rank"])
+    assert pqx_export.release_bytes(release, plan, split) == (record["stored_bytes"], record["resident_by_rank"])
     # The attention sink is 8 F32 values, half on each rank. Without the split each rank would hold 16 B more in each of 2 layers.
-    whole = pqx_export.release_bytes(release, plan, ("embed.weight", ".engram.wkv.weight"), "vllm-pqx")[1]
+    whole = pqx_export.release_bytes(release, plan, ("embed.weight", ".engram.wkv.weight"))[1]
     assert [a - b for a, b in zip(whole, record["resident_by_rank"])] == [32, 32]
 
 
@@ -551,7 +551,7 @@ def test_release_bytes_are_those_of_the_price_for_every_placement(monkeypatch, g
         size = urtq_linear_bytes(u["in_features"], u["out_features"], 2)
         spans |= {f"{name}.ext.trellis": size.trellis_bytes, f"{name}.su": 2 * u["in_features"], f"{name}.sv": 2 * u["out_features"], f"{name}.urtq1": 4}
     monkeypatch.setattr(pqx_export, "_file_bytes", lambda release: dict(spans))
-    got = pqx_export.release_bytes(None, dict(release_topology="tp2", units=units, tables=tables, gated=gated), (), "vllm-pqx")
+    got = pqx_export.release_bytes(None, dict(release_topology="tp2", units=units, tables=tables, gated=gated), ())
     tokens = dict(compat_profile="extended", must_understand=["per_expert_mixed_k"])
     wire, held = validate_pqx_assignment(dict.fromkeys(units, "URTQ1_KA2_M0000"), units, pqx_cohorts(units, gated, **tokens)[1], gated, 2, runtime="vllm-pqx", include_moe_tables=True, **tokens)
     fixed, base = pqx_fixed_bytes(dict(fixed_wire=48, fixed_resident=[48, 48], tables=tables, unified_memory=True))

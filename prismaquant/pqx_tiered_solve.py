@@ -29,7 +29,7 @@ from .pact_v2_cli import replay_proposal_bytes
 from .pqx_b2_pool import POOL_GATE_ESTIMATOR, pool_prices
 from .pqx_b2_receipts import _VerifiedSparseCost
 from .pqx_sparse_costs import sparse_release_costs
-from .pqx_schedule import PQX_RUNTIME, _mixed_native_layers, pqx_schedule_info, schedule_identity, urtq1_moe_plan_tables
+from .pqx_schedule import PQX_RUNTIME, _mixed_native_layers, moe_plan_table, pqx_schedule_info, schedule_identity, urtq1_moe_plan_tables
 from .pqx_spec import EMBEDDING_LOOKUP_OWNERS, HOST_BF16_FORMAT, LOOKUP_STRUCTURES, pqx_lookup_bytes, pqx_owner_ranks
 from .pqx_topology import TOPOLOGIES, check_roster, v1_cache_bytes
 from .urtq_names import MXL1_TOKEN, allows_v11, format_mxl1_name, format_urtq_name, is_mxl1_format_name
@@ -387,8 +387,9 @@ def _variable_arms(joint_specs, schedule, info, experts, menus, rungs, tables, d
 
     formats = {_format(q, schedule): q for q in rungs}
     owner = tuple(range(info.degree))
-    # TP1 and TP2 place every expert on every rank. Each active layer has the same map charge on each rank.
-    fees = {layer: sum(v[1][0] for v in entries.values()) for layer, entries in tables.items()}
+    # TP1 and TP2 place every expert on every rank. Each active plan of a layer has the same map charge on each rank.
+    fees = {(layer, codec): entries["table", 0, moe_plan_table(codec, layer)][1][0]
+            for layer, entries in tables.items() for codec in ("URTQ1", "MXL1")}
     require(all(len(menus[e]) == 1 and all(len(set(o["assignment"].values())) == 1 for o in menus[e][0][1])
                 for e in experts), "MXL1 requires one common rung per expert")
     curve, results = None, {}
@@ -428,7 +429,9 @@ def _plan_joint_arms(joint_specs, schedule, info, experts, owners, menus, losses
     tables = urtq1_moe_plan_tables(info.units, info.roles, info.gated, degree, info.runtime, must_understand=info.must_understand)
     lattice = MXL1_TOKEN in info.must_understand
     mixed = lattice and "URTQ1" in schedule["codec_family"].values()
-    table_res = [0] * degree if lattice else [sum(v[1][r] for t in tables.values() for v in t.values()) for r in range(degree)]
+    # With one routed codec every layer keeps the tables of its plan. _variable_arms prices the maps of a mixed menu.
+    codec = "MXL1" if lattice else "URTQ1"
+    table_res = [sum(v[1][r] for layer, t in tables.items() for k, v in t.items() if k[2] == moe_plan_table(codec, layer)) for r in range(degree)]
     fixed_res = tuple(info.fixed_resident[r] + table_res[r] for r in range(degree))
 
     owner_list = sorted(set(owners))

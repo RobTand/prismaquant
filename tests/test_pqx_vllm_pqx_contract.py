@@ -132,9 +132,11 @@ def test_another_source_with_the_pinned_contract_is_refused(tmp_path, monkeypatc
             check(*args)
 
 
-def test_the_architecture_document_names_the_pin():
+def test_the_architecture_document_names_the_pins():
     text = (Path(__file__).resolve().parents[1] / "docs/ARCHITECTURE.md").read_text(encoding="utf-8")
-    assert all(pqx_runtime.PIN[k] in text for k in ("commit", "contract_sha256", "source_sha256"))
+    pins = pqx_runtime.PIN, pqx_runtime.PIN_V2, pqx_runtime.PIN_MXL1
+    assert all(pin[k] in text for pin in pins for k in ("commit", "contract_sha256", "source_sha256"))
+    assert pqx_runtime.MXL1_WHEEL_SHA256 in text
 
 
 def test_the_deepseek_v41_release_declaration_matches_the_pinned_runtime():

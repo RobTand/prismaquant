@@ -11,10 +11,10 @@ from math import ceil, lcm, prod
 from pathlib import Path
 from threading import Lock
 
-from . import pqx_schedule as _pqx_sched, urtq_spec, exl3_lane, pqx_spec
+from . import pqx_schedule as _pqx_sched, exl3_lane, pqx_spec
 from .pqx_schedule import (
     PQX_BYTE_SCOPE, PQX_COMPAT_STRICT, PQX_RUNTIME, PqxScheduleInfo,
-    _classify_moe_expert_bucket, _mixed_native_layers,
+    _classify_moe_expert_bucket, _mixed_native_layers, moe_plan_table,
 )
 from .urtq_lane import trellis_lane
 from .pqx_runtime import pricing_scope
@@ -608,10 +608,8 @@ def _bind_pqx(schedule, caps, workload):
                          "an isolated time in a declared fused group: the group residual is unmeasured")
         assignment = tuple(sorted(o.assignment.items()))
         components[assignment] = dict(time_source="capacity" if phases == ("capacity",) else o.time_source)
-        needs = set()
-        for n, f in assignment:
-            if n in roles and roles[n][0] not in mixed_native_layers and urtq_spec.is_urtq_format_name(f):
-                needs.update(tables[roles[n][0]])
+        plans = {(roles[n][0], f) for n, f in assignment if n in roles and roles[n][0] not in mixed_native_layers}
+        needs = {k for layer, f in plans for k in tables[layer] if k[2] == moe_plan_table(f, layer)}
         for (layer, r), counts in layer_buckets.items():
             if counts["A"] > 0:
                 needs.add(("table", r, f"urtq1_moe_plan:{layer}"))

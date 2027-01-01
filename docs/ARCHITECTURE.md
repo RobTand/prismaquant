@@ -16876,8 +16876,18 @@ For N rows and K columns, N must divide into groups of 16 and K into groups of 3
 `16 + 4*span + 72*ceil(N*K/16384) + 16*exceptions` bytes. The two most frequent exponent bytes
 share a selector bit. Each other block stores all 16 exponent bytes. TP2 computes the local pair, span
 and exceptions again and keeps the original stretches. Only the routed trellis takes a 256-byte aligned
-slab slot. MXL1 has no device expert table. URTQ1 peers pay 148 bytes per local expert and one global map
-of 8 bytes per expert in the layer. The joint PACT solver prices each option with its actual rank sizes.
+slab slot.
+
+Each routed plan also keeps device tables. Let a layer with E global experts hold U local URTQ1 experts and A
+local MXL1 experts on a rank. `Urtq1MoePlan` adds `148*U + 8*E` bytes if U > 0. `Mxfp4MoePlan` adds
+`192*A + 8*E` bytes if A > 0. A layer with both codecs pays both maps. An all-MXL1 DSV4.1 pool of 40 layers
+and 384 experts adds 3,072,000 B on each rank. In an MXL1 plan each option includes the table entry of its expert, and
+`pqx_schedule.urtq1_moe_plan_tables` gives each map as a first-use cost named `urtq1_moe_plan:<layer>` or
+`mxl1_moe_plan:<layer>`. It refuses prices that differ from `dsv41_moe_table_bytes` of the pinned reader.
+The binder, `RoutedCurve`, the joint solve and `pqx_export.release_bytes` count the same bytes. The exporter
+requires 0 B between the written release and the solve.
+
+The joint PACT solver prices each option with its actual rank sizes.
 For byte-budget arms, the exact tier DP sums the rate-independent plane sizes per expert and rank
 and checks a common integer byte step. Small non-affine and mixed cases use the full discrete solve.
 Larger cases use `pqx_routed_curve`. It sweeps the marginal slopes of the lower hulls, first for total
@@ -16888,7 +16898,8 @@ optimum. The arm reports a dual loss bound and an upper bound on its loss gap in
 The final solve and replay use the pinned expert choices and the original byte caps.
 
 Both local widths of a routed expert must be multiples of 32, including after the TP2 split.
-Use eager execution with CUDA graphs disabled. The native plan needs 0 B of workspace.
+Use eager execution with CUDA graphs disabled. `Mxfp4MoePlan` takes `workspace_bytes(rows)`
+from the workspace pool that it shares with the URTQ1 plans.
 Budget the temporary routing tensors, activation buffers and outputs separately.
 
 The sidecar uses `quant_format=mxl1`, `bits_per_weight`, the MXL1 token and one MoE boundary token.
@@ -16896,9 +16907,13 @@ Replay removes only pricing inputs and per-expert plane inventories to check the
 Both export paths derive the boundary from the pinned model profile and release topology.
 Only an effective URTQ1 quarter rate selects PQX 1.1. The exporter checks stored and per-rank resident
 bytes against the solve and writes `SHA256SUMS`. MXL1 plans require the separate `PIN_MXL1` reader
-at `24cce3698ff4a2128d663bde0910fd152e5f9390` and explicit experiment export. `pqx_stage4_qual`,
+at vllm-pqx commit `5aea786cc265ea9735048cdf7e884c33b7247593` (vllm-pqx#36),
+contract SHA-256 `96bcc12a6a0f3bff242d65bb9e3d5846f1fd7476673cd10f9d4b07923e2c2e35`
+and source SHA-256 `a54cea4951d558ca3b329add2d056718b4d602c0ac229c76f23f8d2997fdb0fe`.
+They also require explicit experiment export. `pqx_runtime` names the SM121 `pqx-ext` wheel of this reader,
+`bccee4a5c50013b7014a2b8db00f8a23cf983ddcff0752c21a007487eb7b8c23` (pqx-ext#51, commit `15a83cb`). `pqx_stage4_qual`,
 `spark_mem_probe`, `spark_mem_worker`, and `dsv41_qm_suite` accept `PIN_MXL1` (PQX 1.0 or 1.1 token
-sets) paired with the pinned SM121 `pqx-ext` wheel (`b3fc593fbe5facf2ef4833dfde8e376a3279a17ed8e83ed4e7ab02d425c847a3`),
+sets) only with that wheel,
 verify the loaded `pqx_ext._urtq` binary byte-for-byte against that wheel, require exact bidirectional
 agreement between `dsv41_mxl1_v1` in `must_understand`, exported MXL1 leaves, and native `mxl1` routes,
 run eager-only experimental Stage 4 qualification (with eager power windows) for routed MXL1 exports

@@ -158,7 +158,8 @@ def load_replay_target(
 ) -> ReplayTarget:
     """Parse one PQX schedule into a structured ``ReplayTarget`` with exact Fraction losses & geometry bytes."""
     info = pqx_schedule_info(schedule, verify_options=True)
-    check.require(not _mixed_native_layers(info.menus, info.roles), f"target {name}: mixed native/trellis MoE not supported")
+    check.require(not _mixed_native_layers(info.menus, info.roles) and "codec_family" not in schedule,
+                  f"target {name}: mixed native/trellis MoE and MXL1 not supported")
     n_ranks = info.degree
     check.require(len(caps) == n_ranks and all(type(c) is int and c > 0 for c in caps),
                   f"target {name}: caps must have {n_ranks} positive integer rank limits")

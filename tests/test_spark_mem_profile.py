@@ -327,7 +327,7 @@ def test_profile_worker_selects_mxl1_runtime_identity_and_verifies_loaded_extens
     spec = spec_from_file_location("prismaquant.spark_mem_worker_mxl1_test", Path(profile.__file__).with_name("spark_mem_worker.py"))
     module = module_from_spec(spec)
     spec.loader.exec_module(module)
-    expected = dict(commit="24cce3698ff4a2128d663bde0910fd152e5f9390", contract_sha256="c" * 64)
+    expected = dict(module.pqx_runtime.PIN_MXL1)
     monkeypatch.setattr(module.pqx_runtime, "identity_mxl1", lambda: expected)
     monkeypatch.setattr(module.pqx_runtime, "identity_v2", lambda: pytest.fail("unexpected identity_v2 call"))
     monkeypatch.setattr(module, "mark", lambda phase, model, caches, **evidence: seen.setdefault(phase, evidence))
