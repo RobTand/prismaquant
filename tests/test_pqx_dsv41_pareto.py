@@ -94,8 +94,18 @@ def dual(q, lam):
     return math.fsum(out + [min(x + lam * float(s.sum()) for x, s in zip(row, size)) for row, size in zip(q.dense_loss, q.dense_size)])
 
 
-CASES = {f"{r}-{s}": (s, r) for r in (1, 2) for s in range(8)}
+CASES = {f"{r}-{s}": (s, r) for r in (1, 2) for s in range(8)} | {f"{r}-{s}-wide": (s, r) for r in (1, 2) for s in range(4)}  # "wide": 1 GiB more in each option.
+
+
+def near_line(ranks, x=2 ** 30, eps=2. ** -24):
+    """Three options one byte apart. In FP64 they have the same priced loss at ``lam = 1``, but the middle one is a vertex."""
+    size = [[x, x - 1], [x, x], [x, x + 1]] if ranks == 2 else [[2 * x - 1], [2 * x], [2 * x + 1]]
+    return S.Problem(np.array([[[2., 1 - eps, 0.]]]), np.array([[size]]), np.array([URTQ1, MXL1, URTQ1]), np.zeros((1, 1)), np.zeros((1, 1, ranks), dtype=np.int64), 8, np.zeros(ranks, dtype=np.int64))
+
+
 EDGE = {
+    "near line": lambda: near_line(1),
+    "near line-tp2": lambda: near_line(2),
     "crossing": crossing,
     "crossing-tp2": lambda: make(crossing().loss, crossing().size[..., 0], crossing().lattice, fee=10, ranks=2),
     "one codec": lambda: make([[[3., 2., 1.]] * 2], [[[1, 2, 3], [5, 7, 8]]], [URTQ1] * 3),
@@ -110,7 +120,10 @@ EDGE = {
 
 
 def each(name):
-    return EDGE[name]() if name in EDGE else drawn(*CASES[name], skew=9 * (CASES[name][0] % 2), fee=(5, 40, 300)[CASES[name][0] % 3])
+    if name in EDGE:
+        return EDGE[name]()
+    q, more = drawn(*CASES[name], skew=9 * (CASES[name][0] % 2), fee=(5, 40, 300)[CASES[name][0] % 3]), 2 ** 30 if name.endswith("wide") else 0
+    return S.Problem(**vars(q) | dict(size=q.size + more, dense_size=q.dense_size + more))
 
 
 @cache
@@ -124,14 +137,14 @@ def test_frontier_is_the_hull_of_every_allocation(name):
     frontier, points = P.pareto_frontier(q, **scope(q, fixed=17)), allocations(name)
     fixed, hull = sum(scope(q, fixed=17)["fixed_resident"]), vertices(points)
     assert frontier.total_bytes.tolist() == [b + fixed for b, _ in hull]
-    assert frontier.predicted_kl.tolist() == pytest.approx([float(kl) for _, kl in hull], rel=1e-14, abs=0)
-    assert frontier.lam.tolist() == pytest.approx([float((x - y) / (b - a)) for (a, x), (b, y) in itertools.pairwise(hull)] + [0], rel=1e-13, abs=0)
+    assert frontier.predicted_kl.tolist() == [float(kl) for _, kl in hull]
+    assert frontier.lam.tolist() == [float((x - y) / (b - a)) for (a, x), (b, y) in itertools.pairwise(hull)] + [0]
     assert (np.diff(frontier.lam) < 0).all()
 
     for m in range(len(frontier)):  # Each vertex has an allocation with its bytes, its loss and its codecs.
         point, row = frontier.point(m), frontier.row(m)
         assert (q.used(point.routed, point.dense) + frontier.fixed_resident).tolist() == list(point.resident_by_rank) == frontier.resident_by_rank[m].tolist()
-        assert point.predicted_kl == q.total(point.routed, point.dense) == pytest.approx(frontier.predicted_kl[m], rel=1e-14, abs=0)
+        assert point.predicted_kl == q.total(point.routed, point.dense) == frontier.predicted_kl[m]
         codecs = [{bool(q.lattice[i]) for i in layer} for layer in point.routed]
         assert point.active_codec_maps == frontier.active_codec_maps[m] == sum(map(len, codecs)) and sum(point.experts_by_rung) == point.routed.size
         assert point.mxl1_experts == frontier.mxl1_experts[m] == sum(bool(q.lattice[i]) for i in point.routed.flat) == point.routed.size - point.urtq1_experts
@@ -145,15 +158,14 @@ LINE = [33.264, 29.502, 29.403, 27.621], [24, 62, 63, 81]  # Options on one line
 @pytest.mark.parametrize("q", [
     make([[[.7, .5, .3, .1]] * 3, [[.3, .2, .1, 0.]] * 3], [[[10, 20, 30, 40]] * 3] * 2, [URTQ1, URTQ1, MXL1, MXL1], [[.9, .7, .5]], [[30, 40, 50]]),
     make([[LINE[0]]], [[LINE[1]]], [URTQ1] * 4), make([[[1.]]], [[[5]]], [MXL1], [LINE[0]], [LINE[1]])], ids=["tenths", "expert", "block"])
-def test_slopes_that_differ_only_in_rounding_keep_the_dual(q):
-    """In FP64, .7 - .5, .5 - .3 and .3 - .1 are three numbers. The frontier can leave out a vertex that is on an edge to the last digit."""
-    frontier = P.pareto_frontier(q, **scope(q))
-    assert (np.diff(frontier.total_bytes) > 0).all() and (np.diff(frontier.lam) < 0).all()
-    for lam in (*frontier.lam[:-1], .005, .01, .02, .03, .09, .1):
-        assert (frontier.predicted_kl + lam * frontier.total_bytes).min() == pytest.approx(dual(q, lam), rel=1e-14)
+def test_slopes_that_differ_only_in_rounding_keep_each_vertex(q):
+    """In FP64, .7 - .5, .5 - .3 and .3 - .1 are three numbers, so their allocations are vertices. Their slopes can have the same FP64 number."""
+    frontier, hull = P.pareto_frontier(q, **scope(q)), vertices(every_allocation(q))
+    assert frontier.total_bytes.tolist() == [b for b, _ in hull] and frontier.predicted_kl.tolist() == [float(kl) for _, kl in hull]
+    assert frontier.lam.tolist() == [float((x - y) / (b - a)) for (a, x), (b, y) in itertools.pairwise(hull)] + [0]
     for m in range(len(frontier)):
         point = frontier.point(m)
-        assert point.total_bytes == frontier.total_bytes[m] and point.predicted_kl == pytest.approx(frontier.predicted_kl[m], rel=1e-14)
+        assert (point.total_bytes, point.predicted_kl) == (frontier.total_bytes[m], frontier.predicted_kl[m]) and 0 <= point.dual_gap <= math.ulp(point.predicted_kl)
 
 
 @pytest.mark.parametrize("name", [*CASES, *EDGE])
@@ -197,7 +209,7 @@ def test_frontier_of_a_complete_model(ranks, capsys):
         assert (frontier.predicted_kl + lam * frontier.total_bytes).min() == pytest.approx(S._relax(q, [lam] * ranks)[0], rel=1e-12, abs=0)
     for m in range(0, len(frontier), len(frontier) // 5):
         point = frontier.point(m)
-        assert point.total_bytes == frontier.total_bytes[m] and point.predicted_kl == pytest.approx(frontier.predicted_kl[m], rel=1e-12, abs=0)
+        assert point.total_bytes == frontier.total_bytes[m] and point.predicted_kl == frontier.predicted_kl[m] and 0 <= point.dual_gap <= math.ulp(point.predicted_kl)
         assert (point.mxl1_experts, point.active_codec_maps) == (frontier.mxl1_experts[m], frontier.active_codec_maps[m])
 
 
@@ -212,10 +224,9 @@ def test_the_exact_allocation_has_the_loss_of_each_vertex(name):
         cap = int(frontier.resident_by_rank[m].max())
         point = P.pareto_point_at_cap(q, cap, **same)
         _, _, proof = S.allocate_winners(S.Problem(**vars(q) | dict(room=cap - frontier.fixed_resident)))
-        assert abs(proof["loss"] - frontier.predicted_kl[m]) <= 1e-12 and point.predicted_kl == proof["loss"] and point.certificate == proof
-        assert proof["optimal"] and max(point.resident_by_rank) <= cap and abs(point.dual_gap) <= 1e-12
-        assert point.lam == math.fsum(proof["multipliers"]) / ranks and point.lam in (0, pytest.approx(frontier._high(m), rel=1e-9), pytest.approx(frontier.lam[m], rel=1e-9))
-        assert frontier.point(m).dual_gap == 0 == frontier.max_rank_imbalance_bytes[m]
+        assert proof["loss"] == frontier.predicted_kl[m] == point.predicted_kl and point.certificate == proof and proof["optimal"] and max(point.resident_by_rank) <= cap
+        assert (point.lam, point.lam_high) == (frontier.lam[m], frontier._high(m))  # Each vertex is a kink.
+        assert all(0 <= x.dual_gap <= math.ulp(x.predicted_kl) for x in (point, frontier.point(m))) and frontier.max_rank_imbalance_bytes[m] == 0
 
 
 @pytest.mark.parametrize("seed", range(6))
@@ -226,12 +237,68 @@ def test_ranks_of_different_size_keep_a_valid_bound(seed):
         point = frontier.point(m)
         cap = max(point.resident_by_rank)
         proof = S.allocate_winners(S.Problem(**vars(q) | dict(room=cap - frontier.fixed_resident)))[2]
-        assert point.dual_bound <= proof["loss"] + 1e-12 and proof["loss"] <= point.predicted_kl + 1e-12
+        assert proof["optimal"] and point.dual_bound <= proof["loss"] <= point.predicted_kl
         if point.lam:
             assert point.dual_bound == pytest.approx(S._relax(S.Problem(**vars(q) | dict(room=cap - frontier.fixed_resident)), [point.lam] * 2)[0], rel=1e-9)
         assert point.max_rank_imbalance_bytes == abs(point.resident_by_rank[0] - point.resident_by_rank[1]) and point.dual_gap == pytest.approx(point.lam * point.max_rank_imbalance_bytes, abs=1e-14)
         unequal += point.max_rank_imbalance_bytes > 0
     assert unequal
+
+
+@pytest.mark.parametrize("ranks", [1, 2])
+@pytest.mark.parametrize("x,eps", [(2 ** 30, 2. ** -24), (2 ** 23, 2. ** -32)])
+def test_bytes_that_all_options_share_hide_no_vertex(ranks, x, eps):
+    q = near_line(ranks, x, eps)
+    frontier, whole = P.pareto_frontier(q, **scope(q)), 2 * x + 8 * ranks
+    assert frontier.total_bytes.tolist() == [whole - 1, whole, whole + 1] and frontier.lam.tolist() == [1 + eps, 1 - eps, 0] and frontier.predicted_kl.tolist() == [2, 1 - eps, 0]
+    middle = P.pareto_point_at_lambda(q, 1, **scope(q))
+    assert middle.predicted_kl == middle.dual_bound == frontier.point_at_bytes(whole)["kl_lower_bound"] == 1 - eps and frontier.point(0).dual_bound <= (1 - eps if ranks == 2 else 2)
+    cap = P.pareto_point_at_cap(q, whole // ranks, **scope(q))
+    assert cap.routed.tolist() == [[1]] and cap.certificate["optimal"] and cap.dual_bound == 1 - eps
+
+
+@pytest.mark.parametrize("loss,size,cap,lam,high", [
+    ([2., 0.], [[10, 9], [10, 13]], 19, .25, .25), ([2., 0.], [[10, 9], [10, 13]], 18, .25, math.inf), ([2., 0.], [[10, 9], [10, 11]], 18, .5, math.inf),
+    ([12., 2., 0.], [[9, 9], [10, 9], [10, 11]], 18, .5, 5.5), ([12., 2., 0.], [[9, 9], [10, 9], [10, 11]], 19, 0, .5), ([12., 2., 0.], [[9], [10], [11]], 18, 2, 10)])
+def test_price_at_a_cap_is_the_slope_of_the_relaxation(loss, size, cap, lam, high):
+    """Inside an edge both prices are equal. At a kink they are those of its two sides. The price is for one byte of all ranks, so it is half of that for one byte on each of two ranks."""
+    ranks = len(size[0])
+    q = S.Problem(np.array([[loss]]), np.array([[size]]), np.array([URTQ1] * len(loss)), np.zeros((1, 1)), np.zeros((1, 1, ranks), dtype=np.int64), 8, np.zeros(ranks, dtype=np.int64))
+    point = P.pareto_point_at_cap(q, cap, **scope(q))
+    assert (point.lam, point.lam_high, point.dkl_per_gb) == (lam, high, lam * 1e9) and point.certificate["optimal"]
+
+
+@pytest.mark.parametrize("ranks", [1, 2])
+def test_a_cap_without_a_proof_is_an_error(ranks):
+    q = make([[[1., 0.]]] * 5, [[[10, 20]]] * 5, [URTQ1, MXL1], ranks=ranks)
+    with pytest.raises(ValueError, match="no proof of the least KL at 110 B: .*open codec maps.* relative gap is 0.4"):
+        P.pareto_point_at_cap(q, 110, **scope(q))
+    point = P.pareto_point_at_cap(q, 110, **scope(q), require_optimal=False)
+    assert point.certificate["optimal"] is False and point.dual_bound <= 3 < point.predicted_kl and max(point.resident_by_rank) <= 110
+
+
+def test_a_window_has_only_supported_vertices():
+    """The allocation of 20 B has a smaller product, but it is above the hull. ``pareto_point_at_cap`` finds it."""
+    q = make([[[3., 2.625, 2.]]], [[[10, 20, 30]]], [URTQ1, MXL1, URTQ1], fee=0)
+    frontier = P.pareto_frontier(q, **scope(q))
+    assert frontier.total_bytes.tolist() == [10, 30]
+    for gamma in (1, 1e3, 1e308):  # A large gamma selects the fewest bytes, and never a vertex outside the window.
+        assert P.pareto_point_at_elasticity(frontier, gamma, min_bytes=20, max_bytes=30).total_bytes == 30
+        assert P.pareto_point_at_elasticity(frontier, gamma, max_bytes=20).total_bytes == 10 == P.pareto_point_at_elasticity(frontier, gamma).total_bytes
+    with pytest.raises(ValueError, match="no vertex between 20 and 20"):
+        P.pareto_point_at_elasticity(frontier, 1, min_bytes=20, max_bytes=20)
+    assert P.pareto_point_at_cap(q, 20, **scope(q)).predicted_kl == 2.625
+    zero = P.pareto_frontier(EDGE["zero losses"](), **scope(EDGE["zero losses"]()))
+    for gamma in (1e-308, 1, 1e308):  # A KL of zero wins.
+        assert P.pareto_point_at_elasticity(zero, gamma).predicted_kl == 0
+
+
+def test_zero_bytes_have_no_elasticity_before_the_first_vertex():
+    for loss in ([3., 1.], [3., 0.], [0., 0.]):
+        q = make([[loss]], [[[0, 10]]], [URTQ1, MXL1], fee=0)
+        frontier = P.pareto_frontier(q, **scope(q))
+        row, point = frontier.row(0), frontier.point(0)
+        assert row["total_bytes"] == 0 and row["elasticity_high"] is None is point.elasticity_high and row["elasticity_low"] == point.elasticity_low == (0 if loss[0] else None)
 
 
 @pytest.mark.parametrize("gamma", [.01, .3, 1, 2.5, 20])
@@ -268,17 +335,19 @@ def test_elasticity_with_a_zero_loss_and_invalid_requests():
         P.pareto_point_at_elasticity(frontier, 1, **scope(q))
 
 
-def test_ladder_brackets_each_size():
-    q = drawn(0)
+@pytest.mark.parametrize("name", ["1-0", "2-1", "1-2-wide", "2-3-wide", "near line", "near line-tp2"])
+def test_ladder_brackets_each_size(name):
+    q = each(name)
     frontier, points = P.pareto_frontier(q, **scope(q)), every_allocation(q)
     size = frontier.total_bytes.tolist()
     targets = [*size, *(n + 1 for n in size), *((a + b) // 2 for a, b in itertools.pairwise(size)), size[-1] * 2]
     for target, row in zip(targets, frontier.summary_ladder(targets), strict=True):
         assert row["target_bytes"] == target and row["total_bytes"] == max(n for n in size if n <= target)
         assert row["next"] is None if target >= size[-1] else row["next"]["total_bytes"] == min(n for n in size if n > target)
-        best = float(min(kl for b, kl in points if b <= target))
-        assert row["kl_lower_bound"] - 1e-12 <= best <= row["predicted_kl"] + 1e-12
-        assert row["elasticity_low"] == pytest.approx(row["total_bytes"] * row["dkl_per_gb"] / 1e9 / row["predicted_kl"], rel=1e-14)
+        best = min(kl for b, kl in points if b <= target)  # A fraction, and no comparison has a tolerance.
+        assert row["kl_lower_bound"] <= best and float(best) <= row["predicted_kl"]
+        assert row["dual_gap"] == row["predicted_kl"] - row["kl_lower_bound"] >= 0 and row["cap_basis"] == "total_bytes" and (target not in size or row["dual_gap"] <= math.ulp(row["predicted_kl"]))
+        assert row["elasticity_low"] == (pytest.approx(row["total_bytes"] * row["dkl_per_gb"] / 1e9 / row["predicted_kl"], rel=1e-14) if row["predicted_kl"] else None)
     with pytest.raises(ValueError, match="the smallest allocation has"):
         frontier.point_at_bytes(size[0] - 1)
 
@@ -295,7 +364,9 @@ def test_invalid_problems_and_requests_are_refused():
         for change, message in ((dict(fixed_resident=[0, 0]), "each rank"), (dict(fixed_resident=[-1]), "each rank"), (dict(quantizable_params=0), "positive integer")):
             with pytest.raises(ValueError, match=message):
                 run(q, **scope(q) | change)
-    for lam in (0, -1e-9, math.inf, math.nan):
+    with pytest.raises(ValueError, match="no finite price"):
+        P.pareto_point_at_lambda(make([[[1., 0.]]], [[[2 ** 40, 2 ** 41]]], [URTQ1] * 2), 1e298, **SCOPE, fixed_resident=[0])
+    for lam in (0, -1e-9, math.inf, math.nan, 1e308):
         with pytest.raises(ValueError, match="positive and finite"):
             P.pareto_point_at_lambda(q, lam, **scope(q))
     with pytest.raises(ValueError, match="exceed the byte cap"):
@@ -340,6 +411,21 @@ def test_command_reads_a_sealed_selection_and_a_recipe_and_writes_nothing_there(
     assert [r["total_bytes"] for r in doc["ladder"]] == [low, high] and doc["points"].keys() == {"at_lambda", "at_elasticity"} and doc["ladder"][1]["next"] is None
     assert doc["points"]["at_lambda"]["dkl_per_gb"] == pytest.approx(1e5) and summary["smallest"]["elasticity_high"] is None
 
+    assert doc["points"]["at_elasticity"]["window_scope"] == "supported_vertices" and all(r["cap_basis"] == "total_bytes" and 0 <= r["dual_gap"] for r in doc["ladder"])
+    assert call(selection, "--target", "two", "--at-elasticity", 2)["points"]["at_elasticity"]["window_scope"] == "all_allocations"
+    steep = call(selection, "--target", "two", "--at-elasticity", 1e308, "--min-gb", high / 1e9, "--max-gb", high / 1e9)["points"]["at_elasticity"]
+    assert steep["total_bytes"] == high and steep["lam"] == 0 < steep["lam_high"]
+    with pytest.raises(SystemExit):
+        P.main(["--help"])
+    assert " ".join(capsys.readouterr().out.split()).count("supported") == 3
+
+    for lam in (1e308, 1e302):
+        refused("finite", selection, "--target", "one", "--at-lambda", lam)
+    refused("OverflowError", selection, "--target", "one", "--ladder-gb", "inf")
+    with monkeypatch.context() as patch:
+        patch.setattr(P, "allocate_winners", lambda q: (lambda a, b, proof: (a, b, proof | dict(optimal=False, refusal="a limit", relative_gap=.4)))(*S.allocate_winners(q)))
+        refused("no proof of the least KL", selection, "--target", "one", "--at-cap-bytes", v6.policy["targets"]["one"]["cap_bytes"], "--json-out", reports / "none.json")
+    assert not (reports / "none.json").exists()
     refused("--target is one of", selection)
     refused("the folder of a campaign is read-only", selection, "--target", "one", "--json-out", out / "new.json")
     refused("FileExistsError", selection, "--target", "one", "--json-out", reports / "one.json")

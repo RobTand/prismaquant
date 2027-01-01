@@ -15220,9 +15220,15 @@ It pins the winners of each byte cap. Only the winners that no prior seed holds 
 * `python -m prismaquant.pqx_dsv41_pareto` reads the frontier of KL against resident bytes from a sealed `selection.json`, or from a recipe and the folder of its
   finished probes (`--probes-dir`). It only reads the campaign, and it is not a stage of the DAG. `--at-lambda`, `--at-elasticity` and `--at-cap-bytes` each give one point, and
   `--ladder-gb` gives the vertices around each size. `--plan-inputs` prices another Stage 0 plan with the same probes. The frontier has each vertex of the lower convex
-  hull of all allocations, over the bytes of all ranks together. Only `--at-cap-bytes` has a cap for each rank, and it is the solve of `dsv41_select`. `dual_bound` is a lower bound of the
-  KL for the largest rank of a point, also when the ranks differ. `bpp` has the resident bits without the fixed tensors, so it is not the wire `bpp` of a release solve.
+  hull of all allocations, over the bytes of all ranks together. Its comparisons are exact.
   The command writes one new file (`--json-out`), and refuses a path in the output of a campaign or beside its inputs.
+* `--at-cap-bytes` has a cap for each rank, and it is the solve of `dsv41_select`. Without a proof of the least KL, it is an error. `lam` is the KL that the convex relaxation
+  saves for the next byte of all ranks, and `lam_high` is that of the last byte. They differ only at a kink.
+* `--at-elasticity` has the least `KL * bytes ** gamma` of all allocations (`window_scope: all_allocations`). With `--min-gb` or `--max-gb`, only the frontier vertices in the window count
+  (`supported_vertices`). Another allocation in the window can then have a smaller product.
+* Each lower bound of the KL is rounded down. `dual_bound` is for a cap of each rank: the largest rank of the point, or the cap of the request. `kl_lower_bound` of a ladder row is
+  for `target_bytes` on all ranks together (`cap_basis: total_bytes`), and `dual_gap` is the distance of the KL to its bound.
+* `bpp` has the resident bits without the fixed tensors, so it is not the wire `bpp` of a release solve.
 
 Each encode unit uses `cache_group=dsv41_source:L<layer>` with a two-digit layer number, or `dsv41_source:head`.
 The scheduler can send ready units of the same layer to several eligible GPUs in one tick.
