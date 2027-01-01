@@ -198,7 +198,7 @@ def _read_pool(root, plan, evidence, workers):
     contract = manifest.get("numeric_contract")
     check.require("numeric_contract" not in manifest or contract == ROUTED_ENCODER and not federated and base_pool is None,
                   "unsupported pool encoder contract")
-    inputs = RoutedInputs()
+    inputs = RoutedInputs(manifest.get("fleet"))
     reader = partial(_read_item, str(root), evidence, federated=federated, allow_v11=allows_v11(plan),
                    base_pool=base_pool, numeric_contract=contract, sparse=sparse is not None, seeded=seeded)
     records = ordered_process_map(reader, items, max_workers=workers)
@@ -217,7 +217,7 @@ def _read_pool(root, plan, evidence, workers):
             check.require(not expected, f"{name}: missing sparse pool cells")
         for row, data, digest in part:
             if "samples" in row:
-                check.require(inputs.consistent(row), f"{row['leaf']}: inconsistent encoder inputs")
+                check.require(inputs.consistent(row), f"{row['leaf']}: inconsistent encoder inputs, or an unknown producer {row['host']}")
             unit, fmt = leaves.get(row["leaf"]), row["format"]
             check.require(unit is not None and (unit, fmt) not in cells, f"{data}: unknown or duplicate cell {row['leaf']}|{fmt}")
             check.require(row["shape"] == [units[unit]["out_features"], units[unit]["in_features"]], f"{unit}|{fmt}: the shape differs from the plan")

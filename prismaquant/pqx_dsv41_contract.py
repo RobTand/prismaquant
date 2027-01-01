@@ -46,17 +46,20 @@ def valid_routed_price(row, *, numeric_contract):
 
 
 class RoutedInputs:
-    """All projections of an expert share one visit count. Each leaf shares its prices across the rates of one host: the last bits of an FP32 price
-    differ between a Spark and celestia, so its digest cannot compare two hosts."""
+    """All projections of an expert share one visit count. Each leaf shares one price digest across the rates of one numerical family of hosts.
 
-    def __init__(self):
-        self.samples, self.prices = {}, {}
+    ``fleet`` = ``{host: family}`` of the pinned fleet. An unknown host is never consistent. Without a fleet, all rows are of one family. The last bits of
+    an FP32 price differ between a Spark and celestia, so only the digest can differ between two families. In 539 units of Wave B, 5,433 leaves had cells
+    of both families. Each one had equal counts of visits and floored rows, so these counts must agree on all hosts."""
+
+    def __init__(self, fleet=None):
+        self.fleet, self.samples, self.floors, self.prices = fleet, {}, {}, {}
 
     def consistent(self, row):
-        leaf, n = row["leaf"], row["samples"]
-        price = row.get("price_sha256"), row["floored_rows"]
-        return (self.samples.setdefault(leaf.rsplit(".", 1)[0], n) == n
-                and self.prices.setdefault((leaf, row.get("host")), price) == price)
+        leaf, n, price = row["leaf"], row["samples"], row.get("price_sha256")
+        family, floor = self.fleet and self.fleet.get(row.get("host")), (row["floored_rows"], price is None)
+        return ((self.fleet is None or family is not None) and self.samples.setdefault(leaf.rsplit(".", 1)[0], n) == n
+                and self.floors.setdefault(leaf, floor) == floor and self.prices.setdefault((leaf, family), price) == price)
 
 
 PLANES = ("ext.trellis", "urtq1", "su", "sv")

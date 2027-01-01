@@ -69,6 +69,7 @@ def seed_record(unit, codes, capture_sha256):
     r, _ = load_dsv41_json(**pin)
     pooled = r.get("schema") == "dsv41.pool_unit.v2"
     need(pooled or r.get("schema") == "dsv41.encode_unit.v1", f"{pin['path']}: not a unit record")
+    need(r.get("env", {}).get("WSC_HOST", r["host"]) == r["host"], f"{pin['path']}: another producer host")
     code = r["code_sha256"] if "code_sha256" in r else r["bind"]["manifest_sha256"]  # A pool of one encoder names it only in the bind.
     need(code in codes and "verified" not in r and r["job"]["exit"] == 0
          and (r["bind"]["capture_manifest_sha256"] if pooled else r["capture"]["sha256"]) == capture_sha256, f"{pin['path']}: another encoder, capture or job")
@@ -166,8 +167,10 @@ def check_sparse_manifest(m, plan):
          and bytes_sha256hex(encode_dsv41_json(m["plan"])) == m["bound"]["plan_sha256"]
          and set(m["units"]) == {u["id"] for u in plan["units"]}, "invalid sparse pool binding")
     check_sparse_plan(plan, plan)
+    fleet = m.get("fleet", {})
+    need(isinstance(fleet, dict) and all(isinstance(x, str) and x for row in fleet.items() for x in row) and bool(fleet) is ("fleet" in m), "invalid producer fleet")
     if is_probe_plan(plan):
-        need(plan["probe_wave"] is not None and not {"anchor_candidates", "C_0", "native_source"} & m.keys(), "a pool of probe winners has no anchor")
+        need(plan["probe_wave"] is not None and fleet and not {"anchor_candidates", "C_0", "native_source"} & m.keys(), "a pool of probe winners names its producer fleet and has no anchor")
     else:
         need(m.get("anchor_candidates") == anchor_candidates(plan) and "C_0" not in m
              and ("native_source" in m) == has_native(plan), "invalid frozen C_0 candidates or native source")

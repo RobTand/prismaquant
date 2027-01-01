@@ -886,6 +886,11 @@ def _prior_seed(spec):
     return dict(manifest_sha256=sha, code_sha256=doc["code_sha256"])
 
 
+def _producer_fleet(spec):
+    """The numerical family of each pinned host. The reader of a pool compares price digests only inside one family."""
+    return dict(fleet={h: v["kind"] for h, v in spec["pins"]["fleet"].items()}) if "fleet" in spec["pins"] else {}
+
+
 def _seed_part(unit, plan, codes, capture_sha256):
     """The record of a seeded unit, cut to the cells that the plan takes from it. The seal then reads and hashes each of its files as for a new unit."""
     from .pqx_dsv41_sparse import expert_file, seed_record
@@ -940,6 +945,7 @@ def seal_pool(spec, output):
             metadata = dict(plan=plan) if is_probe_plan(plan) else dict(plan=plan, anchor_candidates=sparse.anchor_candidates(plan))
             if seeded:
                 seed = metadata["prior_seed"] = _prior_seed(spec)
+            metadata |= _producer_fleet(spec)
             native = {}
             if sparse.has_native(plan):
                 metadata["native_source"] = spec.get("native_source")
@@ -957,6 +963,8 @@ def seal_pool(spec, output):
             need(spec["code_sha256"] in code, "foreign sparse encoder identity")
             by_id = {u["id"]: u for u in plan["units"]}
             records |= {n: _seed_part(u, plan, seed["code_sha256"], spec["capture"]["sha256"]) for n, u in seeded.items()}
+            foreign = {r["host"] for r in records.values() if "host" in r} - metadata["fleet"].keys() if "fleet" in metadata else ()
+            need(not foreign, f"the pinned fleet has no producer {sorted(foreign)}")
         pool = output / "pool"
         pool.mkdir(parents=True)
         bound = dict(manifest_sha256=code.pop(), capture_manifest_sha256=spec["capture"]["sha256"], plan_sha256=spec["plan"]["sha256"], depth_receipt_sha256=spec["depth"]["sha256"], generation_id=spec["generation_id"], pool=str(pool))
@@ -2203,7 +2211,7 @@ def accept_dsv41(stage, spec, output):
             need(pool.bound == dict(manifest_sha256=spec["code_sha256"], capture_manifest_sha256=spec["capture"]["sha256"],
                                     plan_sha256=spec["plan"]["sha256"], depth_receipt_sha256=spec["depth"]["sha256"],
                                     generation_id=spec["generation_id"], pool=str(manifest.parent), **({SEED_CODE: digest(seed["code_sha256"])} if seed else {}))
-                 and m.get("native_source") == spec.get("native_source") and m.get("prior_seed") == seed, "foreign sparse seal")
+                 and m.get("native_source") == spec.get("native_source") and m.get("prior_seed") == seed and m.get("fleet") == _producer_fleet(spec).get("fleet"), "foreign sparse seal")
             for name, u in pool.units.items():
                 record = pool.record(u)
                 need(record["unit_record_sha256"] == (u["seed"] if "seed" in u else spec["units"][name])["sha256"], f"{name}: another accepted unit")
@@ -2602,7 +2610,7 @@ def _judges(docs, fleet, family):
 def _seal_request(docs, base):
     """The pins and the resources of a seal that reads every payload byte again."""
     pins, slow = docs["pins"], dict(cores=max(base.cores, 8), walltime_s=max(base.walltime_s, 10800), ttl_s=max(base.ttl_s, 10800))
-    return dict(pins=dict(capture=pins["capture"], guard=pins["guard"], source=checkpoint(pins["source"]))), replace(base, **slow)
+    return dict(pins=dict(capture=pins["capture"], guard=pins["guard"], source=checkpoint(pins["source"]), fleet=pins["fleet"])), replace(base, **slow)
 
 
 def _unit_nodes(docs, plan, add, gpu, fleet, units, first, request, *, start="dsv41_capture", gate="dsv41_depth_gate", candidates=None):
