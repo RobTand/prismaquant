@@ -27,6 +27,7 @@ ARG PQX_EXT_WHEEL_SHA256=
 RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
     --mount=type=bind,source=.,target=/src,readonly \
     set -eu; \
+    export PIP_CACHE_DIR=/root/.cache/pip; \
     case "$TARGETARCH" in \
       amd64) default_sha="$PQX_EXT_SHA256_AMD64" ;; \
       arm64) default_sha="$PQX_EXT_SHA256_ARM64" ;; \

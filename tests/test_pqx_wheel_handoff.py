@@ -304,7 +304,8 @@ def install(request, tmp_path):
     (context / NAME).symlink_to(outside)
     log, provenance = tmp_path / "pip.log", tmp_path / "installed.sha256"
     pip = tmp_path / "pip"
-    pip.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$LOG"\n'
+    pip.write_text('#!/bin/sh\n[ "$PIP_CACHE_DIR" = /root/.cache/pip ] || echo "PIP_CACHE_DIR=$PIP_CACHE_DIR" >&2\n'
+                   'printf "%s\\n" "$*" >> "$LOG"\n'
                    'case "$*" in *--require-hashes*) cat >> "$LOG" ;; esac\n')
     pip.chmod(0o755)
     snippet = source[source.index("set -eu;"):source.index("WORKDIR")].replace("\\\n", "")
@@ -317,6 +318,7 @@ def install(request, tmp_path):
             env["PQX_EXT_VERSION"] = version
         result = subprocess.run(["/bin/sh", "-c", snippet], env=env, capture_output=True, text=True,
                                 stdin=subprocess.DEVNULL, timeout=10)
+        assert "PIP_CACHE_DIR=" not in result.stderr, result.stderr
         calls = log.read_text().splitlines() if log.exists() else []
         if fails:
             assert result.returncode != 0 and not provenance.exists(), result
@@ -336,8 +338,8 @@ def install(request, tmp_path):
                 base + index + "torch==2.14.1+rocm7.14 triton-rocm==3.8.0 rocm-sdk-core==7.14.1 "
                 "rocm-sdk-libraries==7.14.1 rocm-sdk-device-gfx1100==7.14.1 rocm-sdk-device-gfx1151==7.14.1 "
                 "rocm-sdk-device-gfx1200==7.14.1 rocm-sdk-device-gfx1201==7.14.1",
-                "install --only-binary=:all: filelock typing-extensions>=4.10.0 setuptools>=77.0.3 "
-                "sympy>=1.13.3 networkx>=2.5.1 jinja2 fsspec>=0.8.5 numpy==2.3.5 urllib3==2.6.3 "
+                "install --only-binary=:all: filelock==4.7.0 typing-extensions==4.16.0 setuptools==84.2.1 "
+                "sympy==1.14.0 networkx==3.7 jinja2==3.1.6 fsspec==2026.9.0 numpy==2.3.5 urllib3==2.6.3 "
                 "packaging==25.0 cryptography==46.0.5",
                 "install --only-binary=:all: --no-binary=rocm --no-deps --no-build-isolation --require-hashes "
                 + index + "-r /dev/stdin",
@@ -420,9 +422,13 @@ def test_native_image_pins():
     for image in (cuda, rocm):
         for arg in ("VERSION=0.4.1", "WHEEL_FILE=", "WHEEL_URL=", "WHEEL_SHA256="):
             assert f"ARG PQX_EXT_{arg}" in image.splitlines()
+        mount = "RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked "
+        install, = (line for line in image.replace("\\\n", "").splitlines() if line.startswith(mount))
+        install = " ".join(install.split())
+        assert install.index("set -eu; export PIP_CACHE_DIR=/root/.cache/pip;") < install.index("pip install")
         for token in ("--mount=type=bind,source=.,target=/src,readonly", "sha256sum --check",
                       "chmod 0444 /opt/prismaquant/pqx-ext-wheel.sha256"):
-            assert token in image
+            assert token in install
     relay = (images / "Dockerfile.pq-relay").read_text()
     for token in ("USER 65532:65532", "HEALTHCHECK", "8443/healthz", '"--host", "0.0.0.0", "--port", "8443"',
                   "prismaquant.dag_federated_relay", "/var/lib/prismaquant/relay"):
@@ -432,8 +438,12 @@ def test_native_image_pins():
     assert "--no-binary" not in cuda and "--no-binary" not in relay
     assert rocm.count("--no-binary") == 1
     assert "libatomic1" in rocm
+    rocm = " ".join(rocm.replace("\\\n", "").split())
+    deps = rocm.split("pip install --only-binary=:all: ")[2].split(";", 1)[0].split()
+    assert "setuptools==84.2.1" in deps
+    assert all(re.fullmatch(r"[\w-]+==\d+(\.\d+)*", dep) for dep in deps)
     assert (
         r"printf 'rocm==7.14.1 --hash=sha256:ffea97f6a9da9987a9260f9e635995b27a44dd6985d1b2b1663431356aaf669b\n' | "
         "pip install --only-binary=:all: --no-binary=rocm --no-deps --no-build-isolation --require-hashes "
         "--index-url https://download.pytorch.org/whl/rocm7.14 -r /dev/stdin;"
-    ) in " ".join(rocm.replace("\\\n", "").split())
+    ) in rocm
