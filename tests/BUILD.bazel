@@ -5101,6 +5101,8 @@ pq_py_library(
         "//:prismaquant/pqx_dsv41_dag",
         "//:prismaquant/pqx_dsv41_probe_select",
         "//:prismaquant/pqx_dsv41_sparse",
+        "//:prismaquant/pqx_runtime",
+        "//:prismaquant/pqx_tiered_solve",
         "//:prismaquant/urtq_names",
         "//:prismaquant/urtq_spec",
         ":dag_fixtures/__init__",

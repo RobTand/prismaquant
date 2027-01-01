@@ -418,7 +418,8 @@ def campaign(world, broker, until, b2=None, *, recipe=None, out="out"):
     recipe = recipe or world.recipe(b2)
     fleet = controller._fleet(D.recipe(recipe, until)[1])
     backend = adapter.FluxBackend(Path(broker.source["checkout"]), world.tmp / "records", fleet=fleet, clock=lambda: broker.now)
-    return controller.run_campaign(recipe, world.tmp / out, until=until, backend=backend, ledger=world.tmp / "ledger.db", records=world.tmp / "records")
+    return controller.run_campaign(recipe, world.tmp / out, until=until, backend=backend, ledger=world.tmp / "ledger.db", records=world.tmp / "records",
+                                   run_stage=broker.run_stage)
 
 
 def pin(path):

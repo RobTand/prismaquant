@@ -14,7 +14,7 @@ import torch
 from safetensors.torch import save_file
 
 from prismaquant import pact_campaign_reconcile as controller, pact_selective_manifest as manifests, pqx_dsv41_dag as D, pqx_dsv41_probe_select as S
-from prismaquant import pqx_dsv41_sparse as sparse
+from prismaquant import pqx_dsv41_sparse as sparse, pqx_runtime, pqx_tiered_solve
 from prismaquant.layer_config import LAYER_CONFIG_META_KEY, PACT_V2_ASSIGNMENT_SCHEMA
 from prismaquant.pqx_b2_pool import pool_leaves
 from prismaquant.pqx_dsv41_contract import ROUTED_ENCODER, RoutedInputs
@@ -28,9 +28,36 @@ RATES, LAYERS, EXPERTS = [0.5, 1, 1.5, 2.5, 3.5], 2, 4
 FAMILY = {"128": "URTQ1", "256": "URTQ1", "384": "URTQ1", "640": "MXL1", "896": "MXL1"}
 MENUS = dict(attn=[3, 3.5, 4], shared=[3, 3.5, 4], head=[6], routed=RATES)
 WAVE_B, PACKER = "e" * 64, dict(max_unit_seconds=420, setup_seconds=30, seconds_per_expert=1.2, seconds_per_expert_rung=dict(URTQ1=3.5, MXL1=3.0), max_experts_per_unit=3)
+PROBE = dict(urtq1=dict(blocks=4, batch=dict(spark=24, celestia=12)), mxl1=dict(blocks=8, batch=dict(spark=24), group=6))
 leaf = "layers.{}.ffn.experts.{}.{}".format
 urtq = lambda rate: D.routed_format({}, rate, allow_v11=True)
 mixed = lambda rate: D.routed_format(dict(codec_family=FAMILY), rate, allow_v11=True)
+
+
+slot = lambda size: -(-size // 256) * 256  # Each plane of a routed expert starts at a multiple of 256 bytes in the slab of its layer.
+
+
+@pytest.fixture
+def reader(monkeypatch):
+    """The pinned reader if the environment has it, or an independent CPU stand-in with the byte formulas of its contract."""
+    try:
+        return pqx_runtime.contract_mxl1()
+    except (ImportError, ValueError):
+        pass
+
+    def lattice(k, n, rate, *, span, exceptions, routed, wire=False):
+        trellis = k * n * int(4 * rate) // 32
+        return 16 + 4 * span + 72 * -(-k * n // 16384) + 16 * exceptions + (trellis if wire else slot(trellis))
+
+    def table(urtq, mx, total, *, mxl1=0):
+        assert mx == 0 and urtq + mxl1 == total
+        return (148 * urtq + 8 * total if urtq else 0) + (192 * mxl1 + 8 * total if mxl1 else 0)
+    stand_in = SimpleNamespace(
+        mxl1_leaf_bytes=lattice, dsv41_moe_table_bytes=table, urtq1_moe_slab_bytes=lambda sizes: sum(map(slot, sizes)), aligned_slab_slot=slot,
+        urtq1_leaf_bytes_k4=lambda k, n, k4, *, bias_itemsize=0, wire=False: k * n * k4 // 32 + 2 * (k + n) + bias_itemsize * n + 4 * wire,
+        urtq1_moe_table_bytes=lambda e, roles, total: 48 * e * roles + 4 * e + 8 * total if e else 0)
+    monkeypatch.setattr(pqx_runtime, "contract_mxl1", lambda: stand_in)
+    return stand_in
 
 
 def renderer():
@@ -60,13 +87,14 @@ def cap_of(release, share):
     return max(release["fixed_resident"]) + int(size(.5, 3) * (1 - share) + size(3.5, 4) * share) + sum(2 * (u["in_features"] + u["out_features"]) for _, u in units)
 
 
-LOST = ("layers.1.attn.wq_b", 3)  # The guard of the prior pool refused this dense cell.
+LOST = ("layers.1.attn.wq_b", 3)  # The guard of the prior pool refused this dense cell, and one expert at 1 bpw.
+REFUSED = {LOST, *((leaf(1, 1, role), 1) for role in S.ROLES)}
 WEIGHT = [[1000., 30., 3., 1.], [60., 8., .5, 2.]]  # The loss of each expert. The first one always gets the highest rate.
 VISITS, SAMPLES = [[50, 30, 5, 0], [40, 9, 20, 3]], [[500, 260, 40, 0], [300, 90, 210, 25]]
 
 
 @pytest.fixture
-def v6(tmp_path, monkeypatch):
+def v6(tmp_path, monkeypatch, reader):
     """Two layers of four experts with real tensors: a prior pool with its B2, a unit of another campaign, and a probe recipe for TP1 and TP2."""
     monkeypatch.setattr("prismaquant.pact_campaign_io.CONTAINER_MARKERS", ())
     monkeypatch.delenv("PACT_IMAGE_DIGEST", raising=False)
@@ -104,37 +132,37 @@ def v6(tmp_path, monkeypatch):
     world.encode.update(experts=EXPERTS, experts_per_unit=2, o_groups=8, depth_layers=[0, 1], allow_v11=True, menus=dict(MENUS, routed=[0.5, 1, 1.5, 2.5]))
     real = lab.fake_encode
     with monkeypatch.context() as patch:
-        patch.setattr(lab, "fake_encode", lambda *a, **k: real(*a, refuse={LOST}, **k))
+        patch.setattr(lab, "fake_encode", lambda *a, **k: real(*a, refuse=REFUSED, **k))
         seal_earlier_pool(world, shapes=shapes, approval="a" * 64, renderer=renderer)
     evidence, receipts = D.read(root / "decision.json")["evidence"], {}
     size = lambda x: WEIGHT[int(x.split(".")[1])][int(x.split(".")[4])] if ".experts." in x else 200.
+    renders = {f"{n}/{f}": v["tensors_sha256"] for n in D.read(root / "pool/POOL_MANIFEST.json")["units"] for f, v in D.read(root / "pool" / n / "COMPLETE.json")["files"].items()}
     for j, rows in enumerate(([0, 4], [4, 8])):
-        b2 = {x: {urtq(r): size(x) * 4. ** -r * (1 + j) for r in D.menu_of(x, world.encode["menus"])} for x in shapes}
-        for role in S.ROLES:
-            del b2[leaf(1, 1, role)][urtq(1)]
-        del b2[LOST[0]][urtq(LOST[1])]
         seen = {x: 3 if ".experts." not in x else VISITS[int(x.split(".")[1])][int(x.split(".")[4])] for x in shapes}
+        b2 = {x: {urtq(r): size(x) * 4. ** -r * (1 + j) if seen[x] else 0. for r in D.menu_of(x, world.encode["menus"])} for x in shapes}
+        for x, r in REFUSED:
+            del b2[x][urtq(r)]
         receipts[f"b2_{rows[0]:03d}_{rows[1]:03d}"] = put(root / f"prior/receipts/b2_{rows[0]:03d}_{rows[1]:03d}.json", dict(
-            schema="prismaquant.pqx_b2_pool.v2", evidence=evidence, rows=rows, active_targets=60, renders={}, contributing=seen, b2=b2))["sha256"]
+            schema="prismaquant.pqx_b2_pool.v2", evidence=evidence, rows=rows, active_targets=60, renders=renders, contributing=seen, b2=b2))["sha256"]
     wave1 = put(root / "prior/B2_MANIFEST.json", dict(schema="dsv41.b2_manifest.v2", decision_sha256="a" * 64, active_targets=120, receipts=receipts))
 
     # Another campaign encoded two experts at 2.5 bpw URTQ1 and at 3.5 bpw MXL1.
     other = dict(schema="dsv41.dag.v6", allow_v11=True, menus=MENUS, groups=8, codec_family=dict(FAMILY, **{"640": "URTQ1"}), numeric_contract=ROUTED_ENCODER)
-    unit = dict(id="L00-w0-r640_896-b000", kind="experts", layer=0, expert_ids=[0, 1], rates=[2.5, 3.5])
+    unit = dict(id="L00-w0-r640_896-b000", kind="experts", layer=0, expert_ids=[0, 1], rates=[2.5, 3.5], source_tensors_sha256=tensors["sha256"])
     lab.fake_encode(dict(unit=unit, plan_doc=other, digests=pins["source"], capture=dict(root=capture["root"], sha256=capture["sha256"]), code_sha256=WAVE_B), root / "waveb",
                     dict(WSC_HOST="sparky", WSC_JOB="old"), shapes=shapes, renderer=renderer)
     codes = {WAVE_B, D.read(root / "encoded/L00-dense/unit.json")["code_sha256"]}
     seed = dict(schema=S.PRIOR_SEED, capture_manifest_sha256=world.sha, dense_head_pool=pin(root / "pool/POOL_MANIFEST.json"), routed_units=[pin(root / "waveb/unit.json")], code_sha256=sorted(codes))
 
-    memory = dict(mem_available_bytes=F.IDLE, admission_limit_bytes=108 << 30, context_tokens=8192, sequences=1, kv_cache_bytes=F.KV, workers=1)
+    memory = dict(mem_available_bytes=F.IDLE, admission_limit_bytes=108 << 30, context_tokens=8192, sequences=1, kv_cache_bytes=F.KV, workers=1, runtime="vllm-pqx")
     policy = dict(schema=S.POLICY, skip_refine_b2=True, wave1_b2=wave1, prior_seed=put(root / "seed.json", seed), source_sha256=sources, packer=PACKER,
-                  probe=dict(urtq1=dict(blocks=4, batch=dict(spark=24, celestia=12)), mxl1=dict(blocks=8, batch=dict(spark=24), group=6)),
+                  probe=PROBE,
                   targets=dict(one=dict(cap_bytes=cap_of(release["tp1"], .45), **plans["tp1"], solve=memory),
                                two=dict(cap_bytes=cap_of(release["tp2"], .6), **plans["tp2"], solve=dict(memory, reserve_bytes=18 << 30))))
     world.execution["memory_bounds"].update(probe_urtq1={h: bounds(9, 17) for h in SPARKS} | dict(celestia=bounds(16, 12)), probe_mxl1={h: bounds(9, 19) for h in SPARKS})
     encode = dict(menus=MENUS, experts=EXPERTS, o_groups=8, allow_v11=True, codec_family=FAMILY, depth_layers=[0, 1])
-    refused, real = set(), (lab.fake_probe, lab.fake_encode)
-    loss = lambda l, e, role, q, codec: WEIGHT[l][e] * 4. ** (-q / 256) * (.8 if codec == "mxl1" else 1.) * (1 + S.ROLES.index(role))
+    refused, real, extra = set(), (lab.fake_probe, lab.fake_encode), {}  # ``extra`` multiplies the loss of an MXL1 cell.
+    loss = lambda l, e, role, q, codec: WEIGHT[l][e] * 4. ** (-q / 256) * (.8 * extra.get((l, e, q), extra.get("mxl1", 1.)) if codec == "mxl1" else 1.) * (1 + S.ROLES.index(role))
     monkeypatch.setattr(lab, "fake_probe", lambda *a: real[0](*a, shapes=shapes, loss=loss, samples=lambda l, e: SAMPLES[l][e]))
     monkeypatch.setattr(lab, "fake_encode", lambda *a: real[1](*a, refuse=refused, shapes=shapes, renderer=renderer))
 
@@ -143,12 +171,16 @@ def v6(tmp_path, monkeypatch):
         put(path, dict(D.read(path), capture=capture))
         return path
 
-    def run(until="dsv41_solve", **changes):
-        return campaign(world, broker, until, recipe=recipe(**changes))
+    def run(until="dsv41_solve", out="out", **changes):
+        return campaign(world, broker, until, recipe=recipe(**changes), out=out)
 
     def output(status, node, role):
         return D.load_dsv41_json(**D.read(status["attempts"][node]["pin"]["path"])["outputs"][role])[0]
-    return SimpleNamespace(world=world, run=run, recipe=recipe, output=output, policy=policy, capture=capture, release=release, refused=refused, root=root, shapes=shapes, loss=loss)
+
+    def wave1(ref=wave1, menu=RATES):
+        plan = dict(layers=LAYERS, experts=EXPERTS, allow_v11=True, menus=dict(routed=menu), codec_family=FAMILY)
+        return S.read_wave1(ref, plan, seed["dense_head_pool"], pin(draw))
+    return SimpleNamespace(world=world, broker=broker, extra=extra, wave1=wave1, run=run, recipe=recipe, output=output, policy=policy, capture=capture, release=release, refused=refused, root=root, shapes=shapes, loss=loss)
 
 
 def details(status):
@@ -185,9 +217,9 @@ def test_probe_campaign_materializes_only_its_winners(v6, skip, monkeypatch):
         assert {FAMILY[str(q)] for qs in box["expert_rates"].values() for q in qs} == {box["codec"]} and len(box["expert_rates"]) <= 3
         assert record["files"].keys() == {f"e{int(e):03d}-R{q}.safetensors" for e, qs in box["expert_rates"].items() for q in qs}
         assert box["codec"] == "URTQ1" or record["host"] in SPARKS
-    depth, pilots = output("dsv41_depth_gate[refine]", "depth"), S.pilot_units(plan)
-    assert depth["parity"].keys() == {f"{n}-{f}" for n, families in pilots.items() for f in S.parity_hosts(families)}
-    bulk = {u["id"] for u in S.new_units(plan)} - pilots.keys() - depth["producers"].keys()
+    depth, pilots = output("dsv41_depth_gate[refine]", "depth"), S.pilot_passes(plan, not skip)
+    assert depth["parity"].keys() == {f"{n}-{f}" for n, x in pilots.items() for f in x.hosts} and "mxl1_b2" in depth
+    bulk = {u["id"] for u in S.new_units(plan)} - {x.unit["id"] for x in pilots.values()} - depth["producers"].keys()
     assert all(nodes[f"dsv41_encode[{n}]"]["any_after"] == ["dsv41_depth_gate[refine]"] for n in bulk)
 
     # The pool links the seeded files and names the encoders that made them.
@@ -210,7 +242,8 @@ def test_probe_campaign_materializes_only_its_winners(v6, skip, monkeypatch):
         sidecar = D.load_dsv41_json(**target["assignment"])[0]
         assert sidecar[LAYER_CONFIG_META_KEY]["schema"] == PACT_V2_ASSIGNMENT_SCHEMA == "prismaquant.pact_v2_assignment.v1"
         assert all(sidecar[leaf(l, e, r)] == mixed(sparse.rate(q)) for l, row in selection["targets"][name]["routed"].items() for e, q in enumerate(row) for r in S.ROLES)
-        assert min(target["charged_slack_bytes"]) >= 0 and target["predicted_kl"] > 0 and ("b2_kl" in target) is not skip
+        assert target["resident_by_rank"] == selection["targets"][name]["resident_by_rank"] and target["use"] == "experiment"
+        assert target["predicted_kl"] > 0 and ("b2_kl" in target) is not skip
     assert v6.run(**changes)["attempts"] == end["attempts"]  # A restart accepts every result again.
     if skip:  # A fix of the release solve repeats no encode, and a fix of the prices repeats no probe.
         for files, until, repeated in (("PROBE_SOLVE_FILES", "dsv41_solve", "dsv41_solve"), ("PROBE_FILES", "dsv41_probe", "dsv41_probe")):
@@ -225,7 +258,7 @@ def test_refused_winner_stops_before_the_release_solve(v6, capsys):
     first = v6.run("dsv41_select", **changes)
     assert first["reason"] == "VERIFIED", details(first)
     plan = v6.output(first, "dsv41_select", "plan")
-    lost = next(u for u in S.new_units(plan) if u["id"] not in S.pilot_units(plan) and u["rates"][0] < 2)
+    lost = next(u for u in S.new_units(plan) if u["id"] not in S.pilot_passes(plan, False) and u["rates"][0] < 2)
     v6.refused.add((leaf(lost["layer"], lost["expert_ids"][0], "w2"), lost["rates"][0]))
     end = v6.run(**changes)
     assert (end["reason"], end["first_unmet"]) == ("CONTRACT_FAILURE", "dsv41_solve"), details(end)
@@ -240,6 +273,180 @@ def test_earlier_targets(v6, until, nodes):
         assert v6.output(end, "dsv41_probe", "probes")["probes"].keys() == {f"L{l:02d}-{s}" for l in range(LAYERS) for s in S.SLICES}
 
 
+@pytest.mark.parametrize("solve,cap,message", [
+    (dict(runtime=None), 0, "the solve needs runtime 'vllm-pqx'"), (dict(runtime="other"), 0, "the solve needs runtime 'vllm-pqx'"),
+    (dict(reserve_bytes=(18 << 30) - 1), 0, "reserve_bytes must be at least 19327352832 per rank"), ({}, 200 << 30, "must be 'cap' or a positive integer")])
+def test_a_solve_that_cannot_ship_stops_before_the_first_probe(v6, solve, cap, message):
+    two = v6.policy["targets"]["two"]
+    targets = dict(v6.policy["targets"], two=dict(two, cap_bytes=cap or two["cap_bytes"], solve={k: v for k, v in (two["solve"] | solve).items() if v is not None}))
+    with pytest.raises(ValueError, match=message):
+        v6.run(targets=targets)
+    assert not v6.broker.jobs
+
+
+def test_a_reader_other_than_the_pin_stops_before_the_first_probe(v6, monkeypatch):
+    def refuse():
+        raise ValueError("MXL1 reader differs from the pin")
+    monkeypatch.setattr(pqx_runtime, "contract_mxl1", refuse)
+    with pytest.raises(ValueError, match="differs from the pin"):
+        v6.run()
+    assert not v6.broker.jobs
+
+
+def solved(v6, monkeypatch, **changes):
+    """Run the campaign. Returns its status, and the request, folder, plan and pool of its release solve."""
+    seen, real = [], S.build_probe_solve_artifacts
+    monkeypatch.setattr(S, "build_probe_solve_artifacts", lambda *a: seen.append(a) or real(*a))
+    end = v6.run(**changes)
+    assert end["reason"] == "VERIFIED", details(end)
+    return end, *seen[0][:4]
+
+
+def test_controller_derives_each_solved_arm_again(v6, monkeypatch, capsys):
+    _, spec, out, *_ = solved(v6, monkeypatch)
+    accept = lambda: D.accept_dsv41("dsv41_solve", spec, out, F.pact_campaign.main)
+    assert accept() == dict(solve=pin(out / "solve.json"))
+    frontier, sidecar = out / "targets/two/solved/tiered_frontier.json", out / "targets/two/verified/assignment.json"
+    arm = lambda change: (frontier, lambda doc: change(next(iter(doc["arms"].values()))))
+    for (path, change), message in (
+            (arm(lambda a: a.update(points={})), "another point"), (arm(lambda a: a.update(resident_by_rank=[0, 0])), "summary row differs"), (arm(lambda a: a.update(use="release")), "summary row differs"),
+            (arm(lambda a: a.pop("points")), "has no solution"), ((sidecar, lambda doc: doc.pop(LAYER_CONFIG_META_KEY)), "published assignment"),
+            ((sidecar, lambda doc: doc[LAYER_CONFIG_META_KEY].update(point_id="x")), "published assignment"), ((sidecar, lambda doc: doc.update(extra="x")), "published assignment")):
+        raw = path.read_bytes()
+        doc = json.loads(raw)
+        change(doc)
+        put(path, doc)
+        with pytest.raises(ValueError, match=message):
+            accept()
+        path.write_bytes(raw)
+    assert accept() == dict(solve=pin(out / "solve.json"))
+
+
+def test_release_prices_need_the_winners_and_the_certificate_of_the_probe(v6, monkeypatch):
+    seen, real = [], S.probe_release_costs
+    monkeypatch.setattr(S, "probe_release_costs", lambda *a: seen.append(a) or real(*a))
+    assert v6.run()["reason"] == "VERIFIED"
+    plan, sha, root, prices, *rest = seen[0]
+    good, _ = D.load_dsv41_json(**prices["selection"])
+    for change in (lambda t: t["certificate"].update(loss=0.0), lambda t: t["routed"]["1"].reverse(), lambda t: t.update(resident_by_rank=[0] * len(t["resident_by_rank"]))):
+        bad = deepcopy(good)
+        change(bad["targets"][prices["target"]])
+        with pytest.raises(ValueError, match="are not those of its prices"):
+            real(plan, sha, root, dict(prices, selection=put(v6.root / "selection.json", bad)), *rest)
+    assert real(plan, sha, root, prices, *rest)["probe_evidence"]["target"] == prices["target"]
+
+
+def test_an_arm_without_a_solution_has_a_clear_error(v6, monkeypatch, capsys):
+    """The selection of this test charges too few bytes, as it did before it used the slab of the runtime."""
+    real = S.routed_bytes
+    monkeypatch.setattr(S, "routed_bytes", lambda *a: real(*a) * 3 // 4)
+    end = v6.run()
+    assert (end["reason"], end["first_unmet"]) == ("CONTRACT_FAILURE", "dsv41_solve")
+    assert "the release solve has no solution at" in "".join(capsys.readouterr())
+
+
+@pytest.mark.parametrize("digest", ["f" * 64, None])
+def test_seed_of_another_source_is_refused_at_each_gate(v6, digest, monkeypatch, capsys):
+    path = v6.root / "waveb/unit.json"
+    unit = D.read(path)
+    assert unit["unit"].pop("source_tensors_sha256") == v6.world.pins["source_tensors_sha256"]
+    unit["unit"].update(source_tensors_sha256=digest) if digest else None
+    seed = put(v6.root / "foreign.json", D.read(v6.policy["prior_seed"]["path"]) | dict(routed_units=[put(path, unit)]))
+    end, message = v6.run(prior_seed=seed), "does not name the source tensors of this campaign"
+    assert (end["reason"], end["first_unmet"]) == ("CONTRACT_FAILURE", "dsv41_select") and message in "".join(capsys.readouterr())
+
+    real = sparse.seed_record
+    with monkeypatch.context() as patch:  # Without this check, no other one sees the foreign unit.
+        patch.setattr(sparse, "seed_record", lambda u, *a: real({k: v for k, v in u.items() if k != "source_tensors_sha256"}, *a))
+        _, spec, out, plan, _ = solved(v6, patch, prior_seed=seed, out="again")
+    seeded, = (u for u in plan["units"] if u["kind"] == "experts" and "seed" in u)
+    with pytest.raises(ValueError, match=message):
+        D._seed_part(seeded, plan, D.read(seed["path"])["code_sha256"], v6.capture["sha256"])
+    with pytest.raises(ValueError, match=message):
+        D.accept_dsv41("dsv41_solve", spec, out, F.pact_campaign.main)
+    frontier = out / "targets/one/solved/tiered_frontier.json"
+    with pytest.raises(ValueError, match=message):
+        pqx_tiered_solve.verify_arm(D.read(frontier), frontier.parent, v6.release["tp1"], *D.read(frontier)["arms"])
+
+
+def test_wave1_receipts_are_those_of_the_draw_and_the_pool(v6):
+    path = Path(v6.policy["wave1_b2"]["path"])
+    manifest = D.read(path)
+    first, second = ((path.parent / f"receipts/{n}.json") for n in sorted(manifest["receipts"]))
+    names = [leaf(l, e, r) for l in range(LAYERS) for e in range(EXPERTS) for r in S.ROLES]
+    lost = leaf(0, 3, "w1")  # No visit.
+    for change, message in (
+            (lambda a, b: (a.update(active_targets=1), b.update(active_targets=119)), "the mask has 60 active targets"),
+            (lambda a, b: [d["b2"][x].pop(urtq(1), None) for d in (a, b) for x in names], "does not score each admitted cell"),
+            (lambda a, b: a["b2"][leaf(1, 1, "w1")].update({urtq(1): 1.0}), "or it scores another one"), (lambda a, b: a["b2"].pop("head"), "receipt leaves"),
+            (lambda a, b: a["b2"][names[0]].update({urtq(1): -1.0}), "invalid B2"), (lambda a, b: a["b2"][lost].update({urtq(1): 1.0}), "a loss without a contribution"),
+            (lambda a, b: a["contributing"].update({names[0]: 65}), "invalid contribution count"), (lambda a, b: a["renders"].update(dict.fromkeys(list(a["renders"])[:1], "f" * 64)), "scored other bytes"),
+            (lambda a, b: a["renders"].pop("head/part0.safetensors"), "scored other bytes"), (lambda a, b: b.update(rows=[0, 4]), "do not cover each row"),
+            (lambda a, b: b["evidence"]["b2"].update(seed=1), "another decision")):
+        docs = [D.read(p) for p in (first, second)]
+        change(*docs)
+        for p, doc in zip((first, second), docs):
+            put(path.parent / "bad/receipts" / p.name, doc)
+        bad = put(path.parent / "bad/B2_MANIFEST.json", manifest | dict(receipts={p.stem: D.file_sha(path.parent / "bad/receipts" / p.name) for p in (first, second)}))
+        with pytest.raises(ValueError, match=message):
+            v6.wave1(bad)
+    assert v6.wave1().columns == [0, 1, 2]
+
+
+def test_a_rate_without_an_admitted_score_has_no_price(v6):
+    """The shared formats are those of the two menus. They do not depend on the scores that exist."""
+    assert v6.wave1(menu=[1, 2.5]).columns == [0]
+    with pytest.raises(ValueError, match="share no routed format"):
+        v6.wave1(menu=[2.5, 3.5])
+
+
+# ---- the live pilots
+
+
+def test_one_expert_with_two_rates_gets_two_passes():
+    wave = S.build_probe_wave1_manifest({(0, 0, 640), (0, 0, 896), *((1, 2, q) for q in (128, 256, 384))}, probe_plan(), PACKER, {})
+    plan = sparse.rebuild_probe_plan(probe_plan(), wave)
+    passes = S.pilot_passes(plan, False)
+    lattice = {n: (x.rates, x.families, x.hosts) for n, x in passes.items() if x.families}
+    assert sorted(lattice) == ["L00-p1-mxl1-b000", "L00-p1-mxl1-b000-pass2"] and sorted(r for rates, *_ in lattice.values() for r in rates) == [2.5, 3.5]
+    assert all(families == {str(int(256 * rates[0])): "MXL1"} and hosts == ("spark",) for rates, families, hosts in lattice.values())
+    assert passes["L01-p1-urtq1-b000"].rates == [0.5, 1, 1.5] and passes["L01-p1-urtq1-b000"].hosts == ("spark", "celestia")  # Each projection has its own URTQ1 rate.
+    assert [x.rates for x in S.pilot_passes(sparse.rebuild_probe_plan(probe_plan(), winner_manifest()), False).values()] == [[0.5, 1.5], [3.5]]
+
+
+def test_campaign_runs_each_pass_of_a_small_unit(v6, monkeypatch):
+    """Only one expert gets new MXL1 cells, at 2.5 and 3.5 bpw. Each pass runs one rate live on the same unit."""
+    v6.extra.update({"mxl1": 1e6, (0, 0, 896): 1., (1, 0, 640): 1., (1, 0, 896): 1.})
+    real = S.solve_probe_targets
+
+    def both(*a):  # Each target takes one of the two rates.
+        targets, winners = real(*a)
+        return targets, winners | {(1, 0, 640), (1, 0, 896)}
+    monkeypatch.setattr(S, "solve_probe_targets", both)
+    end = v6.run()
+    assert end["reason"] == "VERIFIED", details(end)
+    live = {n: D.read(Path(D.read(a["pin"]["path"])["outputs"]["parity"]["path"])) for n, a in end["attempts"].items() if "parity[L01-p1-mxl1" in n}
+    assert sorted(live) == ["dsv41_parity[L01-p1-mxl1-b000-pass2-spark]", "dsv41_parity[L01-p1-mxl1-b000-spark]"]
+    assert sorted(d["live"]["moe"]["rates"] for d in live.values()) == [[2.5], [3.5]] and len({json.dumps(d["units"]) for d in live.values()}) == 1
+
+
+@pytest.mark.parametrize("seeded", [False, True])
+def test_b2_of_the_winners_needs_mxl1_parity_only_for_an_mxl1_cell(v6, seeded, monkeypatch, capsys):
+    """The winners have no new MXL1 cell. A seeded one still needs the proof, and one pass on the seeded unit gives it."""
+    v6.extra.update({"mxl1": 1e8} | ({(0, 0, 896): 1.} if seeded else {}))
+    changes = dict(skip_refine_b2=False, b2=v6.world.tuning)
+    end = v6.run(**changes)
+    assert end["reason"] == "VERIFIED", details(end)
+    depth, wave = (v6.output(end, n, r) for n, r in (("dsv41_depth_gate[refine]", "depth"), ("dsv41_select", "wave")))
+    assert {u["codec"] for u in wave["units"]} == {"URTQ1"} and bool(wave["seeds"]) is seeded
+    assert ("mxl1_b2" in depth) is seeded and [n for n in depth["parity"] if "-w0-" in n] == [f"{s['unit_id']}-spark" for s in wave["seeds"]]
+    if seeded:
+        real = S.pilot_passes
+        monkeypatch.setattr(S, "pilot_passes", lambda plan, refine_b2: real(plan, False))
+        end = v6.run(**changes, packer=dict(PACKER, setup_seconds=31))
+        assert end["reason"] == "CONTRACT_FAILURE" and "pool lacks MXL1 bit parity" in "".join(capsys.readouterr())
+
+
 def test_recipe_fails_closed(v6):
     family = lambda path, until: controller._family(path, until)
     for until in ("dsv41_b2", "dsv41_encode", "dsv41_depth_gate"):
@@ -251,7 +458,11 @@ def test_recipe_fails_closed(v6):
                             (dict(probe=dict(urtq1=v6.policy["probe"]["urtq1"])), "needs urtq1 and mxl1"), (dict(other=1), "probe policy")):
         with pytest.raises(ValueError, match=message):
             family(v6.recipe(**change), "dsv41_solve")
-    _, docs, graph, *_ = family(v6.recipe(), "dsv41_solve")
+    _, docs, build, *_ = family(v6.recipe(), "dsv41_solve")
+    graph = lambda docs, out, until: build(docs, out, until, None, F.pact_campaign.main)
+    with pytest.raises(ValueError, match="needs the campaign CLI"):
+        build(docs, v6.root / "out", "dsv41_solve")
+    assert family(v6.recipe(), None)[3] == "dsv41_solve"  # A probe recipe has no dsv41_b2 target.
     other = put(v6.root / "other.json", dict(v6.release["tp1"], roster_sha256="f" * 64))
     docs["probe"]["targets"]["one"]["plan_inputs"] = other
     with pytest.raises(ValueError, match="another checkpoint, roster or menu"):
@@ -268,7 +479,7 @@ def test_recipe_fails_closed(v6):
 def test_dense_prices_are_those_of_the_admitted_cells(v6):
     docs = controller._family(v6.recipe(), "dsv41_solve")[1]
     plan, (seed, _) = D.make_plan_for_spec(v6.world.pins["capture"], docs), S.read_prior_seed(v6.policy["prior_seed"], v6.capture["sha256"])
-    dense = S.read_wave1(v6.policy["wave1_b2"], plan).dense
+    dense = v6.wave1().dense
     assert urtq(3) not in dense[LOST[0]] and S.check_dense_prices(plan, dense, seed) is None
     for bad in (dense | {LOST[0]: dense[LOST[0]] | {urtq(3): 1.0}}, dense | {"head": {}}):
         with pytest.raises(ValueError, match="did not score the cells that the guard admitted"):
@@ -286,7 +497,7 @@ def probe_plan(**changes):
 def test_seed_cell_is_reused_only_in_its_own_codec(v6):
     """2.5 bpw is URTQ1 in the seed and MXL1 in this campaign. The rate is equal, and the render is not."""
     plan, winners = probe_plan(), {(0, 0, 640), (0, 0, 896), (0, 1, 896), (1, 2, 128), (1, 2, 384), (1, 3, 640), (1, 0, 128)}
-    find = lambda ref, capture=v6.capture["sha256"]: S.index_prior_seed(ref, capture, winners)
+    find = lambda ref, capture=v6.capture["sha256"]: S.index_prior_seed(ref, capture, v6.world.pins["source_tensors_sha256"], winners)
     _, sha, index = find(v6.policy["prior_seed"])
     assert sha == v6.policy["prior_seed"]["sha256"] and (leaf(0, 0, "w1"), urtq(2.5)) in index and (leaf(0, 0, "w1"), mixed(2.5)) not in index
     assert urtq(2.5) == "URTQ1_KA2_MAAAA" and mixed(2.5) == "MXL1_K4_10" and (leaf(0, 1, "w2"), "MXL1_K4_14") in index
@@ -308,6 +519,9 @@ def test_seed_cell_is_reused_only_in_its_own_codec(v6):
     for change, message in ((dict(code_sha256=["f" * 64]), "another encoder, capture or job"), (dict(routed_units=doc["routed_units"] * 2), "one absolute path and one SHA-256")):
         with pytest.raises(ValueError, match=message):
             find(put(v6.root / "bad.json", doc | change))
+    unit = D.read(v6.root / "waveb/unit.json")
+    with pytest.raises(ValueError, match="another producer host"):  # Its environment names sparky.
+        find(put(v6.root / "bad.json", doc | dict(routed_units=[put(v6.root / "waveb/other.json", unit | dict(host="celestia"))])))
     (v6.root / "waveb/e000-R896.json").write_bytes(b"{}")
     with pytest.raises(ValueError, match="SHA-256"):
         find(v6.policy["prior_seed"])
@@ -345,8 +559,7 @@ def test_winner_manifest_fails_closed(change, message):
 
 def test_forty_layers_give_eighty_probes_behind_one_barrier(tmp_path):
     world, nodes = make_world(tmp_path), {}
-    settings = dict(urtq1=dict(blocks=4, batch=dict(spark=24, celestia=12)), mxl1=dict(blocks=8, batch=dict(spark=24), group=6))
-    docs = dict(pins=world.pins, runtime=world.runtime, execution=world.execution, capture=dict(generation_id="b" * 32), probe=dict(probe=settings, targets={}))
+    docs = dict(pins=world.pins, runtime=world.runtime, execution=world.execution, capture=dict(generation_id="b" * 32), probe=dict(probe=PROBE, targets={}))
     plan = dict(probe_plan(), layers=40, experts=384)
     D._probe_nodes(docs, plan, lambda name, after, make, *a: nodes.update({name: (after, make, a)}), lambda *a: a, dict(capture={}), controller._fleet(docs), "a" * 64, None)
     names = [f"dsv41_probe[L{l:02d}-{s}]" for s in S.SLICES for l in range(40)]
@@ -378,19 +591,26 @@ def test_price_is_the_formula_of_the_pilot():
         assert got[l, e, r] == pytest.approx(total * (1.25 if r > 1 else 1), rel=1e-12)
 
 
-def test_price_digests_compare_the_cells_of_one_host_only():
-    """In layers 5 and 29 of Wave B, no w1 or w3 price of celestia had the bits of a Spark. All hosts had the same visit counts."""
-    row, seen = dict(leaf=leaf(0, 1, "w1"), samples=7, price_sha256="a" * 64, floored_rows=0, host="sparky"), RoutedInputs()
-    assert seen.consistent(row) and seen.consistent(row | dict(host="celestia", price_sha256="b" * 64))
-    assert not seen.consistent(row | dict(price_sha256="b" * 64)) and not seen.consistent(row | dict(host="celestia"))
-    assert not seen.consistent(row | dict(leaf=leaf(0, 1, "w2"), host="sparklina", samples=8))
+def test_price_digests_compare_the_cells_of_one_family():
+    """In Wave B, no w1 or w3 price of celestia had the bits of a Spark. The two Sparks always agreed, and all hosts had the same counts."""
+    row, fleet = dict(leaf=leaf(0, 1, "w1"), samples=7, price_sha256="a" * 64, floored_rows=0, host="sparky"), dict(sparky="spark", sparklina="spark", celestia="celestia")
+    seen, other = RoutedInputs(fleet), dict(host="celestia", price_sha256="b" * 64)
+    assert seen.consistent(row) and seen.consistent(row | other) and seen.consistent(row | dict(host="sparklina"))
+    for bad in (dict(price_sha256="b" * 64), dict(host="sparklina", price_sha256="b" * 64), dict(host="sparklina", floored_rows=1), dict(host="celestia"), other | dict(floored_rows=100),
+                other | dict(samples=8), dict(host="celestia", price_sha256=None), dict(host="typo"), dict(host=None), dict(leaf=leaf(0, 1, "w2"), host="sparklina", samples=8)):
+        assert not seen.consistent(row | bad), bad
+    for bad in (dict(floored_rows=1), dict(price_sha256=None)):  # The first cell of a second family has the counts of the first one.
+        seen = RoutedInputs(fleet)
+        assert seen.consistent(row) and not seen.consistent(row | other | bad)
+    alone = RoutedInputs()  # A pool without a pinned fleet has one family.
+    assert alone.consistent(row) and not alone.consistent(row | other)
 
 
 def test_expert_factor_shrinks_to_one_and_uses_only_shared_rungs(v6):
     ratio, n = np.array([[2., 2., np.nan], [4., np.nan, np.nan], [np.nan] * 3]), np.array([10., 30., 50.])
     assert S.expert_factor(ratio, n).tolist() == pytest.approx([(2 * 10 + 30) / 40, (4 * 30 + 30) / 60, 1.])
-    plan = sparse.rebuild_probe_plan(probe_plan(), None)
-    wave1 = S.read_wave1(v6.policy["wave1_b2"], plan)
+    assert S.expert_factor(np.array([[np.nan], [np.nan], [1.5]]), np.array([0., 0., 5.])).tolist() == [1, 1, 1.5]  # The median exposure is zero.
+    wave1 = v6.wave1()
     assert [RATES[i] for i in wave1.columns] == [0.5, 1, 1.5]  # The URTQ1 cell at 2.5 bpw is not the MXL1 cell at that rate.
     assert np.isnan(wave1.joint[1, 1]).tolist() == [False, True, False] and wave1.joint[0, 0, 1] == pytest.approx(3 * 1000 * .25 * 1.5)
     assert wave1.dense["head"] == {urtq(6): pytest.approx(200 * 4. ** -6 * 1.5)} and wave1.targets == 120 and wave1.shards == 2
@@ -432,7 +652,6 @@ def test_codec_map_is_charged_once_for_each_layer():
 @pytest.mark.parametrize("topology", ["tp1", "tp2"])
 def test_routed_bytes_have_the_table_of_each_codec(v6, topology):
     from prismaquant.mxl1 import linear_bytes, plane_info
-    from prismaquant.urtq_spec import urtq_linear_bytes
 
     release, plan, ranks = v6.release[topology], probe_plan(), 1 if topology == "tp1" else 2
     shapes = [v6.shapes[leaf(0, 0, r)] for r in S.ROLES]
@@ -440,7 +659,8 @@ def test_routed_bytes_have_the_table_of_each_codec(v6, topology):
     got = S.routed_bytes(release, plan, planes)
     assert got.shape == (LAYERS, EXPERTS, 5, ranks) and (got == got[:1, :1]).all()
     halves = [(k // (ranks if r == "w2" else 1), n // (1 if r == "w2" else ranks)) for r, (n, k) in zip(S.ROLES, shapes)]
-    assert got[0, 0, 1].tolist() == [148 + sum(urtq_linear_bytes(k, n, 1).resident_bytes for k, n in halves)] * ranks
+    assert got[0, 0, 1].tolist() == [148 + sum(slot(k * n // 8) + slot(2 * k) + slot(2 * n) for k, n in halves)] * ranks
+    assert got[0, 0, 1, 0] - 148 > sum(k * n // 8 + 2 * k + 2 * n for k, n in halves)  # These shapes need padding
     assert got[0, 0, 4].tolist() == [192 + sum(linear_bytes(k, n, 3.5, span=1, exceptions=0).routed_bytes for k, n in halves)] * ranks
 
 
