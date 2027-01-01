@@ -215,7 +215,7 @@ def fake_parity(spec, output, env):
     rates, live = live_result(listed, sparse=any("expert_ids" in u["unit"] for u in units.values()), families=families)
     proof = {}
     if families:
-        proof.update(codec_family=families, accounting_scope="standalone_unpadded_trellis_plus_plane_v1")
+        proof.update(codec_family=families, accounting_scope="standalone_moe_plan_unpadded_trellis_plane_table_v2")
         if moe := live["moe"]:
             proof["mxl1_b2_rates"] = [2.5, 3, 3.25, 3.5, 3.75]
             moe["completed"] = [[m, b, r, p] for m in (6, 64) for b in ("complete_bf16", "partial_fp32")

@@ -16864,11 +16864,15 @@ The Spark pilot runs the Triton B2 render and subtraction for all five rates. Th
 `render_mxl1` minus the source bit for bit. If a rate is absent, the pilot uses deterministic trellis words
 on a real pilot plane. The depth gate binds the rates and the writer digest to the sealed pool.
 At M=6 and M=64 the pilot routes at least one token through each selected rate, in more batches if needed.
-It records completed w1, w3 and w2 calls for each rate, shape and down boundary. Mixed plans sort global
-expert IDs with their weights and bind URTQ1 in reference mode with top-k 1 per slot. Each slot applies
+It binds all MXL1 experts of the panel in one `pqx_ext.Mxfp4MoePlan` for each down boundary, as
+`ops.Mxl1Handle` of vllm-pqx does. Mixed plans sort global
+expert IDs with their weights and bind URTQ1 in reference mode with top-k 1 per slot. The URTQ1 plan writes one
+FP32 term for each slot, and the MXL1 plan then writes the slots of its experts. Each slot applies
 the weight before w2. TP1 rounds each complete result to BF16. TP2 keeps each partial result in FP32.
-The sum is a left fold in FP32 in global expert ID order. The pilot's
-`standalone_unpadded_trellis_plus_plane_v1` scope measures individual MXL1 plans. Serving still requires
+The sum is a left fold in FP32 in global expert ID order. A slot without a finite term fails the pilot, so
+the record of completed w1, w3 and w2 products covers each rate, shape and boundary that ran. The pilot's
+`standalone_moe_plan_unpadded_trellis_plane_table_v2` scope compares `resident_tensors()` of the plan with its
+trellises, planes, expert table and map at 0 B. Serving still requires
 a separate 0 B comparison of live `ops.resident_tensors` against the solver, including slab padding.
 
 For N rows and K columns, N must divide into groups of 16 and K into groups of 32. The two I16 tensors are

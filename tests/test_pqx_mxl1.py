@@ -340,17 +340,20 @@ def test_lattice_only_bundle_and_plan(tmp_path, encoder):
         with pytest.raises(ValueError, match="incompatible"):
             mxl1.check_experts(dict.fromkeys(picks, "mxl1") | {peer: "bf16"})
 
-    class Plan:
-        def __init__(self, tr, plane):
-            self.plane = plane.to("cpu", copy=True)
+    def delta(keep):
+        """Bind expert 2 of four. The plan keeps three trellises, three planes, a 192-byte table and a 32-byte map."""
+        def plan(trellises, planes, g2l, *shape, limit, round_expert_bf16):
+            assert shape == (32, 32, 5) and (limit, round_expert_bf16) == (10, True) and not torch.is_inference_mode_enabled()
+            held = [*trellises, *(p.clone() for p in planes), g2l.clone(), torch.zeros(192, dtype=torch.uint8)]
+            return SimpleNamespace(resident_tensors=lambda: keep(held))
 
-        def run_into(self, x, out):
-            out.copy_(x.float().sum(1, keepdim=True) * -6)
+        trellises = {n: planes["mxl1_trellis"] for n, (_, planes, _) in picks.items()}
+        with torch.inference_mode():
+            return workers._live_mxl1(SimpleNamespace(Mxfp4MoePlan=plan), picks, trellises, torch.tensor([-1, -1, 0, -1]), 32, 32, 5, 10, True)[1]
 
-    with torch.inference_mode():
-        mm, render, delta = workers._live_mxl1(SimpleNamespace(Mxfp4LatticePlan=Plan), picks, list(picks), "cpu")
-    assert delta == 0 and torch.all(render[LEAF] == -6)
-    assert torch.equal(mm(LEAF, torch.ones(2, 32).bfloat16()), torch.full((2, 32), -192.))
+    assert delta(lambda held: held) == delta(lambda held: held + [held[0][:1], held[3]]) == 0
+    assert delta(lambda held: held[:-1]) == -192 and delta(lambda held: held[:-2] + held[-1:]) == -32
+    assert delta(lambda held: held + [held[0].clone()]) == 416 and delta(lambda held: held + [held[3].clone()]) == 92
 
 
 def test_only_quarter_rate_urtq_peers_select_pqx_1_1(tmp_path, encoder):

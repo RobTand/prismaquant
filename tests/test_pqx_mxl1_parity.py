@@ -31,17 +31,39 @@ def _picks(rates):
 
 
 class Lattice:
-    def __init__(self, tr, cpu):
-        self.plane = cpu.to(device=tr.device, copy=True)
+    """The documented contract of ``pqx_ext.Mxfp4MoePlan``, for experts whose weights are all -6. It writes only the slots of its experts."""
 
-    def run_into(self, x, out):
-        assert len(x) > 0
-        out.copy_(F.linear(x.float(), torch.full((32, 32), -6.)))
+    def __init__(self, trellises, planes, g2l, h, i, topk, limit, round_expert_bf16):
+        assert (h, i, limit, g2l.dtype) == (32, 32, 10, torch.int64)
+        assert len(trellises) == len(planes) == 3*len(g2l[g2l >= 0]) and sorted(g2l[g2l >= 0].tolist()) == list(range(len(planes)//3))
+        self.g2l, self.topk, self.round = g2l.clone(), topk, round_expert_bf16
+        self.held = [*trellises, *(p.clone() for p in planes), self.g2l, torch.zeros(64*len(planes), dtype=torch.uint8)]
+
+    def resident_tensors(self):
+        return self.held
+
+    def workspace_bytes(self, rows):
+        return 512*rows
+
+    def run_into(self, x, ids, weights, terms, work):
+        assert x.dtype == torch.bfloat16 and terms.shape == (ids.numel(), 32) and ids.shape == weights.shape == (len(x), self.topk)
+        assert work.dtype == torch.uint8 and work.numel() >= 512*len(x)
+        w = torch.full((32, 32), -6.)
+        for row, slot in (self.g2l[ids] >= 0).nonzero().tolist():
+            g = u = F.linear(x[row].float(), w).bfloat16().float()
+            y = F.linear((F.silu(g.clamp_max(10)) * u.clamp(-10, 10) * weights[row, slot]).bfloat16().float(), w)
+            terms[row*self.topk + slot] = y.bfloat16().float() if self.round else y
 
 
 @pytest.mark.parametrize("v2", [False, True])
 def test_mixed_plan_binds_reference_slots_and_both_down_boundaries(v2):
-    boundaries = []
+    boundaries, lattices = [], []
+
+    class Mixed(Lattice):
+        def __init__(self, *args, **kw):
+            super().__init__(*args, **kw)
+            assert self.g2l.tolist() == [-1, 0, -1, 1] and self.topk == 4
+            lattices.append(self.round)
 
     class Urtq:
         def __init__(self, ts, su, sv, *args, reference, round_expert_bf16, **kw):
@@ -66,41 +88,50 @@ def test_mixed_plan_binds_reference_slots_and_both_down_boundaries(v2):
             boundaries.append((len(x), self.round))
             out.zero_()
 
-    ext = SimpleNamespace(Mxfp4LatticePlan=Lattice, Urtq1MoePlan=Urtq, Urtq1MoePlanV2=Urtq)
-    moe = workers.live(SWEEP, _picks([1, 2.5, 1, 3]), None, "cpu", 10, 4, ext, allow_v11=v2)["moe"]
-    assert moe["resident_delta"] == 0
+    def live(lattice):
+        ext = SimpleNamespace(Mxfp4MoePlan=lattice, Urtq1MoePlan=Urtq, Urtq1MoePlanV2=Urtq)
+        return workers.live(SWEEP, _picks([1, 2.5, 1, 3]), None, "cpu", 10, 4, ext, allow_v11=v2)["moe"]
+
+    moe = live(Mixed)
+    assert moe["resident_delta"] == 0 and lattices == [True, False]
     assert sorted(boundaries) == [(24, False), (24, True), (256, False), (256, True)]
+    assert moe["completed"] == [[m, b, r, p] for m in (6, 64) for b in ("complete_bf16", "partial_fp32") for r in (1, 2.5, 3) for p in ("w1", "w2", "w3")]
+    for piece, size in ((-1, 2*192), (-2, 8*4), (-3, 92)):  # The table, the map and one plane.
+        class Short(Lattice):
+            def resident_tensors(self):
+                return [t for t in self.held if t is not self.held[piece]]
+        assert live(Short)["resident_delta"] == -size
+
+    class Skips(Lattice):
+        def run_into(self, x, ids, weights, terms, work):
+            super().run_into(x, ids.where(ids != 3, 0), weights, terms, work)
+    with pytest.raises(ValueError, match="no finite term"):
+        live(Skips)
 
 
-@pytest.mark.parametrize("complete", [False, True])
-def test_interleaved_weights_terms_and_fp32_left_fold(complete):
-    names = [f"{e}.w{p}" for e in range(4) for p in (1, 3, 2)]
+def test_interleaved_weights_terms_and_fp32_left_fold():
     x = torch.tensor([[0.5], [-1.25]], dtype=torch.bfloat16)
     ids = torch.tensor([[2, 1, 3, 0], [3, 0, 2, 1]])
     weights = torch.tensor([[0.25, 0.125, 0.375, 0.5], [0.25, 0.75, 0.5, 0.125]])
     ordered = torch.tensor([[0.5, 0.125, 0.25, 0.375], [0.75, 0.125, 0.5, 0.25]])
 
-    def run(rows, ix, wr, terms, scratch):
+    def urtq(rows, ix, wr, terms, scratch):
         assert rows.tolist() == [[0.5]]*4 + [[-1.25]]*4 and scratch == 8
-        assert ix.flatten().tolist() == [0, 1, 2, 3]*2
+        assert ix.dtype == torch.int32 and ix.flatten().tolist() == [0, 1, 2, 3]*2
         assert torch.equal(wr.flatten(), ordered.flatten())
+        terms.zero_()
         terms[::4], terms[2::4] = 2**26, -(2**26)
 
-    def mm(n, rows):
-        assert rows.dtype == torch.bfloat16
-        return rows.float() * {"w1": 1.234, "w3": -2.14, "w2": 1.675}[n[-2:]]
+    def lattice(rows, ix, wr, terms, scratch):
+        assert torch.equal(rows, x) and scratch == 2
+        assert ix.tolist() == [[0, 1, 2, 3]]*2 and torch.equal(wr, ordered)
+        assert terms[::2].flatten().tolist() == [2**26, -(2**26)]*2
+        terms[1::4], terms[3::4] = torch.tensor([[1.5], [2.5]]), torch.tensor([[0.375], [-0.75]])
 
-    plan = SimpleNamespace(workspace_bytes=int, run_into=run)
-    total, terms, ran = workers._mixed_terms(x, ids, weights, names, names[3:6]+names[9:], mm, plan, int, 10, complete)
-    expected = torch.zeros((2, 4, 1))
-    expected[:, 0], expected[:, 2] = 2**26, -(2**26)
-    for slot in (1, 3):
-        act = F.silu((x.float()*1.234).bfloat16().float()) * (x.float()*-2.14).bfloat16().float()
-        down = (act * ordered[:, slot, None]).bfloat16().float()*1.675
-        assert not torch.equal(down, down.bfloat16().float())
-        expected[:, slot] = down.bfloat16() if complete else down
+    both = [SimpleNamespace(workspace_bytes=int, run_into=run) for run in (urtq, lattice)]
+    total = workers._mixed_terms(x, ids, weights, *both, torch.tensor([False, True, False, True]), int)
     # The small second term disappears between the cancelling URTQ1 slots.
-    assert ran == names and torch.equal(terms, expected) and torch.equal(total, expected[:, 3])
+    assert total.dtype == torch.float32 and total.tolist() == [[0.375], [-0.75]]
 
 
 def _depth(root):
@@ -125,7 +156,7 @@ def _depth(root):
         live = dict(linear=dense, moe=None)
         if layer == 0:
             picks = _picks([rates[f"layers.0.ffn.experts.{e}.w1"] for e in range(5)])
-            live["moe"] = workers.live(SWEEP, picks, None, "cpu", 10, 1, SimpleNamespace(Mxfp4LatticePlan=Lattice))["moe"]
+            live["moe"] = workers.live(SWEEP, picks, None, "cpu", 10, 1, SimpleNamespace(Mxfp4MoePlan=Lattice))["moe"]
         cohort = spec["parity"][str(layer)] = {}
         for family in dag.parity_families(plan, layer):
             req = dict(guard=GUARD, layer=layer, units=refs, family=family, limits=LIMITS, plan_doc=plan,
@@ -134,7 +165,7 @@ def _depth(root):
                        guard=GUARD, schema="dsv41.parity.v6", codec_family=FAMILIES, units={n: dag.digest(u) for n, u in units.items()},
                        cell_list=listed, stored_guard_checked=len(listed), native_fallback=[], rates=rates, live=live,
                        resident_delta_bytes=[0]*(len(dense)+(layer == 0)), mxl1_b2_rates=RATES,
-                       accounting_scope="standalone_unpadded_trellis_plus_plane_v1")
+                       accounting_scope="standalone_moe_plan_unpadded_trellis_plane_table_v2")
             cohort[family] = dict(spec=req, parity=put(root / f"{layer}-{family}", doc))
     return spec
 
