@@ -15192,8 +15192,10 @@ It pins the winners of each byte cap. Only the winners that no prior seed holds 
   inventory of each MXL1 projection, so the selection knows the bytes of each rank before an encode.
 * `pqx_dsv41_probe_select.py` has the selection. The price of an expert is the sum over w1, w3 and w2 of half its planned visits, times the Fisher energy of
   one visit for each output, times the codec loss of one visit. One factor for each expert comes from the pinned B2 of the prior pool, on the URTQ1
-  formats that both menus have. A format name holds the codec, so a URTQ1 cell never prices or replaces an MXL1 cell of the same rate. A cell that the prior guard
-  refused has no price. The selection checks each prior receipt as the release reader does: the weight of its mask, its rows, counts and scores. Each receipt must have a
+  formats that both menus have. The factor is `exp(n / (n + k) * mean(log(measured / predicted)))` over the positive finite ratios, with the visits `n` of the
+  expert and `k = min(median(n), 300)`. It shrinks to 1 in log space, so a measured ratio far below 1 stays far below 1. The log and the exp use `decimal` at 28 digits, because the last bit of
+  the NumPy ones depends on the CPU and the routed prices have a digest. A format name holds the codec, so a
+  URTQ1 cell never prices or replaces an MXL1 cell of the same rate. A cell that the prior guard refused has no price. The selection checks each prior receipt as the release reader does: the weight of its mask, its rows, counts and scores. Each receipt must have a
   score for each admitted cell of the prior pool and the digests of its files. The dense units and the head have their exact prior B2, because the pool takes their bytes from there.
 * Each target is one exact problem over all experts, dense blocks and codec maps. An MXL1 expert has a table entry of 192 bytes, and a URTQ1 expert has one of
   148 bytes. The bytes of each option are those of the release schedule on the pinned reader, with the 256-byte slots of the routed slab. The solve must hold exactly the

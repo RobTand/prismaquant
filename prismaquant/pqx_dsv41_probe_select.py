@@ -13,6 +13,7 @@ There is no panel, no anchor and no B2 of a new render. ``allocate_winners`` the
 its inputs by digest, and the controller derives every output again."""
 from collections import Counter, defaultdict
 from dataclasses import dataclass
+from decimal import ROUND_HALF_EVEN, Context, Decimal, localcontext
 from fractions import Fraction
 from functools import partial
 import math
@@ -279,12 +280,31 @@ def read_wave1(ref, plan, pool_ref, draw):
 # ---- prices --------------------------------------------------------------------------------------------------------------
 
 
-def expert_factor(ratio, n):
-    """Shrink the mean of measured over predicted B2 of an expert to 1, with the weight of its visits. The prior has the median visits. Without a visit, and
-    with a median of zero, no evidence has a weight, and the factor is 1."""
-    k, held = np.median(n), np.isfinite(ratio)
-    mean = np.where(held, ratio, 0).sum(-1) / np.maximum(held.sum(-1), 1)
-    return np.where(n + k > 0, (np.where(held.any(-1), mean, 1.0) * n + k) / np.where(n + k > 0, n + k, 1), 1.0)
+FACTOR_PRIOR_VISITS = 300.0
+
+
+def expert_factor(ratio, n, *, max_prior_visits=FACTOR_PRIOR_VISITS):
+    """Shrink the geometric mean of measured over predicted B2 of an expert to 1 in log space, weighted by its visits.
+
+    The prior is at most ``max_prior_visits``, capped at ``median(n)`` so small or zero-median draws keep proportional weight.
+    Without a positive finite ratio, or with zero visits, the factor is 1.
+
+    The routed prices have a digest, and the last bit of the NumPy ``log`` and ``exp`` depends on the CPU. Thus this uses ``decimal``.
+    The weight is in [0, 1], so each factor is between ``min(1, ratios)`` and ``max(1, ratios)``: it is finite and positive."""
+    r_arr, n_arr = np.asarray(ratio, dtype=np.float64), np.asarray(n, dtype=np.float64)
+    k = min(float(np.median(n_arr)), float(max_prior_visits)) if n_arr.size else 0.0
+    out = np.ones(n_arr.shape, dtype=np.float64)
+    with localcontext(Context(prec=28, rounding=ROUND_HALF_EVEN)):
+        dk = Decimal.from_float(k)
+        for idx in np.ndindex(n_arr.shape):
+            ni = float(n_arr[idx])
+            vals = [float(x) for x in r_arr[idx] if math.isfinite(x) and x > 0.0]
+            if not (math.isfinite(ni) and ni > 0.0 and vals):
+                continue
+            log_mean = sum((Decimal.from_float(v).ln() for v in vals), Decimal(0)) / len(vals)
+            dn = Decimal.from_float(ni)
+            out[idx] = float((dn / (dn + dk) * log_mean).exp())
+    return out
 
 
 def price_routed(samples, loss, fisher, visits, outputs, *, lattice, routing_prior_beta, fisher_prior_visits, alpha_mxl1):
@@ -812,7 +832,7 @@ def probe_release_costs(plan, plan_sha256, root, prices_doc, evidence, targets, 
                                                            **({"mxl1": row["mxl1"]} if "mxl1" in row else {})), fmt, sorted({*offered} - {fmt})
     refused = sorted(f"{n}|{fmt}" for n, (row, fmt, _) in menus.items() if not row)
     need(not refused, f"the sealed pool does not admit {len(refused)} winners: {refused[:8]}")
-    k, stacks = float(np.median(wave1.visits)), {}
+    k, stacks = min(float(np.median(wave1.visits)), FACTOR_PRIOR_VISITS), {}
     shared = [[p, routed_format(base, base["menus"]["routed"][i], allow_v11=True)] for p in ("down", "gate", "up") for i in wave1.columns]
     for l in range(base["layers"]):  # The factor is a credibility weight n / (n + k). Only the ratio k = w / t enters, so t is 1.
         active = int((wave1.visits[l] > 0).sum())

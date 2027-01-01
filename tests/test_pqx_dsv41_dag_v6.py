@@ -1,5 +1,6 @@
 """The probe-first DSV4.1 campaign (#6661): prices, allocation, prior seed, expert-major work and the release solve. Three cores and 4 GiB."""
 from copy import deepcopy
+from decimal import Decimal, localcontext
 import itertools
 import json
 import math
@@ -707,12 +708,41 @@ def test_price_digests_compare_the_cells_of_one_family():
 
 def test_expert_factor_shrinks_to_one_and_uses_only_shared_rungs(v6):
     ratio, n = np.array([[2., 2., np.nan], [4., np.nan, np.nan], [np.nan] * 3]), np.array([10., 30., 50.])
-    assert S.expert_factor(ratio, n).tolist() == pytest.approx([(2 * 10 + 30) / 40, (4 * 30 + 30) / 60, 1.])
-    assert S.expert_factor(np.array([[np.nan], [np.nan], [1.5]]), np.array([0., 0., 5.])).tolist() == [1, 1, 1.5]  # The median exposure is zero.
+    assert S.expert_factor(ratio, n).tolist() == pytest.approx([2 ** (10 / 40), 4 ** (30 / 60), 1.])
+    assert S.expert_factor(np.array([[np.nan], [np.nan], [1.5]]), np.array([0., 0., 5.])).tolist() == pytest.approx([1, 1, 1.5])  # The median exposure is zero.
     wave1 = v6.wave1()
     assert [RATES[i] for i in wave1.columns] == [0.5, 1, 1.5]  # The URTQ1 cell at 2.5 bpw is not the MXL1 cell at that rate.
     assert np.isnan(wave1.joint[1, 1]).tolist() == [False, True, False] and wave1.joint[0, 0, 1] == pytest.approx(3 * 1000 * .25 * 1.5)
     assert wave1.dense["head"] == {urtq(6): pytest.approx(200 * 4. ** -6 * 1.5)} and wave1.targets == 120 and wave1.shards == 2
+
+
+def test_expert_factor_keeps_an_outlier_and_is_symmetric_and_positive():
+    """Layer 37, expert 290 of DSV4.1: a linear mean with a prior of the median visits gave 0.729 for a measured ratio of 5e-5."""
+    outlier = S.expert_factor(np.array([[5e-5], [1.], [1.]]), np.array([3375., 9078., 9078.]))[0]
+    assert outlier == pytest.approx(5e-5 ** (3375 / 3675)) and outlier < .001
+    ratio, n = np.array([[5e-5, 3., np.nan], [40., .5, 2.], [1e3, 1e3, 1e3]]), np.array([7., 400., 9000.])
+    assert (S.expert_factor(ratio, n) * S.expert_factor(1 / ratio, n)).tolist() == pytest.approx([1, 1, 1])
+    odd = np.array([[0., np.nan, np.inf], [-1., -np.inf, np.nan], [1e-300, 2., 0.]])
+    for visits in (n, np.zeros(3)):
+        factor = S.expert_factor(odd, visits)
+        assert np.isfinite(factor).all() and (factor > 0).all() and factor[:2].tolist() == [1, 1]
+
+
+def test_expert_factor_has_the_bits_of_a_50_digit_reference():
+    """The routed prices have a digest, so each factor must be the correctly rounded value, which does not depend on the CPU (#6664)."""
+    nan = np.nan
+    ratio = np.array([[[5e-5, 5e-5, 5e-5], [200., 200., 200.], [nan, 0., 1.7]], [[5e-5, 200., 0.3], [nan, nan, 0.], [0.9137, 1.0421, nan]]])
+    n = np.array([[3375., 9078., 7.], [401., 500., 0.]])
+    want = np.ones(n.shape)
+    with localcontext() as ctx:
+        ctx.prec = 50
+        for idx in np.ndindex(n.shape):
+            vals = [Decimal.from_float(float(x)) for x in ratio[idx] if np.isfinite(x) and x > 0]
+            if vals and n[idx]:
+                visits = Decimal.from_float(float(n[idx]))
+                want[idx] = float((math.prod(vals).ln() / len(vals) * visits / (visits + 300)).exp())  # median(n) is above the cap of 300.
+    assert S.expert_factor(ratio, n).tobytes() == want.tobytes()
+    assert S.expert_factor(ratio[0], n[0]).tobytes() == want[0].tobytes()  # One layer: n has one dimension.
 
 
 def problem(rng, ranks, layers=2, experts=3, rungs=4, blocks=2):
