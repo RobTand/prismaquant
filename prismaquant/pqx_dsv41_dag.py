@@ -601,12 +601,12 @@ def check_unit_files(here, unit, plan, guard, digests, bind, *, rows=None, prelo
 # ---- live parity and the depth gate --------------------------------------------------------------------------------------
 
 
-def check_live(name, doc, cell_list, limits, *, head=False, routed_only=False, sparse=False, families=None):
+def check_live(name, doc, cell_list, limits, *, head=False, routed_only=False, sparse=False, families=None, rates=None):
     """The live plans ran for each leaf of ``cell_list``, which comes from the accepted units and never from the receipt.
 
     A layer needs a dense measurement and a MoE measurement (or MoE only when ``routed_only`` is set for a delta parity job).
     All errors are finite and within ``limits``, and no plan holds another number of bytes."""
-    (rates, lost), linear, moe = picked(cell_list, sparse=sparse, families=families), doc["live"]["linear"], doc["live"]["moe"]
+    (rates, lost), linear, moe = picked(cell_list, sparse=sparse, families=families, rates=rates), doc["live"]["linear"], doc["live"]["moe"]
     need(doc.get("codec_family") == families, f"{name}: another parity codec family")
     need(not lost and doc["native_fallback"] == [], f"{name}: a native fallback that the plan does not have: {lost or doc['native_fallback']}")
     if families:
@@ -657,7 +657,7 @@ def check_parity(name, doc, spec, units):
     else:
         need(kinds == ({"head"} if spec["layer"] == -1 else {"dense", "experts"}), f"{name}: needs a dense and an expert unit")
     check_live(name, doc, listed, spec["limits"], head=spec["layer"] == -1, routed_only=routed_only,
-               sparse=any("expert_ids" in u["unit"] for u in units.values()), families=spec.get("plan_doc", {}).get("codec_family"))
+               sparse=any("expert_ids" in u["unit"] for u in units.values()), families=spec.get("plan_doc", {}).get("codec_family"), rates=spec.get("rates"))
     return doc
 
 
@@ -833,35 +833,42 @@ def check_depth(spec):
 
 def check_winner_depth(spec):
     """Judge each live pilot of the winners again, before the other new units start. The dense units passed their own depth gate in the prior seed."""
-    from .pqx_dsv41_probe_select import live_rates, new_units, parity_hosts, pilot_units
+    from .pqx_dsv41_probe_select import pilot_passes, read_prior_seed
+    from .pqx_dsv41_sparse import seed_record
 
     plan, plan_sha = load_dsv41_json(**spec["plan"])
-    units, pilots, worst = {u["id"]: u for u in new_units(plan)}, pilot_units(plan), {}
-    need(spec["parity"].keys() == {f"{n}-{family}" for n, families in pilots.items() for family in parity_hosts(families)}, "the depth gate needs each live pilot on each family")
+    units, pilots, worst = {u["id"]: u for u in plan["units"]}, pilot_passes(plan, spec["refine_b2"]), {}
+    seed, seed_sha = read_prior_seed(spec["prior_seed"], spec["capture"]["sha256"])
+    need(spec["parity"].keys() == {f"{n}-{family}" for n, x in pilots.items() for family in x.hosts}, "the depth gate needs each live pilot on each family")
 
     def accepted(name, pin):
+        if "seed" in units[name]:
+            need(pin == units[name]["seed"], f"{name}: another seeded unit")
+            r = seed_record(units[name], seed["code_sha256"], spec["capture"]["sha256"])
+            check_unit(r)
+            return r
         r, _ = load_dsv41_json(**pin)
         need(r["unit"] == units[name] and r["code_sha256"] == spec["code_sha256"] and r["capture"] == spec["capture"] and r["job"]["exit"] == 0, f"{name}: another pilot unit")
         check_unit(r)
         return r
 
     for label, item in spec["parity"].items():
-        name, _, family = label.rpartition("-")
-        request = item["spec"]
-        doc, _ = load_dsv41_json(**item["parity"])
-        need(request["units"].keys() == {name} and request["family"] == family and request["layer"] == units[name]["layer"] and request["routed_only"] is True
-             and request["plan_doc"].get("codec_family") == pilots[name], f"{label}: another parity request")
+        pilot, _, family = label.rpartition("-")
+        (run, request), (doc, _) = (pilots[pilot], item["spec"]), load_dsv41_json(**item["parity"])
+        name = run.unit["id"]
+        need(request["units"].keys() == {name} and request["family"] == family and request["layer"] == run.unit["layer"] and request["routed_only"] is True
+             and request["plan_doc"].get("codec_family") == run.families and request["rates"] == run.rates, f"{label}: another parity request")
         check_parity(f"parity of {label}", doc, request, {name: accepted(name, request["units"][name])})
-        need(doc["live"]["moe"]["rates"] == live_rates(plan, units[name]), f"{label}: the guard took a rate from the live pilot")
+        need(doc["live"]["moe"]["rates"] == run.rates, f"{label}: the guard took a rate from the live pilot")
         for row in doc["live"]["moe"].values():
             for k in spec["limits"].keys() & (row.keys() if isinstance(row, dict) else ()):
                 worst[k] = max(worst.get(k, 0.0), row[k])
     for name, item in spec["producers"].items():
         need(accepted(item["work"], item["unit"])["host"] == item["host"], f"{name}: another producer")
     return dict(
-        schema="dsv41.depth.v6", verdict="PASS", **(_b2_parity_proof(plan) if any(pilots.values()) else {}), plan_sha256=plan_sha, capture_manifest_sha256=spec["capture"]["sha256"],
+        schema="dsv41.depth.v6", verdict="PASS", **(_b2_parity_proof(plan) if any(x.families for x in pilots.values()) else {}), plan_sha256=plan_sha, capture_manifest_sha256=spec["capture"]["sha256"],
         code_sha256=spec["code_sha256"], limits=spec["limits"], largest=worst, producers=spec["producers"], parity={k: v["parity"] for k, v in spec["parity"].items()},
-        prior_seed_sha256=spec["prior_seed_sha256"])
+        prior_seed_sha256=seed_sha)
 
 
 def _b2_parity_proof(plan):
@@ -1574,7 +1581,7 @@ def _check_pilot_replay_value(val, base_val, where):
 def _pool_roster(spec, plan, pool):
     from .io_engine import ordered_thread_map
 
-    if "codec_family" in plan:
+    if any(uses_mxl1(plan, u) for u in plan["units"]) if is_probe_plan(plan) else "codec_family" in plan:
         need(pool.mxl1_b2 == _b2_parity_proof(plan)["mxl1_b2"], "pool lacks MXL1 bit parity for this B2 writer")
     layers = list(ordered_thread_map(pool.layer, range(-1, plan["layers"]), max_workers=8))
     roster = dsv41_roster_sha256([rows for rows, *_ in layers], spec["pins"]["source"], allow_v11=pool.allow_v11, plan=plan)
@@ -2733,7 +2740,7 @@ def _plan_doc(plan, **changed):
 
 def _winner_nodes(docs, prior, receipt, add, gpu, shared, fleet, worker_sha, base):
     """The work after the selection of a probe campaign. A few new units run live on each family, and then the other new units start."""
-    from .pqx_dsv41_probe_select import SELECTION, new_units, parity_hosts, pilot_units
+    from .pqx_dsv41_probe_select import SELECTION, new_units, pilot_passes
     from .pqx_dsv41_sparse import manifest_sha256, rebuild_probe_plan
 
     policy, pins, capture = docs["probe"], docs["pins"], docs["capture"]
@@ -2743,20 +2750,21 @@ def _winner_nodes(docs, prior, receipt, add, gpu, shared, fleet, worker_sha, bas
     need(record["schema"] == SELECTION and digest(record["inputs"]["policy"]) == digest(policy) and record["wave_sha256"] == manifest_sha256(wave)
          and record["expanded_plan_sha256"] == sha and codec.encoded(rebuild_probe_plan(prior, wave)) == codec.encoded(plan), "foreign probe selection")
     common, host_pins, code = _producer(docs, plan, shared, worker_sha)
-    units, live, judged = {u["id"]: u for u in new_units(plan)}, pilot_units(plan), {}
+    units, live, judged = {u["id"]: u for u in new_units(plan)}, pilot_passes(plan, not policy["skip_refine_b2"]), {}
+    first = {x.unit["id"] for x in live.values()} & units.keys()
     limits = {k: v for k, v in pins["parity"].items() if k.startswith("rel_")}
-    producers = _unit_nodes(docs, plan, add, gpu, fleet, units, live, lambda unit, **pilot: lambda p: dict(
+    producers = _unit_nodes(docs, plan, add, gpu, fleet, units, first, lambda unit, **pilot: lambda p: dict(
         common, op="encode", unit=unit, generation_id=capture["generation_id"], plan_doc=_plan_doc(plan), host_pins=host_pins, code_sha256=code, selective_manifest=receipt["wave"], **pilot),
         start="dsv41_select", gate="dsv41_depth_gate[refine]")
-    for name, families in live.items():
-        for family in parity_hosts(families):
-            judged[f"{name}-{family}"] = lambda p, name=name, families=families, family=family: dict(
-                common, op="parity", layer=units[name]["layer"], family=family, limits=limits, units={name: p[_unit_name(name)]["unit"]}, plan_doc=_plan_doc(plan, codec_family=families),
-                hosts=host_pins, routed_only=True)
-            add(f"dsv41_parity[{name}-{family}]", (_unit_name(name),), judged[f"{name}-{family}"], *gpu(_judges(docs, fleet, family), "parity", ESTIMATE_S["parity"], 1 << 30))
-    keep = ("layer", "family", "limits", "units", "guard", "policy", "hosts", "plan_doc", "routed_only")
-    add("dsv41_depth_gate[refine]", ("dsv41_select", *map("dsv41_parity[{}]".format, judged), *map(_unit_name, {**live, **producers})), lambda p: dict(
-        op="winner_depth", plan=receipt["plan"], capture=shared["capture"], code_sha256=code, limits=limits, prior_seed_sha256=record["prior_seed_sha256"],
+    for name, x in live.items():
+        for family in x.hosts:
+            judged[f"{name}-{family}"] = lambda p, x=x, unit=x.unit, family=family: dict(
+                common, op="parity", layer=unit["layer"], family=family, limits=limits, units={unit["id"]: unit.get("seed") or p[_unit_name(unit["id"])]["unit"]},
+                plan_doc=_plan_doc(plan, codec_family=x.families), rates=x.rates, hosts=host_pins, routed_only=True)
+            add(f"dsv41_parity[{name}-{family}]", ("dsv41_select" if "seed" in x.unit else _unit_name(x.unit["id"]),), judged[f"{name}-{family}"], *gpu(_judges(docs, fleet, family), "parity", ESTIMATE_S["parity"], 1 << 30))
+    keep = ("layer", "family", "limits", "units", "guard", "policy", "hosts", "plan_doc", "routed_only", "rates")
+    add("dsv41_depth_gate[refine]", ("dsv41_select", *map("dsv41_parity[{}]".format, judged), *map(_unit_name, sorted(first | producers.keys()))), lambda p: dict(
+        op="winner_depth", plan=receipt["plan"], capture=shared["capture"], code_sha256=code, limits=limits, prior_seed=policy["prior_seed"], refine_b2=not policy["skip_refine_b2"],
         parity={k: dict(parity=p[f"dsv41_parity[{k}]"]["parity"], spec={f: v for f, v in make(p).items() if f in keep}) for k, make in judged.items()},
         producers={k: dict(host=h, work=u["id"], unit=p[_unit_name(k)]["unit"]) for k, (h, u) in producers.items()}))
     extra, request = _seal_request(docs, base)

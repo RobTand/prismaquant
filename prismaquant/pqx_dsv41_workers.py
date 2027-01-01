@@ -1491,7 +1491,7 @@ def parity(spec, output, telemetry, device="cuda:0", ext=None):
     listed = sorted(c for u in units.values() for c in u["cells"])
     sparse = any("expert_ids" in u["unit"] for u in units.values())
     families = spec.get("plan_doc", {}).get("codec_family")
-    (rates, lost), picks, judged = D.picked(listed, sparse=sparse, families=families), {}, 0
+    (rates, lost), picks, judged = D.picked(listed, sparse=sparse, families=families, rates=spec.get("rates")), {}, 0
     need(not lost, f"leaves without an admitted rate: {lost[:4]}")
     setup_s = time.perf_counter() - start
     with telemetry.span("compute"):

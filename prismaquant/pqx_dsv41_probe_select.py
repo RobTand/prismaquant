@@ -700,32 +700,48 @@ def new_units(plan):
     return [u for u in plan["units"] if u["kind"] == "experts" and "seed" not in u]
 
 
-def _pilot_families(plan, unit, rates):
-    """The ``codec_family`` of one live pilot: its MXL1 rates, or ``None`` for a URTQ1 unit."""
-    return {str(int(256 * r)): "MXL1" for r in rates} if plan["codec_family"][str(int(256 * unit["rates"][0]))] == "MXL1" else None
+@dataclass(frozen=True)
+class Pass:
+    """One live parity job for each family of hosts: the experts of ``unit`` that have one of ``rates``."""
+    unit: dict
+    rates: list
+    families: dict | None  # The ``codec_family`` of an MXL1 pass.
+
+    @property
+    def hosts(self):
+        """MXL1 has no serving kernel on celestia."""
+        return ("spark",) if self.families else ("spark", "celestia")
 
 
-def live_rates(plan, unit):
-    """The rates that a live pilot of ``unit`` runs. An expert runs at one rate, so a small unit can have more rates than a pilot can run."""
-    planned = [[x, r, True] for x, r in sorted(cells(unit, plan))]
-    return sorted(set(picked(planned, sparse=True, families=_pilot_families(plan, unit, unit["rates"]))[0].values()))
+def pilot_passes(plan, refine_b2):
+    """``{name: Pass}`` of a few passes that together run each codec and rate of the new units live. Largest gain first.
 
+    An expert runs at one rate in a pass, so a small unit can need more than one. A B2 of the winners also needs the bit parity of its MXL1 render. Without a
+    new MXL1 unit, one pass on a seeded unit gives that proof."""
+    family, out = lambda r: plan["codec_family"][str(int(256 * r))], {}
 
-def pilot_units(plan):
-    """``{unit: its codec_family}`` of a few new units that together run each planned codec and rate live. Largest gain first."""
-    reach = {u["id"]: sorted({(plan["codec_family"][str(int(256 * r))], r) for r in live_rates(plan, u)}) for u in new_units(plan)}
-    by_id, todo, out = {u["id"]: u for u in new_units(plan)}, {(plan["codec_family"][str(int(256 * r))], r) for u in new_units(plan) for r in u["rates"]}, {}
-    need(todo == set().union(*reach.values()), "no live pilot can run each new codec and rate")
+    def live(unit, rates):
+        """A unit has one codec here. The rates that one pass of ``unit`` runs, if it can take only ``rates``."""
+        if not rates:
+            return Pass(unit, [], None)
+        families = lambda rates: {str(int(256 * r)): "MXL1" for r in rates} if family(rates[0]) == "MXL1" else None
+        runs = sorted(set(picked([[x, r, True] for x, r in sorted(cells(unit, plan))], sparse=True, families=families(rates), rates=rates)[0].values()))
+        return Pass(unit, runs, families(runs))
+
+    def add(found):
+        name, n = found.unit["id"], sum(p.unit["id"] == found.unit["id"] for p in out.values())
+        out[f"{name}-pass{n + 1}" if n else name] = found
+
+    units = sorted(new_units(plan), key=lambda u: u["id"])
+    todo = {r for u in units for r in u["rates"]}  # A rate has one codec in a plan.
     while todo:
-        name = max(sorted(reach), key=lambda n: len(todo.intersection(reach[n])))
-        out[name] = _pilot_families(plan, by_id[name], [r for _, r in reach[name]])
-        todo -= set(reach[name])
+        add(max((live(u, [r for r in u["rates"] if r in todo]) for u in units), key=lambda p: len(p.rates)))
+        todo -= set([*out.values()][-1].rates)
+    if refine_b2 and not any(p.families for p in out.values()):
+        lattice = lambda u: [r for r in u.get("rates", ()) if family(r) == "MXL1"]
+        if seeded := next((u for u in plan["units"] if u["kind"] == "experts" and lattice(u)), None):
+            add(live(seeded, lattice(seeded)))
     return out
-
-
-def parity_hosts(families):
-    """MXL1 has no serving kernel on celestia."""
-    return ("spark",) if families else ("spark", "celestia")
 
 
 # ---- the release solve ---------------------------------------------------------------------------------------------------

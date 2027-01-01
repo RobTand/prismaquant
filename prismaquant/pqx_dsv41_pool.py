@@ -180,11 +180,11 @@ def cells(unit, plan):
     return {(x, r) for x in leaves_of(unit, plan) for r in unit_rates(x, unit, plan["menus"])}
 
 
-def picked(cell_list, *, sparse=False, families=None):
-    """Choose mixed live rates for the parity bundle. Sparse pilots maximize coverage across complete experts."""
+def picked(cell_list, *, sparse=False, families=None, rates=None):
+    """Choose mixed live rates for the parity bundle. Sparse pilots maximize coverage across complete experts. ``rates`` limits one pass of a winner pilot."""
     good = {}
     for x, r, ok in sorted(cell_list):
-        good.setdefault(x, []).extend([r] if ok else [])
+        good.setdefault(x, []).extend([r] if ok and (rates is None or r in rates) else [])
     triples = {}
     if families:
         for x in list(good):

@@ -218,8 +218,8 @@ def fake_probe(spec, output, env, shapes=None, loss=lambda layer, e, role, q, fa
                                     timings=dict(setup_s=20.0, compute_s=180.0, cells=3 * len(experts) * len(unit["rates"]), units=1, peak_vram_bytes=4 << 30)))
 
 
-def live_result(cell_list, *, sparse=False, families=None):
-    rates, _ = D.picked(cell_list, sparse=sparse, families=families)
+def live_result(cell_list, **policy):
+    rates, _ = D.picked(cell_list, **policy)
     routed = [x for x in rates if ".experts." in x]
     moe = dict(experts=len({x.rpartition(".")[0] for x in routed}), rates=sorted({rates[x] for x in routed}), resident_delta=0, **{m: dict(rel_post_down=0.002, rel_teacher_pre_down=0.003) for m in ("m6", "m64")}) if routed else None
     return rates, dict(linear={x: dict(rate=r, resident_delta=0, rel_m1=0.001, rel_m32=0.0015) for x, r in rates.items() if ".experts." not in x}, moe=moe)
@@ -229,7 +229,7 @@ def fake_parity(spec, output, env):
     units = D._units(spec["units"])
     listed = sorted(c for u in units.values() for c in u["cells"])
     families = spec.get("plan_doc", {}).get("codec_family")
-    rates, live = live_result(listed, sparse=any("expert_ids" in u["unit"] for u in units.values()), families=families)
+    rates, live = live_result(listed, sparse=any("expert_ids" in u["unit"] for u in units.values()), families=families, rates=spec.get("rates"))
     proof = {}
     if families:
         proof.update(codec_family=families, accounting_scope="standalone_moe_plan_unpadded_trellis_plane_table_v2")
