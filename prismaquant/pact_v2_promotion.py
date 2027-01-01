@@ -601,7 +601,7 @@ def _validate_export_metadata(export: dict, receipt: PactV2ServedValidation, ass
     if "hessian" in export:
         _validate_hessian(export["hessian"], selected)
     if "serving_scope" in export:
-        from .pqx_runtime import wheel_target
+        from .pqx_runtime import WHEEL_PLATFORMS, wheel_target
         from .serving_scope import ServingTarget, serving_scope_world
 
         scope = _check.mapping(export["serving_scope"], where="serving_scope")
@@ -615,8 +615,8 @@ def _validate_export_metadata(export: dict, receipt: PactV2ServedValidation, ass
         except TypeError as exc:
             raise _check.exception("invalid serving_scope.target fields") from exc
         _check.require(target.residency == receipt.serve_mode, "serving_scope target differs from serve_mode")
-        silicon = "rocm" if target.platform.startswith("gfx") else "cuda-aarch64" if target.platform.startswith("sm_121") else "cuda"
-        _check.require(wheel_target(receipt.pqx["runtime"]).startswith(silicon), "the wheel is for another serving_scope platform")
+        _check.require(target.platform in WHEEL_PLATFORMS[wheel_target(receipt.pqx["runtime"])],
+                       "the wheel is for another serving_scope platform")
         units = _check.mapping(scope["by_unit"], where="serving_scope.by_unit")
         _check.require(selected <= units.keys(), "serving_scope omits a selected unit")
         for name, context in units.items():

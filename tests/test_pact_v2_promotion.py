@@ -679,7 +679,11 @@ def test_promotion_admits_only_an_approved_wheel_of_the_reader(tmp_path, reader,
         assert not args["output"].exists()
 
 
-@pytest.mark.parametrize("platform,targets", [("sm_121", [0]), ("sm_120", [0, 1]), ("gfx1201", [2])])
+@pytest.mark.parametrize("platform,targets", [
+    ("sm_121", [0]), ("sm_121a", [0]), ("sm_120", [0, 1]),
+    ("sm_86", [1]), ("sm_89", [1]), ("sm_90", [1]),
+    ("gfx1201", [2]), ("gfx1151", [2]), ("gfx942", []), ("sm_75", []),
+])
 def test_the_wheel_serves_the_platform_of_the_export_scope(tmp_path, pqx_served, platform, targets):
     proposal, receipt, frontier, schedule = pqx_served
     target = ServingTarget(**TARGET | dict(platform=platform))

@@ -42,6 +42,12 @@ APPROVED_WHEELS = {
         "cuda-x86_64": "c10a0cdc31734289103435e1d64d5bda93b8c1cd38e559135211f4c10d5ae636",
         "rocm-x86_64": "97d57ba7a4f209fe14192463cce5bb42e6d168c5943eafb9863d5116ea786cc9"},
 }
+# Exact ServingTarget platforms whose compiled device kernels each wheel target carries (sm_121 is GB10 aarch64 only).
+WHEEL_PLATFORMS = {
+    "cuda-aarch64": frozenset(("sm_120", "sm_120a", "sm_121", "sm_121a")),
+    "cuda-x86_64": frozenset(("sm_80", "sm_86", "sm_89", "sm_90", "sm_90a", "sm_100", "sm_100a", "sm_120", "sm_120a")),
+    "rocm-x86_64": frozenset(("gfx1100", "gfx1151", "gfx1201")),
+}
 V2_WHEEL_SHA256, MXL1_WHEEL_SHA256 = (APPROVED_WHEELS[pin["commit"]]["cuda-aarch64"] for pin in (PIN_V2, PIN_MXL1))  # on a Spark
 GATE_SCOPE, ROUTE_CENSUS_API = "bind_time_static_route_census", "vllm_pqx.ops.urtq1_route_census"
 ACTIVATION_CONTRACT = "per_leaf_prefill_activation_v2"
