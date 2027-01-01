@@ -15953,7 +15953,8 @@ The runtime package, commit and contract digest must match the pin that the
 A receipt of another pinned reader fails. A selected URTQ1 or MXL1 format needs a native route of its codec.
 The receipt must also name an approved `pqx-ext` wheel digest of that reader. `pqx_runtime.APPROVED_WHEELS`
 is the only list: one cp314 wheel for each reader and target (`cuda-aarch64`, `cuda-x86_64`, `rocm-x86_64`). `PIN_V2` has
-only the Spark wheel. If the export metadata has a `serving_scope`, the wheel must also be for its platform.
+only the Spark wheel. If the export metadata has a `serving_scope`, the wheel target must explicitly carry that platform
+in `pqx_runtime.WHEEL_PLATFORMS` (e.g., `cuda-aarch64` serves only `sm_120`/`sm_121`, not `sm_86`).
 Each measured rank must match
 its solver resident bytes exactly (`--max-resident-delta-bytes 0`).
 Check the allocator's reserved and allocated bytes separately in the same
@@ -20235,7 +20236,7 @@ checks the eager and PIECEWISE runs against the same export. The route census pe
 routes for BF16 and only native routes for quantized codecs. Any fallback fails the check.
 Each rank must start with the required available memory.
 Its peak UMA use must fit the requirement less the free floor. Each worker must
-complete the declared number of concurrent prompts. PIECEWISE must replay a graph during real decode.
+complete the declared number of concurrent prompts. PIECEWISE must replay a graph during real decode, and every completed capture replay must measure all of its graphs with zero unmeasured replays.
 The cumulative counters of the CUDA allocator must not move while a CUDA graph replays. The eager breaks between the
 graphs are outside of this gate. Each eager worker compares batches of 192 and 193 rows with single rows through
 `PqxMoEMethod.apply` (`spark_mem_profile.routed_parity`).

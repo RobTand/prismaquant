@@ -305,11 +305,15 @@ def _qualify_rank(root, rank, eager, spec, digest, live, buffers, wkv, probe, pr
         before = check.integer(decode["replays_before"], where="replays before", minimum=0)
         after = check.integer(decode["replays_after"], where="replays after", minimum=0)
         check.require(after > before, "no graph replay during real decode")
-        graphs = check.integer(decode.get("graph_replays"), where="measured graph replays", minimum=after)
+        graphs_before = check.integer(decode.get("graphs_before"), where="measured graphs before", minimum=before)
+        graphs_after = check.integer(decode.get("graphs_after"), where="measured graphs after", minimum=graphs_before + (after - before))
+        _equal(decode.get("unmeasured_replays"), 0, "unmeasured graph replays")
         allocated = decode.get("replay_allocations")
         _equal(allocated, dict.fromkeys(REPLAY_COUNTERS, 0), "allocations in graph replays")
         check.require(b <= _number(probe["windows"]["prefill"]["t_start"]), "power window overlaps parity")
-        trace.update(replays_before=before, replays_after=after, replay_delta=after - before, graph_replays=graphs, replay_allocations=allocated)
+        trace.update(replays_before=before, replays_after=after, replay_delta=after - before,
+                     graphs_before=graphs_before, graphs_after=graphs_after,
+                     graph_replay_delta=graphs_after - graphs_before, unmeasured_replays=0, replay_allocations=allocated)
     board = read("netdata")
     _equal([board["host_id"], board["job_id"], board["rank"]], [host, job, rank], "Netdata identity")
     for key in ("memory", "power"):

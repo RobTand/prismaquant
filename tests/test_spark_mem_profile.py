@@ -116,10 +116,13 @@ def test_floor_kills_only_child_group_before_next_write(tmp_path, monkeypatch):
     assert header.split(",") == profile.HEADER and only_good_sample.endswith(",4,4,4,4,4,4")
 
 
-@pytest.mark.parametrize("eager,sequences,leak", [(True, 1, None), (False, 1, None), (False, 2, "allocation.all.allocated"),
-                                                  (False, 1, "segment.all.allocated")])
-def test_phase_hooks_follow_completed_chunks_and_detach(tmp_path, monkeypatch, eager, sequences, leak):
-    order, reads = [], []
+@pytest.mark.parametrize("eager,sequences,leak,unmeasured", [
+    (True, 1, None, None), (False, 1, None, None), (False, 2, "allocation.all.allocated", None),
+    (False, 1, "segment.all.allocated", None), (False, 1, None, "decode_zero"),
+    (False, 1, None, "decode_partial"), (False, 1, None, "earlier_zero"),
+])
+def test_phase_hooks_follow_completed_chunks_and_detach(tmp_path, monkeypatch, eager, sequences, leak, unmeasured):
+    order, reads, replay_calls = [], [], 0
     stats = {"allocation.all.allocated": 900, "segment.all.allocated": 30, "requested_bytes.all.current": 7}
 
     class Graph:
@@ -132,8 +135,14 @@ def test_phase_hooks_follow_completed_chunks_and_detach(tmp_path, monkeypatch, e
 
         def replay(self):
             """Two CUDA graphs. The eager break between them allocates, as the sparse indexer does."""
+            nonlocal replay_calls
+            replay_calls += 1
+            if (unmeasured == "earlier_zero" and replay_calls == 3) or (unmeasured == "decode_zero" and replay_calls == 4):
+                return
             Graph().replay()
             stats.update({key: n + 5 for key, n in stats.items()})
+            if unmeasured == "decode_partial" and replay_calls == 4:
+                return
             Graph().replay()
 
     def execute(out):
@@ -169,7 +178,12 @@ def test_phase_hooks_follow_completed_chunks_and_detach(tmp_path, monkeypatch, e
         if phase == "prefill":
             assert evidence == dict(memory_prompt_tokens=7, requests=sequences)
         if phase == "decode" and not eager:
-            assert (evidence["replays_before"], evidence["replays_after"], evidence["graph_replays"]) == (2, 3, 6)
+            before_g, after_g = {
+                None: (4, 6), "decode_zero": (4, 4), "decode_partial": (4, 5), "earlier_zero": (2, 4),
+            }[unmeasured]
+            assert (evidence["replays_before"], evidence["replays_after"]) == (2, 3)
+            assert (evidence["graphs_before"], evidence["graphs_after"], evidence["unmeasured_replays"]) == (
+                before_g, after_g, 0 if unmeasured is None else 1)
             assert evidence["replay_allocations"] == {"allocation.all.allocated": 0, "segment.all.allocated": 0} | ({leak: 6} if leak else {})
         if phase == "warmup":
             assert evidence == (dict(h16="each kind of routed layer") if eager else {})
@@ -208,9 +222,10 @@ def test_phase_hooks_follow_completed_chunks_and_detach(tmp_path, monkeypatch, e
         keys = ["parity"] if output else requests
         cached = NS(req_ids=keys, num_output_tokens=[output]*len(keys), num_computed_tokens=[offset]*len(keys))
         runner.execute_model(NS(scheduled_new_reqs=fresh, num_scheduled_tokens=dict.fromkeys(keys, count), scheduled_cached_reqs=cached))
-    assert runner.execute_model is original and len(reads) == (0 if eager else 12)
+    expected_reads = 0 if eager else {None: 12, "decode_zero": 8, "decode_partial": 10, "earlier_zero": 8}[unmeasured]
+    assert runner.execute_model is original and len(reads) == expected_reads
     Capture().replay()
-    assert len(reads) == (0 if eager else 12)  # The power windows pay nothing.
+    assert len(reads) == expected_reads  # The power windows pay nothing.
     assert order == ["startup", "nccl_init", "loaded", "weight_load", "allocated", "kv_init", "warmup",
                      *([] if eager else ["captured", "graph_capture"]), "executed", "executed", "prefill", "executed", "decode"]
 

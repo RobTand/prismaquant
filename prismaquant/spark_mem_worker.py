@@ -55,31 +55,42 @@ def _pynccl_owners():
 def _replay_counter():
     """Count completed replay calls with captured CUDA graphs, from warmup exit through the first real decode.
 
-    Also count the CUDA graphs, and sum what the allocator hands out while each one replays. Its counters only grow, so they show
-    a temporary allocation that the live bytes after the step do not show. The eager breaks between the graphs of one replay are
-    not in the sum: vLLM allocates its indexer logits there, and vllm-pqx its Engram rows."""
+    Also count the CUDA graphs measured inside each replay, flagging any replay that executes fewer measured graphs than
+    its ``num_graphs``, and sum what the allocator hands out while each graph replays. Its counters only grow, so they
+    show a temporary allocation that the live bytes after the step do not show. The eager breaks between the graphs of
+    one replay are not in the sum: vLLM allocates its indexer logits there, and vllm-pqx its Engram rows."""
     import torch
     from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
 
     monitor = sys.monitoring
     tool, start, done = monitor.PROFILER_ID, monitor.events.PY_START, monitor.events.PY_RETURN
     replay, graph = BreakableCUDAGraphCapture.replay.__code__, torch.cuda.CUDAGraph.replay.__code__
-    counts, before = Counter(), {}
+    counts, before, replay_graphs = Counter(), {}, {}
 
     def allocator():
         stats = torch.cuda.memory_stats()
         return {key: stats[key] for key in REPLAY_COUNTERS}
 
     def started(code, offset):
-        before.update(allocator())
+        if code is graph:
+            before.update(allocator())
+        else:
+            replay_graphs[id(sys._getframe(1))] = counts["graphs"]
 
     def replayed(code, offset, result):
         if code is graph:
             counts.update({key: n - before[key] for key, n in allocator().items()}, graphs=1)
-        elif sys._getframe(1).f_locals["self"].num_graphs:
-            counts["replays"] += 1
+        else:
+            frame = sys._getframe(1)
+            start_graphs = replay_graphs.pop(id(frame))
+            expected = frame.f_locals["self"].num_graphs
+            if expected:
+                counts["replays"] += 1
+                if counts["graphs"] - start_graphs < expected:
+                    counts["unmeasured_replays"] += 1
 
     def stop():
+        replay_graphs.clear()
         for code in (replay, graph):
             monitor.set_local_events(tool, code, 0)
         for event in (start, done):
@@ -89,7 +100,7 @@ def _replay_counter():
     monitor.use_tool_id(tool, "Spark real decode")
     monitor.register_callback(tool, start, started)
     monitor.register_callback(tool, done, replayed)
-    monitor.set_local_events(tool, replay, done)
+    monitor.set_local_events(tool, replay, start | done)
     monitor.set_local_events(tool, graph, start | done)
     return counts, stop
 
@@ -179,12 +190,13 @@ class ProfileWorker(Worker):
             if decoding:
                 evidence = dict(t_start=time.time())
                 if stop:
-                    evidence["replays_before"] = counts["replays"]
+                    evidence.update(replays_before=counts["replays"], graphs_before=counts["graphs"])
             output = execute(scheduler_output, *args, **kwargs)
             if decoding:
                 if stop:
                     stop()
-                    evidence.update(replays_after=counts["replays"], graph_replays=counts["graphs"],
+                    evidence.update(replays_after=counts["replays"], graphs_after=counts["graphs"],
+                                    unmeasured_replays=counts["unmeasured_replays"],
                                     replay_allocations={key: counts[key] for key in REPLAY_COUNTERS})
                 runner.execute_model = execute
                 self._mark("decode", t_end=time.time(), **evidence)
