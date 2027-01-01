@@ -8825,6 +8825,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/pqx_runtime",
         ":prismaquant/spark_mem_profile",
+        "@pq_pip//torch",
     ],
 )
 

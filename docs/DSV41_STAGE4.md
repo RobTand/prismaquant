@@ -217,6 +217,14 @@ counts and token usage. On every graph worker the count of completed
 breakable graph replays must increase during an actual decode step in the
 parity workload. Warmup calls cannot satisfy this gate.
 
+From the end of warmup through that decode step, the worker reads the allocator counters
+`allocation.all.allocated` and `segment.all.allocated` before and after each `CUDAGraph.replay`. They only
+grow, so they show a temporary allocation that the live bytes after the step do not show. The sum of the
+differences must be 0. The verifier refuses a missing counter and a replay without a measured graph.
+This gate does not cover the eager breaks between the graphs of one replay, because these allocate by design.
+vLLM fc6955592 allocates the decode logits there (`model_executor/layers/sparse_attn_indexer.py:732–734`),
+and vllm-pqx the Engram rows (`row_tables.py:353`).
+
 The temporary hooks detach after the first decode. Profile runs incur this
 cost and a 50 ms memory sampler. The sampler checks the free floor first.
 It writes to local scratch. After the child exits, the monitor publishes

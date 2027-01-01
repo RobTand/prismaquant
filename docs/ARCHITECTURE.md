@@ -20235,6 +20235,8 @@ routes for BF16 and only native routes for quantized codecs. Any fallback fails 
 Each rank must start with the required available memory.
 Its peak UMA use must fit the requirement less the free floor. Each worker must
 complete the declared number of concurrent prompts. PIECEWISE must replay a graph during real decode.
+The cumulative counters of the CUDA allocator must not move while a CUDA graph replays. The eager breaks between the
+graphs are outside of this gate.
 A missing trace, floor breach, short prompt, rank mismatch, or change to KV bytes, free floor or embedding tier prevents a serving PASS.
 The verifier reports tokens per joule across the assigned boards. The model quality gate stays separate.
 

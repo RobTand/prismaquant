@@ -116,15 +116,25 @@ def test_floor_kills_only_child_group_before_next_write(tmp_path, monkeypatch):
     assert header.split(",") == profile.HEADER and only_good_sample.endswith(",4,4,4,4,4,4")
 
 
-@pytest.mark.parametrize("eager,sequences", [(True, 1), (False, 1), (False, 2)])
-def test_phase_hooks_follow_completed_chunks_and_detach(tmp_path, monkeypatch, eager, sequences):
-    order = []
+@pytest.mark.parametrize("eager,sequences,leak", [(True, 1, None), (False, 1, None), (False, 2, "allocation.all.allocated"),
+                                                  (False, 1, "segment.all.allocated")])
+def test_phase_hooks_follow_completed_chunks_and_detach(tmp_path, monkeypatch, eager, sequences, leak):
+    order, reads = [], []
+    stats = {"allocation.all.allocated": 900, "segment.all.allocated": 30, "requested_bytes.all.current": 7}
+
+    class Graph:
+        def replay(self):
+            if leak:
+                stats[leak] += 1
 
     class Capture:
-        num_graphs = 1
+        num_graphs = 2
 
         def replay(self):
-            pass
+            """Two CUDA graphs. The eager break between them allocates, as the sparse indexer does."""
+            Graph().replay()
+            stats.update({key: n + 5 for key, n in stats.items()})
+            Graph().replay()
 
     def execute(out):
         order.append("executed")
@@ -159,7 +169,8 @@ def test_phase_hooks_follow_completed_chunks_and_detach(tmp_path, monkeypatch, e
         if phase == "prefill":
             assert evidence == dict(memory_prompt_tokens=7, requests=sequences)
         if phase == "decode" and not eager:
-            assert (evidence["replays_before"], evidence["replays_after"]) == (2, 3)
+            assert (evidence["replays_before"], evidence["replays_after"], evidence["graph_replays"]) == (2, 3, 6)
+            assert evidence["replay_allocations"] == {"allocation.all.allocated": 0, "segment.all.allocated": 0} | ({leak: 6} if leak else {})
         if phase == "kv_init":
             assert evidence["live"]["num_blocks"] == 1061 and evidence["live"]["kv_cache_bytes"] == 124060608
         order.append(phase)
@@ -171,6 +182,8 @@ def test_phase_hooks_follow_completed_chunks_and_detach(tmp_path, monkeypatch, e
     monkeypatch.setitem(sys.modules, "vllm", NS(__version__="v1"))
     monkeypatch.setitem(sys.modules, "vllm.v1.worker.gpu_worker", NS(Worker=Worker))
     monkeypatch.setitem(sys.modules, "vllm.compilation.breakable_cudagraph", NS(BreakableCUDAGraphCapture=Capture))
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", Graph)
+    monkeypatch.setattr(torch.cuda, "memory_stats", lambda: reads.append(1) or dict(stats))
     monkeypatch.setitem(sys.modules, "vllm_pqx", NS(ops=NS(urtq1_route_census=lambda m: {}, urtq1_activation_census=lambda m: {}, resident_tensors=None)))
     spec = spec_from_file_location("prismaquant.spark_mem_worker", Path(profile.__file__).with_name("spark_mem_worker.py"))
     module = module_from_spec(spec)
@@ -192,7 +205,9 @@ def test_phase_hooks_follow_completed_chunks_and_detach(tmp_path, monkeypatch, e
         keys = ["parity"] if output else requests
         cached = NS(req_ids=keys, num_output_tokens=[output]*len(keys), num_computed_tokens=[offset]*len(keys))
         runner.execute_model(NS(scheduled_new_reqs=fresh, num_scheduled_tokens=dict.fromkeys(keys, count), scheduled_cached_reqs=cached))
-    assert runner.execute_model is original
+    assert runner.execute_model is original and len(reads) == (0 if eager else 12)
+    Capture().replay()
+    assert len(reads) == (0 if eager else 12)  # The power windows pay nothing.
     assert order == ["startup", "nccl_init", "loaded", "weight_load", "allocated", "kv_init", "warmup",
                      *([] if eager else ["captured", "graph_capture"]), "executed", "executed", "prefill", "executed", "decode"]
 

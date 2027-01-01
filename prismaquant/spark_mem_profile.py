@@ -25,6 +25,7 @@ MEMORY = ("MemAvailable", "MemFree", "Cached", "AnonPages", "Mapped", "SwapFree"
 HEADER = ["time", *(f"{key}_kB" for key in MEMORY)]
 PHASES = ("startup", "nccl_init", "weight_load", "kv_init", "warmup", "graph_capture", "prefill", "decode")
 PYNCCL = ("tp_pynccl_start", "tp_pynccl_warmup", "ep_pynccl_start", "ep_pynccl_warmup")
+REPLAY_COUNTERS = ("allocation.all.allocated", "segment.all.allocated")
 _MAPPING = re.compile(r"^([\da-f]+)-[\da-f]+ (\S+) (\S+) (\S+) (\d+)\s*(.*)$")
 
 

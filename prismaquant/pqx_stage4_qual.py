@@ -14,7 +14,7 @@ from .pqx_export import SCHEMA, serve_modes
 from .pqx_tiered_solve import deployment, engine_settings, rank_budget
 from .pqx_topology import native_wkv
 from .spark_mem_probe import GRAPH, PARITY_PROMPTS, WINDOWS
-from .spark_mem_profile import HEADER, PHASES, PYNCCL, profile_json
+from .spark_mem_profile import HEADER, PHASES, PYNCCL, REPLAY_COUNTERS, profile_json
 from .urtq_names import MXL1_TOKEN
 from .urtq_spec import MOE_BOUNDARY_TOKENS, PQX_TOKENS, PQX_V11_TOKENS, URTQ1_QUARTER_RATES_TOKEN
 
@@ -297,8 +297,11 @@ def _qualify_rank(root, rank, eager, spec, digest, live, buffers, wkv, probe, pr
         before = check.integer(decode["replays_before"], where="replays before", minimum=0)
         after = check.integer(decode["replays_after"], where="replays after", minimum=0)
         check.require(after > before, "no graph replay during real decode")
+        graphs = check.integer(decode.get("graph_replays"), where="measured graph replays", minimum=after)
+        allocated = decode.get("replay_allocations")
+        _equal(allocated, dict.fromkeys(REPLAY_COUNTERS, 0), "allocations in graph replays")
         check.require(b <= _number(probe["windows"]["prefill"]["t_start"]), "power window overlaps parity")
-        trace.update(replays_before=before, replays_after=after, replay_delta=after - before)
+        trace.update(replays_before=before, replays_after=after, replay_delta=after - before, graph_replays=graphs, replay_allocations=allocated)
     board = read("netdata")
     _equal([board["host_id"], board["job_id"], board["rank"]], [host, job, rank], "Netdata identity")
     for key in ("memory", "power"):

@@ -97,7 +97,8 @@ def arm(root, tp=2, sequences=1, *, extra_routes=None, runtime=None, mxl1_token=
                 if phase == "decode":
                     row.update(t_start=107.75, t_end=107.95)
                     if not eager:
-                        row.update(replays_before=19, replays_after=20)
+                        row.update(replays_before=19, replays_after=20, graph_replays=60,
+                                   replay_allocations={"allocation.all.allocated": 0, "segment.all.allocated": 0})
                 rows.append(json.dumps(row))
             profile, memory = folder / f"profile_rank{rank}.jsonl", folder / f"memory_rank{rank}.csv"
             profile.write_text("\n".join(rows) + "\n")
@@ -129,7 +130,9 @@ def test_qualify_requires_shared_backing_once_and_aggregates_board_energy(tmp_pa
     assert result["status"] == "PASS"
     assert result["runs"]["eager"]["ranks"][-1]["min_mem_available_bytes"] == 21504000000
     assert result["runs"]["graph"]["ranks"][0]["peak_uma_used_bytes"] == 106496122880
-    assert result["runs"]["graph"]["ranks"][-1]["replay_delta"] == 1
+    graph = result["runs"]["graph"]["ranks"][-1]
+    assert (graph["replay_delta"], graph["graph_replays"]) == (1, 60)
+    assert graph["replay_allocations"] == {"allocation.all.allocated": 0, "segment.all.allocated": 0}
     assert result["runs"]["graph"]["power"]["decode"]["tok_per_joule"] == 1024 / (5000 if tp == 1 else 11000)
     assert result["runs"]["graph"]["parity"] == dict(tokens=64, max_logprob_abs_diff=.01)
     if tp == 2:
@@ -239,6 +242,13 @@ def reprofile(folder, rank, change):
 @pytest.mark.parametrize("phase,change,error", [
     ("decode", dict(replays_after=19), "no graph replay during real decode"),
     ("decode", dict(replays_before=21), "no graph replay during real decode"),
+    ("decode", dict(graph_replays=19), "measured graph replays must be an integer"),
+    ("decode", dict(graph_replays=None), "measured graph replays must be an integer"),
+    ("decode", dict(replay_allocations={"allocation.all.allocated": 1, "segment.all.allocated": 0}), "allocations in graph replays differs"),
+    ("decode", dict(replay_allocations={"allocation.all.allocated": 0, "segment.all.allocated": 1}), "allocations in graph replays differs"),
+    ("decode", dict(replay_allocations={"allocation.all.allocated": 0}), "allocations in graph replays differs"),
+    ("decode", dict(replay_allocations={"segment.all.allocated": 0}), "allocations in graph replays differs"),
+    ("decode", dict(replay_allocations=None), "allocations in graph replays differs"),
     ("decode", dict(t_start=106.5), "worker outside request interval"),
     ("weight_load", dict(runtime={"commit": "different"}), "runtime identity differs"),
     ("weight_load", dict(routes={"urtq1": dict(native=99, fallback=1, plain=0)}), "non-native routes"),
