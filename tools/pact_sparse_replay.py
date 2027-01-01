@@ -72,7 +72,7 @@ from prismaquant.pact_sparse_select import (
 from prismaquant.pqx_schedule import _mixed_native_layers, pqx_schedule_info, urtq1_moe_plan_tables, validate_pqx_assignment
 from prismaquant.pqx_spec import pqx_owner_ranks
 from prismaquant.pqx_tiered_solve import check_owner_slot_affine, solve_joint_from_curves
-from prismaquant.urtq_names import allows_v11, format_urtq_name
+from prismaquant.urtq_names import MXL1_TOKEN, allows_v11, format_urtq_name
 from prismaquant.urtq_spec import quantized_format_q256
 
 REPORT_SCHEMA = "prismaquant.pact_sparse_replay.v1"
@@ -158,7 +158,7 @@ def load_replay_target(
 ) -> ReplayTarget:
     """Parse one PQX schedule into a structured ``ReplayTarget`` with exact Fraction losses & geometry bytes."""
     info = pqx_schedule_info(schedule, verify_options=True)
-    check.require(not _mixed_native_layers(info.menus, info.roles) and "codec_family" not in schedule,
+    check.require(not _mixed_native_layers(info.menus, info.roles) and MXL1_TOKEN not in info.must_understand,
                   f"target {name}: mixed native/trellis MoE and MXL1 not supported")
     n_ranks = info.degree
     check.require(len(caps) == n_ranks and all(type(c) is int and c > 0 for c in caps),
