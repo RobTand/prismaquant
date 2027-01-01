@@ -2706,9 +2706,16 @@ def _probe_nodes(docs, plan, add, gpu, shared, fleet, worker_sha, base):
             add(f"dsv41_probe[{unit['id']}]", ("dsv41_capture",), lambda p, part=part, unit=unit, settings=settings: dict(
                 common, op="probe", codec=part, unit=unit, settings=settings, generation_id=docs["capture"]["generation_id"], plan_doc=_plan_doc(plan), host_pins=host_pins, code_sha256=code),
                 *gpu(hosts, f"probe_{part}", ESTIMATE_S[f"probe_{part}"], 4 << 20))
+    draw = _fit_draw(docs)
     for name, op in (("dsv41_probe", "probe_index"), ("dsv41_select", "probe_select")):
         add(name, ("dsv41_capture", *map("dsv41_probe[{}]".format, names)), lambda p, op=op: dict(
-            op=op, policy=policy, capture=shared["capture"], probe_code_sha256=code, plan=p["dsv41_capture"]["plan"], probes={n: p[f"dsv41_probe[{n}]"]["probe"] for n in names}))
+            op=op, policy=policy, draw=draw, capture=shared["capture"], probe_code_sha256=code, plan=p["dsv41_capture"]["plan"], probes={n: p[f"dsv41_probe[{n}]"]["probe"] for n in names}))
+
+
+def _fit_draw(docs):
+    """The pin of the one B2 draw of the capture. The prior B2 must name it."""
+    (name, draw), = ((n, v) for n, v in docs["pins"]["draws"].items() if n.startswith("b2_fit"))
+    return dict(path=str(Path(docs["runtime"]["draws"]) / name), sha256=draw["sha256"])
 
 
 def _plan_doc(plan, **changed):
@@ -2754,7 +2761,7 @@ def _winner_nodes(docs, prior, receipt, add, gpu, shared, fleet, worker_sha, bas
         _b2_nodes(dict(docs, sparse_policy=dict(plan_sha256=sha, solve=dict(plan_inputs=first["plan_inputs"]))), plan, _refined(add), gpu, shared)
     add("dsv41_solve", ("dsv41_select", "dsv41_encode[refine]", *scored), lambda p: dict(
         op="probe_solve", policy=policy, selection=receipt["selection"], plan=receipt["plan"], pool=p["dsv41_encode[refine]"]["pool"], capture=capture, generation_id=capture["generation_id"],
-        pins={k: pins[k] for k in ("capture", "guard", "source", "source_tensors_sha256", "method", "draws")}, draws=docs["runtime"]["draws"], source_tensors=docs["runtime"]["source_tensors"],
+        pins={k: pins[k] for k in ("capture", "guard", "source", "source_tensors_sha256", "method")}, draw=_fit_draw(docs), source_tensors=docs["runtime"]["source_tensors"],
         **{"b2": p[n]["manifest"] for n in scored}))
 
 

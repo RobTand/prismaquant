@@ -238,6 +238,29 @@ class _VerifiedSparseCost(dict):
         self.verified_sha256 = DIRECT_ASCII_STRICT.sha256(self)
 
 
+def check_b2_receipt(doc, evidence, targets, leaves):
+    """``(rows, active targets)`` of one receipt of the decision ``evidence``. Its weight is that of the mask, and each count and each score is valid."""
+    check.require(doc.keys() == _FIELDS and doc["schema"] == SCHEMA and doc["evidence"] == evidence, "a receipt of another decision, schema or method")
+    check_method(doc["evidence"]["b2"])
+    span, method = tuple(doc["rows"]), evidence["b2"]
+    check.require(len(span) == 2 and all(type(n) is int for n in span) and 0 <= span[0] < span[1] <= len(targets), f"rows {span} are not rows of the draw")
+    active = sum(targets[slice(*span)])
+    check.require(type(doc["active_targets"]) is int and doc["active_targets"] == active > 0, f"rows {span}: the mask has {active} active targets")
+    check.require(doc["b2"].keys() == doc["contributing"].keys() <= leaves, "receipt leaves")
+    for leaf, menu in doc["b2"].items():
+        count = doc["contributing"][leaf]
+        check.require(type(count) is int and 0 <= count <= method["probes"] * method["seq_len"] * (span[1] - span[0]), f"{leaf}: invalid contribution count")
+        bad = [fmt for fmt, b2 in menu.items() if not (measured(b2) and (count > 0 or b2 == 0))]
+        check.require(not bad, f"{leaf}|{bad[:1]}: invalid B2, or a loss without a contribution")
+    return span, active
+
+
+def covers(spans, targets):
+    """The spans hold each row of the draw once."""
+    spans = sorted(spans)
+    return [0, *(b for _, b in spans)] == [*(a for a, _ in spans), len(targets)]
+
+
 def pool_cost_document(plan, plan_sha256, root, receipts, evidence, targets, workers=None):
     """The Stage 1 cost document of a pool. ``targets`` counts the scored targets of each draw row. Receipts can split the leaves, and whole rows of
     the draw. A leaf in a receipt has a value for each admitted cell and for no other. ``b2`` of a receipt is normalized by its own ``active_targets``,
@@ -249,34 +272,23 @@ def pool_cost_document(plan, plan_sha256, root, receipts, evidence, targets, wor
     for (unit, fmt), (row, _, _) in pool.items():
         admitted[unit] |= {fmt} if row["admitted"] else set()
     for doc in receipts:
-        check.require(doc.keys() == _FIELDS and doc["schema"] == SCHEMA and doc["evidence"] == evidence, "a receipt of another decision, schema or method")
-        check_method(doc["evidence"]["b2"])
-        span, renders = tuple(doc["rows"]), {}
-        check.require(len(span) == 2 and all(type(n) is int for n in span) and 0 <= span[0] < span[1] <= len(targets), f"rows {span} are not rows of the draw")
-        active = weights[span] = sum(targets[slice(*span)])
-        check.require(type(doc["active_targets"]) is int and doc["active_targets"] == active > 0, f"rows {span}: the mask has {active} active targets")
-        check.require(doc["b2"].keys() == doc["contributing"].keys() <= leaves.keys(), "receipt leaves")
+        (span, active), renders = check_b2_receipt(doc, evidence, targets, leaves.keys()), {}
+        weights[span] = active
         for leaf, menu in doc["b2"].items():
-            unit, count = leaves[leaf], doc["contributing"][leaf]
-            check.require(span not in seen[unit] and type(count) is int and 0 <= count <= method["probes"] * method["seq_len"] * (span[1] - span[0]),
-                          f"{unit}: duplicate rows or invalid contribution count")
-            seen[unit][span] = count
+            unit = leaves[leaf]
+            check.require(span not in seen[unit], f"{unit}: duplicate rows")
+            seen[unit][span] = doc["contributing"][leaf]
             for fmt, b2 in menu.items():
                 row, name, digest = pool.get((unit, fmt), ({}, None, None))
                 check.require(row.get("admitted") is True, f"{unit}|{fmt}: scored a cell that the pool does not admit")
-                check.require(measured(b2) and (count > 0 or b2 == 0), f"{unit}|{fmt}: invalid B2, or a loss without a contribution")
                 renders[name] = digest
                 scores[unit, fmt][span] = b2
             check.require((menu or (sparse and ".experts." in leaf)) and menu.keys() == admitted[unit],
                           f"{unit}: the receipt does not score each admitted cell of the leaf")
         check.require(doc["renders"] == renders, "scored other bytes than those of the markers, or names another file set")
 
-    def whole(spans):
-        spans = sorted(spans)
-        return [0, *(b for _, b in spans)] == [*(a for a, _ in spans), len(targets)]
-
     for unit, menu in admitted.items():  # Of each leaf, before any count or loss is used.
-        check.require((not sparse and not menu) or whole(seen[unit]), f"{unit}: the receipts do not cover each row of the draw once")
+        check.require((not sparse and not menu) or covers(seen[unit], targets), f"{unit}: the receipts do not cover each row of the draw once")
     total, per_unit = sum(targets), defaultdict(dict)
     for (unit, fmt), (row, name, digest) in sorted(pool.items()):
         cell = dict(guard=row["guard"] | dict(reasons=row["rejected"]), shape=row["shape"], render=dict(file=name, tensors_sha256=digest))

@@ -172,30 +172,54 @@ def read_receipts(ref):
         yield name, doc
 
 
-def read_wave1(ref, plan):
-    """The prior B2 at the formats that the plan also has."""
+def read_scored_pool(ref):
+    """``({file: tensor digest}, {leaf: {format: the guard admitted it}}, the units with a refused cell, binding)`` of a pinned pool, from its unit records."""
+    from .io_engine import ordered_thread_map
+
+    (pool, _), files, cells, refused = load_dsv41_json(**ref), {}, defaultdict(dict), set()
+    read = lambda item: load_dsv41_json(Path(ref["path"]).parent / item[0] / "COMPLETE.json", item[1])[0]
+    for name, r in zip(pool["units"], ordered_thread_map(read, pool["units"].items(), max_workers=8), strict=True):
+        files |= {f"{name}/{f}": v["tensors_sha256"] for f, v in r["files"].items()}
+        refused |= {name} if r["rejected"] else set()
+        for x, q, ok in r["cells"]:
+            cells[x][routed_format(pool.get("plan", {}) if ".experts." in x else {}, q, allow_v11=True)] = ok
+    return files, cells, refused, pool["bound"]
+
+
+def read_wave1(ref, plan, pool_ref, draw):
+    """The prior B2 at the formats that the plan also has. The receipts must score each admitted cell of the pinned pool on the whole pinned draw."""
+    from .pqx_b2_receipts import check_b2_receipt, covers, draw_targets
+
     L, E, v11 = plan["layers"], plan["experts"], plan_allows_v11(plan)
     menu = [routed_format(plan, r, allow_v11=v11) for r in plan["menus"]["routed"]]
     leaves = [f"{STACK(l)}.{e}.{role}" for l in range(L) for e in range(E) for role in ROLES]
-    evidence, routed, dense, weights, rows, counts, columns = None, [], defaultdict(dict), [], [], Counter(), None
+    files, scored, refused, bound = read_scored_pool(pool_ref)
+    need(len({frozenset(scored.get(x, ())) for x in leaves}) == 1, "the experts of Wave 1 have different menus")
+    # Only the formats of Wave 1 that the menu also has. A name holds the codec, so 2.5 bpw URTQ1 is not 2.5 bpw MXL1.
+    columns = [i for i, f in enumerate(menu) if f in scored.get(leaves[0], ())]
+    need(columns, "Wave 1 and the probe share no routed format")
+    admitted = {x: {f for f, ok in formats.items() if ok} for x, formats in scored.items()}
+    evidence, routed, dense, weights, rows, counts = None, [], defaultdict(dict), [], [], Counter()
     reached = np.zeros(L * E, dtype=int)
     for name, doc in read_receipts(ref):
-        need(evidence in (None, doc["evidence"]), f"{name}: another B2 receipt")
-        b2, evidence, count = doc["b2"], doc["evidence"], doc["contributing"]
-        need(b2.keys() == count.keys() and b2.keys() >= set(leaves), f"{name}: another roster")
-        if columns is None:  # Only the formats of Wave 1 that the menu also has. A name holds the codec, so 2.5 bpw URTQ1 is not 2.5 bpw MXL1.
-            held = {f for leaf in leaves for f in b2[leaf]}
-            columns = [i for i, f in enumerate(menu) if f in held]
-            need(columns, "Wave 1 and the probe share no routed format")
+        if evidence is None:
+            evidence = doc["evidence"]
+            need(evidence["pool_manifest_sha256"] == pool_ref["sha256"] and evidence["bound"] == bound, "the Wave 1 B2 did not score the pool of the prior seed")
+            targets = draw_targets(Path(), draw, evidence)
+        span, active = check_b2_receipt(doc, evidence, targets, scored.keys())
+        b2, count, renders = doc["b2"], doc["contributing"], doc["renders"]
+        lost = sorted(x for x, formats in admitted.items() if x not in b2 or b2[x].keys() != formats)
+        need(not lost, f"{name}: the receipt does not score each admitted cell of {lost[:4]}, or it scores another one")
+        # A file without an admitted cell has no score. Only a unit with a refused cell can have one.
+        need(renders.items() <= files.items() and {f.partition("/")[0] for f in files.keys() - renders.keys()} <= refused, f"{name}: scored other bytes than those of the pool")
         routed.append([[b2[leaf].get(menu[i], math.nan) for i in columns] for leaf in leaves])
         for leaf in b2.keys() - set(leaves):
             for fmt, value in b2[leaf].items():
                 dense[leaf].setdefault(fmt, []).append(value)
-        weights.append(doc["active_targets"]), rows.append(doc["rows"]), counts.update(count)
+        weights.append(active), rows.append(span), counts.update(count)
         reached += np.array([count[x] for x in leaves]).reshape(-1, 3).sum(1) > 0
     total = sum(weights)
-    need([0, *(b for _, b in rows)][:-1] == [a for a, _ in rows], "the receipts do not tile the B2 draw")
-    need(all(len(v) == len(weights) for menus in dense.values() for v in menus.values()), "a dense format without a score in each receipt")
+    need(covers(rows, targets), "the receipts do not cover each row of the draw once")
     exact = {leaf: {f: float(sum(Fraction(x) * w for x, w in zip(v, weights)) / total) for f, v in menus.items()} for leaf, menus in dense.items()}
     mean = np.average(np.array(routed), axis=0, weights=weights).reshape(L, E, 3, -1)
     visits = np.array([counts[x] for x in leaves], dtype=float).reshape(L, E, 3).sum(2)
@@ -206,10 +230,11 @@ def read_wave1(ref, plan):
 
 
 def expert_factor(ratio, n):
-    """Shrink the mean of measured over predicted B2 of an expert to 1, with the weight of its visits. The prior has the median visits."""
+    """Shrink the mean of measured over predicted B2 of an expert to 1, with the weight of its visits. The prior has the median visits. Without a visit, and
+    with a median of zero, no evidence has a weight, and the factor is 1."""
     k, held = np.median(n), np.isfinite(ratio)
     mean = np.where(held, ratio, 0).sum(-1) / np.maximum(held.sum(-1), 1)
-    return (np.where(held.any(-1), mean, 1.0) * n + k) / (n + k)
+    return np.where(n + k > 0, (np.where(held.any(-1), mean, 1.0) * n + k) / np.where(n + k > 0, n + k, 1), 1.0)
 
 
 def price_routed(samples, loss, fisher, visits, outputs, *, lattice, routing_prior_beta, fisher_prior_visits, alpha_mxl1):
@@ -239,7 +264,8 @@ def price_from_probes(spec, plan):
     policy, families = spec["policy"], plan["codec_family"]
     samples, loss, planes, shapes = read_probes(spec["probes"], plan, policy["probe"], spec["capture"]["sha256"], spec["probe_code_sha256"])
     fisher, visits = read_fisher(spec["capture"], plan)
-    wave1 = read_wave1(policy["wave1_b2"], plan)
+    seed, _ = read_prior_seed(policy["prior_seed"], spec["capture"]["sha256"])
+    wave1 = read_wave1(policy["wave1_b2"], plan, seed["dense_head_pool"], spec["draw"])
     need(wave1.evidence["bound"]["capture_manifest_sha256"] == spec["capture"]["sha256"]
          and wave1.evidence["source_tensors_sha256"] == plan["source_tensors_sha256"], "the Wave 1 B2 is of another capture or checkpoint")
     lattice = np.array([families[str(int(256 * r))] == "MXL1" for r in plan["menus"]["routed"]])
@@ -606,7 +632,6 @@ def probe_select(spec):
     need(layout.is_probe_plan(plan) and plan["probe_wave"] is None, "the selection needs the plan of a probe campaign")
     prices = price_from_probes(spec, plan)
     seed, seed_sha = read_prior_seed(policy["prior_seed"], capture["sha256"])
-    need(prices.wave1.evidence["pool_manifest_sha256"] == seed["dense_head_pool"]["sha256"], "the Wave 1 B2 did not score the dense bytes of the prior seed")
     check_dense_prices(plan, prices.wave1.dense, seed)
     targets, winners = solve_probe_targets(prices, plan, policy)
     *_, index = index_prior_seed(policy["prior_seed"], capture["sha256"], plan["source_tensors_sha256"], winners)
@@ -616,7 +641,7 @@ def probe_select(spec):
     need(sum(counts.values()) == len(winners), "a winner is lost")
     factor = prices.factor.ravel()
     selection = dict(
-        schema=SELECTION, inputs={k: spec[k] for k in ("policy", "probes", "capture", "probe_code_sha256", "plan")}, plan_sha256=plan_sha,
+        schema=SELECTION, inputs={k: spec[k] for k in ("policy", "probes", "capture", "probe_code_sha256", "plan", "draw")}, plan_sha256=plan_sha,
         prior_seed_sha256=seed_sha, wave_sha256=manifest_sha256(wave), expanded_plan_sha256=bytes_sha256hex(encode_dsv41_json(expanded)), targets=targets,
         routed_prices_sha256=bytes_sha256hex(prices.routed.astype("<f8").tobytes()), winners=dict(counts, units=len(wave["units"]), total=len(winners)),
         wave1=dict(shared_formats=[routed_format(plan, plan["menus"]["routed"][i], allow_v11=True) for i in prices.wave1.columns],
@@ -723,7 +748,6 @@ def _release_solves(spec, output, plan, pool):
     prior = next(read_receipts(policy["wave1_b2"]))[1]["evidence"]
     evidence = dict({k: pins["source"][k] for k in ("config_sha256", "index_sha256")}, source_tensors_sha256=pins["source_tensors_sha256"], pool_manifest_sha256=pool.sha256,
                     identity_sha256=prior["identity_sha256"], bound=pool.bound, guard=pool.guard, b2=prior["b2"])
-    draw = next(dict(path=str(Path(spec["draws"]) / n), sha256=v["sha256"]) for n, v in pins["draws"].items() if v["sha256"] == evidence["b2"]["draw_sha256"])
     for name, target in sorted(policy["targets"].items()):
         here, release = output / "targets" / name, load_dsv41_json(**target["plan_inputs"])[0]
         files = {"release_decision.json": codec.encoded(dict(schema="prismaquant.pqx_release_decision.v1", plans={release["release_topology"]: target["plan_inputs"]["sha256"]},
@@ -733,7 +757,7 @@ def _release_solves(spec, output, plan, pool):
         files["request.json"] = codec.encoded(dict(
             target["solve"], lane="pqx", plan_inputs=target["plan_inputs"], topology=target["topology"], tier_rungs=menu_rungs(plan), min_rung_q256=menu_rungs(plan)[0],
             target_resident_bytes=[target["cap_bytes"]], routing_prior_beta=policy["price"]["routing_prior_beta"], b2_pool=dict(
-                root=str(pool.root), decision=decision, draw=draw, capture_manifest=dict(path=str(Path(spec["capture"]["root"]) / "CAPTURE_MANIFEST.json"), sha256=spec["capture"]["sha256"]),
+                root=str(pool.root), decision=decision, draw=spec["draw"], capture_manifest=dict(path=str(Path(spec["capture"]["root"]) / "CAPTURE_MANIFEST.json"), sha256=spec["capture"]["sha256"]),
                 source_tensors=dict(path=spec["source_tensors"], sha256=pins["source_tensors_sha256"]), source_sha256=policy["source_sha256"], probe=prices)))
         yield name, here, files
 
