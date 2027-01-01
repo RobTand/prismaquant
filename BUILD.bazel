@@ -1293,8 +1293,9 @@ pq_py_library(
         ":prismaquant/pqx_dsv41_pool",
         ":prismaquant/pqx_dsv41_probe",
         ":prismaquant/pqx_dsv41_sparse",
+        ":prismaquant/pqx_runtime",
+        ":prismaquant/pqx_schedule",
         ":prismaquant/pqx_topology",
-        ":prismaquant/urtq_spec",
         "@pq_pip//numpy",
     ],
 )
@@ -13722,6 +13723,7 @@ pq_py_library(
         "prismaquant/pqx_dsv41_sparse.py",
         "prismaquant/pqx_dsv41_workers.py",
         "prismaquant/pqx_rates.py",
+        "prismaquant/pqx_runtime.py",
         "prismaquant/pqx_schedule.py",
         "prismaquant/pqx_sparse_costs.py",
         "prismaquant/pqx_sparse_wave.py",

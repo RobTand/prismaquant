@@ -18,6 +18,7 @@ from functools import partial
 import math
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 
 import numpy as np
 
@@ -61,8 +62,10 @@ def read_probe_policy(ref, file_pin):
     need(isinstance(doc["targets"], dict) and doc["targets"], "the probe policy has no target")
     for name, target in doc["targets"].items():
         from .pact_campaign_io import campaign_label
+        from .pqx_schedule import PQX_RUNTIME
 
         check.exact_mapping(target, keys={"cap_bytes", "plan_inputs", "topology", "solve"}, where=f"target {name}")
+        need(check.mapping(target["solve"], where=f"{name} solve").get("runtime") == PQX_RUNTIME, f"target {name}: the solve needs runtime {PQX_RUNTIME!r}, because an estimate never exports")
         check.integer(target["cap_bytes"], where=f"{name} cap_bytes", minimum=1)
         targets[campaign_label(name)] = dict(target, **{k: file_pin(target[k], f"{name} {k}", base) for k in ("plan_inputs", "topology")})
     return dict(doc, price=price, targets=targets, **{k: file_pin(doc[k], k, base) for k in ("wave1_b2", "prior_seed", "source_sha256")})
@@ -75,6 +78,38 @@ def file_pins(value):
     elif isinstance(value, (dict, list)):
         for v in value.values() if isinstance(value, dict) else value:
             yield from file_pins(v)
+
+
+def _solve_request(target, plan, policy):
+    """The release solve of one target, without its pool."""
+    return dict(target["solve"], lane="pqx", plan_inputs=target["plan_inputs"], topology=target["topology"], tier_rungs=menu_rungs(plan), min_rung_q256=menu_rungs(plan)[0],
+                target_resident_bytes=[target["cap_bytes"]], routing_prior_beta=policy["price"]["routing_prior_beta"])
+
+
+def _cli(run_stage, stage, raw, output):
+    """Run one stage of the campaign CLI in this process on the request ``raw``. The CLI ends with an exit code, and its caller needs the error."""
+    request = output.with_name(f"{output.name}-request.json")
+    request.write_bytes(raw)
+    try:
+        run_stage([stage, str(request), str(output)])
+    except SystemExit as exc:
+        raise exc.__context__ or ValueError(f"{stage} ended with {exc.code}") from None
+
+
+def use_reader(policy):
+    """Make the pinned reader importable. Its contract checks the digest of its source."""
+    if "vllm_pqx_src" in policy and policy["vllm_pqx_src"] not in sys.path:
+        sys.path.insert(0, policy["vllm_pqx_src"])
+
+
+def check_targets(policy, plan, run_stage):
+    """Refuse a target whose plan, memory, cap or reader the release solve would refuse. This is before the first probe."""
+    need(callable(run_stage), "a probe campaign needs the campaign CLI (run_stage) for its release solves")
+    use_reader(policy)
+    with TemporaryDirectory() as tmp:
+        for name, target in policy["targets"].items():
+            check_target(target, plan)
+            _cli(run_stage, "check-solve", codec.encoded(_solve_request(target, plan, policy)), Path(tmp) / name)
 
 
 def check_target(target, plan):
@@ -305,17 +340,21 @@ class Problem:
 
 
 def routed_bytes(release, plan, planes):
-    """``[L, E, R, ranks]``: the resident bytes of each expert on each rank, with its entry in the table of its plan (148 B URTQ1, 192 B MXL1)."""
-    from .pqx_topology import TOPOLOGIES, mxl1_rank_bytes, unit_shard_shape
-    from .urtq_spec import moe_plan_table_bytes, urtq_linear_bytes
+    """``[L, E, R, ranks]``: the resident bytes of each expert on each rank, with its entry in the table of its plan (148 B URTQ1, 192 B MXL1). The price of a
+    URTQ1 expert is that of the release schedule, so each plane has its slot in the slab of the pinned runtime."""
+    from .pqx_schedule import PQX_RUNTIME, pqx_cohorts, validate_pqx_assignment
+    from .pqx_topology import TOPOLOGIES, mxl1_rank_bytes
 
     topology, units = release["release_topology"], release["units"]
     ranks, menu = TOPOLOGIES[topology][0], plan["menus"]["routed"]
     out = np.zeros((plan["layers"], plan["experts"], len(menu), ranks), dtype=np.int64)
-    own = lambda l, e: [units[f"{STACK(l)}.{e}.{role}"] for role in ROLES]
+    own, tokens = lambda l, e: [units[f"{STACK(l)}.{e}.{role}"] for role in ROLES], dict(compat_profile=release["compat_profile"], must_understand=release["must_understand"])
+    first = {f"{STACK(0)}.0.{role}": u for role, u in zip(ROLES, own(0, 0))}
+    _, roles = pqx_cohorts(first, True, **tokens)
     for i, r in enumerate(menu):
         if plan["codec_family"][str(int(256 * r))] == "URTQ1":  # Each expert has the same shapes, and the wire has no content-dependent part.
-            out[:, :, i] = sum(urtq_linear_bytes(*unit_shard_shape(u, topology), r, allow_v11=True).resident_bytes for u in own(0, 0)) + moe_plan_table_bytes(1, 3, 1) - 8
+            fmt = routed_format(plan, r, allow_v11=True)
+            out[:, :, i] = validate_pqx_assignment(dict.fromkeys(first, fmt), first, roles, True, ranks, runtime=PQX_RUNTIME, **tokens)[1]
             continue
         for (l, e), info in planes.items():
             held = [mxl1_rank_bytes(u | dict(mxl1=p), r, range(ranks))[1] for u, p in zip(own(l, e), info, strict=True)]
@@ -326,6 +365,8 @@ def routed_bytes(release, plan, planes):
 def make_problem(prices, plan, release, cap):
     """``(problem, [[assignment of each option] of each dense block])`` of one target. ``release`` is its Stage 0 plan."""
     from .pact_campaign_mixed import pqx_block_options
+    from .pqx_runtime import pricing_scope
+    from .pqx_schedule import PQX_RUNTIME
     from .pqx_topology import TOPOLOGIES
 
     ranks, units = TOPOLOGIES[release["release_topology"]][0], release["units"]
@@ -334,14 +375,16 @@ def make_problem(prices, plan, release, cap):
     dense = {n: u for n, u in units.items() if u["structure"] != "routed_moe"}
     costs = {n: {f: dict(b2=v) for f, v in prices.wave1.dense["head" if n == "lm_head" else n].items()} for n in dense}
     need(all(costs.values()), "a dense leaf without a price")
-    blocks = list(pqx_block_options(dense, costs, gated=release.get("gated", True), degree=ranks, phase_ms={"capacity": 0}, compat_profile=release["compat_profile"],
-                                    must_understand=release["must_understand"], fused_groups=release.get("fused_groups", []), unified_memory=release.get("unified_memory")))
+    with pricing_scope():
+        size = routed_bytes(release, plan, prices.planes)
+        blocks = list(pqx_block_options(dense, costs, gated=release.get("gated", True), degree=ranks, phase_ms={"capacity": 0}, compat_profile=release["compat_profile"], runtime=PQX_RUNTIME,
+                                        must_understand=release["must_understand"], fused_groups=release.get("fused_groups", []), unified_memory=release.get("unified_memory")))
     width = max(map(len, blocks))
-    loss, size = np.full((len(blocks), width), np.inf), np.zeros((len(blocks), width, ranks), dtype=np.int64)
+    loss, held = np.full((len(blocks), width), np.inf), np.zeros((len(blocks), width, ranks), dtype=np.int64)
     for i, menu in enumerate(blocks):
-        loss[i, :len(menu)], size[i, :len(menu)] = [float(Fraction(o["loss"])) for o in menu], [o["resident_bytes"] for o in menu]
+        loss[i, :len(menu)], held[i, :len(menu)] = [float(Fraction(o["loss"])) for o in menu], [o["resident_bytes"] for o in menu]
     lattice = np.array([plan["codec_family"][str(int(256 * r))] == "MXL1" for r in plan["menus"]["routed"]])
-    problem = Problem(prices.routed, routed_bytes(release, plan, prices.planes), lattice, loss, size, 8 * plan["experts"],
+    problem = Problem(prices.routed, size, lattice, loss, held, 8 * plan["experts"],
                       np.array([cap - n for n in release["fixed_resident"]], dtype=np.int64))
     return problem, [[o["assignment"] for o in menu] for menu in blocks]
 
@@ -489,6 +532,7 @@ def menu_rungs(plan):
 def solve_probe_targets(prices, plan, policy):
     """``({target: record}, {(layer, expert, rung)})``: the optimum of each target, and the union of their routed winners."""
     targets, winners, rungs = {}, set(), menu_rungs(plan)
+    use_reader(policy)
     for name, target in sorted(policy["targets"].items()):
         release = check_target(target, plan)
         q, menus = make_problem(prices, plan, release, target["cap_bytes"])
@@ -702,7 +746,10 @@ def probe_release_costs(plan, plan_sha256, root, prices_doc, evidence, targets, 
     spec, target = selection["inputs"], selection["targets"][prices_doc["target"]]
     base, _ = load_dsv41_json(**spec["plan"])
     prices = price_from_probes(spec, base)
-    method, wave1, beta = evidence["b2"], prices.wave1, spec["policy"]["price"]["routing_prior_beta"]
+    policy, name = spec["policy"], prices_doc["target"]
+    derived, _ = solve_probe_targets(prices, base, dict(policy, targets={name: policy["targets"][name]}))
+    need(codec.encoded(derived[name]) == codec.encoded(target), f"{name}: the winners or the certificate of the selection are not those of its prices")
+    method, wave1, beta = evidence["b2"], prices.wave1, policy["price"]["routing_prior_beta"]
     need(target["plan_sha256"] == plan_sha256 and bytes_sha256hex(prices.routed.astype("<f8").tobytes()) == selection["routed_prices_sha256"]
          and method == wave1.evidence["b2"] and sum(targets) == wave1.targets, "the prices are of another plan, probe or B2 draw")
     stored, sealed = _read_pool(root, plan, evidence, workers)
@@ -754,34 +801,50 @@ def _release_solves(spec, output, plan, pool):
                                                              evidence=evidence | dict(roster_sha256=release["roster_sha256"]))),
                  "probe_prices.json": codec.encoded(dict(schema=RELEASE_PRICES, target=name, selection=spec["selection"]))}
         decision, prices = (dict(path=str(here / f), sha256=bytes_sha256hex(raw)) for f, raw in files.items())
-        files["request.json"] = codec.encoded(dict(
-            target["solve"], lane="pqx", plan_inputs=target["plan_inputs"], topology=target["topology"], tier_rungs=menu_rungs(plan), min_rung_q256=menu_rungs(plan)[0],
-            target_resident_bytes=[target["cap_bytes"]], routing_prior_beta=policy["price"]["routing_prior_beta"], b2_pool=dict(
+        files["solved-request.json"] = codec.encoded(dict(_solve_request(target, plan, policy), b2_pool=dict(
                 root=str(pool.root), decision=decision, draw=spec["draw"], capture_manifest=dict(path=str(Path(spec["capture"]["root"]) / "CAPTURE_MANIFEST.json"), sha256=spec["capture"]["sha256"]),
                 source_tensors=dict(path=spec["source_tensors"], sha256=pins["source_tensors_sha256"]), source_sha256=policy["source_sha256"], probe=prices)))
         yield name, here, files
 
 
-def check_probe_solve(spec, output, plan, pool):
-    """The summary of the published release solves, after each one is that of this request and has the choice of the selection."""
+def _solved_arm(name, here, cap):
+    """``(pin of the frontier, document, arm name)`` of a release solve that has a solution."""
+    path, arm = here / "solved/tiered_frontier.json", f"pact-{cap}"
+    solved, sha = load_dsv41_json(path)
+    row = solved["arms"][arm]
+    need("points" in row, f"{name}: the release solve has no solution at {cap} B: {row.get('status')}: {row.get('refusal')}")
+    return dict(path=str(path), sha256=sha), solved, arm
+
+
+def check_probe_solve(spec, output, plan, pool, run_stage, *, publish=False):
+    """The summary of the published release solves, after each one is that of this request and has the choice and the bytes of the selection.
+
+    The ``verify-arm`` stage of the campaign CLI derives each arm again from its pins. Its assignment must have each byte of the published one. The worker
+    uses ``publish`` to write that file first. The controller repeats the derivation in a temporary folder."""
     policy, (selection, _) = spec["policy"], load_dsv41_json(**spec["selection"])
     targets, measured = {}, list(read_receipts(spec["b2"])) if "b2" in spec else []
     for name, here, files in _release_solves(spec, output, plan, pool):
         need(all((here / f).read_bytes() == raw for f, raw in files.items()), f"{name}: another solve request")
-        chosen, arm_name = selection["targets"][name], f"pact-{policy['targets'][name]['cap_bytes']}"
-        (solved, solved_sha), (sidecar, sidecar_sha) = (load_dsv41_json(here / f) for f in ("solved/tiered_frontier.json", "verified/assignment.json"))
-        arm, asked = solved["arms"][arm_name], parse_dsv41_json(files["request.json"])
+        chosen, (ref, solved, arm_name) = selection["targets"][name], _solved_arm(name, here, policy["targets"][name]["cap_bytes"])
+        arm, asked = solved["arms"][arm_name], parse_dsv41_json(files["solved-request.json"])
         asked.pop("workers", None)  # Their number changes no output byte, so the summary leaves it out.
-        need("points" in arm and solved["inputs"] == asked, f"{name}: the release solve refused the winners, or it is of another request: {arm}")
+        need(solved["inputs"] == asked, f"{name}: the release solve is of another request")
+        with TemporaryDirectory() as tmp:
+            _cli(run_stage, "verify-arm", codec.encoded(dict(solved=ref, arm=arm_name)), Path(tmp) / "verified")
+            verified = (Path(tmp) / "verified/assignment.json").read_bytes()
+        if publish:
+            (here / "verified").mkdir()
+            (here / "verified/assignment.json").write_bytes(verified)
+        sidecar, sidecar_sha = load_dsv41_json(here / "verified/assignment.json")
+        need(sidecar_sha == bytes_sha256hex(verified), f"{name}: the published assignment is not that of the solved arm")
         want = chosen["dense"] | {f"{STACK(l)}.{e}.{role}": routed_format(dict(codec_family=chosen["codec_family"]), rate(q), allow_v11=True)
                                   for l, row in chosen["routed"].items() for e, q in enumerate(row) for role in ROLES}
         need(sidecar.items() >= want.items() and len(sidecar) == len(want) + 1, f"{name}: the release solve has another assignment than the selection")
-        slack = [a - b for a, b in zip(chosen["resident_by_rank"], arm["resident_by_rank"], strict=True)]
-        need(min(slack) >= 0, f"{name}: the release holds more bytes than the selection charged: {slack}")
+        need(chosen["resident_by_rank"] == arm["resident_by_rank"], f"{name}: the release holds {arm['resident_by_rank']} B, and the selection charged {chosen['resident_by_rank']} B")
         total = sum(b2["active_targets"] for _, b2 in measured)
         scores = {"b2_kl": math.fsum(b2["b2"]["head" if n == "lm_head" else n][f] * b2["active_targets"] for _, b2 in measured for n, f in want.items()) / total} if measured else {}
-        targets[name] = dict(solved=dict(path=str(here / "solved/tiered_frontier.json"), sha256=solved_sha), arm=arm_name, use=arm["use"], bpp=arm["bpp"],
-                             assignment=dict(path=str(here / "verified/assignment.json"), sha256=sidecar_sha), resident_by_rank=arm["resident_by_rank"], charged_slack_bytes=slack,
+        targets[name] = dict(solved=ref, arm=arm_name, use=arm["use"], bpp=arm["bpp"],
+                             assignment=dict(path=str(here / "verified/assignment.json"), sha256=sidecar_sha), resident_by_rank=arm["resident_by_rank"],
                              predicted_kl=chosen["predicted_kl"], **scores)
     return dict(schema=SOLVE, targets=targets, selection=spec["selection"], plan=spec["plan"], pool=spec["pool"], source_sha256=policy["source_sha256"], prior_seed=policy["prior_seed"],
                 wave1_b2=policy["wave1_b2"], policy_sha256=codec.sha256(policy), **{k: spec[k] for k in ("b2",) if k in spec})
@@ -793,15 +856,11 @@ def build_probe_solve_artifacts(spec, output, plan, pool, run_stage):
     The pool must admit every winner. ``run_stage`` is the campaign CLI: its ``solve`` stage prices the sealed bytes, and ``verify-arm`` derives the arm
     again, as the exporter does. ``tiered_frontier.json`` is the input of ``pqx_export``. A person still approves it: ``approved_solve_sha256``, and
     ``experiment`` for MXL1."""
-    policy = spec["policy"]
-    if "vllm_pqx_src" in policy and policy["vllm_pqx_src"] not in sys.path:
-        sys.path.insert(0, policy["vllm_pqx_src"])  # The runtime contract checks the digest of its source.
+    use_reader(spec["policy"])
     for name, here, files in _release_solves(spec, output, plan, pool):
         here.mkdir(parents=True)
         for file, raw in files.items():
             (here / file).write_bytes(raw)
-        run_stage(["solve", str(here / "request.json"), str(here / "solved")])
-        solved = here / "solved/tiered_frontier.json"
-        (here / "arm.json").write_bytes(codec.encoded(dict(solved=dict(path=str(solved), sha256=bytes_sha256hex(solved.read_bytes())), arm=f"pact-{policy['targets'][name]['cap_bytes']}")))
-        run_stage(["verify-arm", str(here / "arm.json"), str(here / "verified")])
-    (output / "solve.json").write_bytes(encode_dsv41_json(check_probe_solve(spec, output, plan, pool)))
+        _cli(run_stage, "solve", files["solved-request.json"], here / "solved")
+        _solved_arm(name, here, spec["policy"]["targets"][name]["cap_bytes"])
+    (output / "solve.json").write_bytes(encode_dsv41_json(check_probe_solve(spec, output, plan, pool, run_stage, publish=True)))

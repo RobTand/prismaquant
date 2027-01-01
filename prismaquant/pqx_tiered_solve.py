@@ -554,6 +554,14 @@ def check_inputs(spec, plan, memory):
     return config, budget
 
 
+def check_request(spec, base):
+    """Refuse a solve whose budget, arms or reader are invalid. It needs no pool, so a campaign checks each request before its first GPU job."""
+    plan = read_pin(base, spec["plan_inputs"])
+    check_inputs(spec, plan, release_memory(plan))
+    if spec.get("runtime"):
+        schedule_identity(plan)
+
+
 def planned_arms(spec, plan, memory, schedule):
     """``(summary, rows, schedule of an arm by name)`` from the pinned inputs alone: the summary with the refused arms, and what each arm to solve is."""
     config, (caps, outside, row) = check_inputs(spec, plan, memory)

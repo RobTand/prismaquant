@@ -346,13 +346,13 @@ def main(argv=None, *, stage1=None):
         controller = import_module(".pact_campaign_reconcile", __package__)
         if argv[:2] == ["run", "--worker"]:
             return controller.run_worker(main, *argv[2:])
-        return controller.main(argv)
+        return controller.main(argv, main)
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("stage", choices=("wire-shard", "wire-mtp", "wire-embedding", "capture-routes", "capture-hessians",
                                           "capture-mtp-hessians", "placements", "jobs",
                                           "join-stage1", "join-stage2", "stage1", "stage2", "stage4", "plan",
                                           "export-plan", "export-arm", "export-arms", "body-source", "body-view", "arm-view", "price", "report",
-                                          "solve", "verify-arm", "rco", "join-solve", "select", "replay", "compare-variants", "package"))
+                                          "solve", "check-solve", "verify-arm", "rco", "join-solve", "select", "replay", "compare-variants", "package"))
     parser.add_argument("spec", type=Path)
     parser.add_argument("output", type=Path)
     if next((arg for arg in argv if arg != "--"), None) == "rco":
@@ -426,6 +426,9 @@ def main(argv=None, *, stage1=None):
                 replay_campaign(spec, base, staged)
             elif args.stage == "solve":
                 solve_campaign(spec, base, staged)
+            elif args.stage == "check-solve":
+                from .pqx_tiered_solve import check_request
+                check_request(spec, base)
             elif args.stage == "verify-arm":
                 publish_verified_arm(spec, base, staged)
             elif args.stage == "rco":

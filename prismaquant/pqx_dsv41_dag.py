@@ -65,8 +65,8 @@ V11_B2_MODULES = tuple(f.removesuffix(".py") for f in V11_B2_FILES)
 V11_CODEC_MODULES = tuple(f.removesuffix(".py") for f in V11_CODEC_FILES)
 SPARSE_FILES = ("pqx_dsv41_sparse.py", "pact_selective_manifest.py")
 PROBE_FILES = ("pqx_dsv41_probe.py", "pqx_dsv41_probe_select.py", "pqx_dsv41_sparse.py", "pqx_sparse_wave.py", "pqx_schedule.py", "pqx_topology.py", "mxl1.py",
-               "pact_campaign_mixed.py", "pact_exact_v2.py")
-PROBE_SOLVE_FILES = (*PROBE_FILES, "pact_campaign.py", "pact_campaign_prices.py", "pact_v2_cli.py", "pqx_b2_pool.py", "pqx_b2_receipts.py", "pqx_tiered_solve.py")
+               "pact_campaign_mixed.py", "pact_exact_v2.py", "pqx_b2_receipts.py", "pqx_runtime.py")
+PROBE_SOLVE_FILES = (*PROBE_FILES, "pact_campaign.py", "pact_campaign_prices.py", "pact_v2_cli.py", "pqx_b2_pool.py", "pqx_tiered_solve.py")
 PROBE_OPS = ("probe_index", "probe_select", "winner_depth", "probe_solve")
 DECISION_SCHEMA = "prismaquant.pqx_release_decision.v1"
 WAVE_DECISION = "dsv41.wave_decision.v1"
@@ -2131,8 +2131,8 @@ def check_probe(doc, spec, files=()):
     _check_producer(doc, spec)
 
 
-def accept_dsv41(stage, spec, output):
-    """Check the output of a stage again in the controller. Return its named, pinned files."""
+def accept_dsv41(stage, spec, output, run_stage=None):
+    """Check the output of a stage again in the controller. Return its named, pinned files. ``run_stage`` is the campaign CLI, for the release solve."""
     ref = lambda name: dict(path=str(output / name), sha256=file_sha(output / name))
     op = spec["op"]
     if CPU.get(op) == run_wave_stage:
@@ -2178,7 +2178,7 @@ def accept_dsv41(stage, spec, output):
         return dict(probe=ref("probe.json"))
     if op == "probe_solve":
         from .pqx_dsv41_probe_select import check_probe_solve
-        need(read(output / "solve.json") == check_probe_solve(spec, output, *open_pool(spec)), "another probe solve")
+        need(read(output / "solve.json") == check_probe_solve(spec, output, *open_pool(spec), run_stage), "another probe solve")
         return dict(solve=ref("solve.json"))
     if op == "encode":
         unit = spec["unit"]
@@ -2442,7 +2442,7 @@ def _bind_dsv41(docs, documents):
     return bind
 
 
-def graph(docs, out, until, fleet, documents, launcher, store):
+def graph(docs, out, until, fleet, documents, launcher, store, run_stage=None):
     """Build the DSV4.1 nodes with the fleet and storage policy of the campaign controller."""
     _check_target(docs, until)
     if "b2" in docs:
@@ -2455,6 +2455,8 @@ def graph(docs, out, until, fleet, documents, launcher, store):
     from .fleet_defaults import SPARK_SHARED_GIB
 
     nodes, prepare = {}, {}
+    contract = dict(root=Path(out) / "objects", prepare=lambda name, parents: prepare[name](parents), store=store,
+                    accept=partial(accept_dsv41, run_stage=run_stage) if "probe" in docs else accept_dsv41)
     inventory = {h.host: h for h in fleet.hosts}
 
     def add(name, after, make, req=base, bind=None, colocate=None, cache_group=None, any_after=()):
@@ -2500,7 +2502,7 @@ def graph(docs, out, until, fleet, documents, launcher, store):
         worker_sha = tree_sha(Path(__file__).parent, (*worker_files(), "pqx_dsv41_dag.py", "dsv41_qm_suite.py", "dsv41_route_ablation.py"))
         _qm_nodes(docs, add, gpu)
         need(not revisions.keys() - nodes.keys(), "unknown QM revision")
-        return CampaignGraph(nodes, root=Path(out) / "objects", prepare=lambda name, parents: prepare[name](parents), accept=accept_dsv41, store=store)
+        return CampaignGraph(nodes, **contract)
 
     runtime, capture = docs["runtime"], docs["capture"]
     g = generation(Path(capture["root"]) / "GENERATION.json", pins)
@@ -2515,6 +2517,8 @@ def graph(docs, out, until, fleet, documents, launcher, store):
                              "pqx_topology.py", "mxl1.py", "pact_exact_v2.py"))
     elif "probe" in docs:
         price_sha, solve_sha = (tree_sha(Path(__file__).parent, files) for files in (PROBE_FILES, PROBE_SOLVE_FILES))
+        from .pqx_dsv41_probe_select import check_targets
+        check_targets(docs["probe"], plan, run_stage)
 
     shared = dict(capture={k: capture[k] for k in ("root", "sha256")} | dict(kept=pins["continuation"]["parts"]),
                   runtime={k: runtime[k] for k in sorted(set(runtime) - {"images", "wheels", "producer_images", "producer_wheels"})},
@@ -2523,7 +2527,7 @@ def graph(docs, out, until, fleet, documents, launcher, store):
         add("dsv41_capture", (), lambda p: dict(op="capture", capture=capture, pins=pins, plan=plan))
         if until == "dsv41_capture":
             check_revisions()
-            return CampaignGraph(nodes, root=Path(out) / "objects", prepare=lambda name, parents: prepare[name](parents), accept=accept_dsv41, store=store)
+            return CampaignGraph(nodes, **contract)
         (_probe_nodes if "probe" in docs else _encode_nodes)(docs, plan, add, gpu, shared, fleet, worker_sha, base)
     if "b2" in docs and "probe" not in docs:
         _b2_nodes(docs, plan, add, gpu, shared)
@@ -2546,8 +2550,7 @@ def graph(docs, out, until, fleet, documents, launcher, store):
             required.update(nodes[name].after, nodes[name].any_after)
     if not expansion:
         check_revisions()
-    return CampaignGraph({n: v for n, v in nodes.items() if n in required}, root=Path(out) / "objects", expansion=expansion,
-                         prepare=lambda name, parents: prepare[name](parents), accept=accept_dsv41, store=store)
+    return CampaignGraph({n: v for n, v in nodes.items() if n in required}, expansion=expansion, **contract)
 
 
 def _qm_nodes(docs, add, gpu):
@@ -2698,11 +2701,8 @@ def _encode_nodes(docs, plan, add, gpu, shared, fleet, worker_sha, base):
 def _probe_nodes(docs, plan, add, gpu, shared, fleet, worker_sha, base):
     """One probe for each layer and codec, and the selection that reads them. A Spark takes MXL1 first, because those jobs are longer and no other host runs them."""
     from .pqx_dsv41_probe import codec_rates
-    from .pqx_dsv41_probe_select import check_target
 
     pins, policy, names = docs["pins"], docs["probe"], []
-    for target in policy["targets"].values():
-        check_target(target, plan)
     common, host_pins, _ = _producer(docs, plan, shared, worker_sha)
     code = probe_code_sha256(pins["numerics_sha256"], pins["harness"], plan)
     for part, settings in policy["probe"].items():
