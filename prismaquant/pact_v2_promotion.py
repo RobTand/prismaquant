@@ -615,8 +615,9 @@ def _validate_export_metadata(export: dict, receipt: PactV2ServedValidation, ass
         except TypeError as exc:
             raise _check.exception("invalid serving_scope.target fields") from exc
         _check.require(target.residency == receipt.serve_mode, "serving_scope target differs from serve_mode")
-        _check.require(target.platform in WHEEL_PLATFORMS[wheel_target(receipt.pqx["runtime"])],
-                       "the wheel is for another serving_scope platform")
+        if (pqx := getattr(receipt, "pqx", None)) is not None:
+            _check.require(target.platform in WHEEL_PLATFORMS[wheel_target(pqx["runtime"])],
+                           "the wheel is for another serving_scope platform")
         units = _check.mapping(scope["by_unit"], where="serving_scope.by_unit")
         _check.require(selected <= units.keys(), "serving_scope omits a selected unit")
         for name, context in units.items():
