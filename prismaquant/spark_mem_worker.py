@@ -9,7 +9,7 @@ from vllm.v1.worker.gpu_worker import Worker
 from vllm_pqx import ops
 
 from . import pqx_runtime
-from .spark_mem_profile import REPLAY_COUNTERS, check, engram_wkv_bytes, mark
+from .spark_mem_profile import REPLAY_COUNTERS, check, engram_wkv_bytes, mark, routed_parity
 
 
 def _profile_collectives(init_device, communicator):
@@ -164,7 +164,7 @@ class ProfileWorker(Worker):
         finally:
             runner.capture_model = capture
         if self.model_config.enforce_eager:
-            self._mark("warmup")
+            self._mark("warmup", h16=routed_parity(runner.get_model()))
 
         sequences = self.vllm_config.scheduler_config.max_num_seqs
         lengths, completed = {}, Counter()

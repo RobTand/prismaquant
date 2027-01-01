@@ -16926,7 +16926,8 @@ They also require explicit experiment export. `pqx_runtime` names the SM121 `pqx
 `pqx_stage4_qual`, `spark_mem_worker` and `dsv41_qm_suite` accept `PIN_MXL1` (PQX 1.0 or 1.1 token
 sets) only with that wheel, verify the loaded `pqx_ext._urtq` binary byte-for-byte against it, and require exact
 bidirectional agreement between `dsv41_mxl1_v1` in `must_understand`, exported MXL1 leaves, and native `mxl1` routes.
-Stage 4 qualifies each export in an eager run and a CUDA graph run, also with routed MXL1. The graph run must
+Stage 4 qualifies each export in an eager run and a CUDA graph run, also with routed MXL1. The eager run probes
+H16 on the first routed layer of each codec set (URTQ1, MXL1 or both) through the complete routed operation. The graph run must
 replay a graph in a real decode step, match the eager tokens and measure the power windows.
 The reference Arm B path decodes stored MXL1 leaves via `urtq_spec.render_mxl1`.
 Native search and serving parity, live allocation, KL, bpp and work
@@ -20236,7 +20237,8 @@ Each rank must start with the required available memory.
 Its peak UMA use must fit the requirement less the free floor. Each worker must
 complete the declared number of concurrent prompts. PIECEWISE must replay a graph during real decode.
 The cumulative counters of the CUDA allocator must not move while a CUDA graph replays. The eager breaks between the
-graphs are outside of this gate.
+graphs are outside of this gate. Each eager worker compares batches of 192 and 193 rows with single rows through
+`PqxMoEMethod.apply` (`spark_mem_profile.routed_parity`).
 A missing trace, floor breach, short prompt, rank mismatch, or change to KV bytes, free floor or embedding tier prevents a serving PASS.
 The verifier reports tokens per joule across the assigned boards. The model quality gate stays separate.
 

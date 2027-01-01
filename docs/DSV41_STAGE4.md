@@ -225,6 +225,19 @@ This gate does not cover the eager breaks between the graphs of one replay, beca
 vLLM fc6955592 allocates the decode logits there (`model_executor/layers/sparse_attn_indexer.py:732–734`),
 and vllm-pqx the Engram rows (`row_tables.py:353`).
 
+After the warmup of the eager run, each worker probes H16 with `spark_mem_profile.routed_parity`. It takes
+the first routed layer of each codec set: URTQ1, MXL1 or both. `PqxMoEMethod.apply` of vllm-pqx runs the
+complete routed operation of that layer: all codecs, and the sum of all slots. The routes take the 384
+experts in turn. The probe compares calls of 192 and 193 rows with calls of one row. At 192 rows all values
+must be equal. At 193 rows URTQ1 changes to H16, because 193 rows of 6 slots are more than 3 slots for each
+expert (pqx-ext `urtq_moe_h16`). Then the relative L2 error must be above 0 and at most 0.005. MXL1 has no
+H16 mode, so an all-MXL1 layer must keep its values at 193 rows. The `warmup` row of each rank holds the
+record. An export with the MXL1 token needs a probed layer with MXL1.
+
+The kit hook writes only the storage inventory. `spark_mem_probe` sets `DSV41_SKIP_H16=1`, because the H16
+check of the hook calls one URTQ1 plan. An all-MXL1 layer has no such plan. The plan of a mixed layer takes
+one slot for each row and holds no MXL1 expert.
+
 The temporary hooks detach after the first decode. Profile runs incur this
 cost and a 50 ms memory sampler. The sampler checks the free floor first.
 It writes to local scratch. After the child exits, the monitor publishes

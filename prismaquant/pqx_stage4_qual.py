@@ -14,7 +14,7 @@ from .pqx_export import SCHEMA, serve_modes
 from .pqx_tiered_solve import deployment, engine_settings, rank_budget
 from .pqx_topology import native_wkv
 from .spark_mem_probe import GRAPH, PARITY_PROMPTS, WINDOWS
-from .spark_mem_profile import HEADER, PHASES, PYNCCL, REPLAY_COUNTERS, profile_json
+from .spark_mem_profile import H16_REL_L2, H16_ROWS, HEADER, PHASES, PYNCCL, REPLAY_COUNTERS, profile_json
 from .urtq_names import MXL1_TOKEN
 from .urtq_spec import MOE_BOUNDARY_TOKENS, PQX_TOKENS, PQX_V11_TOKENS, URTQ1_QUARTER_RATES_TOKEN
 
@@ -177,6 +177,19 @@ def _inspect(doc, worker, expected, routes):
     _equal(doc["urtq1_routes"], routes["urtq1"], "URTQ1 census")
 
 
+def _h16(cases, tokens):
+    """Each kind of routed layer keeps its bits up to the H16 row count. There URTQ1 must change to H16, within the limit.
+    MXL1 has no H16 mode, so a layer without URTQ1 must keep its bits there too."""
+    kinds = [set(case["codecs"]) for case in cases]
+    check.require(cases and all(kind and kind <= {"urtq1", "mxl1"} for kind in kinds)
+                  and any("mxl1" in kind for kind in kinds) == (MXL1_TOKEN in tokens), "H16 probe does not cover the routed codecs")
+    for case, kind in zip(cases, kinds):
+        matched, error = _positive(case["matched"]), _number(case["h16_rel_l2_error"])
+        check.require(case["total"] == H16_ROWS and H16_ROWS - 1 <= matched <= H16_ROWS and _number(case["fp32_small_m_bit_equal_pct"]) == 100
+                      and (0 < error <= H16_REL_L2 if "urtq1" in kind else error == 0), f"H16 parity of {case['layer']}")
+    return cases
+
+
 def _pynccl_phases(groups, tp):
     if tp == 1:
         _equal(groups, None, "TP1 PyNCCL")
@@ -282,16 +295,11 @@ def _qualify_rank(root, rank, eager, spec, digest, live, buffers, wkv, probe, pr
                   "worker outside request interval")
     if rank == 0:
         _equal(proof, identity | dict(pid=worker[0], memory_prompt_tokens=prompt, requests=sequences, end=prefill["end"]), "proof identity")
-    h16 = None
     if eager:
         doc = read("inspect")
         _equal([doc["rank"], doc["host_id"]], [rank, host], "inspection identity")
         _inspect(doc, worker, expected, routes)
-        if rank == 0:
-            h16 = doc["h16"]
-            total, matched = _positive(h16["total"]), _positive(h16["matched"])
-            check.require(total >= 193 and matched <= total and matched * 193 >= 192 * total
-                          and _number(h16["fp32_small_m_bit_equal_pct"]) == 100 and 0 <= _number(h16["h16_rel_l2_error"]) <= 0.005, "H16 parity")
+        trace.update(h16=_h16(phases["warmup"].get("h16") or [], spec["must_understand"]))
     else:
         _equal(phases["graph_capture"]["graph"], GRAPH, "graph configuration")
         before = check.integer(decode["replays_before"], where="replays before", minimum=0)
@@ -308,7 +316,7 @@ def _qualify_rank(root, rank, eager, spec, digest, live, buffers, wkv, probe, pr
         _series(board[key], trace["start"], trace["end"], key == "power")
     summary = receipt | trace | dict(resident_bytes=expected, routes=routes, memory_prompt_tokens=prompt, requests=sequences,
                                      pynccl_groups=groups, pynccl=_communicators(phases), engram_wkv_bytes=load["engram_wkv_bytes"])
-    return summary, h16, board["power"]
+    return summary, board["power"]
 
 
 def _probe_parity(eager, graph):
@@ -329,14 +337,13 @@ def qualify(export, results):
         root = results / mode
         probe = profile_json((root / "probe.json").read_bytes())
         proof = profile_json((root / "memory_proof.json").read_bytes())
-        ranks, h16, boards = zip(*(_qualify_rank(root, r, mode == "eager", spec, digest, live, buffers, wkv, probe, proof)
-                                   for r in range(live["tp"])))
+        ranks, boards = zip(*(_qualify_rank(root, r, mode == "eager", spec, digest, live, buffers, wkv, probe, proof)
+                              for r in range(live["tp"])))
         check.require(len({row["host_id"] for row in ranks}) == len(ranks) and len({row["job_id"] for row in ranks}) == 1, "rank hosts or jobs differ")
         _equal(ranks[-1]["pynccl_groups"], ranks[0]["pynccl_groups"], "rank PyNCCL owners")
         _equal([probe["job_id"], probe["mode"], probe["export_sha256"]], [ranks[0]["job_id"], mode, digest], "probe identity")
         runs[mode] = dict(ranks=list(ranks), memory=probe["memory"], parity_work=probe["parity"])
         if mode == "eager":
-            runs[mode]["h16"] = h16[0]
             eager_probe = probe
         else:
             _equal([r["host_id"] for r in ranks], [r["host_id"] for r in runs["eager"]["ranks"]], "host placement")

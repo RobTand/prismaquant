@@ -171,6 +171,8 @@ def test_phase_hooks_follow_completed_chunks_and_detach(tmp_path, monkeypatch, e
         if phase == "decode" and not eager:
             assert (evidence["replays_before"], evidence["replays_after"], evidence["graph_replays"]) == (2, 3, 6)
             assert evidence["replay_allocations"] == {"allocation.all.allocated": 0, "segment.all.allocated": 0} | ({leak: 6} if leak else {})
+        if phase == "warmup":
+            assert evidence == (dict(h16="each kind of routed layer") if eager else {})
         if phase == "kv_init":
             assert evidence["live"]["num_blocks"] == 1061 and evidence["live"]["kv_cache_bytes"] == 124060608
         order.append(phase)
@@ -191,6 +193,7 @@ def test_phase_hooks_follow_completed_chunks_and_detach(tmp_path, monkeypatch, e
     monkeypatch.setattr(module.pqx_runtime, "identity_v2", lambda: {})
     monkeypatch.setattr(module.pqx_runtime, "verify_extension_wheel", lambda path: "a" * 64)
     monkeypatch.setattr(module, "mark", record)
+    monkeypatch.setattr(module, "routed_parity", lambda model: "each kind of routed layer")
     worker = module.ProfileWorker()
     worker.parallel_config = NS(tensor_parallel_size=1)
     worker.init_device()

@@ -93,7 +93,8 @@ def main():
     check.require(spec["topology"] in ("tp1", "tp2") and rank in range(len(spec["resident_by_rank"])), "invalid rank")
     env = os.environ.copy()
     if args.mode == "eager":
-        env["DSV41_INSPECT_OUT"] = str(Path(env["DSV41_LOCAL_DIR"]) / "inspect_rank{rank}.json")
+        # The worker probes the routed layers. The H16 check of the kit hook calls only the URTQ1 plan of one layer.
+        env.update(DSV41_INSPECT_OUT=str(Path(env["DSV41_LOCAL_DIR"]) / "inspect_rank{rank}.json"), DSV41_SKIP_H16="1")
     endpoint = f"http://127.0.0.1:{args.port}/v1"
     done = root / "probe.json"
     check.require(not done.exists(), "reuse of probe output")

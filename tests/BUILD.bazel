@@ -31007,6 +31007,7 @@ pq_py_library(
         "//:prismaquant/pqx_stage4_qual",
         "//:prismaquant/spark_mem_profile",
         "@pq_pip//pytest",
+        "@pq_pip//torch",
     ],
 )
 
