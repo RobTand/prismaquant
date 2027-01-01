@@ -6,10 +6,11 @@ from pathlib import Path
 import re
 
 from .contract_checks import Contract, strict_json_loads
-from .dag_federated_contracts import fed_format_urtq_name, resolve_mode_a_cell
+from .dag_federated_contracts import resolve_mode_a_cell
 from .dag_federated_protocol_v2 import EXPERT_ROLE_ORDER, ServerVerifiedReceipt, shipcard_eligible
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
 from .io_engine import ordered_thread_map
+from .pqx_dsv41_pool import routed_format
 
 _check = Contract(ValueError, "DSV4.1: ")
 _need = _check.require
@@ -42,6 +43,8 @@ def verify_mode_a_pool(manifest, seal, verifier_public_key, *, selection=None, e
                                      seal.candidate_manifest_sha256)
     trusted = mode.get("trusted_receipts")
     _need(isinstance(trusted, dict) and trusted, "missing trusted receipts")
+    plan = manifest.get("plan", {})  # Only the seal of a sparse pool holds its plan.
+    _need("codec_family" in plan or "mxl1_b2" not in manifest, "an MXL1 pool needs the codec_family of its plan")
     decisions = {cell: resolve_mode_a_cell(**facts) for cell, facts in mode["cells"].items()}
 
     def read_stage8_unit(item):
@@ -57,7 +60,8 @@ def verify_mode_a_pool(manifest, seal, verifier_public_key, *, selection=None, e
     sources, routed, admitted = {}, set(), set()
     for unit in records(seal.trusted_pool_id, manifest):
         _need("verified" not in unit, "volunteer candidate in a release unit")
-        admitted.update(f"{leaf}|{fed_format_urtq_name(rate)}" for leaf, rate, ok in unit["cells"] if ok is True)
+        admitted.update(f"{leaf}|{routed_format(plan if '.experts.' in leaf else {}, rate, allow_v11=True)}"
+                        for leaf, rate, ok in unit["cells"] if ok is True)
     for unit in records(seal.candidate_pool_id, candidate):
         receipts = unit.get("candidate_receipts", {})
         if "verified" in unit:

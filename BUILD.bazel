@@ -4202,6 +4202,7 @@ pq_py_library(
         ":prismaquant/dag_federated_protocol_v2",
         ":prismaquant/digests",
         ":prismaquant/io_engine",
+        ":prismaquant/pqx_dsv41_pool",
     ],
 )
 

@@ -768,13 +768,16 @@ def test_every_trusted_file_cell_needs_a_stage8_decision(tmp_path):
         pqx_export.pool_tensor_digests(file, digest, wanted, (render, decisions))
 
 
-@pytest.mark.parametrize("defect", [None, "fallback", "missing", "unsigned", "other claim", "other pin", "guard", "wire", "marker"])
+@pytest.mark.parametrize("defect", [None, "fallback", "mixed", "missing", "unsigned", "other claim", "other pin", "guard", "wire", "marker",
+                                    "lattice", "no plan"])
 def test_dsv_mode_a_acceptance_and_export_check_each_signed_leaf(ctx, tmp_path, defect):
     from prismaquant.pqx_b2_pool import read_unit
 
     base, pilot = pilot_graph(ctx, tmp_path, DagModelFamily.DSV41_UNIT_JSON)
     original, pool = tmp_path / "candidate", tmp_path / "trusted"
-    label, part = format_urtq_name(2), "L01-e003-004"
+    # A mixed pool holds MXL1 at 3 and 3.25 bpw. No URTQ1 receipt can bind a cell of these rungs.
+    rate = 3 if defect == "lattice" else 2
+    label, part = format_urtq_name(rate), "L01-e003-004"
     sources, trusted, pins, cells, selection = {}, {}, {}, {}, {}
     for role in wire.EXPERT_ROLE_ORDER:
         leaf = f"layers.1.ffn.experts.3.{role}"
@@ -789,7 +792,8 @@ def test_dsv_mode_a_acceptance_and_export_check_each_signed_leaf(ctx, tmp_path, 
         cells[key] = dict(candidate_wire_sha256=digest, trusted_wire_sha256=digest, trusted_guard_passed=True,
                           resolve_round=0, max_resolve_rounds=1)
         selection[leaf] = label
-    unit = dict(cells=[[leaf, 2, True] for leaf in selection])
+    unit = dict(cells=[[leaf, r, True] for leaf in selection for r in ((2, 3, 3.25) if defect in ("mixed", "lattice") else (rate,))]
+                + [["layers.1.attn.wq_a", 4, True]])
     if defect == "missing":
         del trusted[key]
     elif defect == "unsigned":
@@ -810,6 +814,10 @@ def test_dsv_mode_a_acceptance_and_export_check_each_signed_leaf(ctx, tmp_path, 
     mode = dict(candidate_pool_id=str(original), candidate_manifest_sha256=candidate["sha256"], cells=cells,
                 trusted_receipts=trusted)
     manifest = dict(units={part: release_unit["sha256"]}, mode_a=mode)
+    if defect in ("mixed", "lattice"):
+        manifest["plan"] = dict(codec_family={"512": "URTQ1", "768": "MXL1", "832": "MXL1"})
+    if defect in ("mixed", "lattice", "no plan"):
+        manifest["mxl1_b2"] = {}
     release = json_pin(pool / "POOL_MANIFEST.json", manifest)
     seal = dict(candidate_pool_id=str(original), candidate_manifest_sha256=candidate["sha256"],
                 trusted_pool_id=str(pool), trusted_manifest_sha256=release["sha256"], trusted_pool_sealed=True)
@@ -826,7 +834,7 @@ def test_dsv_mode_a_acceptance_and_export_check_each_signed_leaf(ctx, tmp_path, 
     def check_export():
         return pqx_export._release_decisions(export, manifest, pool, evidence, selection)
 
-    if defect in (None, "fallback"):
+    if defect in (None, "fallback", "mixed"):
         assert accept() == refs
         assert check_export().keys() == cells.keys()
         selection[leaf] = format_urtq_name(3)
@@ -834,7 +842,7 @@ def test_dsv_mode_a_acceptance_and_export_check_each_signed_leaf(ctx, tmp_path, 
             check_export()
     else:
         for check in (accept, check_export):
-            with pytest.raises(ValueError, match="receipt|signature|volunteer candidate"):
+            with pytest.raises(ValueError, match="receipt|signature|volunteer candidate|codec_family of its plan"):
                 check()
         if defect == "marker":
             with pytest.raises(ValueError, match="volunteer candidate"):

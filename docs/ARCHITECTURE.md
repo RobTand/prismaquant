@@ -20979,6 +20979,8 @@ Mode A re-encodes selected leaves on trusted hardware and binds B2 scores
 to the trusted bytes. A separate sealed pool carries Layer 4
 `verified_by_server` evidence from signed `ServerVerifiedReceipt` records.
 `pqx_dsv41_dag.py` and `pact_campaign_wire.py` check the pool bindings.
+`pqx_dsv41_mode_a.py` names each admitted cell by the `codec_family` of the sealed plan, so a URTQ1 receipt
+cannot bind an MXL1 rung. It refuses an MXL1 pool if its seal does not hold the plan.
 `pqx_export.py` rejects volunteer candidate pools. `shipcard.py` and
 `shipcard_slots.py` bind the external receipt archive and Merkle root
 to the build in the `federated_provenance` slot. Campaign publication
