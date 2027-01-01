@@ -303,7 +303,11 @@ jobs:
     needs: [build, dist, publish, registry-publish]
     if: >-
       !cancelled() && needs.publish.result == 'success' &&
-      (needs.registry-publish.result == 'success' || needs.registry-publish.result == 'skipped')
+      (needs.registry-publish.result == 'success' ||
+       (needs.registry-publish.result == 'skipped' &&
+        !(github.repository == 'RobTand/prismaquant' && github.event_name == 'push' &&
+          startsWith(github.ref, 'refs/tags/v') && !github.event.deleted &&
+          !github.event.repository.private && vars.PQ_FREE_PUBLIC_RELEASE == 'true')))
     runs-on: ubuntu-24.04
     permissions:
       contents: write   # only this job may write to the repo

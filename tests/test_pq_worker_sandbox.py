@@ -995,6 +995,17 @@ def test_signed_discovery_cache_and_start(job, monkeypatch):
             job.network.fetch_controller_time()
 
 
+def test_worker_bwrap_seccomp():
+    profile = json.loads((Path(__file__).absolute().parents[1] / "deploy/worker/bwrap-seccomp.json").read_text())
+    assert profile["defaultAction"] == "SCMP_ACT_ERRNO" and profile["defaultErrnoRet"] == 1
+    rules = profile["syscalls"]
+    assert {"names": ["clone3"], "action": "SCMP_ACT_ERRNO", "errnoRet": 38} in rules
+    names = [name for rule in rules for name in rule["names"]]
+    assert len(names) == len(set(names))
+    assert any(rule["action"] == "SCMP_ACT_ALLOW" and {"creat", "open", "openat"} <= set(rule["names"])
+               for rule in rules)
+
+
 def test_deploy_and_restore(tmp_path):
     paths = {p.name: p for p in (Path(__file__).absolute().parents[1] / "deploy").rglob("*") if p.is_file()}
     script, stub, config = paths["pq-deploy"], tmp_path / "docker", tmp_path / "config"
@@ -1005,6 +1016,7 @@ def test_deploy_and_restore(tmp_path):
     assert all(x in compose for x in ('FORWARDED_ALLOW_IPS: "172.31.254.1"', "gateway: 172.31.254.1", "127.0.0.1:8443:8443"))
     stub.write_text("""#!/bin/bash
 cd "$PQ_DEPLOY_STATE" && echo "$@" >> commands
+case "$1" in run|create) printf '%s\\n' "$@" > "${0##*/}.$1";; esac
 case "$*" in
   "network inspect pq-relay-net") cat bridge.json;;
   "network create "*) echo '[{"Driver":"bridge","IPAM":{"Config":[{"Subnet":"172.31.254.0/29","Gateway":"172.31.254.1"}]}}]' > bridge.json;;
@@ -1020,6 +1032,7 @@ case "$*" in
   exec*) [[ $(cat "$(cat pq-relay.mount)") == good* && ! -e offline ]];;
 esac""")
     stub.chmod(0o755)
+    (tmp_path / "podman").symlink_to(stub)
     (tmp_path / "cosign").symlink_to(stub)
     env = dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}", PQ_DEPLOY_READY_TIMEOUT="0",
                PQ_DEPLOY_STATE=str(tmp_path), PQ_RELAY_CONFIG=str(config), FLUX_JOB_ID="fake")
@@ -1034,9 +1047,17 @@ esac""")
         row = dict(backend="relay", platform="linux/" + arch, registry_ref="ghcr.io/robtand/pq-relay" + ref,
                    digest="sha256:" + PIN, oidc_identity=identity, oidc_issuer="https://token.actions.githubusercontent.com")
         catalog.write_bytes(wire.codec.encoded(dict(schema="prismaquant.deploy.v1", tag="v2.9.0", images=[row])))
-        run, valid = deploy("--preflight-only"), ref.startswith("@")
-        log = (tmp_path / "commands").read_text()
-        assert "verify-blob" in log and ("pull " in log) == valid == (run.returncode == 0) == ("READY" in run.stdout)
+        valid = ref.startswith("@")
+        for runtime in ("docker", "podman"):
+            (tmp_path / "commands").write_text("")
+            run = deploy("--runtime", runtime, "--preflight-only")
+            log = (tmp_path / "commands").read_text()
+            assert "verify-blob" in log and ("pull " in log) == valid == (run.returncode == 0) == ("READY" in run.stdout)
+            if valid:
+                args = (tmp_path / f"{runtime}.run").read_text().splitlines()
+                mounts = [v for k, v in zip(args, args[1:]) if k == "--tmpfs"]
+                assert "/var/lib/prismaquant/relay:rw,nosuid,nodev,noexec,mode=1777" in mounts
+                assert all("uid=" not in mount and "gid=" not in mount for mount in mounts)
     assert not (tmp_path / "bridge.json").exists()
     for name in ("PQ_CONTROLLER_PUBLIC_KEY_HEX", "PQ_RELAY_PORT"):
         env[name] = ""
@@ -1045,9 +1066,11 @@ esac""")
         del env[name]
     run = deploy("--flux-job")
     assert not run.returncode and "STAGED" in run.stdout and "READY" not in run.stdout and not (state / "current").is_symlink()
-    assert deploy().returncode == 0
-    config.write_text("goodA")
-    assert deploy().returncode == 0
+    for runtime, value in (("docker", "good0"), ("podman", "goodA")):
+        config.write_text(value)
+        assert deploy("--runtime", runtime).returncode == 0
+        args = (tmp_path / f"{runtime}.create").read_text().splitlines()
+        assert ("-v", "pq-relay-state:/var/lib/prismaquant/relay") in zip(args, args[1:])
     pointers = [state / "current", state / "previous"]
     targets = [p.resolve(strict=True) for p in pointers]
     assert [(t / "config.json").read_text() for t in targets] == ["goodA", "good0"]
@@ -1244,12 +1267,16 @@ _FLUX_USER = ["--user", "1001:1002", "-e", "FLUX_JOB_ID=123"]
 _FLUX_PRIVATE = ["--network=none", "--ipc=private"]
 
 
-@pytest.fixture
-def flux_run(tmp_path):
-    script = _deploy_script(tmp_path, "pq-flux-run", "aarch64")
+def _stub_caller(tmp_path):
     identity = tmp_path / "id"
     identity.write_text('#!/bin/sh\ncase $1 in -u) echo "${CALLER%:*}";; -g) echo "${CALLER#*:}";; esac\n')
     identity.chmod(0o755)
+
+
+@pytest.fixture
+def flux_run(tmp_path):
+    script = _deploy_script(tmp_path, "pq-flux-run", "aarch64")
+    _stub_caller(tmp_path)
     (tmp_path / "proc/self").mkdir()
     (tmp_path / "proc/self/status").write_text("Name:\ttest\nCpus_allowed_list:\t2-5,8,10-12\n")
     (tmp_path / "dev/infiniband").mkdir()
@@ -1415,8 +1442,7 @@ def test_flux_run_user_mapping(flux_run, tmp_path, machine, caller, user, expect
         *_FLUX_PRIVATE, _FLUX_ID, *_FLUX_COMMAND]
 
 
-@pytest.fixture
-def rocm_run(flux_run, tmp_path):
+def _rocm_devices(tmp_path):
     (tmp_path / "proc/driver/nvidia/version").unlink()
     (tmp_path / "sys/module/amdgpu").mkdir(parents=True)
     (tmp_path / "dev/kfd").symlink_to("/dev/null")
@@ -1424,6 +1450,11 @@ def rocm_run(flux_run, tmp_path):
     dri.mkdir()
     for index in (128, 129, 130):
         (dri / f"renderD{index}").symlink_to("/dev/null")
+
+
+@pytest.fixture
+def rocm_run(flux_run, tmp_path):
+    _rocm_devices(tmp_path)
 
     def run(*options, **kwargs):
         return flux_run(*options, profile="gpu-eval", **kwargs)
@@ -1455,13 +1486,58 @@ def test_flux_run_rocm_visibility_and_rootless_groups(rocm_run, tmp_path):
         *base, *devices, "-e", "ROCR_VISIBLE_DEVICES=1", _FLUX_ID, *_FLUX_COMMAND]
 
 
-def test_flux_run_rocm_root_groups_follow_selected_devices(rocm_run, tmp_path):
+def _stub_device_groups(tmp_path):
     stat = tmp_path / "stat"
     stat.write_text("""#!/bin/sh
 [ "$1" = "-c%g" ] || exit 1
 case ${2##*/} in kfd) echo 44;; renderD129) echo 106;; renderD*) echo 105;; esac
 """)
     stat.chmod(0o755)
+
+
+@pytest.mark.parametrize("rocm", [False, True])
+def test_worker_deploy_flux_allocation_and_groups(tmp_path, rocm):
+    script, catalog, env = _worker_deploy(tmp_path, "x86_64")
+    if rocm:
+        _rocm_devices(tmp_path)
+        _stub_caller(tmp_path)
+        _stub_device_groups(tmp_path)
+        (tmp_path / "podman").symlink_to("docker")
+        catalog.write_bytes(catalog.read_bytes().replace(b"cuda", b"rocm"))
+    else:
+        (tmp_path / "dev/nvidia1").symlink_to("/dev/null")
+    runtime = "podman" if rocm else "docker"
+    key = "ROCR_VISIBLE_DEVICES" if rocm else "CUDA_VISIBLE_DEVICES"
+    commands = tmp_path / "commands"
+
+    def deploy(mask, caller="1001:1002", reject=False):
+        commands.write_text("")
+        run = subprocess.run(["bash", script, "worker", "--runtime", runtime, "--catalog", catalog,
+                              "--flux-job", "--device", "1"], text=True, capture_output=True,
+                             env=dict(env, FLUX_JOB_ID="123", CALLER=caller, **mask))
+        if reject:
+            assert run.returncode != 0 and "Flux GPU allocation" in run.stderr
+            assert not any(line.startswith(("pull ", "run ")) for line in commands.read_text().splitlines())
+            return
+        assert run.returncode == 0, run.stderr
+        args, = [line.split() for line in commands.read_text().splitlines() if line.startswith("run ")]
+        assert "GPU_DEVICE_NUM=1" in args
+        return args
+
+    for mask in ({}, {key: "0"}, {key: "1,"}, {key: "1,1"}, {key: "1,3"}, {key: "1,64"}):
+        deploy(mask, reject=True)
+    args = deploy({key: "0,1"})
+    if rocm:
+        assert "--group-add=keep-groups" in args and "--group-add" not in args
+        deploy({key: "1", "HIP_VISIBLE_DEVICES": "0"}, reject=True)
+        deploy({"HIP_VISIBLE_DEVICES": "1"})
+        args = deploy({"CUDA_VISIBLE_DEVICES": "1"}, caller="0:0")
+        assert "--group-add=keep-groups" not in args
+        assert [v for k, v in zip(args, args[1:]) if k == "--group-add"] == ["44", "106"]
+
+
+def test_flux_run_rocm_root_groups_follow_selected_devices(rocm_run, tmp_path):
+    _stub_device_groups(tmp_path)
 
     def groups(*options):
         args = rocm_run(*options, caller="0:0", visibility={"ROCR_VISIBLE_DEVICES": "0,1,2"})

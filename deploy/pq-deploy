@@ -26,7 +26,8 @@ while (($#)); do
     esac
     shift
 done
-[[ $device =~ ^([0-9]|[1-5][0-9]|6[0-3])$ ]] || fail 'Invalid GPU index'
+gpu_index='([0-9]|[1-5][0-9]|6[0-3])'
+[[ $device =~ ^$gpu_index$ ]] || fail 'Invalid GPU index'
 if [[ -z $runtime ]]; then
     for engine in docker podman; do
         if command -v "$engine" >/dev/null; then runtime=$engine; break; fi
@@ -48,6 +49,26 @@ backend=$role
 config=${PQ_RELAY_CONFIG:-/etc/prismaquant/pq-relay.json}
 args=(--read-only --cap-drop=ALL --security-opt=no-new-privileges --tmpfs /tmp:rw,nosuid,nodev,mode=1777)
 command_args=()
+validate_flux_gpu() {
+    local -n devices=$1
+    shift
+    local key allocation= idx
+    local -a indices
+    local -A seen=()
+    for key in "$@"; do
+        [[ -v $key ]] || continue
+        [[ ${!key} && ( -z $allocation || $allocation == "${!key}" ) ]] || fail "Empty or conflicting Flux GPU allocation in $key"
+        allocation=${!key}
+    done
+    [[ $allocation =~ ^$gpu_index(,$gpu_index)*$ ]] || fail 'Missing or invalid Flux GPU allocation'
+    IFS=, read -r -a indices <<<"$allocation"
+    for idx in "${indices[@]}"; do
+        [[ ! -v seen[$idx] ]] || fail "Duplicate GPU $idx in Flux GPU allocation"
+        seen[$idx]=1
+        [[ -c ${devices[idx]:-} ]] || fail "Missing GPU $idx in Flux GPU allocation"
+    done
+    [[ -v seen[$device] ]] || fail "Requested GPU $device is outside the Flux GPU allocation"
+}
 if [[ $role == worker ]]; then
     name+=-$device
     config=${PQ_WORKER_CONFIG:-/etc/prismaquant/pq-worker.json}
@@ -62,6 +83,7 @@ if [[ $role == worker ]]; then
     if [[ -r /proc/driver/nvidia/version ]] && (( ${#nvidia_devs[@]} )); then
         (( ${#nvidia_devs[@]} > device )) || fail "Missing NVIDIA GPU device $device"
         backend=cuda
+        if [[ $flux ]]; then validate_flux_gpu nvidia_devs CUDA_VISIBLE_DEVICES; fi
         args+=(-e CUDA_DEVICE_ORDER=PCI_BUS_ID)
         head -1 /proc/driver/nvidia/version
         if [[ $runtime == docker ]]; then
@@ -73,8 +95,17 @@ if [[ $role == worker ]]; then
         backend=rocm
         render=(/dev/dri/renderD*)
         [[ -c ${render[device]:-} ]] || fail 'Missing AMD render device'
-        args+=(--device /dev/kfd --device /dev/dri --group-add "$(stat -c%g /dev/kfd)"
-               --group-add "$(stat -c%g "${render[device]}")")
+        if [[ $flux ]]; then validate_flux_gpu render ROCR_VISIBLE_DEVICES HIP_VISIBLE_DEVICES CUDA_VISIBLE_DEVICES; fi
+        args+=(--device /dev/kfd --device /dev/dri)
+        uid=$(id -u)
+        if [[ $flux && $runtime == podman && $uid != 0 ]]; then
+            args+=(--group-add=keep-groups)
+        else
+            kfd_gid=$(stat -c%g /dev/kfd)
+            render_gid=$(stat -c%g "${render[device]}")
+            args+=(--group-add "$kfd_gid")
+            if [[ $render_gid != "$kfd_gid" ]]; then args+=(--group-add "$render_gid"); fi
+        fi
         if [[ -r /sys/module/amdgpu/version ]]; then cat /sys/module/amdgpu/version; else uname -r; fi
     else
         fail 'No supported GPU device or driver'
@@ -84,7 +115,7 @@ if [[ $role == worker ]]; then
 else
     ready=(python -I -c 'import urllib.request as u; u.urlopen("http://127.0.0.1:8443/healthz", timeout=3).close()')
     if [[ $preflight ]]; then
-        args+=(--tmpfs /var/lib/prismaquant/relay:uid=65532,gid=65532)
+        args+=(--tmpfs /var/lib/prismaquant/relay:rw,nosuid,nodev,noexec,mode=1777)
     else
         args+=(--network pq-relay-net -e FORWARDED_ALLOW_IPS=172.31.254.1 -p 127.0.0.1:8443:8443
                -v pq-relay-state:/var/lib/prismaquant/relay)

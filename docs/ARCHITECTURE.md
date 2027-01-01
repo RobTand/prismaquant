@@ -20892,6 +20892,8 @@ Cosign/SLSA/TUF release pins. Non-root offline worker containers live in
 `docker/Dockerfile.pq-worker` and `docker/Dockerfile.pq-worker-rocm`;
 `.github/workflows/release.yml` adds the keyless Cosign/SLSA handoff job
 for `boinc`, `cuda` and `rocm` artifacts without touching offline keys.
+When public container publication is enabled, the GitHub Release requires
+successful registry publication and the signed deploy catalog.
 
 **Runtime invalidation and auto-upgrade.** The controller signs a
 `SoftwarePolicy` with schema `pq.software-policy.v2`. Workers save the highest
