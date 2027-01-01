@@ -15,7 +15,7 @@ import math
 import threading
 import time
 
-from .pqx_dsv41_contract import PRICE_ROLES, routed_schedule
+from .pqx_dsv41_contract import PRICE_ROLES, factor_dsv41_gram
 from .pqx_dsv41_pool import check, is_digest, need
 
 SCHEMA = "dsv41.probe.v1"
@@ -208,7 +208,9 @@ class Probe:
         It comes from the error and not from the energies of the source and the render. One w2 of layer 21 has an energy of 2.8e9 and a loss of 0.5
         at 3.75 bpw, and FP32 products keep only 24 bits.
 
-        A w2 with one visit has a Gram of rank 1, so the best scale of each column makes its loss zero. The rounded sum can then be below zero."""
+        A w2 with one visit has a Gram of rank 1, so the best scale of each column makes its loss zero. The rounded sum can then be below zero. A Gram has
+        ``|H_ik| <= sqrt(H_ii H_kk)``, so each FP32 product of a column is at most ``(sum |e_i| sqrt(H_ii))^2`` in total. The rounding of its ``K`` terms
+        is ``sqrt(K) 2^-24`` of that sum (Higham and Mary, 2019). A column below this limit does not come from a Gram, and the probe stops."""
         import torch
 
         gram, dot = lambda x: torch.stack([h @ y for h, y in zip(self.b.h, x)]), lambda x, y: (x * y).sum(1, keepdim=True, dtype=torch.float64)
@@ -217,7 +219,9 @@ class Probe:
             cross, power = dot(self.w, product), dot(render, product)
             render = render * torch.where((power > 0) & (cross > 0), cross / power, 1.0).float()
         error = self.w - render
-        return (dot(error, gram(error)) * self.p).view(len(render), -1, 16).sum(2).clamp_min(0)
+        loss, size = dot(error, gram(error)), dot(error.abs(), torch.stack([h.diagonal() for h in self.b.h]).sqrt()[:, :, None])
+        need(bool((loss >= -(error.shape[1] ** 0.5) * 2.0 ** -24 * size.square()).all()), "a Gram of the probe is not positive semidefinite")
+        return (loss * self.p).view(len(render), -1, 16).sum(2).clamp_min(0)
 
     def estimate(self, blocks):
         """The loss of each whole projection: the mean ratio to the predicted loss, times the predicted total. A block of zeros has no loss."""
@@ -317,13 +321,9 @@ class Fp32Products:
 
 
 def undamped_factor(Q, gram, role):
-    """The search factor of production. Its ``h`` is the Gram before the damping.
-
-    ``factor_dsv41_gram`` also blends the prior first and then factors the blend, so all other fields are bit-equal to those of production."""
+    """The search factor of production, with each of its checks. Its ``h`` is the Gram before the damping."""
     hess, n, prior = gram
-    need((prior is None) == (role == "w2" and n > 0), "invalid routed Gram inputs or prior")
-    metric = hess if prior is None else Q.shrink_cold_expert_gram(hess, prior, n)
-    return replace(Q.factor_routed_gram(metric, n, None, *routed_schedule(n, len(metric), role)), h=metric)
+    return replace(factor_dsv41_gram(Q, hess, n, prior, role), h=hess if prior is None else Q.shrink_cold_expert_gram(hess, prior, n))
 
 
 def input_energy(bank):

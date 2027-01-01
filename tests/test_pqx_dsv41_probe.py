@@ -153,6 +153,46 @@ def test_loss_of_one_visit_is_not_negative(world):
     assert (loss >= 0).all() and float(loss.max()) < 1e-9 * float(probe.losses(torch.zeros_like(probe.w), False).sum())
 
 
+def column(h, w, render, fit):
+    """The loss of one 16 by 16 block under the Gram ``h``, as the probe computes it."""
+    probe = SimpleNamespace(w=w[None], b=SimpleNamespace(h=[h]), p=torch.ones(1, 1, 16))
+    return float(P.Probe.losses(probe, render[None], fit))
+
+
+def test_a_loss_below_its_rounding_is_refused():
+    h, w, zero = torch.eye(16), torch.zeros(16, 16), torch.zeros(16, 16)
+    h[0, 1] = h[1, 0] = 1.25
+    w[0], w[1] = 1, -1
+    assert float((w * (h @ w)).sum()) == -8 and Q.factor_routed_gram(h, 1, None, .5, 1.).h.isfinite().all()  # The damping hides the negative direction.
+    for fit in (False, True):
+        with pytest.raises(ValueError, match="not positive semidefinite"):
+            column(h, w, zero, fit)
+    h[0, 1] = h[1, 0] = 1 + 2 ** -23  # The true loss is zero. One rounding of an entry gives -2^-22 for each column.
+    assert float((w * (h @ w)).sum()) == -16 * 2 ** -22 and column(h, w, zero, False) == 0
+    h[0, 1] = h[1, 0] = 1 + 2 ** -18
+    with pytest.raises(ValueError, match="not positive semidefinite"):
+        column(h, w, zero, False)
+
+
+def test_indefinite_gram_of_production_width_is_refused(world):
+    """One direction of energy -0.02 of the mean. The limit at 5,120 inputs stays far below a wrong loss."""
+    x = torch.randn(5120, 1, generator=torch.Generator().manual_seed(1))
+    x = x / x.norm()
+    w = x.expand(-1, 16) * 1.0
+    with pytest.raises(ValueError, match="not positive semidefinite"):
+        column(torch.eye(5120) - 1.02 * x @ x.T, w, torch.zeros_like(w), False)
+
+
+def test_scale_of_one_visit_is_that_of_the_encoder():
+    """A render of the opposite sign gets no negative scale. The encoder keeps its scale too, and its refit does not win."""
+    h, w = torch.ones(16, 16), torch.zeros(16, 16)
+    w[0] = 1
+    assert column(h, w, -w, True) == 64 and column(h, w, w / 2, True) == 0
+    live = torch.ones(16, 1, dtype=torch.bool)
+    _, loss, _ = Q._refit_and_store(h, torch.ones(1, 16), torch.ones(16, 1), torch.ones(1, 16), live, live.T, lambda: [(slice(0, 16), w, -w)])
+    assert loss == 64
+
+
 def plane(lo, span):
     table = 4.0 * torch.exp2(torch.arange(lo, lo + span).float() - 127)
     return torch.cat((torch.tensor([0x584D, 0x314C, lo | span << 8, 0, 0, 0, 0, 0], dtype=torch.int16), table.view(torch.int16)))
@@ -226,6 +266,10 @@ def test_undamped_factor_changes_only_the_metric(role, n):
         assert float(metric.diagonal().sum(dtype=torch.float64)) == pytest.approx(K, rel=1e-5)
     with pytest.raises(ValueError, match="routed Gram"):
         P.undamped_factor(Q, (args[0], n, args[0] if role == "w2" else None), role)
+    if not n:  # The encoder refuses a signal without a visit, and a prior without a signal.
+        for bad in ((args[2], 0, args[2]), (args[0], 0, args[0])):
+            with pytest.raises(ValueError, match="routed Gram signal"):
+                P.undamped_factor(Q, bad, role)
 
 
 def layer_inputs(world, experts):
@@ -239,7 +283,7 @@ def layer_inputs(world, experts):
     grams = {}
     for e, n in samples.items():
         grams[leaf(e, "w1")] = gram(K, max(n, 1), rng) * (n > 0), n, prior
-        grams[leaf(e, "w2")] = gram(K, max(n, 30), rng), n, None if n else prior
+        grams[leaf(e, "w2")] = gram(K, max(n, 30), rng) * (n > 0), n, None if n else prior
 
     def batch(step):
         seen.append(sorted({int(k.split(".")[4]) for k in step}))
