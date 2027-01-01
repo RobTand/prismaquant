@@ -29,9 +29,20 @@ PIN_V2 = dict(package="vllm_pqx", commit="39edcd79de9c6373bccb65e5df397e74da799c
 PIN_MXL1 = dict(package="vllm_pqx", commit="5aea786cc265ea9735048cdf7e884c33b7247593", schema="vllm_pqx.mxl1.v1",
                 contract_sha256="96bcc12a6a0f3bff242d65bb9e3d5846f1fd7476673cd10f9d4b07923e2c2e35",
                 source_sha256="a54cea4951d558ca3b329add2d056718b4d602c0ac229c76f23f8d2997fdb0fe")
-# The SM121 pqx-ext wheel that serves each opt-in reader: 1e1fcfb for PIN_V2, and 15a83cb (pqx-ext#51) for PIN_MXL1.
-V2_WHEEL_SHA256 = "2b001aeec9057aff8044c3f1ae5506f87d1777861f1fdd59e35a91dbc3612779"
-MXL1_WHEEL_SHA256 = "bccee4a5c50013b7014a2b8db00f8a23cf983ddcff0752c21a007487eb7b8c23"
+# The pqx-ext wheels that can serve each reader, by reader commit and target. All are cp314, the Python of the serving images.
+APPROVED_WHEELS = {
+    PIN["commit"]: {  # the published pqx-ext v0.4.1
+        "cuda-aarch64": "b6b7961eee6b83277290a3dc2da80ea03628b1654d781ea27d7f75f024f328b3",
+        "cuda-x86_64": "543ce867d550d5cc02cce26897837a8b9b09efc05c61fb54cb8b31201c240e17",
+        "rocm-x86_64": "fa2c6a6679513c0db3db8115c6725667fd154e851b958dda02ba70c508ec1087"},
+    PIN_V2["commit"]: {  # pqx-ext 1e1fcfb. No other target has an approved wheel.
+        "cuda-aarch64": "2b001aeec9057aff8044c3f1ae5506f87d1777861f1fdd59e35a91dbc3612779"},
+    PIN_MXL1["commit"]: {  # pqx-ext#51, commit 15a83cb
+        "cuda-aarch64": "bccee4a5c50013b7014a2b8db00f8a23cf983ddcff0752c21a007487eb7b8c23",
+        "cuda-x86_64": "c10a0cdc31734289103435e1d64d5bda93b8c1cd38e559135211f4c10d5ae636",
+        "rocm-x86_64": "97d57ba7a4f209fe14192463cce5bb42e6d168c5943eafb9863d5116ea786cc9"},
+}
+V2_WHEEL_SHA256, MXL1_WHEEL_SHA256 = (APPROVED_WHEELS[pin["commit"]]["cuda-aarch64"] for pin in (PIN_V2, PIN_MXL1))  # on a Spark
 GATE_SCOPE, ROUTE_CENSUS_API = "bind_time_static_route_census", "vllm_pqx.ops.urtq1_route_census"
 ACTIVATION_CONTRACT = "per_leaf_prefill_activation_v2"
 ACTIVATION_CAPABILITY_TOKEN = "per_leaf_activation_precision_v2"
@@ -142,6 +153,13 @@ def identity_v2():
 def identity_mxl1():
     contract_mxl1()
     return dict(PIN_MXL1)
+
+
+def wheel_target(runtime):
+    """The target of the approved wheel that ``runtime`` names for its reader commit. Refuse each other digest."""
+    target = next((t for t, digest in APPROVED_WHEELS[runtime["commit"]].items() if digest == runtime.get("wheel_sha256")), None)
+    _check_contract(target is not None, f"no approved wheel digest for the reader {runtime['commit']}: {runtime.get('wheel_sha256')}")
+    return target
 
 
 def verify_extension_wheel(wheel_path):

@@ -443,7 +443,7 @@ def _pqx_block_for(
     runtime=None,
     **changes,
 ):
-    from prismaquant.pqx_runtime import ALLOCATOR_CENSUS_SCOPE, PIN
+    from prismaquant.pqx_runtime import ALLOCATOR_CENSUS_SCOPE, APPROVED_WHEELS, PIN
 
     RUNTIME = runtime or PIN
     live = list(receipt["live_resident_bytes"])
@@ -458,7 +458,8 @@ def _pqx_block_for(
                        assignment=control_assignment, next_rung_format=next_rung_format,
                        next_rung_payload_bytes=next_rung_bytes, nll=2.01, ppl=7.6, kl=.032, kl_max=.17)
     block = dict(lane="pqx", byte_population=promotion.PQX_PAYLOAD_BPP_SCOPE,
-                 runtime=dict((k, RUNTIME[k]) for k in ("package", "commit", "contract_sha256")) | {"wheel_sha256": "6" * 64},
+                 runtime=dict((k, RUNTIME[k]) for k in ("package", "commit", "contract_sha256")) | {
+                     "wheel_sha256": APPROVED_WHEELS[RUNTIME["commit"]]["cuda-aarch64"]},
                  fit_draw_sha256="7" * 64, eval_draw_sha256="8" * 64, draws_disjoint=True,
                  gate_scope="bind_time_static_route_census",
                  route_census=route_census or {"urtq1": dict(native=3, fallback=0, plain=1)},
@@ -649,6 +650,49 @@ def test_promotion_admits_only_the_reader_of_the_schedule_tokens(tmp_path, neede
         with pytest.raises(ValueError, match="not the pinned reader of the schedule must_understand"):
             promotion.admit_served_pact_v2_proposal(**args)
         assert not args["output"].exists()
+
+
+# From the SHA256SUMS of the builds: cuda-aarch64, then cuda-x86_64 and rocm-x86_64 where that target has an approved wheel.
+WHEELS = {
+    "PIN": ("b6b7961eee6b83277290a3dc2da80ea03628b1654d781ea27d7f75f024f328b3",
+            "543ce867d550d5cc02cce26897837a8b9b09efc05c61fb54cb8b31201c240e17",
+            "fa2c6a6679513c0db3db8115c6725667fd154e851b958dda02ba70c508ec1087"),
+    "PIN_V2": ("2b001aeec9057aff8044c3f1ae5506f87d1777861f1fdd59e35a91dbc3612779",),
+    "PIN_MXL1": ("bccee4a5c50013b7014a2b8db00f8a23cf983ddcff0752c21a007487eb7b8c23",
+                 "c10a0cdc31734289103435e1d64d5bda93b8c1cd38e559135211f4c10d5ae636",
+                 "97d57ba7a4f209fe14192463cce5bb42e6d168c5943eafb9863d5116ea786cc9"),
+}
+
+
+@pytest.mark.parametrize("reader,wheel", [(reader, wheel) for reader, wheels in WHEELS.items() for wheel in wheels])
+def test_promotion_admits_only_an_approved_wheel_of_the_reader(tmp_path, reader, wheel):
+    from prismaquant import pqx_runtime
+
+    commits = {name: getattr(pqx_runtime, name)["commit"] for name in WHEELS}
+    assert {name: tuple(pqx_runtime.APPROVED_WHEELS[commit].values()) for name, commit in commits.items()} == WHEELS
+    promotion.admit_served_pact_v2_proposal(**_reader_case(tmp_path, reader, reader, **{"runtime.wheel_sha256": wheel}))
+    for i, bad in enumerate(["6" * 64, wheel.upper(), *(w for name, wheels in WHEELS.items() if name != reader for w in wheels)]):
+        (tmp_path / str(i)).mkdir()
+        args = _reader_case(tmp_path / str(i), reader, reader, **{"runtime.wheel_sha256": bad})
+        with pytest.raises(ValueError, match=f"no approved wheel digest for the reader {commits[reader]}: {bad}"):
+            promotion.admit_served_pact_v2_proposal(**args)
+        assert not args["output"].exists()
+
+
+@pytest.mark.parametrize("platform,targets", [("sm_121", [0]), ("sm_120", [0, 1]), ("gfx1201", [2])])
+def test_the_wheel_serves_the_platform_of_the_export_scope(tmp_path, pqx_served, platform, targets):
+    proposal, receipt, frontier, schedule = pqx_served
+    target = ServingTarget(**TARGET | dict(platform=platform))
+    scope = dict(target=target.as_dict(), by_unit={name: target.context("dense").as_dict() for name in PQX}, tp_degree=2)
+    receipt["export_metadata_sha256"] = _sha(_canonical({"serving_scope": scope}))
+    for i, wheel in enumerate(WHEELS["PIN"]):
+        (tmp_path / str(i)).mkdir()
+        args = _write_inputs(tmp_path / str(i), proposal, _pqx(receipt, **{"runtime.wheel_sha256": wheel}), frontier, schedule)
+        if i in targets:
+            assert promotion.admit_served_pact_v2_proposal(**args, serving_scope=scope).exists()
+        else:
+            with pytest.raises(ValueError, match="the wheel is for another serving_scope platform"):
+                promotion.admit_served_pact_v2_proposal(**args, serving_scope=scope)
 
 
 @pytest.mark.parametrize("change,error", [

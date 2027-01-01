@@ -15951,7 +15951,10 @@ The runtime package, commit and contract digest must match the pin that the
 `must_understand` tokens of the schedule select (`pqx_schedule.schedule_pin`):
 `PIN_MXL1` for `dsv41_mxl1_v1`, `PIN_V2` for `urtq1_quarter_rates_v1` alone, and `PIN` without both.
 A receipt of another pinned reader fails. A selected URTQ1 or MXL1 format needs a native route of its codec.
-The receipt must also name the wheel digest. Each measured rank must match
+The receipt must also name an approved `pqx-ext` wheel digest of that reader. `pqx_runtime.APPROVED_WHEELS`
+is the only list: one cp314 wheel for each reader and target (`cuda-aarch64`, `cuda-x86_64`, `rocm-x86_64`). `PIN_V2` has
+only the Spark wheel. If the export metadata has a `serving_scope`, the wheel must also be for its platform.
+Each measured rank must match
 its solver resident bytes exactly (`--max-resident-delta-bytes 0`).
 Check the allocator's reserved and allocated bytes separately in the same
 process after load.
@@ -19999,7 +20002,7 @@ Promotion of a PQX row
 independently pinned PQX schedule (`schedule` + `schedule_sha256`, bound
 by `frontier.schedule_sha256`, proposal `schedule_sha256`, and `scope_digest`,
 and embedded as `schedule_json` in `pact_v2_served_validation_inputs` for
-replay): the pinned runtime and wheel digest, disjoint draws, the bind-time
+replay): the pinned runtime and an approved wheel digest, disjoint draws, the bind-time
 route census with no fallback, exact resident bytes, a same-process post-load
 `allocator_census` (`allocated_by_rank >= live_resident_bytes` and
 `reserved_by_rank - allocated_by_rank <= max_reserved_delta_bytes`, further

@@ -380,7 +380,7 @@ def test_masked_arm_scores_in_chunks_passes_selection_and_parses_as_a_served_val
     from prismaquant.pact_v2_promotion import (
         PQX_PAYLOAD_BPP_SCOPE, PQX_SERVED_VALIDATION_SCHEMA, PactV2ServedValidation,
     )
-    from prismaquant.pqx_runtime import ALLOCATOR_CENSUS_SCOPE, PIN as RUNTIME
+    from prismaquant.pqx_runtime import ALLOCATOR_CENSUS_SCOPE, APPROVED_WHEELS, PIN as RUNTIME
 
     tokens, masks = [0, 1] * 10, [[False] * 10 + [True] * 10, [False] * 20, [False, True] * 10]
     assert gold.kl_chunk_rows(len(tokens)) == [16, 3, 1]
@@ -416,7 +416,8 @@ def test_masked_arm_scores_in_chunks_passes_selection_and_parses_as_a_served_val
         verdict="pass",
         pqx=dict(
             lane="pqx", byte_population=PQX_PAYLOAD_BPP_SCOPE,
-            runtime=dict((k, RUNTIME[k]) for k in ("package", "commit", "contract_sha256")) | {"wheel_sha256": "6" * 64},
+            runtime=dict((k, RUNTIME[k]) for k in ("package", "commit", "contract_sha256")) | {
+                "wheel_sha256": APPROVED_WHEELS[RUNTIME["commit"]]["cuda-aarch64"]},
             fit_draw_sha256="7" * 64, eval_draw_sha256="8" * 64, draws_disjoint=True,
             gate_scope="bind_time_static_route_census",
             route_census={"urtq1": dict(native=3, fallback=0, plain=1)},

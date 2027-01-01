@@ -13,7 +13,7 @@ from pathlib import Path
 from .contract_checks import Contract, strict_json_loads
 from .cost_stage_checkpoint import publish_new_bytes
 from .urtq_lane import pqx_format, trellis_lane
-from .digests import DIRECT_ASCII_STRICT, bytes_sha256hex, is_sha256hex
+from .digests import DIRECT_ASCII_STRICT, bytes_sha256hex
 from .layer_config import (
     EMBEDDING_LOOKUP_OWNERS as _LOOKUP_OWNERS,
     LAYER_CONFIG_META_KEY,
@@ -449,7 +449,8 @@ def _validate_pqx_against_schedule(
 
 def _validate_pqx_block(value, receipt) -> dict:
     """PQX standing: pinned runtime, exact residency, allocator reserved-delta census, native routes, disjoint draws and
-    a fitted matched-byte control. The runtime is one of the pinned readers here. The pinned schedule then selects which one.
+    a fitted matched-byte control. The runtime is one of the pinned readers here, with a wheel that is approved for it. The pinned
+    schedule then selects which reader.
 
     Both arms must be fitted and reloaded; payload bytes for the selected arm, uniform control, and immediate next
     eligible uniform rung are authenticated against the pinned PQX schedule (reusing ``pact_v2_binder`` runtime-aware
@@ -458,15 +459,15 @@ def _validate_pqx_block(value, receipt) -> dict:
     slack exceeds 0.1%; on the same disjoint evaluation draw the selected arm must not regress next-token NLL, PPL,
     teacher KL or the R9 ``kl_max`` over per-sequence window means against the lower uniform control. A control
     acknowledgment is not accepted."""
-    from .pqx_runtime import ALLOCATOR_CENSUS_SCOPE, GATE_SCOPE, PIN, PIN_MXL1, PIN_V2, require_reserved_delta
+    from .pqx_runtime import ALLOCATOR_CENSUS_SCOPE, GATE_SCOPE, PIN, PIN_MXL1, PIN_V2, require_reserved_delta, wheel_target
 
     raw_block = _check.mapping(value, where="pqx")
     block = dict(_check.exact_mapping(raw_block, keys=_PQX_BLOCK | (raw_block.keys() & _PQX_BLOCK_OPTIONAL), where="pqx"))
     _check.require(block["lane"] == "pqx" and block["byte_population"] == PQX_PAYLOAD_BPP_SCOPE, "pqx lane or population")
     runtime = _check.mapping(block["runtime"], where="pqx.runtime")
     pin = next((p for p in (PIN, PIN_V2, PIN_MXL1) if all(runtime.get(k) == p[k] for k in ("package", "commit", "contract_sha256"))), None)
-    _check.require(pin is not None and is_sha256hex(runtime.get("wheel_sha256")),
-                   "pqx runtime differs from the pins or names no wheel digest")
+    _check.require(pin is not None, "pqx runtime differs from the pins")
+    wheel_target(runtime)
     for key in ("fit_draw_sha256", "eval_draw_sha256"):
         _check.sha256(block[key], where=f"pqx.{key}")
     _check.require(block["draws_disjoint"] is True and block["fit_draw_sha256"] != block["eval_draw_sha256"],
@@ -600,6 +601,7 @@ def _validate_export_metadata(export: dict, receipt: PactV2ServedValidation, ass
     if "hessian" in export:
         _validate_hessian(export["hessian"], selected)
     if "serving_scope" in export:
+        from .pqx_runtime import wheel_target
         from .serving_scope import ServingTarget, serving_scope_world
 
         scope = _check.mapping(export["serving_scope"], where="serving_scope")
@@ -613,6 +615,8 @@ def _validate_export_metadata(export: dict, receipt: PactV2ServedValidation, ass
         except TypeError as exc:
             raise _check.exception("invalid serving_scope.target fields") from exc
         _check.require(target.residency == receipt.serve_mode, "serving_scope target differs from serve_mode")
+        silicon = "rocm" if target.platform.startswith("gfx") else "cuda-aarch64" if target.platform.startswith("sm_121") else "cuda"
+        _check.require(wheel_target(receipt.pqx["runtime"]).startswith(silicon), "the wheel is for another serving_scope platform")
         units = _check.mapping(scope["by_unit"], where="serving_scope.by_unit")
         _check.require(selected <= units.keys(), "serving_scope omits a selected unit")
         for name, context in units.items():
