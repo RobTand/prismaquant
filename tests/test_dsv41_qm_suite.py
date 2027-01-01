@@ -503,3 +503,104 @@ def test_campaign_builds_deterministic_arms_and_isolated_gpu_requests(tmp_path):
     cfg["groups"] = ["D"]
     with pytest.raises(ValueError, match="unsupported Spark"):
         graph()
+
+
+def test_load_release_and_resident_accept_pin_mxl1_and_reject_mismatches(tmp_path):
+    from prismaquant.pqx_runtime import PIN_MXL1, PIN_V2
+
+    def make_export(root, *, runtime_pin, must_understand, cfg_tokens=None, has_mxl1_leaf=None, topology="tp1"):
+        rel = root / "release"
+        rel.mkdir(parents=True)
+        cfg = rel / "config.json"
+        qm.dag.write_dsv41_json(cfg, dict(quantization_config=dict(
+            must_understand=must_understand if cfg_tokens is None else cfg_tokens)))
+        cfg_sha = hashlib.sha256(cfg.read_bytes()).hexdigest()
+        index = rel / "model.safetensors.index.json"
+        leaf = ("dsv41_mxl1_v1" in must_understand) if has_mxl1_leaf is None else has_mxl1_leaf
+        wmap = {"layers.2.ffn.experts.17.w1.mxl1_trellis": "shard0.safetensors"} if leaf else {
+            "layers.0.attn.wq.ext.trellis": "shard0.safetensors"}
+        qm.dag.write_dsv41_json(index, dict(weight_map=wmap))
+        idx_sha = hashlib.sha256(index.read_bytes()).hexdigest()
+        sums = rel / "SHA256SUMS"
+        sums.write_text(f"{cfg_sha}  config.json\n{idx_sha}  model.safetensors.index.json\n")
+        sums_sha = hashlib.sha256(sums.read_bytes()).hexdigest()
+        doc = dict(source_sha256=qm.EXPORT_SOURCE, topology=topology, runtime=runtime_pin,
+                   must_understand=must_understand,
+                   files={"config.json": dict(sha256=cfg_sha),
+                          "model.safetensors.index.json": dict(sha256=idx_sha)},
+                   serve=dict(env=dict(PQX_RELEASE_SHA256=sums_sha)))
+        exp = root / "export.json"
+        qm.dag.write_dsv41_json(exp, doc)
+        return root, hashlib.sha256(exp.read_bytes()).hexdigest()
+
+    base_tp1 = ["urtq1", "moe_reference_boundaries"]
+    r1, s1 = make_export(tmp_path / "mxl1_v10", runtime_pin=PIN_MXL1, must_understand=base_tp1 + ["dsv41_mxl1_v1"])
+    assert qm.load_release(r1, s1)["runtime"] == PIN_MXL1
+    r2, s2 = make_export(tmp_path / "mxl1_zero_leaves", runtime_pin=PIN_MXL1,
+                         must_understand=base_tp1 + ["urtq1_quarter_rates_v1"])
+    assert qm.load_release(r2, s2)["runtime"] == PIN_MXL1
+    r3, s3 = make_export(tmp_path / "v2_ok", runtime_pin=PIN_V2, must_understand=base_tp1 + ["urtq1_quarter_rates_v1"])
+    assert qm.load_release(r3, s3)["runtime"] == PIN_V2
+    r4, s4 = make_export(tmp_path / "v2_with_mxl1", runtime_pin=PIN_V2, must_understand=base_tp1 + ["dsv41_mxl1_v1"])
+    with pytest.raises(ValueError, match="PQX source, release or runtime"):
+        qm.load_release(r4, s4)
+    for tag, kw, msg in (
+        ("dup", dict(must_understand=["urtq1", "urtq1", "moe_reference_boundaries"]), "PQX must_understand"),
+        ("unknown", dict(must_understand=base_tp1 + ["bogus_token"]), "PQX must_understand"),
+        ("cfg_drift", dict(must_understand=base_tp1 + ["dsv41_mxl1_v1"], cfg_tokens=base_tp1), "PQX must_understand"),
+        ("no_leaf", dict(must_understand=base_tp1 + ["dsv41_mxl1_v1"], has_mxl1_leaf=False), "MXL1 leaves differ"),
+        ("extra_leaf", dict(must_understand=base_tp1, has_mxl1_leaf=True), "MXL1 leaves differ"),
+    ):
+        bad_r, bad_s = make_export(tmp_path / tag, runtime_pin=PIN_MXL1, **kw)
+        with pytest.raises(ValueError, match=msg):
+            qm.load_release(bad_r, bad_s)
+
+    weights, live = 99999997888, 100537714432
+    routes = {"urtq1": {"native": 2, "plain": 0, "fallback": 0}, "mxl1": {"native": 5, "plain": 0, "fallback": 0}}
+    assert qm.check_resident(weights, live, routes, mxl1_selected=True) == 537716544
+    with pytest.raises(ValueError, match="MXL1 route census differs"):
+        qm.check_resident(weights, live, {"urtq1": {"native": 2, "plain": 0, "fallback": 0}}, mxl1_selected=True)
+    with pytest.raises(ValueError, match="MXL1 route census differs"):
+        qm.check_resident(weights, live, routes, mxl1_selected=False)
+    with pytest.raises(ValueError, match="no native mxl1 route"):
+        qm.check_resident(weights, live, {"urtq1": {"native": 2, "plain": 0, "fallback": 0},
+                                          "mxl1": {"native": 0, "plain": 0, "fallback": 0}}, mxl1_selected=True)
+    with pytest.raises(ValueError, match="non-native mxl1 route"):
+        qm.check_resident(weights, live, {"urtq1": {"native": 2, "fallback": 0},
+                                          "mxl1": {"native": 5, "plain": 1, "fallback": 0}}, mxl1_selected=True)
+
+
+def test_reference_weight_decodes_mxl1_to_independent_bf16_oracle_and_rejects_bad_plane():
+    import struct
+
+    # Independently derived 16x32 canonical MXL1 plane: rows 0..7 use e=127 (unit=1, stretch=4.0),
+    # rows 8..15 use e=128 (unit=2, stretch=10.0), selector bits 0xFF00 for the single 16-row group.
+    # Tile 0 (k=0..15) is all-zero -> state 0x0000 -> codebook[0] = -1.5068359375 -> E2M1 -6.0 (* unit -> -6.0, -12.0).
+    # Tile 1 (k=16..31) is all-ones -> state 0xFFFF -> codebook[414] = -0.1671142578 -> value -0.6685 -> -0.5 (*1 = -0.5)
+    # on rows 0..7, and value -0.8356 -> -1.0 (*2 = -2.0) on rows 8..15.
+    header = struct.pack("<4s4BII2f", b"MXL1", 127, 2, 127, 128, 16, 32, 4.0, 10.0)
+    page = struct.pack("<IIH", 0, 0, 0xFF00) + bytes(62)
+    plane = torch.frombuffer(bytearray(header + page), dtype=torch.int16).clone()
+    trellis = torch.empty((2, 1, 52), dtype=torch.int16)
+    trellis[0].zero_()
+    trellis[1].fill_(-1)
+    expected = torch.empty((16, 32), dtype=torch.bfloat16)
+    expected[:8, :16] = -6.0
+    expected[:8, 16:] = -0.5
+    expected[8:, :16] = -12.0
+    expected[8:, 16:] = -2.0
+
+    key = "layers.2.ffn.experts.17.w1"
+    worker = object.__new__(qm.Reference)
+    worker.device, worker.bf16 = "cpu", True
+    actual = worker.weight({f"{key}.mxl1_trellis": trellis, f"{key}.mxl1_plane": plane}, key)
+    assert actual.dtype == torch.bfloat16 and actual.shape == (16, 32)
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+    bad_plane = struct.pack("<4s4BIIf", b"MXL1", 127, 1, 127, 127, 32, 32, 4.0) + bytes(72)
+    with pytest.raises(ValueError, match="MXL1"):
+        qm.render_mxl1_weight({f"{key}.mxl1_trellis": trellis,
+                               f"{key}.mxl1_plane": torch.frombuffer(bytearray(bad_plane), dtype=torch.int16).clone()},
+                              key, "cpu")
+    with pytest.raises(ValueError, match="MXL1 rate"):
+        qm.render_mxl1_weight({f"{key}.mxl1_trellis": trellis[..., :32], f"{key}.mxl1_plane": plane}, key, "cpu")

@@ -17,7 +17,6 @@ from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
-from zipfile import ZipFile
 from unittest.mock import patch
 
 import numpy as np
@@ -52,6 +51,8 @@ EXLR8 = {
 }
 SEED = 6653
 HEAD_TILE = 16  # SM121 has 101376 bytes of shared memory per CTA.
+V2_WHEEL_SHA256 = "2b001aeec9057aff8044c3f1ae5506f87d1777861f1fdd59e35a91dbc3612779"
+MXL1_WHEEL_SHA256 = "b3fc593fbe5facf2ef4833dfde8e376a3279a17ed8e83ed4e7ab02d425c847a3"
 
 
 def quantmark():
@@ -339,16 +340,39 @@ def score_quantmark_arm(pack, backend, verifier, compare, refs, stq=None, previo
 
 def load_release(root, export_sha):
     """The export binds the same release to the BF16 and live arms."""
+    from .model_profiles.structure import load_structure_spec
     from .pqx_checkpoint import read_checkpoint_sums
-    from .pqx_runtime import PIN_V2
+    from .pqx_runtime import PIN_MXL1, PIN_V2
+    from .urtq_names import MXL1_TOKEN
+    from .urtq_spec import MOE_BOUNDARY_TOKENS, PQX_TOKENS, PQX_V11_TOKENS, URTQ1_QUARTER_RATES_TOKEN
 
     need(dag.is_digest(export_sha), "missing export digest")
     doc, _ = dag.load_dsv41_json(root / "export.json", export_sha)
     pin = doc["serve"]["env"]["PQX_RELEASE_SHA256"]
     sums = root / "release/SHA256SUMS"
-    need(doc["source_sha256"] == EXPORT_SOURCE and doc["runtime"] == PIN_V2 and dag.file_sha(sums) == pin and
+    need(doc["source_sha256"] == EXPORT_SOURCE and dag.file_sha(sums) == pin and
          read_checkpoint_sums(sums) == {f: entry["sha256"] for f, entry in doc["files"].items()},
          "PQX source, release or runtime")
+    tokens = doc.get("must_understand")
+    cfg, _ = dag.load_dsv41_json(root / "release/config.json", doc["files"]["config.json"]["sha256"])
+    qcfg = cfg.get("quantization_config", {})
+    v11_allowed = PQX_V11_TOKENS - {"rtq1", "extended_half_rates", "period16_mask", "arbitrary_period16_mask"}
+    release_spec = load_structure_spec("deepseek_v41").release
+    topology = doc.get("topology")
+    need(topology in release_spec.moe_boundaries, "PQX topology")
+    need(isinstance(tokens, list) and all(type(t) is str for t in tokens) and len(set(tokens)) == len(tokens)
+         and tokens == qcfg.get("must_understand") and "urtq1" in tokens
+         and set(tokens) & MOE_BOUNDARY_TOKENS == {dict(release_spec.moe_boundaries)[topology]}
+         and set(tokens) <= (v11_allowed if URTQ1_QUARTER_RATES_TOKEN in tokens else PQX_TOKENS),
+         "PQX must_understand")
+    has_mxl1 = MXL1_TOKEN in tokens
+    valid_runtime = doc["runtime"] == PIN_MXL1 or (not has_mxl1 and doc["runtime"] == PIN_V2)
+    need(valid_runtime, "PQX source, release or runtime")
+    index, _ = dag.load_dsv41_json(root / "release/model.safetensors.index.json",
+                                   doc["files"]["model.safetensors.index.json"]["sha256"])
+    weight_map = index.get("weight_map", {})
+    need(isinstance(weight_map, dict) and any(k.endswith(".mxl1_trellis") for k in weight_map) == has_mxl1,
+         "PQX MXL1 leaves differ from must_understand")
     return doc
 
 
@@ -375,6 +399,23 @@ def render_pqx_weight(tensors, key, device, *, rate=None):
     actual = words // 16 if words % 16 == 0 else words / 16
     need(rate is None or actual == rate, f"{key} rate")
     return workers._render_urtq1_chunked(t, tensors[key + ".su"], tensors[key + ".sv"], actual, device).bfloat16()
+
+
+def render_mxl1_weight(tensors, key, device, *, rate=None):
+    """Decode a stored MXL1 weight via the exact wire oracle."""
+    from . import mxl1, urtq_spec
+    from .urtq_names import MXL1_RATES
+
+    t = tensors[key + ".mxl1_trellis"]
+    plane = tensors[key + ".mxl1_plane"]
+    need(t.dtype == torch.int16 and t.ndim == 3 and plane.dtype == torch.int16 and plane.ndim == 1, f"{key} MXL1 tensors")
+    words = t.shape[-1]
+    actual = words // 16 if words % 16 == 0 else words / 16
+    need(actual in MXL1_RATES and (rate is None or actual == rate), f"{key} MXL1 rate")
+    k, n = 16 * t.shape[0], 16 * t.shape[1]
+    checked = mxl1.inspect_plane(plane.cpu().numpy().tobytes())
+    need(checked.shape == (n, k), f"{key} MXL1 plane shape")
+    return urtq_spec.render_mxl1(t.to(device), plane, actual).bfloat16()
 
 
 @contextmanager
@@ -594,6 +635,8 @@ class Reference:
     def weight(self, raw, name):
         if name + ".ext.trellis" in raw:
             return render_pqx_weight(raw, name, self.device)
+        if name + ".mxl1_trellis" in raw:
+            return render_mxl1_weight(raw, name, self.device)
         if name + ".g0.ext.trellis" in raw:
             return torch.cat([render_pqx_weight(raw, f"{name}.g{i}", self.device) for i in range(self.cfg.o_groups)])
         weight = raw[name + ".weight"].to(self.device)
@@ -750,7 +793,7 @@ def check_native_modes(model, arm):
     need(caches == {kv} and flags == {index == "mxfp4"}, f"unsupported {arm} cache/index: {caches}, {flags}")
 
 
-def check_resident(weights, resident, routes):
+def check_resident(weights, resident, routes, *, mxl1_selected=False):
     from .model_profiles.structure import load_structure_spec
     from .pqx_runtime import require_census
 
@@ -758,6 +801,12 @@ def check_resident(weights, resident, routes):
     memory = load_structure_spec("deepseek_v41").release.memory
     buffers = memory["envelopes"]["tp1"]["runtime_buffer_bytes"]
     require_census(resident, routes, weights + buffers, urtq_selected=True)
+    for codec, counts in routes.items():
+        if codec != "bf16":
+            need(counts.get("plain", 0) == 0, f"non-native {codec} route")
+    need(("mxl1" in routes) == mxl1_selected, "MXL1 route census differs from must_understand")
+    if mxl1_selected:
+        need(routes["mxl1"].get("native", 0) >= 1, "MXL1 export has no native mxl1 route")
     return buffers
 
 
@@ -766,6 +815,7 @@ class Native:
 
     def __init__(self, args, export):
         from . import pqx_runtime as runtime
+        from .urtq_names import MXL1_TOKEN
 
         self.identity = arm_identity(args, export)
         kv, index = NATIVE[args.arm]
@@ -777,14 +827,14 @@ class Native:
         os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
         from vllm import LLM, SamplingParams
         from vllm_pqx import ops, runtime_contract
-        from pqx_ext import _urtq
 
-        pin = runtime.identity_v2()
-        wheel_sha = dag.file_sha(args.wheel)
-        need(wheel_sha == "2b001aeec9057aff8044c3f1ae5506f87d1777861f1fdd59e35a91dbc3612779", "PQX extension wheel")
-        binary = Path(_urtq.__file__)
-        with ZipFile(args.wheel) as wheel:
-            need(binary.read_bytes() == wheel.read("pqx_ext/" + binary.name), "unexpected loaded URTQ extension")
+        has_mxl1 = MXL1_TOKEN in export.get("must_understand", ())
+        use_mxl1 = export["runtime"] == runtime.PIN_MXL1
+        need(use_mxl1 or not has_mxl1, "MXL1 export requires PIN_MXL1")
+        pin = runtime.identity_mxl1() if use_mxl1 else runtime.identity_v2()
+        need(export["runtime"] == pin, "PQX export runtime")
+        wheel_sha = runtime.verify_extension_wheel(args.wheel)
+        need(wheel_sha == (MXL1_WHEEL_SHA256 if use_mxl1 else V2_WHEEL_SHA256), "PQX extension wheel")
         if args.arm in ("C", "D"):
             need(torch.cuda.get_device_capability()[0] == 10,
                  f"{args.arm} needs an SM10x MXFP4 indexer. On GB10 report B to E as a combined change.")
@@ -800,7 +850,7 @@ class Native:
         resident, routes = runtime.census(self.model, device="cuda", rc=runtime_contract)
         allocated, reserved = runtime.device_memory_census()
         weights = export["resident_by_rank"][rank]
-        buffers = check_resident(weights, resident, routes)
+        buffers = check_resident(weights, resident, routes, mxl1_selected=has_mxl1)
         need(resident <= allocated <= reserved <= args.max_rank_bytes, "native allocator limit")
         activations = ops.urtq1_activation_census(self.model)
         need(activations, "missing PQX activation census")

@@ -13931,6 +13931,7 @@ pq_py_test(
     library = ":test_spark_mem_profile_lib",
     deps = [
         "//:prismaquant/__init__",
+        "//:prismaquant/mxl1",
         "//:prismaquant/spark_mem_worker",
         ":conftest",
     ],
@@ -29508,6 +29509,7 @@ pq_py_library(
         "//:prismaquant/fleet_defaults",
         "//:prismaquant/io_rs",
         "//:prismaquant/pqx_dsv41_workers",
+        "//:prismaquant/pqx_runtime",
         "@pq_pip//numpy",
         "@pq_pip//pytest",
         "@pq_pip//safetensors",

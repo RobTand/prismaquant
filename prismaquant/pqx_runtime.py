@@ -136,6 +136,27 @@ def identity_v2():
     return dict(PIN_V2)
 
 
+def identity_mxl1():
+    contract_mxl1()
+    return dict(PIN_MXL1)
+
+
+def verify_extension_wheel(wheel_path):
+    """Verify the loaded ``pqx_ext._urtq`` binary matches ``wheel_path`` byte-for-byte and return its wheel SHA-256."""
+    from zipfile import ZipFile
+
+    from pqx_ext import _urtq
+
+    from .digests import file_sha256hex
+
+    wheel = Path(wheel_path)
+    binary = Path(_urtq.__file__)
+    with ZipFile(wheel) as archive:
+        _check_contract(binary.read_bytes() == archive.read("pqx_ext/" + binary.name),
+                        "unexpected loaded URTQ extension")
+    return file_sha256hex(wheel)
+
+
 def urtq_leaf_resident_k4(in_features, out_features, k4, bias):
     return contract_v2().urtq1_leaf_bytes_k4(in_features, out_features, k4, bias_itemsize=bias)
 
