@@ -995,6 +995,17 @@ def test_signed_discovery_cache_and_start(job, monkeypatch):
             job.network.fetch_controller_time()
 
 
+def test_worker_bwrap_seccomp():
+    profile = json.loads((Path(__file__).absolute().parents[1] / "deploy/worker/bwrap-seccomp.json").read_text())
+    assert profile["defaultAction"] == "SCMP_ACT_ERRNO" and profile["defaultErrnoRet"] == 1
+    rules = profile["syscalls"]
+    assert {"names": ["clone3"], "action": "SCMP_ACT_ERRNO", "errnoRet": 38} in rules
+    names = [name for rule in rules for name in rule["names"]]
+    assert len(names) == len(set(names))
+    assert any(rule["action"] == "SCMP_ACT_ALLOW" and {"creat", "open", "openat"} <= set(rule["names"])
+               for rule in rules)
+
+
 def test_deploy_and_restore(tmp_path):
     paths = {p.name: p for p in (Path(__file__).absolute().parents[1] / "deploy").rglob("*") if p.is_file()}
     script, stub, config = paths["pq-deploy"], tmp_path / "docker", tmp_path / "config"
@@ -1005,6 +1016,7 @@ def test_deploy_and_restore(tmp_path):
     assert all(x in compose for x in ('FORWARDED_ALLOW_IPS: "172.31.254.1"', "gateway: 172.31.254.1", "127.0.0.1:8443:8443"))
     stub.write_text("""#!/bin/bash
 cd "$PQ_DEPLOY_STATE" && echo "$@" >> commands
+case "$1" in run|create) printf '%s\\n' "$@" > "${0##*/}.$1";; esac
 case "$*" in
   "network inspect pq-relay-net") cat bridge.json;;
   "network create "*) echo '[{"Driver":"bridge","IPAM":{"Config":[{"Subnet":"172.31.254.0/29","Gateway":"172.31.254.1"}]}}]' > bridge.json;;
@@ -1020,6 +1032,7 @@ case "$*" in
   exec*) [[ $(cat "$(cat pq-relay.mount)") == good* && ! -e offline ]];;
 esac""")
     stub.chmod(0o755)
+    (tmp_path / "podman").symlink_to(stub)
     (tmp_path / "cosign").symlink_to(stub)
     env = dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}", PQ_DEPLOY_READY_TIMEOUT="0",
                PQ_DEPLOY_STATE=str(tmp_path), PQ_RELAY_CONFIG=str(config), FLUX_JOB_ID="fake")
@@ -1034,9 +1047,17 @@ esac""")
         row = dict(backend="relay", platform="linux/" + arch, registry_ref="ghcr.io/robtand/pq-relay" + ref,
                    digest="sha256:" + PIN, oidc_identity=identity, oidc_issuer="https://token.actions.githubusercontent.com")
         catalog.write_bytes(wire.codec.encoded(dict(schema="prismaquant.deploy.v1", tag="v2.9.0", images=[row])))
-        run, valid = deploy("--preflight-only"), ref.startswith("@")
-        log = (tmp_path / "commands").read_text()
-        assert "verify-blob" in log and ("pull " in log) == valid == (run.returncode == 0) == ("READY" in run.stdout)
+        valid = ref.startswith("@")
+        for runtime in ("docker", "podman"):
+            (tmp_path / "commands").write_text("")
+            run = deploy("--runtime", runtime, "--preflight-only")
+            log = (tmp_path / "commands").read_text()
+            assert "verify-blob" in log and ("pull " in log) == valid == (run.returncode == 0) == ("READY" in run.stdout)
+            if valid:
+                args = (tmp_path / f"{runtime}.run").read_text().splitlines()
+                mounts = [v for k, v in zip(args, args[1:]) if k == "--tmpfs"]
+                assert "/var/lib/prismaquant/relay:rw,nosuid,nodev,noexec,mode=1777" in mounts
+                assert all("uid=" not in mount and "gid=" not in mount for mount in mounts)
     assert not (tmp_path / "bridge.json").exists()
     for name in ("PQ_CONTROLLER_PUBLIC_KEY_HEX", "PQ_RELAY_PORT"):
         env[name] = ""
@@ -1045,9 +1066,11 @@ esac""")
         del env[name]
     run = deploy("--flux-job")
     assert not run.returncode and "STAGED" in run.stdout and "READY" not in run.stdout and not (state / "current").is_symlink()
-    assert deploy().returncode == 0
-    config.write_text("goodA")
-    assert deploy().returncode == 0
+    for runtime, value in (("docker", "good0"), ("podman", "goodA")):
+        config.write_text(value)
+        assert deploy("--runtime", runtime).returncode == 0
+        args = (tmp_path / f"{runtime}.create").read_text().splitlines()
+        assert ("-v", "pq-relay-state:/var/lib/prismaquant/relay") in zip(args, args[1:])
     pointers = [state / "current", state / "previous"]
     targets = [p.resolve(strict=True) for p in pointers]
     assert [(t / "config.json").read_text() for t in targets] == ["goodA", "good0"]

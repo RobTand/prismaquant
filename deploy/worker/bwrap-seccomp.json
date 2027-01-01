@@ -6,7 +6,7 @@
     {"action": "SCMP_ACT_ALLOW", "names": [
       "access", "arch_prctl", "brk", "capget", "capset", "chdir", "chmod", "chown", "chroot",
       "clock_getres", "clock_gettime", "clock_nanosleep", "clone", "close", "close_range", "copy_file_range",
-      "dup", "dup2", "dup3", "epoll_create", "epoll_create1", "epoll_ctl", "epoll_pwait", "epoll_wait",
+      "creat", "dup", "dup2", "dup3", "epoll_create", "epoll_create1", "epoll_ctl", "epoll_pwait", "epoll_wait",
       "eventfd", "eventfd2", "execve", "execveat", "exit", "exit_group", "faccessat", "faccessat2",
       "fadvise64", "fallocate", "fchdir", "fchmod", "fchmodat", "fchown", "fchownat", "fcntl",
       "fdatasync", "flock", "fork", "fstat", "fstatfs", "fsync", "ftruncate", "futex", "futex_waitv",

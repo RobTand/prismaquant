@@ -115,7 +115,7 @@ if [[ $role == worker ]]; then
 else
     ready=(python -I -c 'import urllib.request as u; u.urlopen("http://127.0.0.1:8443/healthz", timeout=3).close()')
     if [[ $preflight ]]; then
-        args+=(--tmpfs /var/lib/prismaquant/relay:uid=65532,gid=65532)
+        args+=(--tmpfs /var/lib/prismaquant/relay:rw,nosuid,nodev,noexec,mode=1777)
     else
         args+=(--network pq-relay-net -e FORWARDED_ALLOW_IPS=172.31.254.1 -p 127.0.0.1:8443:8443
                -v pq-relay-state:/var/lib/prismaquant/relay)
