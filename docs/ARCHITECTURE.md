@@ -15016,8 +15016,10 @@ Rebuild and pin the producer, compute and verifier together before enabling this
 `encode.base_pool` and `encode.base_depth` emits a `dsv41.dag.v5` delta plan that appends disjoint routed-only delta units
 (`L<layer>-e<lo>-<hi>-v11`, carrying only the new routed rates such as `[0.5, 0.75, 1.25, 1.75, 4, 4.5]`) without
 re-encoding dense, head or base routed cells. Split `pins.producer_hosts` / `runtime.producer_wheels` / `runtime.producer_images`
-let encode and parity use the v1.1 producer runtime (`PQ_DSV41_CHECKOUT_EXTRA`) while B2 retains the original capture pins
-so teacher sweeps remain bit-identical. `dsv41_depth_gate` emits `dsv41.depth.v5` over all five routed depth layers on both
+let probe and encode use the v1.1 producer runtime (`PQ_DSV41_CHECKOUT_EXTRA`) while B2 retains the original capture pins
+so teacher sweeps remain bit-identical. Optional `pins.parity_hosts` / `runtime.parity_wheels` / `runtime.parity_images`
+pin the parity runtime alone, with one entry for each host kind; each falls back to its producer value. Parity pins do not
+enter a capture, probe, selection, encode or B2 request. A change of the hashed checkout files still changes every node key. `dsv41_depth_gate` emits `dsv41.depth.v5` over all five routed depth layers on both
 families (requiring live MoE coverage of every planned delta rate), all producer pilots and the pinned `dsv41.depth.v4`
 `base_depth` receipt. `seal_pool` leaves the base pool untouched on disk (verified by SHA-256 before and after), hashes
 every base and delta tensor payload (`preload=True`), refuses federated delta units, hard-links base and delta payloads

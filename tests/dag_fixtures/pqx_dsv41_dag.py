@@ -126,6 +126,15 @@ def make_world(tmp_path):
     return SimpleNamespace(root=root, sha=sha, pins=pins, gen=gen, recipe=recipe, tuning=tuning, runtime=runtime, encode=encode, execution=execution, tmp=tmp_path)
 
 
+def split_parity(world):
+    """Pin another Spark wheel and image for parity only. The other kinds keep the producer pins."""
+    wheel = put(world.tmp / "data/parity_spark.whl", b"parity-spark")
+    hosts = D.producer_host_pins(world.pins)
+    world.pins["parity_hosts"] = dict(hosts, spark=dict(hosts["spark"], wheel_sha256=wheel["sha256"], image_id="parity-image"))
+    world.runtime["parity_wheels"] = dict(D.producer_wheels(world.runtime), spark=wheel["path"])
+    world.runtime["parity_images"] = dict(D.producer_images(world.runtime), spark="reg/parity@sha256:" + "c" * 64)
+
+
 def single(n=16, k=32):
     import struct
     # Every low and high E2M1 nibble is 0xf (-6). All of them have exponent 127.

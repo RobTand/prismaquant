@@ -121,18 +121,43 @@ def _parse_fmt(name, *, allow_v11=False):
 
 
 def producer_host_pins(pins):
-    """Producer host pins (wheel/image/io_rs) for encode and parity. Falls back to capture pins["hosts"] when split pins are absent."""
+    """Producer host pins (wheel/image/io_rs) for probe and encode. Falls back to capture pins["hosts"] when split pins are absent."""
     return pins.get("producer_hosts", pins["hosts"])
 
 
 def producer_wheels(runtime):
-    """Producer wheel paths for encode and parity. Falls back to runtime["wheels"] when split wheels are absent."""
+    """Producer wheel paths for probe and encode. Falls back to runtime["wheels"] when split wheels are absent."""
     return runtime.get("producer_wheels", runtime["wheels"])
 
 
 def producer_images(runtime):
-    """Producer container images for encode and parity. Falls back to runtime["images"] when split images are absent."""
+    """Producer container images for probe and encode. Falls back to runtime["images"] when split images are absent."""
     return runtime.get("producer_images", runtime["images"])
+
+
+def parity_host_pins(pins):
+    """Host pins for parity. Falls back to the producer pins."""
+    return pins.get("parity_hosts", producer_host_pins(pins))
+
+
+def parity_wheels(runtime):
+    """Wheel paths for parity. Falls back to the producer wheels."""
+    return runtime.get("parity_wheels", producer_wheels(runtime))
+
+
+def parity_images(runtime):
+    """Container images for parity. Falls back to the producer images."""
+    return runtime.get("parity_images", producer_images(runtime))
+
+
+def without_parity(pins):
+    """The pins of a capture or B2 request. A new parity pin then keeps that key and the keys that chain from it."""
+    return {k: v for k, v in pins.items() if k != "parity_hosts"}
+
+
+def _fleet_pins(pins, hosts):
+    """``hosts`` for each kind of host in the fleet."""
+    return {k: hosts[k] for k in sorted({v["kind"] for v in pins["fleet"].values()})}
 
 
 def worker_files(*, allow_v11=False, plan=None):
@@ -2438,9 +2463,13 @@ def _bind_dsv41(docs, documents):
                 spec["host_eligibility"] = documents[host]
             return request
         is_b2 = spec["op"] == "b2"
-        images = docs["runtime"]["images"] if is_b2 else producer_images(docs["runtime"])
-        wheels = docs["runtime"]["wheels"] if is_b2 else producer_wheels(docs["runtime"])
-        hpins = docs["pins"]["hosts"] if is_b2 else producer_host_pins(docs["pins"])
+        runtime, pins = docs["runtime"], docs["pins"]
+        if is_b2:
+            images, wheels, hpins = runtime["images"], runtime["wheels"], pins["hosts"]
+        elif spec["op"] == "parity":
+            images, wheels, hpins = parity_images(runtime), parity_wheels(runtime), parity_host_pins(pins)
+        else:
+            images, wheels, hpins = producer_images(runtime), producer_wheels(runtime), producer_host_pins(pins)
         spec["host"] = dict(kind, name=host, kind=v["kind"], model=docs["b2"]["hosts"][host] if is_b2 else v["model"],
                             image=images[v["kind"]], wheel=wheels[v["kind"]], pins=hpins[v["kind"]])
         if host in documents:
@@ -2528,10 +2557,10 @@ def graph(docs, out, until, fleet, documents, launcher, store, run_stage=None):
         check_targets(docs["probe"], plan, run_stage)
 
     shared = dict(capture={k: capture[k] for k in ("root", "sha256")} | dict(kept=pins["continuation"]["parts"]),
-                  runtime={k: runtime[k] for k in sorted(set(runtime) - {"images", "wheels", "producer_images", "producer_wheels"})},
+                  runtime={k: runtime[k] for k in sorted(set(runtime) - {"images", "wheels", "producer_images", "producer_wheels", "parity_images", "parity_wheels"})},
                   guard=pins["guard"], digests=checkpoint(pins["source"]))
     if "pool" not in docs:
-        add("dsv41_capture", (), lambda p: dict(op="capture", capture=capture, pins=pins, plan=plan))
+        add("dsv41_capture", (), lambda p: dict(op="capture", capture=capture, pins=without_parity(pins), plan=plan))
         if until == "dsv41_capture":
             check_revisions()
             return CampaignGraph(nodes, **contract)
@@ -2603,11 +2632,11 @@ _unit_name = "dsv41_encode[{}]".format
 
 def _producer(docs, plan, shared, worker_sha):
     """``(what all producer requests share, {kind of host: its pins}, the encoder identity)``."""
-    pins, hosts = docs["pins"], producer_host_pins(docs["pins"])
+    pins = docs["pins"]
     flags = (dict(allow_v11=True) if plan_allows_v11(plan) else {}) | (dict(mxl1=True) if "codec_family" in plan else {})
     common = dict(shared, source=pins["source"], harness=pins["harness"], source_tensors_sha256=pins["source_tensors_sha256"], shared_source=pins["shared_source"],
                   numerics_sha256=pins["numerics_sha256"], policy=pins["fleet"], **flags)
-    return common, {k: hosts[k] for k in sorted({v["kind"] for v in pins["fleet"].values()})}, digest([worker_sha, pins["numerics_sha256"], pins["harness"]])
+    return common, _fleet_pins(pins, producer_host_pins(pins)), digest([worker_sha, pins["numerics_sha256"], pins["harness"]])
 
 
 def _judges(docs, fleet, family):
@@ -2648,6 +2677,7 @@ def _encode_nodes(docs, plan, add, gpu, shared, fleet, worker_sha, base):
     limits = {k: v for k, v in pins["parity"].items() if k.startswith("rel_")}
     plan_ref = lambda p: p["dsv41_capture"]["plan"]
     common, host_pins, code = _producer(docs, plan, shared, worker_sha)
+    judge_pins = _fleet_pins(pins, parity_host_pins(pins))
     routed_flag = dict(routed_only=True) if routed_only else {}
     plan_doc = {k: plan[k] for k in ("menus", "groups", "codec_family", "numeric_contract") if k in plan}
     parity_doc = plan_doc.copy()
@@ -2668,7 +2698,7 @@ def _encode_nodes(docs, plan, add, gpu, shared, fleet, worker_sha, base):
     producers = _unit_nodes(docs, plan, add, gpu, fleet, by_id, first.values(), encode, candidates=pilot_units)
 
     def parity(layer, family, ids):
-        return lambda p: dict(common, op="parity", layer=layer, family=family, limits=limits, units={i: p[_unit_name(i)]["unit"] for i in ids}, plan_doc=parity_doc, hosts=host_pins, **routed_flag)
+        return lambda p: dict(common, op="parity", layer=layer, family=family, limits=limits, units={i: p[_unit_name(i)]["unit"] for i in ids}, plan_doc=parity_doc, hosts=judge_pins, **routed_flag)
 
     judged = {}
     parity_layers = tuple(plan["depth_layers"]) if routed_only else (*plan["depth_layers"], -1)
@@ -2753,6 +2783,7 @@ def _winner_nodes(docs, prior, receipt, add, gpu, shared, fleet, worker_sha, bas
     units, live, judged = {u["id"]: u for u in new_units(plan)}, pilot_passes(plan, not policy["skip_refine_b2"]), {}
     first = {x.unit["id"] for x in live.values()} & units.keys()
     limits = {k: v for k, v in pins["parity"].items() if k.startswith("rel_")}
+    judge_pins = _fleet_pins(pins, parity_host_pins(pins))
     producers = _unit_nodes(docs, plan, add, gpu, fleet, units, first, lambda unit, **pilot: lambda p: dict(
         common, op="encode", unit=unit, generation_id=capture["generation_id"], plan_doc=_plan_doc(plan), host_pins=host_pins, code_sha256=code, selective_manifest=receipt["wave"], **pilot),
         start="dsv41_select", gate="dsv41_depth_gate[refine]")
@@ -2760,7 +2791,7 @@ def _winner_nodes(docs, prior, receipt, add, gpu, shared, fleet, worker_sha, bas
         for family in x.hosts:
             judged[f"{name}-{family}"] = lambda p, x=x, unit=x.unit, family=family: dict(
                 common, op="parity", layer=unit["layer"], family=family, limits=limits, units={unit["id"]: unit.get("seed") or p[_unit_name(unit["id"])]["unit"]},
-                plan_doc=_plan_doc(plan, codec_family=x.families), rates=x.rates, hosts=host_pins, routed_only=True)
+                plan_doc=_plan_doc(plan, codec_family=x.families), rates=x.rates, hosts=judge_pins, routed_only=True)
             add(f"dsv41_parity[{name}-{family}]", ("dsv41_select" if "seed" in x.unit else _unit_name(x.unit["id"]),), judged[f"{name}-{family}"], *gpu(_judges(docs, fleet, family), "parity", ESTIMATE_S["parity"], 1 << 30))
     keep = ("layer", "family", "limits", "units", "guard", "policy", "hosts", "plan_doc", "routed_only", "rates")
     add("dsv41_depth_gate[refine]", ("dsv41_select", *map("dsv41_parity[{}]".format, judged), *map(_unit_name, sorted(first | producers.keys()))), lambda p: dict(
@@ -2809,7 +2840,7 @@ def _b2_nodes(docs, plan, add, gpu, shared):
 
     def common(p):
         refs = pinned or dict(plan=p["dsv41_capture"]["plan"], pool=p["dsv41_encode"]["pool"])
-        return dict(shared, pins=pins, b2=tuning, generation_id=capture["generation_id"], **refs, **context)
+        return dict(shared, pins=without_parity(pins), b2=tuning, generation_id=capture["generation_id"], **refs, **context)
 
     if context:
         add("dsv41_wave_decision", parents, lambda p: dict(common(p), op="wave_decision"))

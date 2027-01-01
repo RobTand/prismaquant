@@ -22,7 +22,7 @@ from prismaquant.urtq_names import MXL1_TOKEN
 from prismaquant.urtq_spec import URTQ1_QUARTER_RATES_TOKEN
 from tests import pqx_dsv41_fixtures as F
 from tests.dag_fixtures import pqx_dsv41_dag as lab
-from tests.dag_fixtures.pqx_dsv41_dag import FIT, SPARKS, bounds, campaign, make_broker, make_world, pin, put, seal_earlier_pool, write_capture
+from tests.dag_fixtures.pqx_dsv41_dag import FIT, SPARKS, bounds, campaign, make_broker, make_world, pin, put, seal_earlier_pool, split_parity, write_capture
 
 RATES, LAYERS, EXPERTS = [0.5, 1, 1.5, 2.5, 3.5], 2, 4
 FAMILY = {"128": "URTQ1", "256": "URTQ1", "384": "URTQ1", "640": "MXL1", "896": "MXL1"}
@@ -250,6 +250,45 @@ def test_probe_campaign_materializes_only_its_winners(v6, skip, monkeypatch):
             monkeypatch.setattr(D, files, getattr(D, files)[1:])
             again = v6.run(until)
             assert again["reason"] == "VERIFIED" and {n for n, a in again["attempts"].items() if a["key"] != end["attempts"].get(n, {}).get("key")} == {repeated}
+
+
+def test_a_parity_wheel_keeps_the_capture_the_probes_and_the_units(v6, monkeypatch):
+    """One code version, as in a live campaign: the parity wheel is pinned after the probes, the selection and the units ran."""
+    world, seen = v6.world, []
+    wheel = put(world.tmp / "data/producer_spark.whl", b"producer-spark")
+    world.pins["producer_hosts"] = dict(world.pins["hosts"], spark=dict(world.pins["hosts"]["spark"], wheel_sha256=wheel["sha256"]))
+    world.runtime["producer_wheels"] = dict(world.runtime["wheels"], spark=wheel["path"])
+    for op, file in (("probe", "probe.json"), ("encode", "unit.json"), ("parity", "parity.json")):
+        def record(spec, output, env, real=getattr(lab, f"fake_{op}"), file=file):
+            real(spec, output, env)
+            seen.append((spec, D.read(output / file)))
+        monkeypatch.setattr(lab, f"fake_{op}", record)
+
+    first = v6.run()
+    assert first["reason"] == "VERIFIED", details(first)
+    before, done = list(seen), len(seen)
+    split_parity(world)
+    end = v6.run()
+    assert end["reason"] == "VERIFIED", details(end)
+
+    changed = {n for n, a in end["attempts"].items() if a["key"] != first["attempts"][n]["key"]}
+    parity = {n for n in end["attempts"] if n.startswith("dsv41_parity")}
+    kept = {n for n in end["attempts"] if n.startswith(("dsv41_capture", "dsv41_probe", "dsv41_select", "dsv41_encode[")) and n != "dsv41_encode[refine]"}
+    assert parity and parity <= changed and not kept & changed and "dsv41_depth_gate[refine]" in changed
+
+    # Only parity ran again. Each request has the pins of its own stage.
+    assert {s["op"] for s, _ in seen[done:]} == {"parity"}
+    for spec, _ in before:
+        if spec["host"]["kind"] == "spark":
+            assert (spec["host"]["wheel"], spec["host"]["pins"]) == (wheel["path"], world.pins["producer_hosts"]["spark"])
+    new = [(s, d) for s, d in seen[done:] if s["family"] == "spark"]
+    assert new and all((s["host"]["wheel"], s["host"]["image"], s["host"]["pins"]) == (world.runtime["parity_wheels"]["spark"], world.runtime["parity_images"]["spark"], world.pins["parity_hosts"]["spark"]) for s, _ in new)
+
+    spec, doc = new[0]
+    old, = (d for s, d in before if s["op"] == "parity" and (s["family"], s["layer"], s["units"].keys(), s.get("rates")) == ("spark", spec["layer"], spec["units"].keys(), spec.get("rates")))
+    D.check_parity("new", doc, spec, D._units(spec["units"]))
+    with pytest.raises(ValueError, match="another host, image or wheel"):
+        D.check_parity("old", old, spec, D._units(spec["units"]))
 
 
 def test_refused_winner_stops_before_the_release_solve(v6, capsys):
