@@ -274,13 +274,8 @@ def test_probe_uses_exported_cache_and_observed_work(monkeypatch):
         measure_probe(lambda *args: complete(*args[:-1], 1), 131071, "eager", sequences=2)
     with pytest.raises(ValueError, match="token usage drift"):
         measure_probe(lambda *args: complete(42, 128000, 1, 1), 131071, "eager")
-
-    mxl1_spec = spec | dict(must_understand=["urtq1", "dsv41_mxl1_v1"])
-    with pytest.raises(ValueError, match="routed MXL1 requires eager mode"):
-        probe_argv(mxl1_spec, 0, "graph", 23000)
-    eager_win = measure_probe(complete, 131071, "eager", iter(range(0, 1000, 20)).__next__,
-                              sequences=1, collect_windows=True)
-    assert eager_win["windows"]["prefill"]["tokens"] == 4096 and eager_win["windows"]["decode"]["tokens"] == 512
+    # Routed MXL1 uses the same graph flags.
+    assert probe_argv(spec | dict(must_understand=["urtq1", "dsv41_mxl1_v1"]), 1, "graph", 23000) == flags
 
 
 def test_profile_worker_selects_mxl1_runtime_identity_and_verifies_loaded_extension(tmp_path, monkeypatch):

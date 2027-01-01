@@ -209,7 +209,7 @@ def _communicators(phases):
     return result
 
 
-def _qualify_rank(root, rank, eager, spec, digest, live, buffers, wkv, probe, proof, *, expect_windows=False):
+def _qualify_rank(root, rank, eager, spec, digest, live, buffers, wkv, probe, proof):
     def read(kind):
         return profile_json((root / f"{kind}_rank{rank}.json").read_bytes())
 
@@ -297,9 +297,8 @@ def _qualify_rank(root, rank, eager, spec, digest, live, buffers, wkv, probe, pr
         before = check.integer(decode["replays_before"], where="replays before", minimum=0)
         after = check.integer(decode["replays_after"], where="replays after", minimum=0)
         check.require(after > before, "no graph replay during real decode")
-        trace.update(replays_before=before, replays_after=after, replay_delta=after - before)
-    if expect_windows:
         check.require(b <= _number(probe["windows"]["prefill"]["t_start"]), "power window overlaps parity")
+        trace.update(replays_before=before, replays_after=after, replay_delta=after - before)
     board = read("netdata")
     _equal([board["host_id"], board["job_id"], board["rank"]], [host, job, rank], "Netdata identity")
     for key in ("memory", "power"):
@@ -309,34 +308,25 @@ def _qualify_rank(root, rank, eager, spec, digest, live, buffers, wkv, probe, pr
     return summary, h16, board["power"]
 
 
-def _probe_tokens(probe):
-    tokens, logprobs = probe["tokens"], probe["logprobs"]
-    check.require(len(tokens) == 64 and all(type(t) is int and t >= 0 for t in tokens), "expected 4 x 16 tokens")
-    check.require(len(logprobs) == len(tokens) and all(_number(x) == _number(x) for x in logprobs), "incomplete logprobs")
-    return tokens, logprobs
-
-
 def _probe_parity(eager, graph):
-    tokens, a = _probe_tokens(eager)
-    graph_tokens, b = _probe_tokens(graph)
-    _equal(tokens, graph_tokens, "graph tokens")
-    error = max(abs(x - y) for x, y in zip(a, b, strict=True))
+    tokens = eager["tokens"]
+    _equal(tokens, graph["tokens"], "graph tokens")
+    check.require(len(tokens) == 64 and all(type(t) is int and t >= 0 for t in tokens), "expected 4 x 16 tokens")
+    a, b = eager["logprobs"], graph["logprobs"]
+    check.require(len(a) == len(b) == len(tokens), "incomplete logprobs")
+    error = max(abs(_number(x) - _number(y)) for x, y in zip(a, b))
     check.require(error <= 0.02, "graph logprob difference")
     return dict(tokens=len(tokens), max_logprob_abs_diff=error)
 
 
 def qualify(export, results):
     spec, digest, live, buffers, wkv = _contract(export)
-    mxl1_selected = MXL1_TOKEN in spec["must_understand"]
-    modes = ("eager",) if mxl1_selected else ("eager", "graph")
     runs = {}
-    for mode in modes:
+    for mode in ("eager", "graph"):
         root = results / mode
         probe = profile_json((root / "probe.json").read_bytes())
         proof = profile_json((root / "memory_proof.json").read_bytes())
-        expect_windows = mode == "graph" or mxl1_selected
-        ranks, h16, boards = zip(*(_qualify_rank(root, r, mode == "eager", spec, digest, live, buffers, wkv, probe, proof,
-                                                 expect_windows=expect_windows)
+        ranks, h16, boards = zip(*(_qualify_rank(root, r, mode == "eager", spec, digest, live, buffers, wkv, probe, proof)
                                    for r in range(live["tp"])))
         check.require(len({row["host_id"] for row in ranks}) == len(ranks) and len({row["job_id"] for row in ranks}) == 1, "rank hosts or jobs differ")
         _equal(ranks[-1]["pynccl_groups"], ranks[0]["pynccl_groups"], "rank PyNCCL owners")
@@ -345,18 +335,12 @@ def qualify(export, results):
         if mode == "eager":
             runs[mode]["h16"] = h16[0]
             eager_probe = probe
-            if mxl1_selected:
-                tokens, _ = _probe_tokens(probe)
-                runs[mode].update(parity=dict(tokens=len(tokens), graph_mode="unsupported_routed_mxl1"),
-                                  power=_power(list(zip(boards, ranks)), probe["windows"]))
         else:
             _equal([r["host_id"] for r in ranks], [r["host_id"] for r in runs["eager"]["ranks"]], "host placement")
             _equal(ranks[0]["pynccl_groups"], runs["eager"]["ranks"][0]["pynccl_groups"], "mode PyNCCL owners")
             runs[mode].update(parity=_probe_parity(eager_probe, probe), power=_power(list(zip(boards, ranks)), probe["windows"]))
-    return dict(schema="prismaquant.pqx_stage4_serve.v1", status="PASS", use=spec["use"],
-                qualification_mode="eager_only_mxl1_experimental" if mxl1_selected else "eager_and_graph",
-                export_sha256=digest, context_tokens=spec["conditions"]["context_tokens"],
-                runtime=spec["runtime"], serve=live, runs=runs)
+    return dict(schema="prismaquant.pqx_stage4_serve.v1", status="PASS", use=spec["use"], export_sha256=digest,
+                context_tokens=spec["conditions"]["context_tokens"], runtime=spec["runtime"], serve=live, runs=runs)
 
 
 def main():

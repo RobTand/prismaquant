@@ -16905,8 +16905,9 @@ optimum. The arm reports a dual loss bound and an upper bound on its loss gap in
 The final solve and replay use the pinned expert choices and the original byte caps.
 
 Both local widths of a routed expert must be multiples of 32, including after the TP2 split.
-Use eager execution with CUDA graphs disabled. `Mxfp4MoePlan` takes `workspace_bytes(rows)`
-from the workspace pool that it shares with the URTQ1 plans.
+Use eager execution, or `PIECEWISE` CUDA graphs with `use_breakable_cudagraph`. A full graph is possible only if no step
+reads table rows from files.
+`Mxfp4MoePlan` takes `workspace_bytes(rows)` from the workspace pool that it shares with the URTQ1 plans.
 Budget the temporary routing tensors, activation buffers and outputs separately.
 
 The sidecar uses `quant_format=mxl1`, `bits_per_weight`, the MXL1 token and one MoE boundary token.
@@ -16918,14 +16919,13 @@ at vllm-pqx commit `5aea786cc265ea9735048cdf7e884c33b7247593` (vllm-pqx#36),
 contract SHA-256 `96bcc12a6a0f3bff242d65bb9e3d5846f1fd7476673cd10f9d4b07923e2c2e35`
 and source SHA-256 `a54cea4951d558ca3b329add2d056718b4d602c0ac229c76f23f8d2997fdb0fe`.
 They also require explicit experiment export. `pqx_runtime` names the SM121 `pqx-ext` wheel of this reader,
-`bccee4a5c50013b7014a2b8db00f8a23cf983ddcff0752c21a007487eb7b8c23` (pqx-ext#51, commit `15a83cb`). `pqx_stage4_qual`,
-`spark_mem_probe`, `spark_mem_worker`, and `dsv41_qm_suite` accept `PIN_MXL1` (PQX 1.0 or 1.1 token
-sets) only with that wheel,
-verify the loaded `pqx_ext._urtq` binary byte-for-byte against that wheel, require exact bidirectional
-agreement between `dsv41_mxl1_v1` in `must_understand`, exported MXL1 leaves, and native `mxl1` routes,
-run eager-only experimental Stage 4 qualification (with eager power windows) for routed MXL1 exports
-where `vllm-pqx` refuses PIECEWISE CUDA graphs while preserving full eager+graph qualification for
-zero-MXL1 exports, and decode stored MXL1 leaves in the reference Arm B path via `urtq_spec.render_mxl1`.
+`bccee4a5c50013b7014a2b8db00f8a23cf983ddcff0752c21a007487eb7b8c23` (pqx-ext#51, commit `15a83cb`).
+`pqx_stage4_qual`, `spark_mem_worker` and `dsv41_qm_suite` accept `PIN_MXL1` (PQX 1.0 or 1.1 token
+sets) only with that wheel, verify the loaded `pqx_ext._urtq` binary byte-for-byte against it, and require exact
+bidirectional agreement between `dsv41_mxl1_v1` in `must_understand`, exported MXL1 leaves, and native `mxl1` routes.
+Stage 4 qualifies each export in an eager run and a CUDA graph run, also with routed MXL1. The graph run must
+replay a graph in a real decode step, match the eager tokens and measure the power windows.
+The reference Arm B path decodes stored MXL1 leaves via `urtq_spec.render_mxl1`.
 Native search and serving parity, live allocation, KL, bpp and work
 per joule on the target hardware remain release gates. No default menu changes.
 

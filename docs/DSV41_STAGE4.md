@@ -176,6 +176,11 @@ PYTHONPATH="$PQ" python3 -B -m prismaquant.spark_mem_profile netdata \
     --results "$RESULTS/$MODE" --rank "$rank"
 ```
 
+These commands serve a `PIN_V2` export. For a `PIN_MXL1` export, set `plugin` to the `src` directory of
+vllm-pqx commit `5aea786cc265ea9735048cdf7e884c33b7247593`. Set `wheel` and its `sha256sum` line to the wheel of
+`pqx_runtime.MXL1_WHEEL_SHA256`. Keep both nodes. Routed MXL1 runs in the eager node and in the graph node,
+and an MXL1 arm stays an `experiment`.
+
 The runner sets PCI bus order and confines the process to its assigned CPUs.
 The host reads Netdata on loopback in the same allocation after the container
 exits. The backend must remove its private scratch on exit and retain logs,

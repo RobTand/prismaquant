@@ -1,5 +1,6 @@
 """One CPU, 1 GiB. Synthetic reports for two distinct worker lifetimes on each host."""
 import json
+import shutil
 
 import pytest
 
@@ -17,7 +18,7 @@ def edit(path, **change):
 
 
 def arm(root, tp=2, sequences=1, *, extra_routes=None, runtime=None, mxl1_token=False, wheel_sha256=None,
-        quarter_rates=True, use=None, modes=None):
+        quarter_rates=True, use=None):
     (root / "release").mkdir(parents=True)
     sums = b"f" * 64 + b"  config.json\n"
     (root / "release/SHA256SUMS").write_bytes(sums)
@@ -59,8 +60,7 @@ def arm(root, tp=2, sequences=1, *, extra_routes=None, runtime=None, mxl1_token=
                        allocator="expandable_segments:True")
     routes = dict(urtq1=dict(native=1, plain=0, fallback=0)) | (extra_routes or {})
     resident = weights + 537716544
-    run_modes = (("eager",) if mxl1_token else ("eager", "graph")) if modes is None else modes
-    for mode in run_modes:
+    for mode in ("eager", "graph"):
         folder = root / mode
         folder.mkdir()
         eager = mode == "eager"
@@ -269,15 +269,16 @@ def test_refuse_invalid_budget_before_reading_live_receipts(tmp_path, change, er
         qual.qualify(root, root)
 
 
-@pytest.mark.parametrize("change,error", [
-    (dict(tokens=1025), "window tokens differs"), (dict(requests=5), "observed workload differs"),
-    (dict(completion_tokens=1025, tokens=1025), "observed workload differs"), (dict(t_end=221), "power window outside run"),
+@pytest.mark.parametrize("phase,change,error", [
+    ("decode", dict(tokens=1025), "window tokens differs"), ("decode", dict(requests=5), "observed workload differs"),
+    ("decode", dict(completion_tokens=1025, tokens=1025), "observed workload differs"), ("decode", dict(t_end=221), "power window outside run"),
+    ("prefill", dict(t_start=109.0), "power window overlaps parity"),
 ])
-def test_refuse_impossible_power_window(tmp_path, change, error):
+def test_refuse_impossible_power_window(tmp_path, phase, change, error):
     root = arm(tmp_path)
     path = root / "graph/probe.json"
     probe = json.loads(path.read_bytes())
-    probe["windows"]["decode"].update(change)
+    probe["windows"][phase].update(change)
     write(path, probe)
     with pytest.raises(ValueError, match=error):
         qual.qualify(root, root)
@@ -318,35 +319,27 @@ def test_observed_communicators_require_exact_warmup_pairs(tmp_path, shared):
             qual.qualify(root, root)
 
 
+@pytest.mark.parametrize("tp", [1, 2])
 @pytest.mark.parametrize("quarter_rates", [True, False])
-def test_pin_mxl1_routed_qualifies_eager_only_with_power_windows(tmp_path, quarter_rates):
-    root = arm(tmp_path, tp=1, runtime=pqx_runtime.PIN_MXL1, mxl1_token=True, quarter_rates=quarter_rates,
-               wheel_sha256=pqx_runtime.MXL1_WHEEL_SHA256, extra_routes=dict(mxl1=dict(native=12, plain=0, fallback=0)))
-    assert not (root / "graph").exists()
+@pytest.mark.parametrize("mxl1", [True, False])
+def test_pin_mxl1_qualifies_eager_and_graph_runs(tmp_path, mxl1, quarter_rates, tp):
+    root = arm(tmp_path, tp=tp, runtime=pqx_runtime.PIN_MXL1, mxl1_token=mxl1, quarter_rates=quarter_rates,
+               wheel_sha256=pqx_runtime.MXL1_WHEEL_SHA256, extra_routes=dict(mxl1=dict(native=12, plain=0, fallback=0)) if mxl1 else None)
     report = qual.qualify(root, root)
-    assert report["status"] == "PASS"
-    assert report["use"] == "experiment"
-    assert report["qualification_mode"] == "eager_only_mxl1_experimental"
-    assert list(report["runs"]) == ["eager"]
-    assert report["runs"]["eager"]["parity"] == dict(tokens=64, graph_mode="unsupported_routed_mxl1")
-    assert report["runs"]["eager"]["power"]["decode"]["tok_per_joule"] == 1024 / 5000
-    assert report["runtime"] == pqx_runtime.PIN_MXL1
-    assert report["serve"]["wheel_sha256"] == pqx_runtime.MXL1_WHEEL_SHA256
-
-
-@pytest.mark.parametrize("quarter_rates", [True, False])
-def test_pin_mxl1_zero_mxl1_leaves_preserves_eager_and_graph_qualification(tmp_path, quarter_rates):
-    root = arm(tmp_path, tp=1, runtime=pqx_runtime.PIN_MXL1, mxl1_token=False, quarter_rates=quarter_rates,
-               wheel_sha256=pqx_runtime.MXL1_WHEEL_SHA256)
-    report = qual.qualify(root, root)
-    assert report["status"] == "PASS"
-    assert report["qualification_mode"] == "eager_and_graph"
+    assert (report["status"], report["use"]) == ("PASS", "experiment" if mxl1 else "release")
+    assert (report["runtime"], report["serve"]["wheel_sha256"]) == (pqx_runtime.PIN_MXL1, pqx_runtime.MXL1_WHEEL_SHA256)
     assert list(report["runs"]) == ["eager", "graph"]
-    assert report["runtime"] == pqx_runtime.PIN_MXL1
-    assert report["serve"]["wheel_sha256"] == pqx_runtime.MXL1_WHEEL_SHA256
+    graph = report["runs"]["graph"]
+    assert all(r["replay_delta"] == 1 and ("mxl1" in r["routes"]) == mxl1 for r in graph["ranks"])
+    assert graph["parity"] == dict(tokens=64, max_logprob_abs_diff=.01)
+    assert graph["power"]["decode"]["tok_per_joule"] == 1024 / (5000 if tp == 1 else 11000)
+    assert not {"parity", "power"} & report["runs"]["eager"].keys()
+    shutil.rmtree(root / "graph")
+    with pytest.raises(FileNotFoundError):
+        qual.qualify(root, root)
 
 
-def test_mxl1_token_requires_pin_mxl1_experiment_use_bidirectional_routes_wheel_and_windows(tmp_path):
+def test_mxl1_token_requires_pin_mxl1_experiment_use_bidirectional_routes_and_wheel(tmp_path):
     bad_rt = arm(tmp_path / "bad_rt", tp=1, runtime=pqx_runtime.PIN_V2, mxl1_token=True,
                  extra_routes=dict(mxl1=dict(native=4, plain=0, fallback=0)))
     with pytest.raises(ValueError, match="MXL1 must_understand requires PIN_MXL1"):
@@ -371,12 +364,3 @@ def test_mxl1_token_requires_pin_mxl1_experiment_use_bidirectional_routes_wheel_
                     wheel_sha256=qual.PINS["wheel_sha256"], extra_routes=dict(mxl1=dict(native=4, plain=0, fallback=0)))
     with pytest.raises(ValueError, match="live serve contract"):
         qual.qualify(old_wheel, old_wheel)
-
-    overlap = arm(tmp_path / "overlap", tp=1, runtime=pqx_runtime.PIN_MXL1, mxl1_token=True,
-                  wheel_sha256=pqx_runtime.MXL1_WHEEL_SHA256, extra_routes=dict(mxl1=dict(native=4, plain=0, fallback=0)))
-    probe_path = overlap / "eager/probe.json"
-    probe = json.loads(probe_path.read_bytes())
-    probe["windows"]["prefill"]["t_start"] = 109.0
-    write(probe_path, probe)
-    with pytest.raises(ValueError, match="power window overlaps parity"):
-        qual.qualify(overlap, overlap)
