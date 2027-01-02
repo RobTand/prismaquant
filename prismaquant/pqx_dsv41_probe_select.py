@@ -185,6 +185,7 @@ def _read_fisher_with_active(capture, plan):
     manifest, _ = load_dsv41_json(root / "CAPTURE_MANIFEST.json", capture["sha256"])
     total, visits = np.zeros((2, plan["layers"], 3, plan["experts"]))
     dense_by_layer = {}
+    routed_sums_by_layer = {}
     for part, pin in sorted(manifest["parts"].items()):
         doc, _ = load_dsv41_json(root / part / "COMPLETE.json", pin)
         if doc["kind"] != "fisher":
@@ -196,11 +197,25 @@ def _read_fisher_with_active(capture, plan):
             sums = _vector_sums(here / f"{name}.safetensors", doc["files"][f"{name}.safetensors"]["tensors_sha256"])
             seen.append(l)
             prefix = f"{STACK(l)}."
-            dense_by_layer[l] = {v["visits"] for k, v in facts.items() if not k.startswith(prefix)}
+            dense_visits_set = set()
+            for k, v in facts.items():
+                if not k.startswith(prefix):
+                    dv = v.get("visits") if isinstance(v, dict) else None
+                    need(type(dv) is int and dv > 0, f"layer {l}: Fisher dense leaf {k} visits must be a positive integer")
+                    dense_visits_set.add(dv)
+            dense_by_layer[l] = dense_visits_set
+            role_sums = []
             for p, role in enumerate(ROLES):
+                role_total = 0
                 for e in range(plan["experts"]):
                     leaf = f"{STACK(l)}.{e}.{role}"
-                    visits[l, p, e], total[l, p, e] = facts[leaf]["visits"], sums.get(f"{leaf}.p_out", 0.0)
+                    entry = facts.get(leaf)
+                    rv = entry.get("visits") if isinstance(entry, dict) else None
+                    need(type(rv) is int and rv >= 0, f"layer {l}: Fisher routed leaf {leaf} visits must be a non-negative integer")
+                    visits[l, p, e], total[l, p, e] = rv, sums.get(f"{leaf}.p_out", 0.0)
+                    role_total += rv
+                role_sums.append(role_total)
+            routed_sums_by_layer[l] = role_sums
     need(len(populations) == 1 and sorted(seen) == list(range(plan["layers"])), "the price needs one Fisher population that has each layer once")
     need((visits.sum(2) > 0).all() and (total.sum(2) > 0).all(), "a routed layer without a Fisher")
     active = None
@@ -210,8 +225,7 @@ def _read_fisher_with_active(capture, plan):
             dv = dense_by_layer[l]
             need(len(dv) == 1, f"layer {l}: Fisher dense leaves must share one visit count")
             dense_visits = next(iter(dv))
-            need(type(dense_visits) is int and dense_visits > 0, f"layer {l}: Fisher dense visits must be a positive integer")
-            role_sums = {int(visits[l, p].sum()) for p in range(len(ROLES))}
+            role_sums = set(routed_sums_by_layer[l])
             need(len(role_sums) == 1, f"layer {l}: routed Fisher roles disagree on total visits")
             ratios.append(Fraction(next(iter(role_sums)), dense_visits))
         active = sum(ratios, Fraction(0)) / plan["layers"]
@@ -436,13 +450,17 @@ class Prices:
     wave1: Wave1
     flip_mu: float = 0.0
     routed_active_params: float | None = None
+    routed_b2: np.ndarray | None = None
+    routed_penalty: np.ndarray | None = None
 
 
 def price_from_probes(spec, plan):
     """Every price of the campaign, from the pinned files that ``spec`` names."""
     policy, families = spec["policy"], plan["codec_family"]
     price_cfg = PRICE | policy["price"]
-    flip_mu = float(price_cfg["flip_mu"])
+    flip_mu_raw = price_cfg["flip_mu"]
+    need(type(flip_mu_raw) in (int, float) and math.isfinite(flip_mu_raw) and flip_mu_raw >= 0, "invalid probe price")
+    flip_mu = float(flip_mu_raw)
     samples, loss, planes, shapes = read_probes(spec["probes"], plan, policy["probe"], spec["capture"]["sha256"], spec["probe_code_sha256"], policy.get("prior_probes"))
     fisher, visits, active_experts = _read_fisher_with_active(spec["capture"], plan)
     seed, _ = read_prior_seed(policy["prior_seed"], spec["capture"]["sha256"])
@@ -460,22 +478,35 @@ def price_from_probes(spec, plan):
         ratio = np.where(np.isfinite(wave1.joint) & (raw_shared > 0), wave1.joint / raw_shared, np.nan)
     factor = expert_factor(ratio, wave1.visits)
     planned = _planned_samples(samples, price_cfg["routing_prior_beta"])
-    routed = planned[..., None] * per_sample * factor[..., None]
+    routed_b2 = planned[..., None] * per_sample * factor[..., None]
     routed_active_params = None
     if active_experts is not None:
         expert_params = sum(int(shapes[r][0]) * int(shapes[r][1]) for r in ROLES)
         routed_active_params = float(Fraction(plan["layers"] * expert_params) * active_experts)
+    routed_penalty = None
     if flip_mu > 0.0:
         need(routed_active_params is not None and routed_active_params > 0,
              "flip_mu > 0 requires dense leaf visits in capture Fisher to derive active experts per token")
         rd = _routed_rate_distortion(plan["menus"]["routed"], lattice, loss, samples)
-        exposure = planned / planned.sum(1, keepdims=True) / plan["layers"]
-        routed = routed + (flip_mu * exposure)[..., None] * rd[None, None, :]
+        # sum_e planned_e == sum_e samples_e identically; use exact integer samples sum for cross-CPU bit determinism.
+        exposure = planned / samples.sum(1, keepdims=True) / plan["layers"]
+        routed_penalty = (flip_mu * exposure)[..., None] * rd[None, None, :]
+        routed = routed_b2 + routed_penalty
+    else:
+        routed = routed_b2.copy()
+    routed_b2[:, :, wave1.columns] = np.where(np.isfinite(wave1.joint), routed_b2[:, :, wave1.columns], np.inf)
     routed[:, :, wave1.columns] = np.where(np.isfinite(wave1.joint), routed[:, :, wave1.columns], np.inf)
+    if routed_penalty is not None:
+        routed_penalty[:, :, wave1.columns] = np.where(np.isfinite(wave1.joint), routed_penalty[:, :, wave1.columns], np.inf)
     for cell in _prior_seed_refused(seed, spec["capture"]["sha256"], plan, wave1.evidence["guard"]):
+        routed_b2[cell] = np.inf
         routed[cell] = np.inf
+        if routed_penalty is not None:
+            routed_penalty[cell] = np.inf
     need(np.isfinite(routed).any(2).all() and not np.isnan(routed).any() and (factor > 0).all(), "an expert without a price")
-    return Prices(routed, factor, planes, shapes, wave1, flip_mu=flip_mu, routed_active_params=routed_active_params)
+    return Prices(
+        routed, factor, planes, shapes, wave1, flip_mu=flip_mu, routed_active_params=routed_active_params,
+        routed_b2=routed_b2, routed_penalty=routed_penalty)
 
 
 def _formats_of_rate(q):
@@ -799,11 +830,29 @@ def solve_probe_targets(prices, plan, policy):
         routed, dense, certificate = allocate_winners(q)
         need(certificate["relative_gap"] <= 1e-4, f"{name}: the allocation is not within 0.01% of its bound: {certificate}")
         used = q.used(routed, dense)
+        dense_chosen = dict(sorted((n, f) for i, menu in zip(dense, menus) for n, f in menu[i].items()))
+        if prices.flip_mu > 0.0:
+            routed_b2 = prices.routed_b2 if prices.routed_b2 is not None else prices.routed
+            predicted_kl = math.fsum([
+                *np.take_along_axis(routed_b2, routed[..., None], 2).ravel().tolist(),
+                *(prices.wave1.dense["head" if n == "lm_head" else n][f] for n, f in dense_chosen.items()),
+            ])
+            flip_penalty = math.fsum([
+                *(np.take_along_axis(prices.routed_penalty, routed[..., None], 2).ravel().tolist()
+                  if prices.routed_penalty is not None else ()),
+                *(_dense_flip_penalty(release["units"][n], f, flip_mu=prices.flip_mu,
+                                      routed_active_params=prices.routed_active_params)
+                  for n, f in dense_chosen.items()),
+            ])
+            extra_loss = dict(flip_penalty=flip_penalty, objective=certificate["loss"])
+        else:
+            predicted_kl, extra_loss = certificate["loss"], {}
         targets[name] = dict(
-            topology=release["release_topology"], codec_family=plan["codec_family"], cap_bytes=target["cap_bytes"], plan_sha256=target["plan_inputs"]["sha256"], predicted_kl=certificate["loss"],
+            topology=release["release_topology"], codec_family=plan["codec_family"], cap_bytes=target["cap_bytes"], plan_sha256=target["plan_inputs"]["sha256"], predicted_kl=predicted_kl,
+            **extra_loss,
             resident_by_rank=[int(n) + fixed for n, fixed in zip(used, release["fixed_resident"], strict=True)], certificate=certificate,
             routed={str(l): [rungs[i] for i in row] for l, row in enumerate(routed.tolist())},
-            dense=dict(sorted((n, f) for i, menu in zip(dense, menus) for n, f in menu[i].items())),
+            dense=dense_chosen,
             experts_by_rung={str(q256): int((routed == i).sum()) for i, q256 in enumerate(rungs)})
         winners |= {(l, e, rungs[i]) for l, row in enumerate(routed.tolist()) for e, i in enumerate(row)}
     return targets, winners
@@ -1120,6 +1169,7 @@ def check_probe_solve(spec, output, plan, pool, run_stage, *, publish=False):
     sealed = load_dsv41_json(pool.root / "POOL_MANIFEST.json", pool.sha256)[0].get("prior_seed", {})
     need(inputs["policy"].get("prior_seed") == policy["prior_seed"] and policy["prior_seed"]["sha256"] == selection["prior_seed_sha256"] == sealed.get("manifest_sha256"),
          "the selection or the pool has another prior_seed than the policy")
+    need(codec.sha256(inputs["policy"]) == codec.sha256(policy), "the selection has another policy than the solve request")
     targets, measured = {}, list(read_receipts(spec["b2"])) if "b2" in spec else []
     for name, here, files in _release_solves(spec, output, plan, pool):
         need(all((here / f).read_bytes() == raw for f, raw in files.items()), f"{name}: another solve request")
@@ -1143,7 +1193,7 @@ def check_probe_solve(spec, output, plan, pool, run_stage, *, publish=False):
         scores = {"b2_kl": math.fsum(b2["b2"]["head" if n == "lm_head" else n][f] * b2["active_targets"] for _, b2 in measured for n, f in want.items()) / total} if measured else {}
         targets[name] = dict(solved=ref, arm=arm_name, use=arm["use"], bpp=arm["bpp"],
                              assignment=dict(path=str(here / "verified/assignment.json"), sha256=sidecar_sha), resident_by_rank=arm["resident_by_rank"],
-                             predicted_kl=chosen["predicted_kl"], **scores)
+                             predicted_kl=chosen["predicted_kl"], **{k: chosen[k] for k in ("flip_penalty", "objective") if k in chosen}, **scores)
     return dict(schema=SOLVE, targets=targets, selection=spec["selection"], plan=spec["plan"], pool=spec["pool"], source_sha256=policy["source_sha256"], prior_seed=policy["prior_seed"],
                 wave1_b2=policy["wave1_b2"], policy_sha256=codec.sha256(policy), **{k: spec[k] for k in ("b2",) if k in spec})
 

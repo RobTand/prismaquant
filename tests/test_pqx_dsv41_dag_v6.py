@@ -16,7 +16,7 @@ import torch
 from safetensors.torch import save_file
 
 from prismaquant import pact_campaign_reconcile as controller, pact_selective_manifest as manifests, pqx_dsv41_dag as D, pqx_dsv41_probe_select as S
-from prismaquant import pqx_dsv41_sparse as sparse, pqx_runtime, pqx_tiered_solve
+from prismaquant import pqx_dsv41_sparse as sparse, pqx_export, pqx_runtime, pqx_tiered_solve
 from prismaquant.layer_config import LAYER_CONFIG_META_KEY, PACT_V2_ASSIGNMENT_SCHEMA
 from prismaquant.pqx_b2_pool import pool_leaves
 from prismaquant.pqx_dsv41_contract import ROUTED_ENCODER, RoutedInputs
@@ -1213,7 +1213,7 @@ def test_flip_mu_rate_distortion_is_bit_exact_and_empirical_for_mxl1():
     """Rate-distortion curve matches 50-digit Decimal bit-for-bit, and MXL1 scales from empirical seen-expert probe ratios."""
     with localcontext() as ctx:
         ctx.prec = 50
-        for r in (0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3.5, 6):
+        for r in (0.5, 1, 1.25, 1.5, 1.75, 2, 2.5, 3.5, 6):
             dr = Decimal.from_float(float(r))
             want = float((Decimal("1.145") if dr <= 1 else Decimal("1.17")) * (Decimal(4) ** (-dr)))
             assert np.float64(S._exact_rate_distortion(r)).tobytes() == np.float64(want).tobytes()
@@ -1222,12 +1222,19 @@ def test_flip_mu_rate_distortion_is_bit_exact_and_empirical_for_mxl1():
     samples = np.array([[100.0, 50.0, 0.0]])  # Expert 2 is unseen and must not contaminate the MXL1 median ratio.
     loss = np.ones((1, 3, 3, 4), dtype=np.float64)
     loss[:, :, :2, 1] = 2.0
-    loss[:, :, :2, 2] = 0.2   # exact 0.1x anchor (1.5 bpw URTQ1)
-    loss[:, :, :2, 3] = 0.04  # exact 0.02x anchor (1.5 bpw URTQ1)
+    # 6 distinct seen ratios: median is (0.10 + 0.12) / 2 = 0.11; including 3 unseen 1e9 ratios would shift median to 0.20.
+    loss[0, :, :2, 2] = 2.0 * np.array([[0.05, 0.12], [0.08, 0.20], [0.10, 0.25]])
+    # 6 distinct seen ratios: median is (0.02 + 0.03) / 2 = 0.025; including 3 unseen 1e9 ratios would shift median to 0.04.
+    loss[0, :, :2, 3] = 2.0 * np.array([[0.01, 0.03], [0.015, 0.04], [0.02, 0.05]])
     loss[:, :, 2, :] = [1.0, 1.0, 1e9, 1e9]
     rd = S._routed_rate_distortion(menu, lattice, loss, samples)
     assert rd[0] == S._exact_rate_distortion(0.5) and rd[1] == S._exact_rate_distortion(1.5)
-    assert rd[2] == pytest.approx(0.1 * rd[1], rel=1e-15) and rd[3] == pytest.approx(0.02 * rd[1], rel=1e-15)
+    assert rd[2] == pytest.approx(0.11 * rd[1], rel=1e-15) and rd[3] == pytest.approx(0.025 * rd[1], rel=1e-15)
+    # Zero anchor loss on all seen experts falls back to the exact parametric rate-distortion curve.
+    zero_anchor = loss.copy()
+    zero_anchor[:, :, :2, 1] = 0.0
+    rd_fallback = S._routed_rate_distortion(menu, lattice, zero_anchor, samples)
+    assert rd_fallback[2] == S._exact_rate_distortion(2.5) and rd_fallback[3] == S._exact_rate_distortion(3.5)
     assert S._format_rate_distortion("BF16") == 0.0 and S._format_rate_distortion("PASSTHROUGH") == 0.0
     assert S._format_rate_distortion(urtq(3.5)) == S._exact_rate_distortion(3.5)
     assert S._format_rate_distortion(mixed(3.5)) == S._exact_rate_distortion(3.5)
@@ -1244,8 +1251,8 @@ def _add_dense_fisher_visits(root, dense_visits_by_layer):
         for l in range(*done["layers"]):
             fjson = root / part / f"fisher_{l:02d}.json"
             doc = D.read(fjson)
-            for leaf_name, count in dense_visits_by_layer[l].items():
-                doc["leaves"][leaf_name] = dict(visits=count)
+            for leaf_name, entry in dense_visits_by_layer[l].items():
+                doc["leaves"][leaf_name] = entry if isinstance(entry, dict) else dict(visits=entry)
             done["markers"][f"fisher_{l:02d}.json"] = put(fjson, doc)["sha256"]
         manifest["parts"][part] = put(root / part / "COMPLETE.json", done)["sha256"]
     return put(root / "CAPTURE_MANIFEST.json", manifest)["sha256"]
@@ -1269,21 +1276,34 @@ def test_flip_mu_validation_dense_symmetry_and_end_to_end_replay(tmp_path, monke
         with pytest.raises(ValueError, match="set flip_mu in policy price"):
             controller._family(v6.recipe(targets=bad_targets), "dsv41_solve")
 
-        # Routed-only capture Fisher fails closed for flip_mu > 0.
+        # Routed-only capture Fisher fails closed for flip_mu > 0, and price_from_probes validates flip_mu standalone.
         first = v6.run("dsv41_select")
         assert first["reason"] == "VERIFIED", details(first)
         inputs = v6.output(first, "dsv41_select", "selection")["inputs"]
         plan = D.load_dsv41_json(**inputs["plan"])[0]
+        for bad in (-0.5, True, float("nan")):
+            with pytest.raises(ValueError, match="invalid probe price"):
+                S.price_from_probes(dict(inputs, policy=dict(inputs["policy"], price=dict(inputs["policy"]["price"], flip_mu=bad))), plan)
         with pytest.raises(ValueError, match="dense leaf visits in capture Fisher"):
             S.price_from_probes(dict(inputs, policy=dict(inputs["policy"], price=dict(inputs["policy"]["price"], flip_mu=2.0))), plan)
 
-        # Inconsistent dense leaf visits within one layer fail closed.
-        bad_sha = _add_dense_fisher_visits(v6.root / "capture", {
-            0: {"layers.0.attn.wq_a": 20, "layers.0.attn.wk_a": 21},
-            1: {"layers.1.attn.wq_a": 20},
-        })
-        with pytest.raises(ValueError, match="share one visit count"):
-            S._read_fisher_with_active(dict(v6.capture, sha256=bad_sha), plan)
+        # Malformed dense and routed Fisher visit counts fail closed (strict int validation, no bool/float coercion).
+        for bad_dense, match in (
+            ({0: {"layers.0.attn.wq_a": True}, 1: {"layers.1.attn.wq_a": 20}}, "positive integer"),
+            ({0: {"layers.0.attn.wq_a": 20.0}, 1: {"layers.1.attn.wq_a": 20}}, "positive integer"),
+            ({0: {"layers.0.attn.wq_a": {}}, 1: {"layers.1.attn.wq_a": 20}}, "positive integer"),
+            ({0: {"layers.0.attn.wq_a": 20, "layers.0.attn.wk_a": 21}, 1: {"layers.1.attn.wq_a": 20}}, "share one visit count"),
+        ):
+            bad_sha = _add_dense_fisher_visits(v6.root / "capture", bad_dense)
+            with pytest.raises(ValueError, match=match):
+                S._read_fisher_with_active(dict(v6.capture, sha256=bad_sha), plan)
+        for bad_routed in (True, -1):
+            bad_sha = _add_dense_fisher_visits(v6.root / "capture", {
+                0: {"layers.0.attn.wq_a": 20, "layers.0.attn.wk_a": 20, leaf(0, 0, "w1"): bad_routed},
+                1: {"layers.1.attn.wq_a": 20},
+            })
+            with pytest.raises(ValueError, match="non-negative integer"):
+                S._read_fisher_with_active(dict(v6.capture, sha256=bad_sha), plan)
 
     # Consistent dense visits (20 per layer) yield exact active_experts = ((85/20) + (72/20)) / 2 = 157/40 = 3.925.
     with monkeypatch.context() as mp:
@@ -1297,7 +1317,7 @@ def test_flip_mu_validation_dense_symmetry_and_end_to_end_replay(tmp_path, monke
             },
         )
 
-        # Run full end-to-end campaign with flip_mu=4.0 and verify exact routed + dense penalty formulas and replay digests.
+        # Run full end-to-end campaign with flip_mu=4.0 and verify exact routed + dense penalty formulas, objective decomposition, and replay digests.
         calls, real_costs = [], S.probe_release_costs
         mp.setattr(S, "probe_release_costs", lambda *a: calls.append(real_costs(*a)) or calls[-1])
         end, spec, out, _, _ = solved(v6_dense, mp, price=dict(flip_mu=4.0), out="with_flip_mu")
@@ -1305,7 +1325,8 @@ def test_flip_mu_validation_dense_symmetry_and_end_to_end_replay(tmp_path, monke
         assert D.accept_dsv41("dsv41_solve", spec, out, F.pact_campaign.main) == dict(solve=pin(out / "solve.json"))
         assert calls and all(c["probe_evidence"]["flip_mu"] == 4.0 for c in calls)
 
-        sel_inputs = v6_dense.output(end, "dsv41_select", "selection")["inputs"]
+        sel_doc = v6_dense.output(end, "dsv41_select", "selection")
+        sel_inputs = sel_doc["inputs"]
         sel_plan = D.load_dsv41_json(**sel_inputs["plan"])[0]
         p0 = S.price_from_probes(dict(sel_inputs, policy=dict(sel_inputs["policy"], price=dict(sel_inputs["policy"]["price"], flip_mu=0.0))), sel_plan)
         p4 = S.price_from_probes(sel_inputs, sel_plan)
@@ -1314,9 +1335,9 @@ def test_flip_mu_validation_dense_symmetry_and_end_to_end_replay(tmp_path, monke
         assert p4.routed_active_params == pytest.approx(expected_active_params, rel=1e-15)
 
         # Check exact routed delta = 4.0 * exposure * rd on every finite cell, and exact dense delta on every dense block option.
-        samples = np.asarray(SAMPLES, dtype=float)
+        samples = np.asarray(SAMPLES, dtype=np.int64)
         planned = 0.85 * samples + 0.15 * samples.mean(1, keepdims=True)
-        exposure = planned / planned.sum(1, keepdims=True) / LAYERS
+        exposure = planned / samples.sum(1, keepdims=True) / LAYERS
         _, loss, _, _ = S.read_probes(sel_inputs["probes"], sel_plan, sel_inputs["policy"]["probe"], v6_dense.capture["sha256"], sel_inputs["probe_code_sha256"])
         lattice = np.array([FAMILY[str(int(256 * r))] == "MXL1" for r in RATES])
         rd = S._routed_rate_distortion(RATES, lattice, loss, samples)
@@ -1335,3 +1356,104 @@ def test_flip_mu_validation_dense_symmetry_and_end_to_end_replay(tmp_path, monke
                     for n, fmt in assignment.items()
                 )
                 assert (q4.dense_loss[i, j] - q0.dense_loss[i, j]) == pytest.approx(expected_pen, rel=1e-12, abs=1e-15)
+
+        # Verify unregularized predicted_kl, separate flip_penalty and objective in selection.json and solve.json, plus exact release per_unit costs.
+        sel_one = sel_doc["targets"]["one"]
+        solve_doc = D.read(out / "solve.json")
+        solve_one = solve_doc["targets"]["one"]
+        rungs = S.menu_rungs(sel_plan)
+        want_unreg = math.fsum([
+            *(float(p0.routed[l, e, rungs.index(q256)]) for l in range(LAYERS) for e, q256 in enumerate(sel_one["routed"][str(l)])),
+            *(p0.wave1.dense["head" if n == "lm_head" else n][fmt] for n, fmt in sel_one["dense"].items()),
+        ])
+        want_pen = math.fsum([
+            *(float(4.0 * exposure[l, e] * rd[rungs.index(q256)]) for l in range(LAYERS) for e, q256 in enumerate(sel_one["routed"][str(l)])),
+            *(4.0 * (units[n]["out_features"] * units[n]["in_features"] / expected_active_params) * S._format_rate_distortion(fmt)
+              for n, fmt in sel_one["dense"].items()),
+        ])
+        assert sel_one["predicted_kl"] == pytest.approx(want_unreg, rel=1e-12)
+        assert sel_one["flip_penalty"] == pytest.approx(want_pen, rel=1e-12)
+        assert sel_one["objective"] == sel_one["certificate"]["loss"]
+        assert sel_one["predicted_kl"] < sel_one["objective"]
+        assert sel_one["predicted_kl"] + sel_one["flip_penalty"] == pytest.approx(sel_one["objective"], rel=1e-12)
+        assert (solve_one["predicted_kl"], solve_one["flip_penalty"], solve_one["objective"]) == (
+            sel_one["predicted_kl"], sel_one["flip_penalty"], sel_one["objective"]
+        )
+
+        # Verify release-cost oracle for target "one" matches independently computed winning-cell costs on routed and dense leaves.
+        one_costs = next(c for c in calls if c["probe_evidence"]["target"] == "one")
+        for l in range(LAYERS):
+            for e, q256 in enumerate(sel_one["routed"][str(l)]):
+                fmt = mixed(sparse.rate(q256))
+                col = rungs.index(q256)
+                assert one_costs["per_unit"][leaf(l, e, "w1")][fmt]["b2"] == 0.0
+                assert one_costs["per_unit"][leaf(l, e, "w3")][fmt]["b2"] == 0.0
+                assert one_costs["per_unit"][leaf(l, e, "w2")][fmt]["b2"] == pytest.approx(
+                    float(p0.routed[l, e, col] + 4.0 * exposure[l, e] * rd[col]), rel=1e-12
+                )
+        for n, fmt in sel_one["dense"].items():
+            dense_key = "head" if n == "lm_head" else n
+            expected_dense_b2 = p0.wave1.dense[dense_key][fmt] + 4.0 * (
+                units[n]["out_features"] * units[n]["in_features"] / expected_active_params
+            ) * S._format_rate_distortion(fmt)
+            assert one_costs["per_unit"][n][fmt]["b2"] == pytest.approx(expected_dense_b2, rel=1e-12)
+
+        # Release verifier binds the complete pricing policy: changing outer policy flip_mu (even with a regenerated solve.json) fails closed.
+        drifted_policy = deepcopy(spec["policy"])
+        drifted_policy["price"]["flip_mu"] = 0.0
+        drifted_spec = dict(spec, policy=drifted_policy)
+        drifted_out = tmp_path / "drifted_solve_out"
+        shutil.copytree(out, drifted_out)
+        drifted_solve = deepcopy(solve_doc)
+        drifted_solve["policy_sha256"] = S.codec.sha256(drifted_policy)
+        (drifted_out / "solve.json").write_bytes(D.encode_dsv41_json(drifted_solve))
+        with pytest.raises(ValueError, match="another policy than the solve request"):
+            S.check_probe_solve(drifted_spec, drifted_out, *D.open_pool(drifted_spec), F.pact_campaign.main)
+        with pytest.raises(ValueError, match="another policy than the solve request"):
+            D.accept_dsv41("dsv41_solve", drifted_spec, drifted_out, F.pact_campaign.main)
+
+        # Export preserves active probe_evidence.flip_mu in export.json["conditions"].
+        export_mu4 = tmp_path / "export_mu4"
+        export_mu4.mkdir()
+        pqx_export.export_pqx_arm(
+            dict(
+                lane="pqx",
+                solved=solve_one["solved"],
+                approved_solve_sha256=solve_one["solved"]["sha256"],
+                arm=solve_one["arm"],
+                pool=str(Path(solve_doc["pool"]["path"]).parent),
+                source_sha256=v6_dense.policy["source_sha256"],
+                experiment=True,
+                workers=1,
+            ),
+            tmp_path,
+            export_mu4,
+        )
+        assert D.read(export_mu4 / "export.json")["conditions"]["flip_mu"] == 4.0
+
+        # When flip_mu == 0.0, selection/solve keep the unregularized schema and export omits flip_mu from conditions.
+        end0, _, out0, _, _ = solved(v6_dense, mp, price=dict(flip_mu=0.0), out="zero_flip_mu")
+        assert end0["reason"] == "VERIFIED", details(end0)
+        sel0_one = v6_dense.output(end0, "dsv41_select", "selection")["targets"]["one"]
+        solve0_doc = D.read(out0 / "solve.json")
+        solve0_one = solve0_doc["targets"]["one"]
+        assert "flip_penalty" not in sel0_one and "objective" not in sel0_one
+        assert "flip_penalty" not in solve0_one and "objective" not in solve0_one
+        assert sel0_one["predicted_kl"] == sel0_one["certificate"]["loss"] == solve0_one["predicted_kl"]
+        export_mu0 = tmp_path / "export_mu0"
+        export_mu0.mkdir()
+        pqx_export.export_pqx_arm(
+            dict(
+                lane="pqx",
+                solved=solve0_one["solved"],
+                approved_solve_sha256=solve0_one["solved"]["sha256"],
+                arm=solve0_one["arm"],
+                pool=str(Path(solve0_doc["pool"]["path"]).parent),
+                source_sha256=v6_dense.policy["source_sha256"],
+                experiment=True,
+                workers=1,
+            ),
+            tmp_path,
+            export_mu0,
+        )
+        assert "flip_mu" not in D.read(export_mu0 / "export.json")["conditions"]
