@@ -659,10 +659,16 @@ def test_canonical_sparse_indexer_order_hooks_leaf_ops_and_fails_closed():
             self.topk_tokens = k
             self.topk_indices_buffer = torch.full((rows, k), 99, dtype=torch.int32)
 
-        def forward(self, hidden_states, *, detach=False):
+        def forward(self, hidden_states, *, mode="full"):
             n = min(hidden_states.shape[0], self.topk_indices_buffer.shape[0])
             self.topk_indices_buffer[:n] = torch.tensor([[8, -1, 3, 1], [2, 0, -1, -1]], dtype=torch.int32)[:n]
-            return self.topk_indices_buffer.clone() if detach else self.topk_indices_buffer
+            if mode == "detach":
+                return self.topk_indices_buffer.clone()
+            if mode == "none":
+                return None
+            if mode == "slice":
+                return self.topk_indices_buffer[:n]
+            return self.topk_indices_buffer
 
     class WrapperIndexer(torch.nn.Module):
         def __init__(self):
@@ -695,6 +701,18 @@ def test_canonical_sparse_indexer_order_hooks_leaf_ops_and_fails_closed():
     # Hooks removed on exit.
     assert model.direct(x)[0].tolist() == [8, -1, 3, 1]
 
+    # Hook also handles both out is None (pure in-place op) and sliced-view returns sharing topk_indices_buffer storage.
+    for mode in ("none", "slice"):
+        single = LeafIndexer()
+        with qm.canonical_sparse_indexer_order(single):
+            ret = single(x, mode=mode)
+        assert single.topk_indices_buffer[:2].tolist() == [[1, 3, 8, -1], [0, 2, -1, -1]]
+        assert (single.topk_indices_buffer[2:] == 99).all()
+        if mode == "slice":
+            assert ret.tolist() == [[1, 3, 8, -1], [0, 2, -1, -1]]
+        else:
+            assert ret is None
+
     # Partial execution fails closed.
     with pytest.raises(ValueError, match="only 1/2 SparseAttnIndexer"):
         with qm.canonical_sparse_indexer_order(model):
@@ -710,7 +728,7 @@ def test_canonical_sparse_indexer_order_hooks_leaf_ops_and_fails_closed():
     # Detached output tensor fails closed.
     with pytest.raises(ValueError, match="detached from topk_indices_buffer"):
         with qm.canonical_sparse_indexer_order(model):
-            model.direct(x, detach=True)
+            model.direct(x, mode="detach")
 
     # Undersized buffer fails closed.
     small = LeafIndexer(k=4, rows=1)
@@ -725,7 +743,7 @@ def test_canonical_sparse_indexer_order_hooks_leaf_ops_and_fails_closed():
             pass
 
 
-def test_rejected_quantmark_run_preserves_diagnostics_without_writing_out(tmp_path):
+def test_rejected_quantmark_run_preserves_diagnostics_without_writing_out(tmp_path, monkeypatch):
     assert qm.rejected_output_path(tmp_path / "arm_e.json") == tmp_path / "arm_e.rejected.json"
     assert qm.rejected_output_path(tmp_path / "arm_e") == tmp_path / "arm_e.rejected.json"
     assert qm.rejected_output_path(tmp_path / "arm_e.v2") == tmp_path / "arm_e.v2.rejected.json"
@@ -762,9 +780,43 @@ def test_rejected_quantmark_run_preserves_diagnostics_without_writing_out(tmp_pa
     assert "verify-fast rejected" in saved["rejection_error"]
     assert "status" not in payload  # Caller's payload was not mutated in place.
 
+    # configure() refuses to run when a stale rejected diagnostic already exists alongside --out.
+    with pytest.raises(ValueError, match="output/rejected paths must be new"):
+        qm.configure(NS(batch=1, out=out_path, prismaquant_commit="a" * 40, image_digest="sha256:" + "b" * 64, arm="E"))
+
     # Diagnostic write failure must never mask the original verification failure.
     def fail_write(_doc):
         raise OSError("disk full")
 
     with pytest.raises(ValueError, match="verify-fast rejected"):
         qm.certify(verifier, payload, pack, None, [0], on_rejected=fail_write)
+
+    # End-to-end main() wiring: RANK=0 writes ONLY <stem>.rejected.json (never --out or .memory.json); RANK=1 writes nothing.
+    for rank in ("0", "1"):
+        run_out = tmp_path / f"main_rank{rank}.json"
+        run_diag = qm.rejected_output_path(run_out)
+        run_mem = run_out.with_suffix(".memory.json")
+
+        def fake_configure(args):
+            args.device = torch.device("cpu")
+            args.provenance = dict(prismaquant_commit=args.prismaquant_commit, image_digest=args.image_digest)
+
+        def fake_score(pk, bk, ver, cmp_, refs, stq, against, *, on_rejected=None):
+            return qm.certify(ver, payload, pk, None, [0], on_rejected=on_rejected)
+
+        with monkeypatch.context() as mp:
+            mp.setenv("RANK", rank)
+            mp.setattr(qm, "configure", fake_configure)
+            mp.setattr(qm, "quantmark", lambda: (verifier, None))
+            mp.setattr(qm.Pack, "load", staticmethod(lambda *a, **k: qm.Pack({}, [dict(row_id="r0")], None, None, None, torch.zeros((1, 1)))))
+            mp.setattr(qm, "Reference", lambda args, exp: NS())
+            mp.setattr(qm, "score_quantmark_arm", fake_score)
+            with pytest.raises(ValueError, match="verify-fast rejected"):
+                qm.main(["--arm", "A", "--prismaquant-commit", "a" * 40, "--image-digest", "sha256:" + "b" * 64, "--out", str(run_out)])
+        assert not run_out.exists() and not run_mem.exists()
+        if rank == "0":
+            assert run_diag.exists()
+            doc = qm.dag.read(run_diag)
+            assert doc["status"] == "rejected" and doc["macro_all_kl"] == 0.270396 and doc["verification"] == rejected_receipt
+        else:
+            assert not run_diag.exists()

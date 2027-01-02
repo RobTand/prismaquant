@@ -807,13 +807,11 @@ def sort_valid_topk_indices(indices: torch.Tensor) -> torch.Tensor:
          "sparse top-k indices must be a >=1D signed integer tensor")
     if indices.numel() == 0:
         return indices
-    sentinel = torch.tensor(torch.iinfo(indices.dtype).max, dtype=indices.dtype, device=indices.device)
-    neg_one = torch.tensor(-1, dtype=indices.dtype, device=indices.device)
     valid = indices >= 0
     n_valid = valid.sum(dim=-1, keepdim=True)
-    ordered = torch.where(valid, indices, sentinel).sort(dim=-1).values
+    ordered = indices.masked_fill(~valid, torch.iinfo(indices.dtype).max).sort(dim=-1).values
     pos = torch.arange(indices.shape[-1], device=indices.device)
-    return torch.where(pos < n_valid, ordered, neg_one)
+    return ordered.masked_fill_(pos >= n_valid, -1)
 
 
 def sparse_attn_indexers(model):
@@ -830,10 +828,14 @@ def canonical_sparse_indexer_order(model):
     """Canonicalize every sparse indexer's top-k indices in place during prefill.
 
     vLLM's CUDA ``top_k_per_row_prefill`` returns the exact same index set in
-    nondeterministic order across calls, changing FlashMLA BF16 reduction order
-    and breaking QuantMark ``verify-fast`` strict logit hashing. Sorting valid
-    indices ascending with ``-1`` sentinels at the tail makes prefill bit-exact
-    without patching core vLLM.
+    nondeterministic order across calls, changing ``FLASHINFER_MLA_SPARSE_DSV41``
+    BF16 reduction order and breaking QuantMark ``verify-fast`` strict logit
+    hashing. Sorting valid indices ascending with ``-1`` sentinels at the tail
+    removes this top-k order nondeterminism during QuantMark scoring without
+    patching core vLLM (normal serving keeps vanilla vLLM's unsorted order).
+    Requires prompts long enough that vLLM invokes every sparse indexer op
+    (``seq_len // compress_ratio > topk_tokens``; satisfied by QuantMark's
+    fixed 2048-token rows).
     """
     indexers = sparse_attn_indexers(model)
     need(indexers, "missing SparseAttnIndexer modules")
@@ -1009,7 +1011,8 @@ def parser():
 
 
 def configure(args):
-    need(1 <= args.batch <= 4 and not args.out.exists(), "batch must be 1..4 and output must be new")
+    need(1 <= args.batch <= 4 and not args.out.exists() and not rejected_output_path(args.out).exists(),
+         "batch must be 1..4 and output/rejected paths must be new")
     need(re.fullmatch("[0-9a-f]{40}", args.prismaquant_commit)
          and re.fullmatch("sha256:[0-9a-f]{64}", args.image_digest), "invalid worker provenance")
     args.provenance = dict(prismaquant_commit=args.prismaquant_commit, image_digest=args.image_digest)

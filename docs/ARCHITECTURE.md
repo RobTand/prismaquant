@@ -17003,7 +17003,7 @@ They also require explicit experiment export. `pqx_runtime` names the SM121 `pqx
 `pqx_stage4_qual`, `spark_mem_worker` and `dsv41_qm_suite` accept `PIN_MXL1` (PQX 1.0 or 1.1 token
 sets) only with that wheel, verify the loaded `pqx_ext._urtq` binary byte-for-byte against it, and require exact
 bidirectional agreement between `dsv41_mxl1_v1` in `must_understand`, exported MXL1 leaves, and native `mxl1` routes.
-During native prefill scoring, `dsv41_qm_suite` installs a forward post-hook on every leaf `SparseAttnIndexer` op to canonically sort valid top-k indices ascending with `-1` sentinels at the tail (without patching core vLLM), ensuring bit-exact `verify-fast` replay, and preserves rejected verification diagnostics to `<out>.rejected.json` while never writing `--out` and still failing closed.
+During native prefill scoring, `dsv41_qm_suite` installs a forward post-hook on every leaf `SparseAttnIndexer` op to canonically sort valid top-k indices ascending with `-1` sentinels at the tail (without patching core vLLM; scoring-only, while normal serving keeps vanilla vLLM's unsorted order), removing the `top_k_per_row_prefill` order nondeterminism observed on TP1 Arm E, and preserves rejected verification diagnostics to `<stem>.rejected.json` (via `rejected_output_path`, refused if pre-existing by `configure`) while never writing `--out` and still failing closed.
 Stage 4 qualifies each export in an eager run and a CUDA graph run, also with routed MXL1. The eager run probes
 H16 on the first routed layer of each codec set (URTQ1, MXL1 or both) through the complete routed operation. The graph run must
 replay a graph in a real decode step, match the eager tokens and measure the power windows.
