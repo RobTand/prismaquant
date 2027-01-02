@@ -57,6 +57,7 @@ from tests.dag_fixtures.pqx_dsv41_dag import (
     sample,
     seal_earlier_pool,
     shape_of,
+    split_parity,
     tensor_file,
     unit_files,
     write_capture,
@@ -3163,6 +3164,15 @@ print("OK")
         assert res.returncode == 0, f"extra={extra_env!r}: stdout={res.stdout} stderr={res.stderr}"
     # Host-side lazy exports still resolve cleanly in the full checkout.
     assert D.FEDERATED_DAG_FAMILY.value == "DSV41_UNIT_JSON" and callable(D.verify_mode_a_pool)
+
+
+def test_the_depth_gate_takes_a_parity_under_its_own_wheel(world, broker, sealed_tensors):
+    split_parity(world)
+    end = campaign(world, broker, "dsv41_encode")
+    assert end["exit_code"] == 0, end
+    envs = {n: D.read(D.read(a["pin"]["path"])["outputs"]["parity"]["path"])["env"] for n, a in end["attempts"].items() if n.startswith("dsv41_parity")}
+    spark = [e["WSC_WHEEL_SHA"] for n, e in envs.items() if n.endswith("-spark]")]
+    assert spark and set(spark) == {world.pins["parity_hosts"]["spark"]["wheel_sha256"]}
 
 
 def _setup_v11_delta_env(world, broker):

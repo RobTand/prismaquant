@@ -68,12 +68,24 @@ def is_sparse_plan(plan):
     return isinstance(plan, dict) and plan.get("schema") == "dsv41.dag.v6"
 
 
+def is_probe_plan(plan):
+    """A v6 plan whose routed cells are the winners of a probe (#6661). It has no panel, no anchor and no Wave 0."""
+    return is_sparse_plan(plan) and "probe_wave" in plan
+
+
 def expert_ids(unit):
     return unit["expert_ids"] if "expert_ids" in unit else range(*unit["experts"])
 
 
+def rate(q):
+    return q // 256 if q % 256 == 0 else q / 256
+
+
 def unit_rates(leaf, unit, menus):
-    """Use the unit's rate list for delta and selective work. Other units use the menu of the leaf."""
+    """Use the unit's rate list for delta and selective work, and the list of the expert for a unit of winners. Other units use the menu of the leaf."""
+    if isinstance(unit, dict) and "expert_rates" in unit:
+        need(unit.get("kind") == "experts" and ".experts." in leaf, f"{leaf}: unit rates are only valid for routed expert units")
+        return list(map(rate, unit["expert_rates"][leaf.split(".")[4]]))
     if isinstance(unit, dict) and "rates" in unit:
         need(unit.get("kind") == "experts" and ".experts." in leaf, f"{leaf}: unit rates are only valid for routed expert units")
         return list(unit["rates"])
@@ -166,6 +178,50 @@ def menu_of(leaf, menus):
 
 def cells(unit, plan):
     return {(x, r) for x in leaves_of(unit, plan) for r in unit_rates(x, unit, plan["menus"])}
+
+
+def picked(cell_list, *, sparse=False, families=None, rates=None):
+    """Choose mixed live rates for the parity bundle. Sparse pilots maximize coverage across complete experts. ``rates`` limits one pass of a winner pilot."""
+    good = {}
+    for x, r, ok in sorted(cell_list):
+        good.setdefault(x, []).extend([r] if ok and (rates is None or r in rates) else [])
+    triples = {}
+    if families:
+        for x in list(good):
+            if ".experts." in x:
+                triples.setdefault(x.rpartition(".")[0], []).append(x)
+        for stem, leaves in triples.items():
+            need(set(leaves) == {stem + "." + r for r in ("w1", "w2", "w3")}, f"incomplete expert {stem}")
+            good[stem] = sorted(set.intersection(*(set(good.pop(x)) for x in leaves)))
+    lost = sorted(x for x, v in good.items() if not v)
+    rates = {x: v[(int(x.split(".")[1]) + int(x.split(".")[4]) if ".experts." in x else 0) % len(v)] for x, v in good.items() if v}
+    if sparse or triples:
+        # Live MoE requires complete triples. Still check the stored guard on every admitted leaf.
+        incomplete = {x.rpartition(".")[0] for x in lost if ".experts." in x and not triples}
+        rates = {x: r for x, r in rates.items() if x.rpartition(".")[0] not in incomplete}
+        if sparse:
+            lost = [x for x in lost if ".experts." not in x]
+        # Match distinct rates to live slots. A greedy choice can strand a rate after guard rejections.
+        slots = [x for x in rates if ".experts." in x]
+        need(slots, "sparse pilot has no complete admitted expert")
+        matched = {}
+
+        def assign(rate, seen):
+            for x in slots:
+                if x not in seen and rate in good[x]:
+                    seen.add(x)
+                    if x not in matched or assign(matched[x], seen):
+                        matched[x] = rate
+                        return True
+            return False
+
+        for rate in sorted({r for x in slots for r in good[x]}):
+            assign(rate, set())
+        rates.update(matched)
+        for stem, leaves in triples.items():
+            if stem in rates:
+                rates.update(dict.fromkeys(leaves, rates.pop(stem)))
+    return rates, lost
 
 
 def dsv41_header(path, tensors_sha256=None):

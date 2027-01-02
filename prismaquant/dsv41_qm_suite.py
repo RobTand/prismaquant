@@ -231,14 +231,28 @@ def check_receipt(verifier, doc):
     check_replay(verifier, doc, doc["verification"], sample)
 
 
-def certify(verifier, payload, pack, replay, indices):
+def rejected_output_path(out: Path) -> Path:
+    """Diagnostic path for a rejected QuantMark run, guaranteed distinct from ``out``."""
+    out = Path(out)
+    return out.with_suffix(".rejected.json") if out.suffix == ".json" else out.with_name(out.name + ".rejected.json")
+
+
+def certify(verifier, payload, pack, replay, indices, *, on_rejected=None):
     need(not verifier.check_submission_receipt_integrity(payload), "invalid QuantMark submission")
     checked = verifier.verify_submission_fast(
         payload=payload, teacher_pack_manifest=pack.manifest, public_rows=pack.rows, public_tokens=pack.tokens,
         public_mask=pack.mask, public_teacher_hidden=pack.hidden, teacher_lm_head=pack.head, row_logit_fn=replay,
         sample_public_rows=len(indices), strict_logit_hash=True, seed=SEED, chunk_size=128, verbose=False,
         hardware=payload["hardware"])
-    check_replay(verifier, payload, checked, [pack.rows[i]["row_id"] for i in indices])
+    try:
+        check_replay(verifier, payload, checked, [pack.rows[i]["row_id"] for i in indices])
+    except Exception as exc:
+        if on_rejected is not None:
+            try:
+                on_rejected(dict(payload, status="rejected", verification=checked, rejection_error=str(exc)))
+            except Exception as write_exc:
+                print(f"warning: failed to write rejected QuantMark diagnostic: {write_exc}", file=sys.stderr, flush=True)
+        raise
     return checked
 
 
@@ -311,7 +325,7 @@ def isolation(rows, info, previous, verifier, compare):
     return result
 
 
-def score_quantmark_arm(pack, backend, verifier, compare, refs, stq=None, previous=()):
+def score_quantmark_arm(pack, backend, verifier, compare, refs, stq=None, previous=(), *, on_rejected=None):
     rows = list(score_rows(pack, backend.prepare(pack, range(len(pack.rows))), verifier.tp))
     info = backend.identity
     payload = verifier.er.build_v1_1_submission_payload(
@@ -332,7 +346,7 @@ def score_quantmark_arm(pack, backend, verifier, compare, refs, stq=None, previo
     payload["run_digest_sha256"] = verifier.er.compute_v1_1_run_digest(payload)
     indices = verifier.select_stratified_indices(pack.rows, 6, seed=SEED)
     replay = backend.prepare(pack, indices)
-    payload["verification"] = certify(verifier, payload, pack, replay, indices)
+    payload["verification"] = certify(verifier, payload, pack, replay, indices, on_rejected=on_rejected)
     return payload
 
 
@@ -784,6 +798,80 @@ class Reference:
 NATIVE = {"C": ("nvfp4_ds_mla", "mxfp4"), "D": ("fp8_ds_mla", "mxfp4"), "E": ("fp8_ds_mla", "fp8")}
 
 
+SIGNED_INTS = (torch.int8, torch.int16, torch.int32, torch.int64)
+
+
+def sort_valid_topk_indices(indices: torch.Tensor) -> torch.Tensor:
+    """Canonicalize sparse indexer top-k slots: valid nonnegative indices ascending, then ``-1`` sentinels."""
+    need(isinstance(indices, torch.Tensor) and indices.ndim >= 1 and indices.dtype in SIGNED_INTS,
+         "sparse top-k indices must be a >=1D signed integer tensor")
+    if indices.numel() == 0:
+        return indices
+    valid = indices >= 0
+    n_valid = valid.sum(dim=-1, keepdim=True)
+    ordered = indices.masked_fill(~valid, torch.iinfo(indices.dtype).max).sort(dim=-1).values
+    pos = torch.arange(indices.shape[-1], device=indices.device)
+    return ordered.masked_fill_(pos >= n_valid, -1)
+
+
+def sparse_attn_indexers(model):
+    """Leaf sparse attention indexer ops (e.g. ``SparseAttnIndexer``) that write ``topk_indices_buffer``."""
+    return [
+        m for m in model.modules()
+        if hasattr(m, "topk_tokens") and hasattr(m, "topk_indices_buffer")
+        and not hasattr(m, "indexer_op") and hasattr(m, "register_forward_hook")
+    ]
+
+
+@contextmanager
+def canonical_sparse_indexer_order(model):
+    """Canonicalize every sparse indexer's top-k indices in place during prefill.
+
+    vLLM's CUDA ``top_k_per_row_prefill`` returns the exact same index set in
+    nondeterministic order across calls, changing ``FLASHINFER_MLA_SPARSE_DSV41``
+    BF16 reduction order and breaking QuantMark ``verify-fast`` strict logit
+    hashing. Sorting valid indices ascending with ``-1`` sentinels at the tail
+    removes this top-k order nondeterminism during QuantMark scoring without
+    patching core vLLM (normal serving keeps vanilla vLLM's unsorted order).
+    Requires prompts long enough that vLLM invokes every sparse indexer op
+    (``seq_len // compress_ratio > topk_tokens``; satisfied by QuantMark's
+    fixed 2048-token rows).
+    """
+    indexers = sparse_attn_indexers(model)
+    need(indexers, "missing SparseAttnIndexer modules")
+    fired = set()
+    hooks = []
+
+    def make_hook(idx):
+        def hook(mod, inp, kwargs, out):
+            hidden = inp[0] if inp else kwargs.get("hidden_states")
+            need(isinstance(hidden, torch.Tensor) and hidden.ndim >= 1,
+                 "SparseAttnIndexer missing hidden_states input")
+            target = mod.topk_indices_buffer if out is None else out
+            need(isinstance(target, torch.Tensor) and target.ndim == 2,
+                 "SparseAttnIndexer must produce a 2D topk_indices tensor")
+            if out is not None and isinstance(mod.topk_indices_buffer, torch.Tensor):
+                need(out.untyped_storage().data_ptr() == mod.topk_indices_buffer.untyped_storage().data_ptr(),
+                     "SparseAttnIndexer output is detached from topk_indices_buffer")
+            n, k = hidden.shape[0], mod.topk_tokens
+            need(type(k) is int and k > 0 and target.shape[0] >= n and target.shape[1] >= k,
+                 "SparseAttnIndexer output shape smaller than (num_tokens, topk_tokens)")
+            buf = target[:n, :k]
+            buf.copy_(sort_valid_topk_indices(buf))
+            fired.add(idx)
+            return out
+        return hook
+
+    try:
+        for idx, mod in enumerate(indexers):
+            hooks.append(mod.register_forward_hook(make_hook(idx), with_kwargs=True))
+        yield
+    finally:
+        for handle in hooks:
+            handle.remove()
+    need(len(fired) == len(indexers), f"only {len(fired)}/{len(indexers)} SparseAttnIndexer modules executed")
+
+
 def check_native_modes(model, arm):
     kv, index = NATIVE[arm]
     caches = {m.kv_cache_dtype for m in model.modules() if hasattr(m, "kv_mxfp8")}
@@ -844,6 +932,7 @@ class Native:
                        kv_cache_memory_bytes=348562368, gpu_memory_utilization=0.9)
         self.model, = self.llm.apply_model(lambda m: m)
         check_native_modes(self.model, args.arm)
+        need(sparse_attn_indexers(self.model), "missing SparseAttnIndexer modules")
         rank = int(os.environ.get("RANK", "0"))
         resident, routes = runtime.census(self.model, device="cuda", rc=runtime_contract)
         allocated, reserved = runtime.device_memory_census()
@@ -859,7 +948,8 @@ class Native:
             records = [records[0], None]
             torch.distributed.all_gather_object(records, records[0])
         self.identity.update(runtime=pin, wheel_sha256=wheel_sha, ranks=records, kv=kv, index=index,
-                             decoder_replay="disabled for scoring", inference="eager", promotion=False)
+                             decoder_replay="disabled for scoring", sparse_indexer_order="canonical_ascending",
+                             inference="eager", promotion=False)
         self.sampling = SamplingParams(temperature=0, max_tokens=1, ignore_eos=True, detokenize=False)
         # Exercise ordinary bounded replay before installing a scoring hook.
         self.identity["generation"] = {}
@@ -886,6 +976,7 @@ class Native:
             with ExitStack() as stack:
                 if replay is not None:
                     stack.enter_context(patch.object(replay, "replay_batch", None))
+                stack.enter_context(canonical_sparse_indexer_order(self.model))
                 h = forward(input_ids, *args, **kwargs)
             captured.append(h.index_select(0, torch.as_tensor(pos, device=h.device)))
             return h
@@ -920,7 +1011,8 @@ def parser():
 
 
 def configure(args):
-    need(1 <= args.batch <= 4 and not args.out.exists(), "batch must be 1..4 and output must be new")
+    need(1 <= args.batch <= 4 and not args.out.exists() and not rejected_output_path(args.out).exists(),
+         "batch must be 1..4 and output/rejected paths must be new")
     need(re.fullmatch("[0-9a-f]{40}", args.prismaquant_commit)
          and re.fullmatch("sha256:[0-9a-f]{64}", args.image_digest), "invalid worker provenance")
     args.provenance = dict(prismaquant_commit=args.prismaquant_commit, image_digest=args.image_digest)
@@ -973,8 +1065,10 @@ def main(argv=None):
         export = load_release(args.release, args.export_sha)
     backend = (Native if args.arm in NATIVE else Reference)(args, export)
     pack.head = pack.head.to(args.device, torch.float32)
-    payload = score_quantmark_arm(pack, backend, verifier, compare, args.refs, args.stq, args.against)
-    if int(os.environ.get("RANK", "0")) == 0:
+    is_driver = int(os.environ.get("RANK", "0")) == 0
+    on_rejected = (lambda doc: dag.write_dsv41_json(rejected_output_path(args.out), doc)) if is_driver else None
+    payload = score_quantmark_arm(pack, backend, verifier, compare, args.refs, args.stq, args.against, on_rejected=on_rejected)
+    if is_driver:
         write_qm_measurement(args, payload)
         print(args.out, payload["macro_all_kl"], payload["verification"]["status"], flush=True)
 

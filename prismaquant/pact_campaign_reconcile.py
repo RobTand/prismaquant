@@ -839,7 +839,8 @@ def _fleet(docs, documents=None):
     return host_fleet(Path("/"), docs["execution"].get("host_eligibility"), documents=documents)
 
 
-def _graph(docs, out, until, capacities=None, *, family=None):
+def _graph(docs, out, until, capacities=None, run_stage=None, *, family=None):
+    """``run_stage`` is the campaign CLI. The checks of a probe campaign run its release solver."""
     profile = docs["execution"]
     documents = {}
     fleet = _fleet(docs, documents)
@@ -847,7 +848,7 @@ def _graph(docs, out, until, capacities=None, *, family=None):
     if family is g3_dag:
         return g3_dag.g3_graph(docs, out, until, capacities, fleet=fleet, documents=documents, launcher=launcher, store=CampaignStore)
     if family is pqx_dsv41_dag:
-        return pqx_dsv41_dag.graph(docs, out, until, fleet, documents, launcher, CampaignStore)
+        return pqx_dsv41_dag.graph(docs, out, until, fleet, documents, launcher, CampaignStore, run_stage)
     if "distributed" in profile:
         distributed_options(profile["distributed"], docs["plan"].get("expert_parallel", 1), degree=world_size(docs["plan"]))
     revisions = check.mapping(profile.get("revisions", {}), where="execution.revisions")
@@ -1947,7 +1948,7 @@ def run_worker(run_stage, stage, request_path, digest, attempt):
         with telemetry.hardware() if os.environ.get("CUDA_VISIBLE_DEVICES", "-1") not in ("", "-1") else nullcontext():
             if operation in pqx_dsv41_dag.STAGES:  # These workers time their own reads, encoding and writes.
                 from .pqx_dsv41_workers import execute_dsv41
-                evidence["memory"] = execute_dsv41(pqx_dsv41_dag.attempt_spec(request), output, telemetry)
+                evidence["memory"] = execute_dsv41(pqx_dsv41_dag.attempt_spec(request), output, telemetry, run_stage)
             elif operation in g3_dag.STAGES:
                 run_stage(stage, request["spec"], output, telemetry)
             else:
@@ -2100,7 +2101,7 @@ def _family(spec, until):
     targets = family.TARGETS if family else TARGETS
     if family is pqx_dsv41_dag:
         targets = tuple(t for t in targets if (t == family.QM) == ("qm" in doc))
-        if not until and not {"qm", "sparse_policy"} & doc.keys():
+        if not until and not {"qm", "sparse_policy", "probe"} & doc.keys():
             until = "dsv41_b2"
     until = until or ("g3_measure" if family is g3_dag and not doc.get("comparisons") else targets[-1])
     require(until in targets, f"{until} is not a target of {schema}")
@@ -2269,12 +2270,12 @@ def _fleet_backend(stack, local, profile, state_dir, *, dry_run=False, pilot=Non
 
 
 def run_campaign(spec, out, *, until=None, dry_run=False, backend=None, ledger=LEDGER, records=RECORDS,
-                 federated_state_dir=None, pilot=None):
+                 federated_state_dir=None, pilot=None, run_stage=None):
     with ExitStack() as stack:
-        return _run_campaign(stack, spec, out, until, dry_run, backend, ledger, records, federated_state_dir, pilot)
+        return _run_campaign(stack, spec, out, until, dry_run, backend, ledger, records, federated_state_dir, pilot, run_stage)
 
 
-def _run_campaign(stack, spec, out, until, dry_run, backend, ledger, records, federated_state_dir, pilot=None):
+def _run_campaign(stack, spec, out, until, dry_run, backend, ledger, records, federated_state_dir, pilot=None, run_stage=None):
     spec, out = Path(spec).resolve(), Path(out).resolve()
     raw, docs, build, until, targets = _family(spec, until)
     if federated_state_dir is not None and "federated" not in docs["execution"]:
@@ -2300,7 +2301,7 @@ def _run_campaign(stack, spec, out, until, dry_run, backend, ledger, records, fe
     if "host_yield_threshold" in profile:
         limits["host_yield_threshold"] = check.integer(profile["host_yield_threshold"], where="host_yield_threshold", minimum=1)
     require(profile.get("commit", source) == source, "different source checkout")
-    graph = build(docs, out, until, capacities)
+    graph = (partial(build, run_stage=run_stage) if run_stage else build)(docs, out, until, capacities)
     if pilot:
         require(dry_run or getattr(getattr(backend, "federated", None), "v2", None), "missing v2 pull backend")
         graph = federated_pilot_graph(graph, pilot, staging_store=staging_store,
@@ -2412,7 +2413,7 @@ def resolve_campaign(out, node, *, backend=None, ledger=LEDGER, records=RECORDS,
     return dict(exit_code=0, reason="ABANDONED", node=node, key=attempt["key"], attempt=attempt["attempt"])
 
 
-def main(argv):
+def main(argv, run_stage=None):
     if argv[:2] == ["run", "--check-worker"] and argv[2:] in ([], ["host"], ["container"]):
         from . import pact_campaign_jobs  # noqa: F401
         if argv[2:] != ["container"]:
@@ -2441,7 +2442,7 @@ def main(argv):
     args = vars(parser.parse_args(argv))
     args.pop("abandon", None)
     try:
-        result = {"run": run_campaign, "resolve": resolve_campaign, "status": campaign_status}[args.pop("action")](**args)
+        result = {"run": partial(run_campaign, run_stage=run_stage), "resolve": resolve_campaign, "status": campaign_status}[args.pop("action")](**args)
     except (KeyError, TypeError, ValueError, OSError, AttributeError, IndexError) as exc:
         result = dict(exit_code=2, reason="CONTRACT_FAILURE", detail=str(exc))
     except (RuntimeError, sqlite3.Error, subprocess.SubprocessError) as exc:

@@ -126,6 +126,15 @@ def make_world(tmp_path):
     return SimpleNamespace(root=root, sha=sha, pins=pins, gen=gen, recipe=recipe, tuning=tuning, runtime=runtime, encode=encode, execution=execution, tmp=tmp_path)
 
 
+def split_parity(world):
+    """Pin another Spark wheel and image for parity only. The other kinds keep the producer pins."""
+    wheel = put(world.tmp / "data/parity_spark.whl", b"parity-spark")
+    hosts = D.producer_host_pins(world.pins)
+    world.pins["parity_hosts"] = dict(hosts, spark=dict(hosts["spark"], wheel_sha256=wheel["sha256"], image_id="parity-image"))
+    world.runtime["parity_wheels"] = dict(D.producer_wheels(world.runtime), spark=wheel["path"])
+    world.runtime["parity_images"] = dict(D.producer_images(world.runtime), spark="reg/parity@sha256:" + "c" * 64)
+
+
 def single(n=16, k=32):
     import struct
     # Every low and high E2M1 nibble is 0xf (-6). All of them have exponent 127.
@@ -136,7 +145,7 @@ def shape_of(leaf):
     return [16, 32] if leaf.endswith("w2") else [32, 16]
 
 
-def unit_files(output, unit, plan, digests, bind, refuse=(), shapes=None, renderer=None, *, allow_v11=False):
+def unit_files(output, unit, plan, digests, bind, refuse=(), shapes=None, renderer=None, *, allow_v11=False, price_sha256=A):
     """Use small headers for controller tests and optional real planes for release tests."""
     render = renderer() if shapes and renderer else None
     v11 = bool(allow_v11 or D.plan_allows_v11(plan))
@@ -145,7 +154,7 @@ def unit_files(output, unit, plan, digests, bind, refuse=(), shapes=None, render
     sparse = "expert_ids" in unit
     for x in D.leaves_of(unit, plan):
         if sparse:
-            for r in unit["rates"]:
+            for r in D.unit_rates(x, unit, plan["menus"]):
                 groups.setdefault((int(x.split(".")[4]), r), []).append(x)
         else:
             groups.setdefault((x.endswith("w2"), ".shared_experts." in x), []).append(x)
@@ -180,7 +189,7 @@ def unit_files(output, unit, plan, digests, bind, refuse=(), shapes=None, render
                     rows[-1].update(numeric_contract=plan["numeric_contract"], samples=(k if down else n) if active else 0, beta=0.5 if down else 1.,
                                     sigma_reg=1.025 - .5 * active if down else .3, near_miss_prior=down and not active, floored_rows=0)
                     if active and not down:
-                        rows[-1].update(price="swiglu_vjp_w2_norm2", price_sha256=A, unit_price=False)
+                        rows[-1].update(price="swiglu_vjp_w2_norm2", price_sha256=price_sha256, unit_price=False)
                 if lattice:
                     rows[-1].update(mxl1=mxl1.plane_info(plane, k, n), scale_dtype="e8m0")
         file = f"e{expert:03d}-R{int(rung * 256)}.safetensors" if sparse else f"part{i}.safetensors"
@@ -193,16 +202,33 @@ def fake_encode(spec, output, env, refuse=(), shapes=None, renderer=None):
     unit, plan = spec["unit"], spec["plan_doc"]
     allow_v11 = D.spec_allows_v11(spec)
     bind = dict(unit=unit["id"], claim=f"{output.parent.parent.name}.{output.parent.name}")
-    unit_files(output, unit, plan, spec["digests"], bind, refuse, shapes, renderer, allow_v11=allow_v11)
+    host = env["WSC_HOST"]  # The prices of celestia differ from those of a Spark in their last bits.
+    unit_files(output, unit, plan, spec["digests"], bind, refuse, shapes, renderer, allow_v11=allow_v11, price_sha256=A if host in SPARKS else "b" * 64)
     got = D.check_unit_files(output, unit, plan, GUARD, spec["digests"], bind, allow_v11=allow_v11)
-    host = env["WSC_HOST"]
     budget = spec.get("budget", D.booking(True, **bounds(16, 20)))
     put(output / "unit.json", dict(got, budget=budget, **sample(budget["booked_gib"], host in SPARKS), schema="dsv41.encode_unit.v1", unit=unit, bind=bind, host=host, job=dict(exit=0, job=env["WSC_JOB"]), read_back=len(got["files"]), capture=spec["capture"], env=env, code_sha256=spec.get("code_sha256", A), peak_bytes=(5 if host in SPARKS else 1) << 30, wall_s=100.0,
                                    timings=dict(setup_s=20.0, io_read_s=15.0, io_wait_s=2.0, compute_s=70.0, write_s=5.0, cells=len(got["cells"]), units=1, peak_vram_bytes=4 << 30)))
 
 
-def live_result(cell_list, *, sparse=False, families=None):
-    rates, _ = D.picked(cell_list, sparse=sparse, families=families)
+def fake_probe(spec, output, env, shapes=None, loss=lambda layer, e, role, q, family: 4.0 ** (-q / 256), samples=lambda layer, e: 100 * (e < 2)):
+    """A complete probe of one layer and codec, with synthetic losses of one visit."""
+    from prismaquant import mxl1, pqx_dsv41_probe as P
+
+    unit, layer, experts = spec["unit"], spec["unit"]["layer"], {}
+    own = {r: list((shapes or {}).get(f"layers.{layer}.ffn.experts.0.{r}", shape_of(r))) for r in P.ROLES}
+    for e in unit["expert_ids"]:
+        row = experts[str(e)] = dict(samples=samples(layer, e), losses=[[loss(layer, e, r, int(256 * q), spec["codec"]) for q in unit["rates"]] for r in P.ROLES])
+        if spec["codec"] == "mxl1":
+            row["mxl1_planes"] = [dict(mxl1.plane_info(single(n, k), k, n), plane_bytes=92) for n, k in own.values()]
+    budget, spark = spec["budget"], env["WSC_HOST"] in SPARKS
+    put(output / "probe.json", dict(budget=budget, **sample(budget["booked_gib"], spark), schema=P.SCHEMA, layer=layer, codec=spec["codec"], rates=unit["rates"], blocks_per_proj=spec["settings"]["blocks"],
+                                    capture_manifest_sha256=spec["capture"]["sha256"], code_sha256=spec["code_sha256"], x2=3.0, shapes=own, experts=experts, capture=spec["capture"], host=env["WSC_HOST"],
+                                    job=dict(exit=0, job=env["WSC_JOB"]), env=env, peak_bytes=(5 if spark else 1) << 30, wall_s=200.0,
+                                    timings=dict(setup_s=20.0, compute_s=180.0, cells=3 * len(experts) * len(unit["rates"]), units=1, peak_vram_bytes=4 << 30)))
+
+
+def live_result(cell_list, **policy):
+    rates, _ = D.picked(cell_list, **policy)
     routed = [x for x in rates if ".experts." in x]
     moe = dict(experts=len({x.rpartition(".")[0] for x in routed}), rates=sorted({rates[x] for x in routed}), resident_delta=0, **{m: dict(rel_post_down=0.002, rel_teacher_pre_down=0.003) for m in ("m6", "m64")}) if routed else None
     return rates, dict(linear={x: dict(rate=r, resident_delta=0, rel_m1=0.001, rel_m32=0.0015) for x, r in rates.items() if ".experts." not in x}, moe=moe)
@@ -212,7 +238,7 @@ def fake_parity(spec, output, env):
     units = D._units(spec["units"])
     listed = sorted(c for u in units.values() for c in u["cells"])
     families = spec.get("plan_doc", {}).get("codec_family")
-    rates, live = live_result(listed, sparse=any("expert_ids" in u["unit"] for u in units.values()), families=families)
+    rates, live = live_result(listed, sparse=any("expert_ids" in u["unit"] for u in units.values()), families=families, rates=spec.get("rates"))
     proof = {}
     if families:
         proof.update(codec_family=families, accounting_scope="standalone_moe_plan_unpadded_trellis_plane_table_v2")
@@ -286,6 +312,7 @@ class Broker:
         monkeypatch.setattr(dag_reconciler, "available", lambda *_: 1 << 50)
 
     peak = gpu_peak = 1 << 30
+    run_stage = None  # The campaign CLI, for a test that solves a release.
 
     def fv1e(self, host, *args):
         if args[0] == "jobs":
@@ -323,8 +350,8 @@ class Broker:
             if spec["op"] == "b2":
                 fake_b2(spec, output, env)
             else:
-                dict(encode=fake_encode, parity=fake_parity)[spec["op"]](spec, output, env)
-        doc = D.read(output / dict(encode="unit.json", parity="parity.json", b2="part.json")[spec["op"]])
+                dict(probe=fake_probe, encode=fake_encode, parity=fake_parity)[spec["op"]](spec, output, env)
+        doc = D.read(output / dict(probe="probe.json", encode="unit.json", parity="parity.json", b2="part.json")[spec["op"]])
         telemetry.work(**doc["timings"], **{k: doc[k] for k in D.MEMORY_FIELDS}, host_budget_bytes=spec["budget"]["host_limit_bytes"])
         return {k: doc[k] for k in D.MEMORY_FIELDS}
 
@@ -377,7 +404,7 @@ class Broker:
                 for k, v in dict(env, FLUX_JOB_ID=self.id, CUDA_VISIBLE_DEVICES="0" if gpu else "-1").items():
                     m.setenv(k, v)
                 m.setattr(D, "STATE", self.tmp / "state" / self.host)
-                code = controller.run_worker(None, *args[at + 1:])
+                code = controller.run_worker(self.run_stage, *args[at + 1:])
             self.at += 3
         for name, doc in (("scratch", dict(host=self.host, job_id=self.id, path="/s", memory_peak_bytes=self.gpu_peak if gpu else self.peak)), ("cleanup", dict(job_id=self.id, path="/s", removed=True, process_group_empty=True))):
             (record / f"{name}.json").write_text(json.dumps(doc))
@@ -400,7 +427,8 @@ def campaign(world, broker, until, b2=None, *, recipe=None, out="out"):
     recipe = recipe or world.recipe(b2)
     fleet = controller._fleet(D.recipe(recipe, until)[1])
     backend = adapter.FluxBackend(Path(broker.source["checkout"]), world.tmp / "records", fleet=fleet, clock=lambda: broker.now)
-    return controller.run_campaign(recipe, world.tmp / out, until=until, backend=backend, ledger=world.tmp / "ledger.db", records=world.tmp / "records")
+    return controller.run_campaign(recipe, world.tmp / out, until=until, backend=backend, ledger=world.tmp / "ledger.db", records=world.tmp / "records",
+                                   run_stage=broker.run_stage)
 
 
 def pin(path):
@@ -424,7 +452,7 @@ def seal_earlier_pool(world, *, shapes=None, approval=A, renderer=None):
     manifest = pin(root / "pool/POOL_MANIFEST.json")
     pool = D.Pool(root / "pool", manifest["sha256"], plan, GUARD, digests)
     assert pool.bound["manifest_sha256"] == previous
-    roster = D.dsv41_roster_sha256([pool.layer(l)[0] for l in range(-1, plan["layers"])], pins["source"])
+    roster = D.dsv41_roster_sha256([pool.layer(l)[0] for l in range(-1, plan["layers"])], pins["source"], allow_v11=D.plan_allows_v11(plan))
     tuning = dict(world.tuning, roster_sha256=roster)
     facts = D.b2_facts(dict(b2=tuning, pins=pins, runtime=world.runtime), plan, pool, world.gen["identity_sha256"], roster)
     tuning["decision"] = put(root / "decision.json", dict(schema="prismaquant.pqx_release_decision.v1", plans=dict(tp1=approval), evidence=facts))

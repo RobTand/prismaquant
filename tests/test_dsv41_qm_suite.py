@@ -194,12 +194,30 @@ def test_native_scoring_captures_only_the_requested_positions_and_restores_repla
     replay = NS(replay_batch=object())
     original = replay.replay_batch
 
-    class Model:
+    class FakeIndexerOp(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.topk_tokens = 4
+            self.topk_indices_buffer = torch.full((8, 4), -1, dtype=torch.int32)
+
+        def forward(self, hidden_states):
+            n = hidden_states.shape[0]
+            self.topk_indices_buffer[:n] = torch.tensor(
+                [[9, -1, 2, 5], [7, 0, -1, -1], [-1, -1, -1, -1], [4, 3, 2, 1]], dtype=torch.int32)[:n]
+            return self.topk_indices_buffer
+
+    class Model(torch.nn.Module):
         decoder_replay_layers = replay
+
+        def __init__(self):
+            super().__init__()
+            self.indexer_op = FakeIndexerOp()
+            self.observed_topk = None
 
         def forward(self, input_ids):
             assert replay.replay_batch is None
             assert input_ids.tolist() == [3, 5, 7, 9]
+            self.observed_topk = self.indexer_op(input_ids)[:4].clone()
             return input_ids.float().reshape(-1, 1)
 
         def compute_logits(self, h):
@@ -210,7 +228,11 @@ def test_native_scoring_captures_only_the_requested_positions_and_restores_repla
     worker.llm = NS(generate=lambda batch, *_a, **_k: worker.model.forward(torch.tensor(batch[0]["prompt_token_ids"])))
     logits = worker.logits(np.array([3, 5, 7, 9]), np.array([1, 2]))
     assert logits[:, -1].tolist() == [5., 7.]
+    assert worker.model.observed_topk.tolist() == [[2, 5, 9, -1], [0, 7, -1, -1], [-1, -1, -1, -1], [1, 2, 3, 4]]
     assert replay.replay_batch is original and "forward" not in vars(worker.model)
+    # Hooks must be removed after logits() exits.
+    after = worker.model.indexer_op(torch.zeros(4, dtype=torch.int32))[:4]
+    assert after[0].tolist() == [9, -1, 2, 5]
 
 
 def test_source_product_and_kv_deltas_are_separate_and_signed():
@@ -604,3 +626,197 @@ def test_reference_weight_decodes_mxl1_to_independent_bf16_oracle_and_rejects_ba
                               key, "cpu")
     with pytest.raises(ValueError, match="MXL1 rate"):
         qm.render_mxl1_weight({f"{key}.mxl1_trellis": trellis[..., :32], f"{key}.mxl1_plane": plane}, key, "cpu")
+
+
+def test_sort_valid_topk_indices_canonicalizes_preserves_dtype_and_max_int():
+    raw = torch.tensor([[12, -1, 0, 5, -1], [-1, -1, -1, -1, -1], [3, 1, 4, 1, 5]], dtype=torch.int32)
+    ordered = qm.sort_valid_topk_indices(raw)
+    assert ordered.dtype == torch.int32
+    assert ordered.tolist() == [[0, 5, 12, -1, -1], [-1, -1, -1, -1, -1], [1, 1, 3, 4, 5]]
+    assert torch.equal(qm.sort_valid_topk_indices(ordered), ordered)
+
+    # Valid index equal to iinfo.max must NOT be mistaken for a -1 sentinel.
+    edge_i8 = torch.tensor([127, -1, 0, -1, 127], dtype=torch.int8)
+    assert qm.sort_valid_topk_indices(edge_i8).tolist() == [0, 127, 127, -1, -1]
+    assert qm.sort_valid_topk_indices(edge_i8).dtype == torch.int8
+
+    # Empty tensors and 3D shapes pass cleanly.
+    for shape in ((0, 4), (2, 0)):
+        empty = torch.empty(shape, dtype=torch.int32)
+        assert qm.sort_valid_topk_indices(empty).shape == shape
+    cube = torch.tensor([[[4, -1, 2]], [[1, 0, -1]]], dtype=torch.int32)
+    assert qm.sort_valid_topk_indices(cube).tolist() == [[[2, 4, -1]], [[0, 1, -1]]]
+
+    for bad in (torch.tensor([1.0, 2.0]), torch.tensor([True, False]), torch.tensor([1, 2], dtype=torch.uint8), torch.tensor(3, dtype=torch.int32)):
+        with pytest.raises(ValueError, match="signed integer tensor"):
+            qm.sort_valid_topk_indices(bad)
+
+
+def test_canonical_sparse_indexer_order_hooks_leaf_ops_and_fails_closed():
+    class LeafIndexer(torch.nn.Module):
+        def __init__(self, k=4, rows=6):
+            super().__init__()
+            self.topk_tokens = k
+            self.topk_indices_buffer = torch.full((rows, k), 99, dtype=torch.int32)
+
+        def forward(self, hidden_states, *, mode="full"):
+            n = min(hidden_states.shape[0], self.topk_indices_buffer.shape[0])
+            self.topk_indices_buffer[:n] = torch.tensor([[8, -1, 3, 1], [2, 0, -1, -1]], dtype=torch.int32)[:n]
+            if mode == "detach":
+                return self.topk_indices_buffer.clone()
+            if mode == "none":
+                return None
+            if mode == "slice":
+                return self.topk_indices_buffer[:n]
+            return self.topk_indices_buffer
+
+    class WrapperIndexer(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.indexer_op = LeafIndexer()
+            self.topk_tokens = self.indexer_op.topk_tokens
+            self.topk_indices_buffer = self.indexer_op.topk_indices_buffer
+
+        def forward(self, hidden_states):
+            return self.indexer_op(hidden_states)
+
+    class TwoIndexerModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.wrapped = WrapperIndexer()
+            self.direct = LeafIndexer()
+
+    model = TwoIndexerModel()
+    found = qm.sparse_attn_indexers(model)
+    assert found == [model.wrapped.indexer_op, model.direct]
+
+    x = torch.zeros((2, 8))
+    with qm.canonical_sparse_indexer_order(model):
+        out_a = model.wrapped(x)
+        out_b = model.direct(hidden_states=x)
+    assert out_a[:2].tolist() == [[1, 3, 8, -1], [0, 2, -1, -1]]
+    assert out_b[:2].tolist() == [[1, 3, 8, -1], [0, 2, -1, -1]]
+    # Untouched tail rows beyond n must not be modified.
+    assert (out_a[2:] == 99).all() and (out_b[2:] == 99).all()
+    # Hooks removed on exit.
+    assert model.direct(x)[0].tolist() == [8, -1, 3, 1]
+
+    # Hook also handles both out is None (pure in-place op) and sliced-view returns sharing topk_indices_buffer storage.
+    for mode in ("none", "slice"):
+        single = LeafIndexer()
+        with qm.canonical_sparse_indexer_order(single):
+            ret = single(x, mode=mode)
+        assert single.topk_indices_buffer[:2].tolist() == [[1, 3, 8, -1], [0, 2, -1, -1]]
+        assert (single.topk_indices_buffer[2:] == 99).all()
+        if mode == "slice":
+            assert ret.tolist() == [[1, 3, 8, -1], [0, 2, -1, -1]]
+        else:
+            assert ret is None
+
+    # Partial execution fails closed.
+    with pytest.raises(ValueError, match="only 1/2 SparseAttnIndexer"):
+        with qm.canonical_sparse_indexer_order(model):
+            model.wrapped(x)
+
+    # Exception inside block propagates and cleans up hooks.
+    with pytest.raises(RuntimeError, match="boom"):
+        with qm.canonical_sparse_indexer_order(model):
+            model.wrapped(x)
+            raise RuntimeError("boom")
+    assert model.direct(x)[0].tolist() == [8, -1, 3, 1]
+
+    # Detached output tensor fails closed.
+    with pytest.raises(ValueError, match="detached from topk_indices_buffer"):
+        with qm.canonical_sparse_indexer_order(model):
+            model.direct(x, mode="detach")
+
+    # Undersized buffer fails closed.
+    small = LeafIndexer(k=4, rows=1)
+    with pytest.raises(ValueError, match="output shape smaller"):
+        with qm.canonical_sparse_indexer_order(small):
+            small.topk_indices_buffer = torch.zeros((1, 4), dtype=torch.int32)
+            small(torch.zeros((2, 8)))
+
+    # Model with zero indexers fails closed.
+    with pytest.raises(ValueError, match="missing SparseAttnIndexer"):
+        with qm.canonical_sparse_indexer_order(torch.nn.Linear(4, 4)):
+            pass
+
+
+def test_rejected_quantmark_run_preserves_diagnostics_without_writing_out(tmp_path, monkeypatch):
+    assert qm.rejected_output_path(tmp_path / "arm_e.json") == tmp_path / "arm_e.rejected.json"
+    assert qm.rejected_output_path(tmp_path / "arm_e") == tmp_path / "arm_e.rejected.json"
+    assert qm.rejected_output_path(tmp_path / "arm_e.v2") == tmp_path / "arm_e.v2.rejected.json"
+    assert qm.rejected_output_path(tmp_path / "arm_e.rejected.json") == tmp_path / "arm_e.rejected.rejected.json"
+    assert qm.rejected_output_path(tmp_path / ".rejected.json") == tmp_path / ".rejected.rejected.json"
+    assert qm.rejected_output_path(tmp_path / ".json") == tmp_path / ".json.rejected.json"
+
+    pack = qm.Pack({}, [dict(row_id="r0")], None, None, None, None)
+    payload = dict(run_digest_sha256="run", commit_sha="commit", hardware="cpu", slug="ds41-e-fp8_ds_mla",
+                   macro_all_kl=0.270396, by_domain={"code": {"mean_kl": 0.3}}, row_receipts=[dict(row_id="r0", row_kl=0.27)])
+    rejected_receipt = dict(
+        status="rejected", rejection_reasons=["public_row_logit_hash_mismatch"],
+        verification_digest_sha256="sealed", run_digest_sha256="run", slug="ds41-e-fp8_ds_mla",
+        verifier_version="v1", commit_sha_verified="commit", sampled_public_rows=1, exact_logit_hash_matches=0,
+        sampled_row_checks=[dict(row_id="r0", logit_hash_match=False, abs_kl_diff=2.4e-4)],
+    )
+    verifier = NS(
+        VERIFIER_VERSION="v1",
+        verify_submission_fast=lambda **kwargs: rejected_receipt,
+        check_submission_receipt_integrity=lambda data: [],
+        compute_verification_digest=lambda receipt: "sealed",
+    )
+
+    out_path = tmp_path / "arm_e.json"
+    diag_path = qm.rejected_output_path(out_path)
+    with pytest.raises(ValueError, match="verify-fast rejected"):
+        qm.certify(verifier, payload, pack, None, [0], on_rejected=lambda doc: qm.dag.write_dsv41_json(diag_path, doc))
+    assert not out_path.exists()
+    assert diag_path.exists()
+    saved = qm.dag.read(diag_path)
+    assert saved["status"] == "rejected"
+    assert saved["macro_all_kl"] == 0.270396
+    assert saved["verification"] == rejected_receipt
+    assert "verify-fast rejected" in saved["rejection_error"]
+    assert "status" not in payload  # Caller's payload was not mutated in place.
+
+    # configure() refuses to run when a stale rejected diagnostic already exists alongside --out.
+    with pytest.raises(ValueError, match="output/rejected paths must be new"):
+        qm.configure(NS(batch=1, out=out_path, prismaquant_commit="a" * 40, image_digest="sha256:" + "b" * 64, arm="E"))
+
+    # Diagnostic write failure must never mask the original verification failure.
+    def fail_write(_doc):
+        raise OSError("disk full")
+
+    with pytest.raises(ValueError, match="verify-fast rejected"):
+        qm.certify(verifier, payload, pack, None, [0], on_rejected=fail_write)
+
+    # End-to-end main() wiring: RANK=0 writes ONLY <stem>.rejected.json (never --out or .memory.json); RANK=1 writes nothing.
+    for rank in ("0", "1"):
+        run_out = tmp_path / f"main_rank{rank}.json"
+        run_diag = qm.rejected_output_path(run_out)
+        run_mem = run_out.with_suffix(".memory.json")
+
+        def fake_configure(args):
+            args.device = torch.device("cpu")
+            args.provenance = dict(prismaquant_commit=args.prismaquant_commit, image_digest=args.image_digest)
+
+        def fake_score(pk, bk, ver, cmp_, refs, stq, against, *, on_rejected=None):
+            return qm.certify(ver, payload, pk, None, [0], on_rejected=on_rejected)
+
+        with monkeypatch.context() as mp:
+            mp.setenv("RANK", rank)
+            mp.setattr(qm, "configure", fake_configure)
+            mp.setattr(qm, "quantmark", lambda: (verifier, None))
+            mp.setattr(qm.Pack, "load", staticmethod(lambda *a, **k: qm.Pack({}, [dict(row_id="r0")], None, None, None, torch.zeros((1, 1)))))
+            mp.setattr(qm, "Reference", lambda args, exp: NS())
+            mp.setattr(qm, "score_quantmark_arm", fake_score)
+            with pytest.raises(ValueError, match="verify-fast rejected"):
+                qm.main(["--arm", "A", "--prismaquant-commit", "a" * 40, "--image-digest", "sha256:" + "b" * 64, "--out", str(run_out)])
+        assert not run_out.exists() and not run_mem.exists()
+        if rank == "0":
+            assert run_diag.exists()
+            doc = qm.dag.read(run_diag)
+            assert doc["status"] == "rejected" and doc["macro_all_kl"] == 0.270396 and doc["verification"] == rejected_receipt
+        else:
+            assert not run_diag.exists()

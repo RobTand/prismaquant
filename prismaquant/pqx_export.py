@@ -12,7 +12,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 import errno
 from fractions import Fraction
-from math import inf
+from math import inf, isfinite
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -418,6 +418,7 @@ class _PreparedArm:
     block: tuple | None
     private: dict
     shard_size_mb: int
+    probe_flip_mu: float | None = None
 
 
 def _prepare_arm(spec, base, *, workers=None, source_meta_cache=None, pool_cache=None):
@@ -432,6 +433,12 @@ def _prepare_arm(spec, base, *, workers=None, source_meta_cache=None, pool_cache
     arm, assignment = verify_arm(summary, root, plan, spec["arm"])
     require(arm["use"] == "release" or spec.get(arm["use"]) is True, f"arm {spec['arm']} has the use {arm['use']}, so its export must say {arm['use']}: true")
     (point,), (costs,) = arm["points"].values(), (read_pin(root, ref) for ref in plan["sensitivity"])
+    probe_evidence = costs.get("probe_evidence")
+    require(probe_evidence is None or isinstance(probe_evidence, dict), "invalid probe_evidence")
+    probe_flip_mu = probe_evidence.get("flip_mu") if probe_evidence is not None else None
+    if probe_flip_mu is not None:
+        require(type(probe_flip_mu) in (int, float) and isfinite(probe_flip_mu) and probe_flip_mu >= 0, "invalid probe_evidence flip_mu")
+        require(not ("flip_mu" in inputs and probe_flip_mu > 0), "conflicting flip_mu in solve inputs and probe_evidence")
     decision = {k: v for k, v in summary["decision"].items() if k != "byte_count"}
     require(decision["sha256"] == inputs["b2_pool"]["decision"]["sha256"] and read_decision(root, decision, plan, inputs["plan_inputs"]["sha256"]) == costs["evidence"],
             "the decision record does not approve these prices")
@@ -524,7 +531,7 @@ def _prepare_arm(spec, base, *, workers=None, source_meta_cache=None, pool_cache
         embedding=embedding, modes=modes, owners=owners, wanted=dict(wanted), chosen=chosen,
         digests=digests, stage8=stage8, build=build, fixed_of=fixed_of, shard_of=shard_of, used=used,
         files=dict(files), fixed=fixed, wide=wide, block=block, private=private,
-        shard_size_mb=spec.get("shard_size_mb", 4096),
+        shard_size_mb=spec.get("shard_size_mb", 4096), probe_flip_mu=probe_flip_mu,
     )
 
 
@@ -579,7 +586,11 @@ def _finalize_arm_export(prepared, result, output):
         dense_mix=prepared.arm["dense_mix"], must_understand=result["summary"]["must_understand"], stored_bytes=stored,
         resident_by_rank=resident, delta_bytes=delta,
         conditions={k: prepared.inputs[k] for k in ("context_tokens", "sequences", "kv_cache_bytes", "admission_limit_bytes")} | dict(
-            **({"flip_mu": prepared.inputs["flip_mu"]} if "flip_mu" in prepared.inputs else {}),
+            **(
+                {"flip_mu": prepared.inputs["flip_mu"]}
+                if "flip_mu" in prepared.inputs
+                else ({"flip_mu": prepared.probe_flip_mu} if prepared.probe_flip_mu is not None and prepared.probe_flip_mu > 0 else {})
+            ),
             max_model_len=prepared.inputs.get("max_model_len", prepared.inputs["context_tokens"]),
             free_floor_bytes=prepared.summary["free_floor_bytes"], embed_mode=prepared.modes["PQX_EMBED_MODE"],
             required_mem_available_bytes=prepared.arm["required_mem_available_bytes"], envelope=prepared.summary["envelope"],

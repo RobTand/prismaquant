@@ -15,7 +15,7 @@ from .pact_routed_tiered_dp import ROUTING_EVIDENCE_KIND, ROUTING_EVIDENCE_SCHEM
 from .pqx_dsv41_contract import (
     PLANES, ROUTED_ENCODER, RoutedInputs, cell_layout, cell_planes, check_method, measured, rejections, valid_routed_price,
 )
-from .pqx_dsv41_pool import cells as plan_cells, routed_format
+from .pqx_dsv41_pool import cells as plan_cells, is_probe_plan, routed_format
 from .pqx_spec import resolve_moe_expert_role
 from .safetensors_header import read_descriptor_header, safetensors_header_spans
 from .urtq_names import MXL1_TOKEN, allows_v11, is_mxl1_format_name, parse_mxl1_format_name
@@ -61,6 +61,19 @@ def pool_file_header(path, *, lattice=None, verifier=None):
     return header, start
 
 
+def check_verdict(row, guard, where):
+    """A marker row has the guard record of the campaign, and its verdict follows from its measurements."""
+    g = row.get("guard")
+    check.require({"guard_version", "proxy_error", "rejected", "admitted"} <= row.keys() and row["guard_version"] == guard["version"] and isinstance(g, dict)
+                  and g.keys() == {"rel_frob", "max_row_rel_frob", "reasons"}, f"{where}: guard record")
+    why = rejections(row["proxy_error"], g, guard["max_row_rel_frob"])
+    rel, worst = g["rel_frob"], g["max_row_rel_frob"]
+    reasons = list(collapse_reasons(inf if rel is None else rel, inf if worst is None else worst, row["rate"], leak=worst is None))
+    if rel is None and g["reasons"] == ["nonfinite_render"]:
+        reasons = ["nonfinite_render"]
+    check.require(row["rejected"] == why and g["reasons"] == reasons and row["admitted"] is (not why), f"{where}: contradictory guard verdict")
+
+
 def _check_b2_row(row, header, guard, where, *, allow_v11=False, numeric_contract=None):
     """One marker row against the tensor records of its file and the campaign guard."""
     fmt = row["format"]
@@ -72,31 +85,25 @@ def _check_b2_row(row, header, guard, where, *, allow_v11=False, numeric_contrac
     check.require(type(row["rate"]) is type(rate) and row["rate"] == rate, mismatch)
     layout = cell_layout(row, dict(zip(planes, (header[n] for n in names))), allow_v11=allow_v11)
     check.require((row["wire_bytes"], row["resident_bytes"]) == (layout.disk_bytes, layout.resident_bytes), mismatch)
-    check.require(row["guard_version"] == guard["version"] and row["guard"].keys() == {"rel_frob", "max_row_rel_frob", "reasons"}, f"{where}: guard record")
     if ".ffn.experts." in row["leaf"]:
         check.require(valid_routed_price(row, numeric_contract=numeric_contract),
                       f"{where}: routed experts require unit prices or verified SwiGLU prices")
     else:
         check.require("numeric_contract" not in row and "price_sha256" not in row, f"{where}: routed price on a dense leaf")
-    g = row["guard"]
-    why = rejections(row["proxy_error"], g, guard["max_row_rel_frob"])
-    rel, worst = g["rel_frob"], g["max_row_rel_frob"]
-    reasons = list(collapse_reasons(inf if rel is None else rel, inf if worst is None else worst, rate, leak=worst is None))
-    if rel is None and g["reasons"] == ["nonfinite_render"]:
-        reasons = ["nonfinite_render"]
-    check.require(row["rejected"] == why and row["guard"]["reasons"] == reasons and row["admitted"] is (not why), f"{where}: contradictory guard verdict")
+    check_verdict(row, guard, where)
     return names
 
 
-def read_unit(root, evidence, part, digest, *, federated=False, allow_v11=False, base_pool=None, sparse=False, numeric_contract=None):
-    """``[(marker row, file, tensor digest)]`` of one work unit. ``file`` is relative to the pool."""
+def read_unit(root, evidence, part, digest, *, federated=False, allow_v11=False, base_pool=None, sparse=False, seeded=(), numeric_contract=None):
+    """``[(marker row, file, tensor digest)]`` of one work unit. ``file`` is relative to the pool. ``seeded`` = ``{unit: (encoder identity, digest)}`` of the original records."""
     here, cells, seen = Path(root) / part, [], []
     held = sorted(here.rglob("*"))
     check.require(not any(p.is_symlink() for p in (here, *held)), f"{part}: a symbolic link in the pool")
     record = read_pin(here, dict(path=RECORD, sha256=digest))
     check.require(federated or "verified" not in record, f"{part}: volunteer candidate in a release unit")
     if sparse:
-        check.require(record.get("code_sha256") == evidence["bound"]["manifest_sha256"], f"{part}: sparse encoder identity mismatch")
+        found = (record.get("code_sha256"), record.get("unit_record_sha256"))
+        check.require(found == seeded[part] if part in seeded else found[0] == evidence["bound"]["manifest_sha256"], f"{part}: sparse encoder identity mismatch")
     if base_pool is not None:
         expected_code = base_pool["delta_code_sha256"] if part.endswith("-v11") else base_pool["code_sha256"]
         check.require(record.get("code_sha256") == expected_code, f"{part}: merged pool unit code_sha256 mismatch")
@@ -124,7 +131,7 @@ def read_unit(root, evidence, part, digest, *, federated=False, allow_v11=False,
                 unit_prices.add(row["leaf"])
             cell = {k: row[k] for k in ("leaf", "format", "shape", "scale_dtype", "admitted", "guard", "rejected")}
             if "numeric_contract" in row:
-                cell.update(samples=row["samples"], price_sha256=row.get("price_sha256"), floored_rows=row["floored_rows"])
+                cell.update(samples=row["samples"], price_sha256=row.get("price_sha256"), floored_rows=row["floored_rows"], host=record.get("host"))
             if "mxl1" in row:
                 plane = lattice[f"{row['leaf']}|{row['format']}.mxl1_plane"]
                 check.require("verified" not in record and list(plane.shape) == row["shape"] and plane.info == row["mxl1"],
@@ -158,12 +165,12 @@ def read_pool(root, plan, evidence, workers=None):
 def _read_pool(root, plan, evidence, workers):
     root, units, leaves, cells = Path(root), plan["units"], pool_leaves(plan), {}
     manifest = read_pin(root, dict(path=MANIFEST, sha256=evidence["pool_manifest_sha256"]))
-    sparse, native = None, {}
+    sparse, native, seeded = None, {}, {}
     if manifest["schema"] == layout.MANIFEST:
         encoded = manifest["plan"]
         layout.check_sparse_manifest(manifest, encoded)
         check.require(encoded["source_tensors_sha256"] == evidence["source_tensors_sha256"]
-                      and encoded["waves"][0]["b2_probes"] == evidence["b2"]["probes"]
+                      and (is_probe_plan(encoded) or encoded["waves"][0]["b2_probes"] == evidence["b2"]["probes"])
                       and manifest.get("numeric_contract") == encoded.get("numeric_contract"),
                       "sparse source, probes or numeric contract changed")
         # The frozen encoder can support more rates than this serving menu needs.
@@ -171,6 +178,8 @@ def _read_pool(root, plan, evidence, workers):
             for rate in rates:
                 routed_format(encoded if key == "routed" else {}, rate, allow_v11=allows_v11(plan))
         parts = {u["id"]: u for u in encoded["units"]}
+        seeded = {n: (layout.seed_record(u, layout.unit_codes(manifest, u), evidence["bound"]["capture_manifest_sha256"])["code_sha256"], u["seed"]["sha256"])
+                  for n, u in parts.items() if "seed" in u}
         if layout.has_native(encoded):
             native = layout.native_shapes(encoded, manifest["native_source"], evidence["index_sha256"])
         sparse = manifest
@@ -195,9 +204,9 @@ def _read_pool(root, plan, evidence, workers):
     contract = manifest.get("numeric_contract")
     check.require("numeric_contract" not in manifest or contract == ROUTED_ENCODER and not federated and base_pool is None,
                   "unsupported pool encoder contract")
-    inputs = RoutedInputs()
+    inputs = RoutedInputs(manifest.get("fleet"))
     reader = partial(_read_item, str(root), evidence, federated=federated, allow_v11=allows_v11(plan),
-                   base_pool=base_pool, numeric_contract=contract, sparse=sparse is not None)
+                   base_pool=base_pool, numeric_contract=contract, sparse=sparse is not None, seeded=seeded)
     records = ordered_process_map(reader, items, max_workers=workers)
     for (name, _), part in zip(items, records, strict=True):
         if sparse:
@@ -214,7 +223,7 @@ def _read_pool(root, plan, evidence, workers):
             check.require(not expected, f"{name}: missing sparse pool cells")
         for row, data, digest in part:
             if "samples" in row:
-                check.require(inputs.consistent(row), f"{row['leaf']}: inconsistent encoder inputs")
+                check.require(inputs.consistent(row), f"{row['leaf']}: inconsistent encoder inputs, or an unknown producer {row['host']}")
             unit, fmt = leaves.get(row["leaf"]), row["format"]
             check.require(unit is not None and (unit, fmt) not in cells, f"{data}: unknown or duplicate cell {row['leaf']}|{fmt}")
             check.require(row["shape"] == [units[unit]["out_features"], units[unit]["in_features"]], f"{unit}|{fmt}: the shape differs from the plan")
@@ -235,6 +244,29 @@ class _VerifiedSparseCost(dict):
         self.verified_sha256 = DIRECT_ASCII_STRICT.sha256(self)
 
 
+def check_b2_receipt(doc, evidence, targets, leaves):
+    """``(rows, active targets)`` of one receipt of the decision ``evidence``. Its weight is that of the mask, and each count and each score is valid."""
+    check.require(doc.keys() == _FIELDS and doc["schema"] == SCHEMA and doc["evidence"] == evidence, "a receipt of another decision, schema or method")
+    check_method(doc["evidence"]["b2"])
+    span, method = tuple(doc["rows"]), evidence["b2"]
+    check.require(len(span) == 2 and all(type(n) is int for n in span) and 0 <= span[0] < span[1] <= len(targets), f"rows {span} are not rows of the draw")
+    active = sum(targets[slice(*span)])
+    check.require(type(doc["active_targets"]) is int and doc["active_targets"] == active > 0, f"rows {span}: the mask has {active} active targets")
+    check.require(doc["b2"].keys() == doc["contributing"].keys() <= leaves, "receipt leaves")
+    for leaf, menu in doc["b2"].items():
+        count = doc["contributing"][leaf]
+        check.require(type(count) is int and 0 <= count <= method["probes"] * method["seq_len"] * (span[1] - span[0]), f"{leaf}: invalid contribution count")
+        bad = [fmt for fmt, b2 in menu.items() if not (measured(b2) and (count > 0 or b2 == 0))]
+        check.require(not bad, f"{leaf}|{bad[:1]}: invalid B2, or a loss without a contribution")
+    return span, active
+
+
+def covers(spans, targets):
+    """The spans hold each row of the draw once."""
+    spans = sorted(spans)
+    return [0, *(b for _, b in spans)] == [*(a for a, _ in spans), len(targets)]
+
+
 def pool_cost_document(plan, plan_sha256, root, receipts, evidence, targets, workers=None):
     """The Stage 1 cost document of a pool. ``targets`` counts the scored targets of each draw row. Receipts can split the leaves, and whole rows of
     the draw. A leaf in a receipt has a value for each admitted cell and for no other. ``b2`` of a receipt is normalized by its own ``active_targets``,
@@ -246,34 +278,23 @@ def pool_cost_document(plan, plan_sha256, root, receipts, evidence, targets, wor
     for (unit, fmt), (row, _, _) in pool.items():
         admitted[unit] |= {fmt} if row["admitted"] else set()
     for doc in receipts:
-        check.require(doc.keys() == _FIELDS and doc["schema"] == SCHEMA and doc["evidence"] == evidence, "a receipt of another decision, schema or method")
-        check_method(doc["evidence"]["b2"])
-        span, renders = tuple(doc["rows"]), {}
-        check.require(len(span) == 2 and all(type(n) is int for n in span) and 0 <= span[0] < span[1] <= len(targets), f"rows {span} are not rows of the draw")
-        active = weights[span] = sum(targets[slice(*span)])
-        check.require(type(doc["active_targets"]) is int and doc["active_targets"] == active > 0, f"rows {span}: the mask has {active} active targets")
-        check.require(doc["b2"].keys() == doc["contributing"].keys() <= leaves.keys(), "receipt leaves")
+        (span, active), renders = check_b2_receipt(doc, evidence, targets, leaves.keys()), {}
+        weights[span] = active
         for leaf, menu in doc["b2"].items():
-            unit, count = leaves[leaf], doc["contributing"][leaf]
-            check.require(span not in seen[unit] and type(count) is int and 0 <= count <= method["probes"] * method["seq_len"] * (span[1] - span[0]),
-                          f"{unit}: duplicate rows or invalid contribution count")
-            seen[unit][span] = count
+            unit = leaves[leaf]
+            check.require(span not in seen[unit], f"{unit}: duplicate rows")
+            seen[unit][span] = doc["contributing"][leaf]
             for fmt, b2 in menu.items():
                 row, name, digest = pool.get((unit, fmt), ({}, None, None))
                 check.require(row.get("admitted") is True, f"{unit}|{fmt}: scored a cell that the pool does not admit")
-                check.require(measured(b2) and (count > 0 or b2 == 0), f"{unit}|{fmt}: invalid B2, or a loss without a contribution")
                 renders[name] = digest
                 scores[unit, fmt][span] = b2
             check.require((menu or (sparse and ".experts." in leaf)) and menu.keys() == admitted[unit],
                           f"{unit}: the receipt does not score each admitted cell of the leaf")
         check.require(doc["renders"] == renders, "scored other bytes than those of the markers, or names another file set")
 
-    def whole(spans):
-        spans = sorted(spans)
-        return [0, *(b for _, b in spans)] == [*(a for a, _ in spans), len(targets)]
-
     for unit, menu in admitted.items():  # Of each leaf, before any count or loss is used.
-        check.require((not sparse and not menu) or whole(seen[unit]), f"{unit}: the receipts do not cover each row of the draw once")
+        check.require((not sparse and not menu) or covers(seen[unit], targets), f"{unit}: the receipts do not cover each row of the draw once")
     total, per_unit = sum(targets), defaultdict(dict)
     for (unit, fmt), (row, name, digest) in sorted(pool.items()):
         cell = dict(guard=row["guard"] | dict(reasons=row["rejected"]), shape=row["shape"], render=dict(file=name, tensors_sha256=digest))
