@@ -67,14 +67,17 @@ def renderer():
     return SimpleNamespace(planes=lambda k, n, rate: F.urtq1(rng, k, n, rate), write_shard=F.write_shard, tensors_sha256=F.tensors_sha256)
 
 
-def write_fishers(root, shapes, visits):
-    """Give the capture a routed output Fisher, and pin it again. Returns the digest of its manifest."""
+def write_fishers(root, shapes, visits, dense_visits=None):
+    """Give the capture a routed output Fisher (and optional dense leaf visits), and pin it again. Returns the digest of its manifest."""
     manifest, rng = D.read(root / "CAPTURE_MANIFEST.json"), torch.Generator().manual_seed(7)
     for part in (p for p in manifest["parts"] if p.startswith("fisher_")):
         done = D.read(root / part / "COMPLETE.json")
         for l in range(*done["layers"]):
             facts = {leaf(l, e, r): dict(visits=visits[l][e]) for e in range(EXPERTS) for r in S.ROLES}
-            tensors = {f"{x}.p_out": F.raw(torch.rand(shapes[x][0], generator=rng)) for x, v in facts.items() if v["visits"]}
+            if dense_visits and l in dense_visits:
+                for name, count in dense_visits[l].items():
+                    facts[name] = dict(visits=count)
+            tensors = {f"{x}.p_out": F.raw(torch.rand(shapes[x][0], generator=rng)) for x, v in facts.items() if v["visits"] and x in shapes}
             size = F.write_shard(root / part / f"fisher_{l:02d}.safetensors", tensors, sorted(tensors))
             done["files"][f"fisher_{l:02d}.safetensors"] = dict(bytes=size, tensors_sha256=F.tensors_sha256(tensors))
             done["markers"][f"fisher_{l:02d}.json"] = put(root / part / f"fisher_{l:02d}.json", dict(leaves=facts))["sha256"]
@@ -95,9 +98,9 @@ WEIGHT = [[1000., 30., 3., 1.], [60., 8., .5, 2.]]  # The loss of each expert. T
 VISITS, SAMPLES = [[50, 30, 5, 0], [40, 9, 20, 3]], [[500, 260, 40, 0], [300, 90, 210, 25]]
 
 
-@pytest.fixture
-def v6(tmp_path, monkeypatch, reader):
+def _make_v6(tmp_path, monkeypatch, reader, *, dense_visits=None):
     """Two layers of four experts with real tensors: a prior pool with its B2, a unit of another campaign, and a probe recipe for TP1 and TP2."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr("prismaquant.pact_campaign_io.CONTAINER_MARKERS", ())
     monkeypatch.delenv("PACT_IMAGE_DIGEST", raising=False)
     world, broker, root, text = make_world(tmp_path), make_broker(tmp_path, monkeypatch), tmp_path, F.text_config()
@@ -125,7 +128,7 @@ def v6(tmp_path, monkeypatch, reader):
     world.runtime.update(model=str(source), source_tensors=tensors["path"])
     world.root = root / "capture"
     world.gen, _ = write_capture(world.root, pins)
-    world.sha = write_fishers(world.root, shapes, VISITS)
+    world.sha = write_fishers(world.root, shapes, VISITS, dense_visits=dense_visits)
     world.tuning.update(draw=FIT, active={"0:4": 60, "4:8": 60}, cuts=["1:2", "0:1"], roster_sha256=release["tp1"]["roster_sha256"])
     capture = dict(root=str(world.root), sha256=world.sha, generation_id=world.gen["generation_id"])
 
@@ -183,6 +186,11 @@ def v6(tmp_path, monkeypatch, reader):
         plan = dict(layers=LAYERS, experts=EXPERTS, allow_v11=True, menus=dict(routed=menu), codec_family=FAMILY)
         return S.read_wave1(ref, plan, seed["dense_head_pool"], pin(draw))
     return SimpleNamespace(world=world, broker=broker, extra=extra, wave1=wave1, run=run, recipe=recipe, output=output, policy=policy, capture=capture, release=release, refused=refused, root=root, shapes=shapes, loss=loss)
+
+
+@pytest.fixture
+def v6(tmp_path, monkeypatch, reader):
+    return _make_v6(tmp_path, monkeypatch, reader)
 
 
 def details(status):
@@ -1176,3 +1184,154 @@ def test_wave1_requires_exact_admitted_render_set_and_dense_contributions(v6):
         for n, raw in orig_receipts.items():
             (manifest_path.parent / "receipts" / f"{n}.json").write_bytes(raw)
         put(manifest_path, orig_manifest)
+
+
+def test_post_calibration_routing_prior_beta_is_not_canceled_by_wave1_factor(v6):
+    """Wave 1 factor calibrates against raw capture visits (beta=0), so changing beta scales prices by exact planned exposure."""
+    end = v6.run("dsv41_select")
+    assert end["reason"] == "VERIFIED", details(end)
+    inputs = v6.output(end, "dsv41_select", "selection")["inputs"]
+    plan = D.load_dsv41_json(**inputs["plan"])[0]
+    with_beta = lambda beta: S.price_from_probes(
+        dict(inputs, policy=dict(inputs["policy"], price=dict(inputs["policy"]["price"], routing_prior_beta=beta, flip_mu=0.0))), plan)
+    p15, p25 = with_beta(0.15), with_beta(0.25)
+    assert p25.factor.tobytes() == p15.factor.tobytes()
+    samples = np.asarray(SAMPLES, dtype=float)
+    planned15 = 0.85 * samples + 0.15 * samples.mean(1, keepdims=True)
+    planned25 = 0.75 * samples + 0.25 * samples.mean(1, keepdims=True)
+    finite = np.isfinite(p15.routed)
+    assert np.array_equal(finite, np.isfinite(p25.routed))
+    # Layer 0 expert 2 is rare (40 vs mean 200): planned grows 64 -> 80 (exact 1.25x), NOT canceled by Wave 1 factor.
+    assert (p25.routed[0, 2, 0] / p15.routed[0, 2, 0]) == pytest.approx(80.0 / 64.0, rel=1e-12)
+    # Layer 0 expert 3 is unseen (samples=0, wave1.visits=0): factor is 1.0 and planned grows 30 -> 50 (exact 5/3x).
+    assert p15.factor[0, 3] == 1.0 and (p25.routed[0, 3, 0] / p15.routed[0, 3, 0]) == pytest.approx(5.0 / 3.0, rel=1e-12)
+    expected_ratio = np.broadcast_to((planned25 / planned15)[..., None], p15.routed.shape)
+    assert np.allclose(p25.routed[finite] / p15.routed[finite], expected_ratio[finite], rtol=1e-12, atol=0.0)
+
+
+def test_flip_mu_rate_distortion_is_bit_exact_and_empirical_for_mxl1():
+    """Rate-distortion curve matches 50-digit Decimal bit-for-bit, and MXL1 scales from empirical seen-expert probe ratios."""
+    with localcontext() as ctx:
+        ctx.prec = 50
+        for r in (0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3.5, 6):
+            dr = Decimal.from_float(float(r))
+            want = float((Decimal("1.145") if dr <= 1 else Decimal("1.17")) * (Decimal(4) ** (-dr)))
+            assert np.float64(S._exact_rate_distortion(r)).tobytes() == np.float64(want).tobytes()
+    menu = [0.5, 1.5, 2.5, 3.5]
+    lattice = np.array([False, False, True, True])
+    samples = np.array([[100.0, 50.0, 0.0]])  # Expert 2 is unseen and must not contaminate the MXL1 median ratio.
+    loss = np.ones((1, 3, 3, 4), dtype=np.float64)
+    loss[:, :, :2, 1] = 2.0
+    loss[:, :, :2, 2] = 0.2   # exact 0.1x anchor (1.5 bpw URTQ1)
+    loss[:, :, :2, 3] = 0.04  # exact 0.02x anchor (1.5 bpw URTQ1)
+    loss[:, :, 2, :] = [1.0, 1.0, 1e9, 1e9]
+    rd = S._routed_rate_distortion(menu, lattice, loss, samples)
+    assert rd[0] == S._exact_rate_distortion(0.5) and rd[1] == S._exact_rate_distortion(1.5)
+    assert rd[2] == pytest.approx(0.1 * rd[1], rel=1e-15) and rd[3] == pytest.approx(0.02 * rd[1], rel=1e-15)
+    assert S._format_rate_distortion("BF16") == 0.0 and S._format_rate_distortion("PASSTHROUGH") == 0.0
+    assert S._format_rate_distortion(urtq(3.5)) == S._exact_rate_distortion(3.5)
+    assert S._format_rate_distortion(mixed(3.5)) == S._exact_rate_distortion(3.5)
+    for bad in ("FP8_E4M3", "BOGUS"):
+        with pytest.raises(ValueError, match="unsupported dense format"):
+            S._format_rate_distortion(bad)
+
+
+def _add_dense_fisher_visits(root, dense_visits_by_layer):
+    """Add dense leaf visit records to the capture Fisher files and return the new capture manifest SHA-256."""
+    manifest = D.read(root / "CAPTURE_MANIFEST.json")
+    for part in (p for p in manifest["parts"] if p.startswith("fisher_")):
+        done = D.read(root / part / "COMPLETE.json")
+        for l in range(*done["layers"]):
+            fjson = root / part / f"fisher_{l:02d}.json"
+            doc = D.read(fjson)
+            for leaf_name, count in dense_visits_by_layer[l].items():
+                doc["leaves"][leaf_name] = dict(visits=count)
+            done["markers"][f"fisher_{l:02d}.json"] = put(fjson, doc)["sha256"]
+        manifest["parts"][part] = put(root / part / "COMPLETE.json", done)["sha256"]
+    return put(root / "CAPTURE_MANIFEST.json", manifest)["sha256"]
+
+
+def test_flip_mu_validation_dense_symmetry_and_end_to_end_replay(tmp_path, monkeypatch, reader):
+    """flip_mu fails closed without dense Fisher visits or on invalid policy values, applies exact symmetric penalties, and replays cleanly."""
+    with monkeypatch.context() as mp:
+        v6 = _make_v6(tmp_path / "routed_case", mp, reader)
+        for bad in (-0.1, True, "1.0"):
+            with pytest.raises(ValueError, match="invalid probe price"):
+                controller._family(v6.recipe(price=dict(flip_mu=bad)), "dsv41_solve")
+        for nonfinite in (float("nan"), float("inf")):
+            doc = deepcopy(v6.policy) | dict(price=dict(flip_mu=nonfinite))
+            with mp.context() as inner:
+                inner.setattr(S, "load_dsv41_json", lambda *a, **k: (doc, "0" * 64))
+                with pytest.raises(ValueError, match="invalid probe price"):
+                    S.read_probe_policy(dict(path=str(v6.root / "p.json"), sha256="0" * 64), lambda ref, *a: ref)
+        bad_targets = deepcopy(v6.policy["targets"])
+        bad_targets["one"]["solve"]["flip_mu"] = 1.0
+        with pytest.raises(ValueError, match="set flip_mu in policy price"):
+            controller._family(v6.recipe(targets=bad_targets), "dsv41_solve")
+
+        # Routed-only capture Fisher fails closed for flip_mu > 0.
+        first = v6.run("dsv41_select")
+        assert first["reason"] == "VERIFIED", details(first)
+        inputs = v6.output(first, "dsv41_select", "selection")["inputs"]
+        plan = D.load_dsv41_json(**inputs["plan"])[0]
+        with pytest.raises(ValueError, match="dense leaf visits in capture Fisher"):
+            S.price_from_probes(dict(inputs, policy=dict(inputs["policy"], price=dict(inputs["policy"]["price"], flip_mu=2.0))), plan)
+
+        # Inconsistent dense leaf visits within one layer fail closed.
+        bad_sha = _add_dense_fisher_visits(v6.root / "capture", {
+            0: {"layers.0.attn.wq_a": 20, "layers.0.attn.wk_a": 21},
+            1: {"layers.1.attn.wq_a": 20},
+        })
+        with pytest.raises(ValueError, match="share one visit count"):
+            S._read_fisher_with_active(dict(v6.capture, sha256=bad_sha), plan)
+
+    # Consistent dense visits (20 per layer) yield exact active_experts = ((85/20) + (72/20)) / 2 = 157/40 = 3.925.
+    with monkeypatch.context() as mp:
+        v6_dense = _make_v6(
+            tmp_path / "dense_case",
+            mp,
+            reader,
+            dense_visits={
+                0: {"layers.0.attn.wq_a": 20, "layers.0.ffn.shared_experts.w1": 20},
+                1: {"layers.1.attn.wq_a": 20, "layers.1.ffn.shared_experts.w1": 20},
+            },
+        )
+
+        # Run full end-to-end campaign with flip_mu=4.0 and verify exact routed + dense penalty formulas and replay digests.
+        calls, real_costs = [], S.probe_release_costs
+        mp.setattr(S, "probe_release_costs", lambda *a: calls.append(real_costs(*a)) or calls[-1])
+        end, spec, out, _, _ = solved(v6_dense, mp, price=dict(flip_mu=4.0), out="with_flip_mu")
+        assert end["reason"] == "VERIFIED", details(end)
+        assert D.accept_dsv41("dsv41_solve", spec, out, F.pact_campaign.main) == dict(solve=pin(out / "solve.json"))
+        assert calls and all(c["probe_evidence"]["flip_mu"] == 4.0 for c in calls)
+
+        sel_inputs = v6_dense.output(end, "dsv41_select", "selection")["inputs"]
+        sel_plan = D.load_dsv41_json(**sel_inputs["plan"])[0]
+        p0 = S.price_from_probes(dict(sel_inputs, policy=dict(sel_inputs["policy"], price=dict(sel_inputs["policy"]["price"], flip_mu=0.0))), sel_plan)
+        p4 = S.price_from_probes(sel_inputs, sel_plan)
+        expert_params = sum(int(p4.shapes[r][0]) * int(p4.shapes[r][1]) for r in S.ROLES)
+        expected_active_params = float(LAYERS * expert_params * 157 / 40)
+        assert p4.routed_active_params == pytest.approx(expected_active_params, rel=1e-15)
+
+        # Check exact routed delta = 4.0 * exposure * rd on every finite cell, and exact dense delta on every dense block option.
+        samples = np.asarray(SAMPLES, dtype=float)
+        planned = 0.85 * samples + 0.15 * samples.mean(1, keepdims=True)
+        exposure = planned / planned.sum(1, keepdims=True) / LAYERS
+        _, loss, _, _ = S.read_probes(sel_inputs["probes"], sel_plan, sel_inputs["policy"]["probe"], v6_dense.capture["sha256"], sel_inputs["probe_code_sha256"])
+        lattice = np.array([FAMILY[str(int(256 * r))] == "MXL1" for r in RATES])
+        rd = S._routed_rate_distortion(RATES, lattice, loss, samples)
+        finite = np.isfinite(p0.routed)
+        assert np.allclose(p4.routed[finite] - p0.routed[finite], ((4.0 * exposure)[..., None] * rd[None, None, :])[finite], rtol=1e-12, atol=0.0)
+        assert np.array_equal(np.isinf(p0.routed), np.isinf(p4.routed))
+
+        q0, menus0 = S.make_problem(p0, sel_plan, v6_dense.release["tp1"], v6_dense.policy["targets"]["one"]["cap_bytes"])
+        q4, menus4 = S.make_problem(p4, sel_plan, v6_dense.release["tp1"], v6_dense.policy["targets"]["one"]["cap_bytes"])
+        assert menus0 == menus4
+        units = v6_dense.release["tp1"]["units"]
+        for i, menu in enumerate(menus0):
+            for j, assignment in enumerate(menu):
+                expected_pen = sum(
+                    4.0 * (units[n]["out_features"] * units[n]["in_features"] / expected_active_params) * S._format_rate_distortion(fmt)
+                    for n, fmt in assignment.items()
+                )
+                assert (q4.dense_loss[i, j] - q0.dense_loss[i, j]) == pytest.approx(expected_pen, rel=1e-12, abs=1e-15)

@@ -4,10 +4,11 @@ The price of an expert at a rung is a quadratic KL in nats for each active targe
 
     1/2 * visits * Fisher energy of one visit / outputs * codec loss of one visit
 
-* The visits are those of the capture, with the uniform exposure prior of production.
+* The visits are those of the capture. Wave 1 calibration uses raw capture visits, and the production uniform exposure prior is applied afterward so calibration does not cancel it.
 * The Fisher energy is that of the teacher on the encode draw. The codec loss is the undamped loss of ``pqx_dsv41_probe``.
 * The Wave 1 B2 gives one factor to all rungs of an expert. It is fitted on the URTQ1 rungs that the probe and Wave 1 share, and on no other rate.
 * The dense units and the head have their exact Wave 1 B2, because the pool takes their bytes from Wave 1.
+* When ``flip_mu > 0``, a symmetric active-parameter rate-distortion regularizer is added to both routed experts (planned exposure share) and dense leaves (active parameter share relative to routed active parameters).
 
 There is no panel, no anchor and no B2 of a new render. ``allocate_winners`` then finds the optimum for the byte cap of each target. Each function gets
 its inputs by digest, and the controller derives every output again."""
@@ -35,7 +36,7 @@ POLICY, PRIOR_SEED, INDEX = "dsv41.probe_policy.v1", "dsv41.prior_seed.v1", "dsv
 PRIOR_PROBES = "dsv41.prior_probes.v1"
 SELECTION, RELEASE_PRICES, SOLVE = "dsv41.probe_selection.v1", "dsv41.probe_release_prices.v1", "dsv41.probe_solve.v1"
 #: MXL1 and URTQ1 share one price scale. 128 experts and 57,828 active targets gave no stable correction (#6661).
-PRICE = dict(routing_prior_beta=0.15, fisher_prior_visits=200, alpha_mxl1=1.0)
+PRICE = dict(routing_prior_beta=0.15, fisher_prior_visits=200, alpha_mxl1=1.0, flip_mu=0.0)
 SLICES = ("urtq1", "mxl1")
 STACK = "layers.{}.ffn.experts".format
 
@@ -53,7 +54,8 @@ def read_probe_policy(ref, file_pin):
     need(type(doc["skip_refine_b2"]) is bool, "skip_refine_b2 is true or false")
     price = PRICE | check.mapping(doc.get("price", {}), where="probe price")
     need(price.keys() == PRICE.keys() and all(type(v) in (int, float) and math.isfinite(v) for v in price.values())
-         and 0 < price["routing_prior_beta"] < 1 and price["fisher_prior_visits"] >= 0 and price["alpha_mxl1"] > 0, "invalid probe price")
+         and 0 < price["routing_prior_beta"] < 1 and price["fisher_prior_visits"] >= 0 and price["alpha_mxl1"] > 0
+         and price["flip_mu"] >= 0, "invalid probe price")
     need(check.mapping(doc["probe"], where="probe settings").keys() == set(SLICES), "the probe needs urtq1 and mxl1 settings")
     for name, v in doc["probe"].items():
         check.exact_mapping(v, keys={"blocks", "batch"} | ({"group"} if name == "mxl1" else set()), where=f"probe {name}")
@@ -67,7 +69,9 @@ def read_probe_policy(ref, file_pin):
         from .pqx_schedule import PQX_RUNTIME
 
         check.exact_mapping(target, keys={"cap_bytes", "plan_inputs", "topology", "solve"}, where=f"target {name}")
-        need(check.mapping(target["solve"], where=f"{name} solve").get("runtime") == PQX_RUNTIME, f"target {name}: the solve needs runtime {PQX_RUNTIME!r}, because an estimate never exports")
+        solve = check.mapping(target["solve"], where=f"{name} solve")
+        need(solve.get("runtime") == PQX_RUNTIME, f"target {name}: the solve needs runtime {PQX_RUNTIME!r}, because an estimate never exports")
+        need("flip_mu" not in solve, f"target {name}: set flip_mu in policy price, not target solve")
         check.integer(target["cap_bytes"], where=f"{name} cap_bytes", minimum=1)
         targets[campaign_label(name)] = dict(target, **{k: file_pin(target[k], f"{name} {k}", base) for k in ("plan_inputs", "topology")})
     return dict(doc, price=price, targets=targets, **{k: file_pin(doc[k], k, base) for k in ("wave1_b2", "prior_seed", "source_sha256", "prior_probes") if k in doc})
@@ -172,11 +176,15 @@ def _vector_sums(path, want):
     return out
 
 
-def read_fisher(capture, plan):
-    """``(sum over the outputs, visits) [L, 3, E]`` of the routed output Fisher of the capture. Its manifest pins each part, and the part pins each file."""
+def _read_fisher_with_active(capture, plan):
+    """``(sum over the outputs, visits, active_experts_per_token)`` of the capture Fisher.
+
+    ``active_experts_per_token`` is the exact mean routed-to-dense visit ratio across layers when dense leaves are recorded in the Fisher files, or ``None``
+    when the capture Fisher records routed leaves only."""
     root, populations, seen = Path(capture["root"]), set(), []
     manifest, _ = load_dsv41_json(root / "CAPTURE_MANIFEST.json", capture["sha256"])
     total, visits = np.zeros((2, plan["layers"], 3, plan["experts"]))
+    dense_by_layer = {}
     for part, pin in sorted(manifest["parts"].items()):
         doc, _ = load_dsv41_json(root / part / "COMPLETE.json", pin)
         if doc["kind"] != "fisher":
@@ -187,13 +195,33 @@ def read_fisher(capture, plan):
             facts = load_dsv41_json(here / f"{name}.json", doc["markers"][f"{name}.json"])[0]["leaves"]
             sums = _vector_sums(here / f"{name}.safetensors", doc["files"][f"{name}.safetensors"]["tensors_sha256"])
             seen.append(l)
+            prefix = f"{STACK(l)}."
+            dense_by_layer[l] = {v["visits"] for k, v in facts.items() if not k.startswith(prefix)}
             for p, role in enumerate(ROLES):
                 for e in range(plan["experts"]):
                     leaf = f"{STACK(l)}.{e}.{role}"
                     visits[l, p, e], total[l, p, e] = facts[leaf]["visits"], sums.get(f"{leaf}.p_out", 0.0)
     need(len(populations) == 1 and sorted(seen) == list(range(plan["layers"])), "the price needs one Fisher population that has each layer once")
     need((visits.sum(2) > 0).all() and (total.sum(2) > 0).all(), "a routed layer without a Fisher")
-    return total, visits
+    active = None
+    if any(dense_by_layer.values()):
+        ratios = []
+        for l in range(plan["layers"]):
+            dv = dense_by_layer[l]
+            need(len(dv) == 1, f"layer {l}: Fisher dense leaves must share one visit count")
+            dense_visits = next(iter(dv))
+            need(type(dense_visits) is int and dense_visits > 0, f"layer {l}: Fisher dense visits must be a positive integer")
+            role_sums = {int(visits[l, p].sum()) for p in range(len(ROLES))}
+            need(len(role_sums) == 1, f"layer {l}: routed Fisher roles disagree on total visits")
+            ratios.append(Fraction(next(iter(role_sums)), dense_visits))
+        active = sum(ratios, Fraction(0)) / plan["layers"]
+        need(active > 0, "active experts per token must be positive")
+    return total, visits, active
+
+
+def read_fisher(capture, plan):
+    """``(sum over the outputs, visits) [L, 3, E]`` of the routed output Fisher of the capture. Its manifest pins each part, and the part pins each file."""
+    return _read_fisher_with_active(capture, plan)[:2]
 
 
 @dataclass(frozen=True)
@@ -320,17 +348,83 @@ def expert_factor(ratio, n, *, max_prior_visits=FACTOR_PRIOR_VISITS):
     return out
 
 
-def price_routed(samples, loss, fisher, visits, outputs, *, lattice, routing_prior_beta, fisher_prior_visits, alpha_mxl1):
-    """The joint price ``[L, E, R]`` of each expert before its Wave 1 factor. ``outputs`` is the output width of w1, w3 and w2."""
+def _exact_rate_distortion(rate_value):
+    """Cross-CPU bit-exact relative squared error ``(1.145 if R <= 1 else 1.17) * 4^-R``."""
+    need(type(rate_value) in (int, float) and math.isfinite(rate_value) and rate_value > 0,
+         f"invalid rate for rate-distortion: {rate_value!r}")
+    with localcontext(Context(prec=28, rounding=ROUND_HALF_EVEN)):
+        dr = Decimal.from_float(float(rate_value))
+        coeff = Decimal("1.145") if dr <= 1 else Decimal("1.17")
+        return float(coeff * (Decimal(4) ** (-dr)))
+
+
+def _routed_rate_distortion(menu, lattice, loss, samples):
+    """Per-rung relative squared error ``[R]`` for routed flip regularization.
+
+    URTQ1 rungs use ``_exact_rate_distortion``. MXL1 rungs scale the highest URTQ1 rung's
+    distortion by the empirical median probe loss ratio across seen experts and projections,
+    falling back to ``_exact_rate_distortion`` when no positive URTQ1 anchor loss exists."""
+    rd = np.array([_exact_rate_distortion(r) for r in menu], dtype=np.float64)
+    urtq_cols = [i for i, is_mxl in enumerate(lattice) if not is_mxl]
+    mxl_cols = [i for i, is_mxl in enumerate(lattice) if is_mxl]
+    if not (urtq_cols and mxl_cols):
+        return rd
+    anchor = max(urtq_cols, key=lambda i: menu[i])
+    base = loss[:, :, :, anchor]
+    seen = (samples > 0)[:, None, :]
+    for c in mxl_cols:
+        col = loss[:, :, :, c]
+        valid = seen & np.isfinite(base) & (base > 0.0) & np.isfinite(col) & (col >= 0.0)
+        if valid.any():
+            rd[c] = float(np.median(col[valid] / base[valid])) * rd[anchor]
+    return rd
+
+
+def _format_rate_distortion(fmt):
+    """Cross-CPU bit-exact rate-distortion for a dense format name."""
+    from .urtq_names import is_mxl1_format_name, is_urtq_format_name, parse_mxl1_format_name, parse_urtq_format_name
+
+    if fmt in ("BF16", "PASSTHROUGH"):
+        return 0.0
+    if is_urtq_format_name(fmt):
+        return _exact_rate_distortion(parse_urtq_format_name(fmt, allow_v11=True))
+    if is_mxl1_format_name(fmt):
+        return _exact_rate_distortion(parse_mxl1_format_name(fmt))
+    raise ValueError(f"unsupported dense format for flip_mu rate-distortion: {fmt!r}")
+
+
+def _dense_flip_penalty(unit, fmt, *, flip_mu, routed_active_params):
+    """Symmetric active-parameter rate-distortion penalty for one dense leaf format."""
+    if flip_mu == 0.0:
+        return 0.0
+    need(routed_active_params is not None and routed_active_params > 0,
+         "flip_mu > 0 requires positive routed active parameters from capture Fisher")
+    params = int(unit["out_features"]) * int(unit["in_features"])
+    return flip_mu * (params / routed_active_params) * _format_rate_distortion(fmt)
+
+
+def _planned_samples(samples, routing_prior_beta):
+    """Blend raw capture visits with uniform layer exposure."""
+    return (1.0 - routing_prior_beta) * samples + routing_prior_beta * samples.mean(1, keepdims=True)
+
+
+def _routed_per_sample(samples, loss, fisher, visits, outputs, *, lattice, fisher_prior_visits, alpha_mxl1):
+    """Expected KL price ``[L, E, R]`` per routed token before exposure weighting and Wave 1 calibration."""
     energy = (fisher + fisher_prior_visits * fisher.sum(2, keepdims=True) / visits.sum(2, keepdims=True)) / (visits + fisher_prior_visits)
     error = (energy / np.asarray(outputs, dtype=float)[:, None])[..., None] * loss
     seen = (samples > 0)[:, None, :, None]
     need(seen.any(2).all(), "a layer without a routed token")
     error = np.where(seen, error, np.nanmedian(np.where(seen, error, np.nan), axis=2, keepdims=True))  # No token: the median expert of the layer.
-    planned = (1 - routing_prior_beta) * samples + routing_prior_beta * samples.mean(1, keepdims=True)
     scale = visits.sum(2) / samples.sum(1)[:, None]  # The Fisher counts only its own rows.
-    price = 0.5 * planned[:, None, :, None] * scale[:, :, None, None] * error
-    return price.sum(1) * np.where(lattice, alpha_mxl1, 1.0)
+    return (0.5 * scale[:, :, None, None] * error).sum(1) * np.where(lattice, alpha_mxl1, 1.0)
+
+
+def price_routed(samples, loss, fisher, visits, outputs, *, lattice, routing_prior_beta, fisher_prior_visits, alpha_mxl1, flip_mu=0.0):
+    """The joint price ``[L, E, R]`` of each expert before its Wave 1 factor. ``outputs`` is the output width of w1, w3 and w2."""
+    del flip_mu  # Added post-calibration in price_from_probes.
+    planned = _planned_samples(samples, routing_prior_beta)
+    return planned[..., None] * _routed_per_sample(
+        samples, loss, fisher, visits, outputs, lattice=lattice, fisher_prior_visits=fisher_prior_visits, alpha_mxl1=alpha_mxl1)
 
 
 @dataclass(frozen=True)
@@ -340,30 +434,48 @@ class Prices:
     planes: dict
     shapes: dict
     wave1: Wave1
+    flip_mu: float = 0.0
+    routed_active_params: float | None = None
 
 
 def price_from_probes(spec, plan):
     """Every price of the campaign, from the pinned files that ``spec`` names."""
     policy, families = spec["policy"], plan["codec_family"]
+    price_cfg = PRICE | policy["price"]
+    flip_mu = float(price_cfg["flip_mu"])
     samples, loss, planes, shapes = read_probes(spec["probes"], plan, policy["probe"], spec["capture"]["sha256"], spec["probe_code_sha256"], policy.get("prior_probes"))
-    fisher, visits = read_fisher(spec["capture"], plan)
+    fisher, visits, active_experts = _read_fisher_with_active(spec["capture"], plan)
     seed, _ = read_prior_seed(policy["prior_seed"], spec["capture"]["sha256"])
     wave1 = read_wave1(policy["wave1_b2"], plan, seed["dense_head_pool"], spec["draw"])
     need(wave1.evidence["bound"]["capture_manifest_sha256"] == spec["capture"]["sha256"]
          and wave1.evidence["source_tensors_sha256"] == plan["source_tensors_sha256"], "the Wave 1 B2 is of another capture or checkpoint")
     lattice = np.array([families[str(int(256 * r))] == "MXL1" for r in plan["menus"]["routed"]])
     need(not lattice[wave1.columns].any(), "the Wave 1 factor takes URTQ1 rungs only")
-    base = price_routed(samples, loss, fisher, visits, [shapes[r][0] for r in ROLES], lattice=lattice, **policy["price"])
-    shared = base[:, :, wave1.columns]
+    per_sample = _routed_per_sample(
+        samples, loss, fisher, visits, [shapes[r][0] for r in ROLES], lattice=lattice,
+        fisher_prior_visits=price_cfg["fisher_prior_visits"], alpha_mxl1=price_cfg["alpha_mxl1"])
+    # Calibrate Wave 1 against raw capture visits (beta=0) so expert_factor does not cancel the production exposure prior.
+    raw_shared = samples[..., None] * per_sample[:, :, wave1.columns]
     with np.errstate(invalid="ignore", divide="ignore"):
-        ratio = np.where(np.isfinite(wave1.joint) & (shared > 0), wave1.joint / shared, np.nan)
+        ratio = np.where(np.isfinite(wave1.joint) & (raw_shared > 0), wave1.joint / raw_shared, np.nan)
     factor = expert_factor(ratio, wave1.visits)
-    routed = base * factor[..., None]
+    planned = _planned_samples(samples, price_cfg["routing_prior_beta"])
+    routed = planned[..., None] * per_sample * factor[..., None]
+    routed_active_params = None
+    if active_experts is not None:
+        expert_params = sum(int(shapes[r][0]) * int(shapes[r][1]) for r in ROLES)
+        routed_active_params = float(Fraction(plan["layers"] * expert_params) * active_experts)
+    if flip_mu > 0.0:
+        need(routed_active_params is not None and routed_active_params > 0,
+             "flip_mu > 0 requires dense leaf visits in capture Fisher to derive active experts per token")
+        rd = _routed_rate_distortion(plan["menus"]["routed"], lattice, loss, samples)
+        exposure = planned / planned.sum(1, keepdims=True) / plan["layers"]
+        routed = routed + (flip_mu * exposure)[..., None] * rd[None, None, :]
     routed[:, :, wave1.columns] = np.where(np.isfinite(wave1.joint), routed[:, :, wave1.columns], np.inf)
     for cell in _prior_seed_refused(seed, spec["capture"]["sha256"], plan, wave1.evidence["guard"]):
         routed[cell] = np.inf
     need(np.isfinite(routed).any(2).all() and not np.isnan(routed).any() and (factor > 0).all(), "an expert without a price")
-    return Prices(routed, factor, planes, shapes, wave1)
+    return Prices(routed, factor, planes, shapes, wave1, flip_mu=flip_mu, routed_active_params=routed_active_params)
 
 
 def _formats_of_rate(q):
@@ -515,7 +627,13 @@ def make_problem(prices, plan, release, cap):
     need(all([units[f"{STACK(l)}.{e}.{r}"][k] for k in ("out_features", "in_features")] == prices.shapes[r]
              for l in range(plan["layers"]) for e in range(plan["experts"]) for r in ROLES), "the release plan has another routed shape")
     dense = {n: u for n, u in units.items() if u["structure"] != "routed_moe"}
-    costs = {n: {f: dict(b2=v) for f, v in prices.wave1.dense["head" if n == "lm_head" else n].items()} for n in dense}
+    costs = {
+        n: {
+            f: dict(b2=v + _dense_flip_penalty(dense[n], f, flip_mu=prices.flip_mu, routed_active_params=prices.routed_active_params))
+            for f, v in prices.wave1.dense["head" if n == "lm_head" else n].items()
+        }
+        for n in dense
+    }
     need(all(costs.values()), "a dense leaf without a price")
     with pricing_scope():
         size = routed_bytes(release, plan, prices.planes)
@@ -932,7 +1050,9 @@ def probe_release_costs(plan, plan_sha256, root, prices_doc, evidence, targets, 
             offered = [routed_format(base, r, allow_v11=True) for r in base["menus"]["routed"]]
         else:
             fmt = target["dense"][name]
-            value, offered = wave1.dense[leaf_of[name]][fmt], [routed_format({}, r, allow_v11=True) for r in _dense_menu(name, base)]
+            value = wave1.dense[leaf_of[name]][fmt] + _dense_flip_penalty(
+                unit, fmt, flip_mu=prices.flip_mu, routed_active_params=prices.routed_active_params)
+            offered = [routed_format({}, r, allow_v11=True) for r in _dense_menu(name, base)]
         row, file, digest = stored.get((name, fmt), ({}, None, None))
         menus[name] = row.get("admitted") is True and dict(guard=row["guard"] | dict(reasons=row["rejected"]), shape=row["shape"], render=dict(file=file, tensors_sha256=digest), b2=value,
                                                            **({"mxl1": row["mxl1"]} if "mxl1" in row else {})), fmt, sorted({*offered} - {fmt})
@@ -952,7 +1072,11 @@ def probe_release_costs(plan, plan_sha256, root, prices_doc, evidence, targets, 
         gate_estimator=POOL_GATE_ESTIMATOR, sequences_with_gradient={n: wave1.counts[leaf_of[n]] for n in plan["units"]}, per_unit={n: {fmt: row} for n, (row, fmt, _) in menus.items()},
         not_encoded={n: rest for n, (_, _, rest) in menus.items() if rest},
         routing_prior=dict(schema=ROUTING_PRIOR_SCHEMA, source=ROUTING_PRIOR_SOURCE, evidence_kind=ROUTING_EVIDENCE_KIND, beta=beta, stacks=stacks),
-        probe_evidence=dict(selection=prices_doc["selection"], target=prices_doc["target"], routed_price="visits * Fisher energy * probe loss * Wave 1 expert factor", dense_price="Wave 1 B2"))
+        probe_evidence=dict(
+            selection=prices_doc["selection"], target=prices_doc["target"], flip_mu=prices.flip_mu,
+            routed_price=("planned visits * Fisher energy * probe loss * Wave 1 expert factor"
+                          + (" + flip_mu * exposure * rate_distortion" if prices.flip_mu > 0 else "")),
+            dense_price=("Wave 1 B2" + (" + flip_mu * active_param_share * rate_distortion" if prices.flip_mu > 0 else ""))))
 
 
 def _release_solves(spec, output, plan, pool):

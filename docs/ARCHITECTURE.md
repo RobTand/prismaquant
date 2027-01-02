@@ -15181,7 +15181,7 @@ It pins the winners of each byte cap. Only the winners that no prior seed holds 
 * The policy has the schema `dsv41.probe_policy.v1` and these fields: `probe` (`urtq1` and `mxl1`, each with `blocks` and a `batch` for each kind of host; `mxl1`
   also has `group`), `wave1_b2`, `prior_seed`, `source_sha256`, `packer`, `targets` and `skip_refine_b2`. Each target has `cap_bytes`, `plan_inputs`,
   `topology` and the memory fields of its release `solve`. That `solve` needs `runtime` `vllm-pqx`, because an estimate never exports. Before the first probe, the
-  controller runs the `check-solve` stage of `pact_campaign` on each target. It refuses a cap, a memory field or a reader that the release solve would refuse. The optional `price` changes `routing_prior_beta`, `fisher_prior_visits` or `alpha_mxl1`.
+  controller runs the `check-solve` stage of `pact_campaign` on each target. It refuses a cap, a memory field or a reader that the release solve would refuse. The optional `price` changes `routing_prior_beta`, `fisher_prior_visits`, `alpha_mxl1` or `flip_mu` (`flip_mu` is set in policy `price`, not in target `solve`).
   The optional `vllm_pqx_src` is the source of the pinned reader. A Python caller of `run_campaign` gives the CLI as `run_stage`.
 * `pqx_dsv41_probe.py` has the probe. A layer has one job for its URTQ1 rates and one for its MXL1 rates. celestia can run only the first one. The codes of an
   output block do not depend on the other blocks, so the probe encodes the blocks that `pick_blocks` takes by their predicted loss. The search factors are
@@ -15190,13 +15190,13 @@ It pins the winners of each byte cap. Only the winners that no prior seed holds 
   resolve the difference of two energies that are equal in 24 bits. A loss below zero becomes zero only within the rounding of its products,
   `sqrt(K) * 2^-24 * (sum |e_i| sqrt(H_ii))^2` for each output. A lower one has no valid Gram and stops the probe. `probe.json` (`dsv41.probe.v1`) is the only output. It also has the plane
   inventory of each MXL1 projection, so the selection knows the bytes of each rank before an encode.
-* `pqx_dsv41_probe_select.py` has the selection. The price of an expert is the sum over w1, w3 and w2 of half its planned visits, times the Fisher energy of
+* `pqx_dsv41_probe_select.py` has the selection. The price of an expert is the sum over w1, w3 and w2 of half its visits, times the Fisher energy of
   one visit for each output, times the codec loss of one visit. One factor for each expert comes from the pinned B2 of the prior pool, on the URTQ1
-  formats that both menus have. The factor is `exp(n / (n + k) * mean(log(measured / predicted)))` over the positive finite ratios, with the visits `n` of the
+  formats that both menus have, calibrated against raw capture visits (`beta = 0`) so the factor does not cancel the production uniform exposure prior (`routing_prior_beta`), which is applied after calibration. The factor is `exp(n / (n + k) * mean(log(measured / predicted)))` over the positive finite ratios, with the visits `n` of the
   expert and `k = min(median(n), 300)`. It shrinks to 1 in log space, so a measured ratio far below 1 stays far below 1. The log and the exp use `decimal` at 28 digits, because the last bit of
-  the NumPy ones depends on the CPU and the routed prices have a digest. A format name holds the codec, so a
+  the NumPy ones depends on the CPU and the routed prices have a digest. When `flip_mu > 0`, a symmetric active-parameter rate-distortion regularizer is added after calibration to both routed experts (`flip_mu * planned_exposure * rd`, with cross-CPU 28-digit `decimal` URTQ1 distortion `(1.145 if R <= 1 else 1.17) * 4^-R` and empirical median probe-ratio distortion for MXL1 relative to the highest URTQ1 rung) and dense leaves (`flip_mu * (leaf_params / routed_active_params) * rd`, where `routed_active_params` uses the exact mean active experts per token derived from capture Fisher dense leaf visits; missing or inconsistent dense visits fail closed). A format name holds the codec, so a
   URTQ1 cell never prices or replaces an MXL1 cell of the same rate. A cell that the prior guard refused has no price. The selection checks each prior receipt as the release reader does: the weight of its mask, its rows, counts and scores. Each receipt must have a
-  score for each admitted cell of the prior pool and the digests of its files. The dense units and the head have their exact prior B2, because the pool takes their bytes from there.
+  score for each admitted cell of the prior pool and the digests of its files. The dense units and the head have their exact prior B2 (plus any `flip_mu` dense penalty), because the pool takes their bytes from there.
 * Each target is one exact problem over all experts, dense blocks and codec maps. An MXL1 expert has a table entry of 192 bytes, and a URTQ1 expert has one of
   148 bytes. The bytes of each option are those of the release schedule on the pinned reader, with the 256-byte slots of the routed slab. The solve must hold exactly the
   bytes that the selection charged. Each codec that a layer uses adds one map of 8 bytes for each expert. A Lagrange relaxation gives a bound. The PACT engine then solves the options of low
